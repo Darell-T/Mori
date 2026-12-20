@@ -280,9 +280,8 @@ impl ThreadWrite<'_> {
         message_id: &MessageId,
         text: RequiredText,
     ) -> Result<Message, StoreError> {
-        let thread = self.provider_thread()?;
+        let thread = self.thread_to_hand_off(to)?;
         let from = thread.thread.provider;
-        self.refuse_handoff(&thread, to)?;
         self.cancel_open_continuation(&format!("The thread moved to {}", to.as_str()))?;
         self.resume()?;
         let now = self.at().as_str().to_owned();
@@ -310,7 +309,8 @@ impl ThreadWrite<'_> {
         }
     }
 
-    fn refuse_handoff(&self, thread: &ProviderThread, to: Provider) -> Result<(), StoreError> {
+    fn thread_to_hand_off(&self, to: Provider) -> Result<ProviderThread, StoreError> {
+        let thread = self.provider_thread()?;
         if thread.lifecycle.is_archived() {
             return Err(StoreError::ThreadArchived(self.thread_id().clone()));
         }
@@ -322,7 +322,7 @@ impl ThreadWrite<'_> {
                 thread_id: self.thread_id().clone(),
                 why,
             }),
-            None => Ok(()),
+            None => Ok(thread),
         }
     }
 
