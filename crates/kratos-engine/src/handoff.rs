@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use kratos_protocol::{
     AgentItem, ItemStatus, MessageInput, MessageOrigin, Provider, ThreadEvent, ThreadEventBody,
@@ -27,6 +27,8 @@ const AGENT_EDITS_NOTE: &str = "\nThe list holds files the agents edited and fil
     while one of their turns ran, so it can include an edit you made during a turn. git status \
     shows everything uncommitted in the folder.\n";
 
+const TIMESTAMP_STEP: Duration = Duration::from_millis(1);
+
 pub struct AgentWork {
     edited: BTreeSet<String>,
     turns: Vec<(SystemTime, SystemTime)>,
@@ -46,7 +48,8 @@ impl AgentWork {
                     let edited = changes.files.iter().filter_map(|file| inside(folder, file));
                     work.edited.extend(edited);
                     if let Some(start) = started.take() {
-                        work.turns.push((start, event.at.instant()));
+                        work.turns
+                            .push((start, event.at.instant() + TIMESTAMP_STEP));
                     }
                 }
                 _ => {}
@@ -833,6 +836,27 @@ diff --git a/web/app.test.ts b/web/app.test.ts
         assert!(!work.did("gen.rs", second(5)));
         assert!(!work.did("gen.rs", second(41)));
         assert!(!work.did("gen.rs", None));
+    }
+
+    #[test]
+    fn a_file_written_in_the_last_millisecond_of_a_turn_counts() {
+        let instant = |micros| SystemTime::UNIX_EPOCH + Duration::from_micros(micros);
+        let stamp = |micros| Timestamp::at(instant(micros)).unwrap();
+        let events = [
+            ThreadEvent {
+                at: stamp(10_000_400),
+                ..at(0, started())
+            },
+            ThreadEvent {
+                at: stamp(20_000_900),
+                ..at(0, turn_edited(&[]))
+            },
+        ];
+        let work = AgentWork::read("/work/app", &events);
+
+        assert!(work.did("gen.rs", Some(instant(10_000_100))));
+        assert!(work.did("gen.rs", Some(instant(20_000_700))));
+        assert!(!work.did("gen.rs", Some(instant(20_001_200))));
     }
 
     #[test]
