@@ -86,8 +86,9 @@ impl CommonActor for Actor {
         let _ = reply.send(Ok(runs));
     }
 
-    fn close_archived(&mut self, thread_id: &ThreadId, reply: Reply<()>) {
+    fn close_thread(&mut self, thread_id: &ThreadId, reply: Reply<()>) {
         self.close_archived(thread_id, reply);
+        self.threads.remove(thread_id);
     }
 
     async fn decide(
