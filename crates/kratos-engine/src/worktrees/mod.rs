@@ -216,6 +216,40 @@ impl Worktrees {
         }
     }
 
+    pub(crate) async fn branch_name(&self, worktree: &Path) -> Result<Option<String>, PlaceError> {
+        self.branch_of(worktree).await
+    }
+
+    pub(crate) async fn sync_detached_copy(
+        &self,
+        project: &Path,
+        copy_path: &Path,
+        target_ref: &str,
+    ) -> Result<String, PlaceError> {
+        let repository = self.repository_of(project).await?;
+        let _one_at_a_time = self.lock_repo(&repository.shared).await;
+        let revision = format!("{target_ref}^{{commit}}");
+        let args = ["rev-parse", "--verify", "--quiet", &revision];
+        let commit = self.git.run(&repository.top, &args, git::QUICK).await?;
+        if let Some(parent) = copy_path.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|source| PlaceError::io(parent, source))?;
+        }
+        if tokio::fs::symlink_metadata(copy_path).await.is_err() {
+            let path_text = text(copy_path)?;
+            let add = ["worktree", "add", "--detach", "--", &path_text, &commit];
+            self.git.run(&repository.top, &add, CHECKOUT).await?;
+        } else {
+            let checkout = ["checkout", "--detach", "--force", &commit];
+            self.git.run(copy_path, &checkout, CHECKOUT).await?;
+            self.git
+                .run(copy_path, &["clean", "-fd"], git::QUICK)
+                .await?;
+        }
+        Ok(commit)
+    }
+
     async fn borrow(
         &self,
         store: &StoreThread,

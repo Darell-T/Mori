@@ -1,0 +1,252 @@
+use std::fs::{self, OpenOptions};
+use std::io;
+use std::path::{Path, PathBuf};
+
+use kratos_protocol::crews::{CrewRole, CrewRunId, RosterSlotId};
+use kratos_protocol::{PlaceRequest, WorktreeId};
+use kratos_store::{NewPlace, StoreError};
+
+use crate::store_thread::StoreThread;
+use crate::worktrees::{PlaceError, Worktrees};
+
+#[derive(Debug, thiserror::Error)]
+pub enum CrewFolderError {
+    #[error("invalid {kind} `{value}` for crew folder path")]
+    InvalidSegment { kind: &'static str, value: String },
+    #[error("{0}")]
+    Worktree(String),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error("worktree {0} is missing from the store")]
+    MissingWorktree(WorktreeId),
+    #[error("builder worktree {0} has no branch checked out")]
+    DetachedBuilder(PathBuf),
+    #[error("cannot access {}: {source}", path.display())]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+}
+
+impl From<PlaceError> for CrewFolderError {
+    fn from(error: PlaceError) -> CrewFolderError {
+        CrewFolderError::Worktree(error.to_string())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunFolder {
+    dir: PathBuf,
+}
+
+impl RunFolder {
+    pub fn open(kratos_home: &Path, run_id: &CrewRunId) -> Result<RunFolder, CrewFolderError> {
+        validate_segment("run id", run_id.as_str())?;
+        let dir = kratos_home.join("crews").join(run_id.as_str());
+        fs::create_dir_all(&dir).map_err(|source| io_error(&dir, source))?;
+        let spec_path = dir.join("spec.md");
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&spec_path)
+        {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(source) => return Err(io_error(&spec_path, source)),
+        }
+        Ok(RunFolder { dir })
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn spec_path(&self) -> PathBuf {
+        self.dir.join("spec.md")
+    }
+
+    pub fn read_spec(&self) -> Result<String, CrewFolderError> {
+        let path = self.spec_path();
+        fs::read_to_string(&path).map_err(|source| io_error(&path, source))
+    }
+
+    pub fn write_spec(&self, markdown: &str) -> Result<(), CrewFolderError> {
+        let path = self.spec_path();
+        fs::write(&path, markdown).map_err(|source| io_error(&path, source))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuilderWorktree {
+    pub worktree_id: WorktreeId,
+    pub slot_id: RosterSlotId,
+    pub path: PathBuf,
+    pub branch: String,
+    pub build_dir: PathBuf,
+}
+
+impl BuilderWorktree {
+    pub fn build_env(&self) -> [(&'static str, &Path); 1] {
+        [("CARGO_TARGET_DIR", self.build_dir.as_path())]
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoleCopy {
+    pub role: CrewRole,
+    pub path: PathBuf,
+    pub commit: String,
+    pub build_dir: PathBuf,
+}
+
+impl RoleCopy {
+    pub fn build_env(&self) -> [(&'static str, &Path); 1] {
+        [("CARGO_TARGET_DIR", self.build_dir.as_path())]
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CrewFolders {
+    kratos_home: PathBuf,
+    run_id: CrewRunId,
+    project: PathBuf,
+}
+
+impl CrewFolders {
+    pub fn new(
+        kratos_home: PathBuf,
+        run_id: CrewRunId,
+        project: PathBuf,
+    ) -> Result<CrewFolders, CrewFolderError> {
+        validate_segment("run id", run_id.as_str())?;
+        Ok(CrewFolders {
+            kratos_home,
+            run_id,
+            project,
+        })
+    }
+
+    pub fn ensure_run_folder(&self) -> Result<RunFolder, CrewFolderError> {
+        RunFolder::open(&self.kratos_home, &self.run_id)
+    }
+
+    pub async fn prepare_builder(
+        &self,
+        worktrees: &Worktrees,
+        store: &StoreThread,
+        slot_id: &RosterSlotId,
+        title: &str,
+    ) -> Result<BuilderWorktree, CrewFolderError> {
+        validate_segment("slot id", slot_id.as_str())?;
+        let place = worktrees
+            .prepare(store, &self.project, &PlaceRequest::NewWorktree, title)
+            .await?;
+        let NewPlace::Created(worktree_id) = place else {
+            return Err(CrewFolderError::Worktree(
+                "expected a new worktree for crew builder".to_owned(),
+            ));
+        };
+        let (path, branch) = builder_checkout(worktrees, store, &worktree_id).await?;
+        let build_dir = self.ensure_build_dir("builders", slot_id.as_str()).await?;
+        Ok(BuilderWorktree {
+            worktree_id,
+            slot_id: slot_id.clone(),
+            path,
+            branch,
+            build_dir,
+        })
+    }
+
+    pub async fn sync_orchestrator_copy(
+        &self,
+        worktrees: &Worktrees,
+        crew_branch: &str,
+    ) -> Result<RoleCopy, CrewFolderError> {
+        self.sync_role_copy(worktrees, CrewRole::Orchestrator, crew_branch)
+            .await
+    }
+
+    pub async fn sync_reviewer_copy(
+        &self,
+        worktrees: &Worktrees,
+        round_commit: &str,
+    ) -> Result<RoleCopy, CrewFolderError> {
+        self.sync_role_copy(worktrees, CrewRole::Reviewer, round_commit)
+            .await
+    }
+
+    async fn sync_role_copy(
+        &self,
+        worktrees: &Worktrees,
+        role: CrewRole,
+        target_ref: &str,
+    ) -> Result<RoleCopy, CrewFolderError> {
+        let name = role.as_str();
+        let path = self.copies_root().join(name);
+        let commit = worktrees
+            .sync_detached_copy(&self.project, &path, target_ref)
+            .await?;
+        let build_dir = self.ensure_build_dir("roles", name).await?;
+        Ok(RoleCopy {
+            role,
+            path,
+            commit,
+            build_dir,
+        })
+    }
+
+    async fn ensure_build_dir(&self, group: &str, name: &str) -> Result<PathBuf, CrewFolderError> {
+        let build_dir = self.copies_root().join("builds").join(group).join(name);
+        tokio::fs::create_dir_all(&build_dir)
+            .await
+            .map_err(|source| io_error(&build_dir, source))?;
+        Ok(build_dir)
+    }
+
+    fn copies_root(&self) -> PathBuf {
+        self.kratos_home
+            .join("crew-copies")
+            .join(self.run_id.as_str())
+    }
+}
+
+async fn builder_checkout(
+    worktrees: &Worktrees,
+    store: &StoreThread,
+    worktree_id: &WorktreeId,
+) -> Result<(PathBuf, String), CrewFolderError> {
+    let lookup = worktree_id.clone();
+    let record = store
+        .call(move |store| store.kratos_worktree(&lookup))
+        .await?
+        .ok_or_else(|| CrewFolderError::MissingWorktree(worktree_id.clone()))?;
+    let path = PathBuf::from(&record.path);
+    let branch = worktrees
+        .branch_name(&path)
+        .await?
+        .ok_or_else(|| CrewFolderError::DetachedBuilder(path.clone()))?;
+    Ok((path, branch))
+}
+
+fn validate_segment(kind: &'static str, value: &str) -> Result<(), CrewFolderError> {
+    let invalid = value.is_empty()
+        || matches!(value, "." | "..")
+        || value
+            .chars()
+            .any(|ch| matches!(ch, '/' | '\\' | ':') || ch.is_control());
+    if invalid {
+        return Err(CrewFolderError::InvalidSegment {
+            kind,
+            value: value.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn io_error(path: &Path, source: io::Error) -> CrewFolderError {
+    CrewFolderError::Io {
+        path: path.to_path_buf(),
+        source,
+    }
+}
