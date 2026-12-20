@@ -1,8 +1,8 @@
 use kratos_protocol::{
-    ContextLimit, ContextUsage, ContinuationState, CreateThread, Message, MessageId, MessageInput,
-    MessageOrigin, PauseReason, Permission, Place, Provider, RequiredText, Thread, ThreadDetails,
-    ThreadEventBody, ThreadId, ThreadSettings, Timestamp, TurnChanges, TurnId, TurnOrigin,
-    TurnOutcome, WorkspaceId, WorktreeId,
+    ContextLimit, ContextUsage, ContinuationState, CreateThread, Effort, Message, MessageId,
+    MessageInput, MessageOrigin, PauseReason, Permission, Place, Provider, RequiredText, Thread,
+    ThreadDetails, ThreadEventBody, ThreadId, ThreadSettings, Timestamp, TurnChanges, TurnId,
+    TurnOrigin, TurnOutcome, WorkspaceId, WorktreeId,
 };
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use uuid::Uuid;
@@ -86,8 +86,8 @@ impl Store {
         let worktree_id = attach(&transaction, place)?;
         let inserted = transaction.execute(
             "INSERT INTO threads (id, workspace_id, title, provider, created_at, updated_at, model,
-               permission, plan_mode, context_limit_tokens, report_format, worktree_id)
-             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12
+               permission, plan_mode, context_limit_tokens, report_format, worktree_id, effort)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13
              WHERE EXISTS (SELECT 1 FROM workspaces WHERE id = ?2)",
             params![
                 thread.id.as_str(),
@@ -102,6 +102,7 @@ impl Store {
                 settings.context_limit_tokens.map(i64::from),
                 report_format_text(&settings),
                 worktree_id.as_ref().map(WorktreeId::as_str),
+                settings.effort.map(Effort::as_str),
             ],
         )?;
         if inserted == 0 {
@@ -208,14 +209,15 @@ impl ThreadWrite<'_> {
         self.require_active_thread()?;
         self.transaction.execute(
             "UPDATE threads SET model = ?1, permission = ?2, plan_mode = ?3, context_limit_tokens = ?4,
-               report_format = ?5
-             WHERE id = ?6",
+               report_format = ?5, effort = ?6
+             WHERE id = ?7",
             params![
                 settings.model.as_ref().map(RequiredText::as_str),
                 permission_name(settings.permission),
                 settings.plan_mode,
                 settings.context_limit_tokens.map(i64::from),
                 report_format_text(&settings),
+                settings.effort.map(Effort::as_str),
                 self.thread_id().as_str(),
             ],
         )?;
@@ -451,7 +453,7 @@ fn provider_thread(
                 ORDER BY started_at DESC LIMIT 1),
                threads.report_format,
                worktrees.id, worktrees.path, worktrees.branch, worktrees.ownership, worktrees.base,
-               threads.archived_at,
+               threads.archived_at, threads.effort,
                (SELECT COUNT(*) FROM provider_sessions
                 WHERE thread_id = threads.id AND ended_at IS NOT NULL)
              FROM threads JOIN workspaces ON workspaces.id = threads.workspace_id
@@ -472,7 +474,7 @@ fn provider_thread_from_row(row: &Row<'_>) -> rusqlite::Result<ProviderThread> {
         lifecycle: lifecycle_from_row(row, 20, 11, 12)?,
         settings: settings_from_row(row)?,
         native_id: row.get(13)?,
-        ended_sessions: row.get(21)?,
+        ended_sessions: row.get(22)?,
     })
 }
 
@@ -528,7 +530,14 @@ fn settings_from_row(row: &Row<'_>) -> rusqlite::Result<ThreadSettings> {
                     .map_err(|error| unreadable(14, format!("report format: {error}")))
             })
             .transpose()?,
+        effort: effort_from_row(row, 21)?,
     })
+}
+
+fn effort_from_row(row: &Row<'_>, index: usize) -> rusqlite::Result<Option<Effort>> {
+    row.get::<_, Option<String>>(index)?
+        .map(|name| from_stored_name(Effort::ALL, Effort::as_str, &name, index, "effort"))
+        .transpose()
 }
 
 fn report_format_text(settings: &ThreadSettings) -> Option<String> {
