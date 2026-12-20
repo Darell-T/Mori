@@ -12,7 +12,7 @@ use super::claude_threads::{claude_control, first_process_received};
 use super::running_engine::{RunningEngine, WAIT, fake_codex_at, post};
 use super::thread_places::{create, git, new_repository, workspace_at};
 
-const COARSEST_FILE_CLOCK: Duration = Duration::from_millis(50);
+const PAST_THE_TURN_WINDOW: Duration = Duration::from_millis(50);
 
 fn hand_off(client: &Client, thread: &Thread, provider: &str) -> ApiReply {
     client
@@ -114,7 +114,7 @@ fn a_codex_thread_moves_to_claude_which_gets_the_task_and_the_changes_from_krato
     wait_until("ended the turn", || {
         details(&client, &thread).running_turn.is_none()
     });
-    std::thread::sleep(COARSEST_FILE_CLOCK);
+    std::thread::sleep(PAST_THE_TURN_WINDOW);
     std::fs::write(repository.join("README.md"), "the user's own edit\n").unwrap();
 
     let moved = hand_off(&client, &thread, "claude");
