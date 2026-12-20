@@ -6,6 +6,7 @@ use std::time::Duration;
 use kratos_claude_client::{SessionId, transcript_path};
 use kratos_engine::clock::Clock;
 use kratos_engine::hub::Hub;
+use kratos_engine::mcp::McpServer;
 use kratos_engine::providers::Providers;
 use kratos_engine::providers::Sent;
 use kratos_engine::providers::claude::{self, ClaudeProvider, ClaudeSettings};
@@ -53,6 +54,13 @@ pub fn interrupted() -> Value {
     })
 }
 
+#[derive(Default)]
+pub enum TestMcp {
+    #[default]
+    Disabled,
+    Enabled(McpServer),
+}
+
 pub struct Options {
     pub stop_timeout: Duration,
     pub idle_close: Duration,
@@ -62,6 +70,7 @@ pub struct Options {
     pub max_restarts: u32,
     pub settings: ThreadSettings,
     pub clock: Option<Arc<dyn Clock>>,
+    pub mcp: TestMcp,
     pub update_to: &'static str,
     pub install: &'static str,
     pub update_delay: Duration,
@@ -80,6 +89,7 @@ impl Default for Options {
             max_restarts: 5,
             settings: ThreadSettings::default(),
             clock: None,
+            mcp: TestMcp::Disabled,
             update_to: "2.1.400",
             install: "native",
             update_delay: Duration::ZERO,
@@ -114,6 +124,13 @@ impl Launch {
         self.arguments
             .iter()
             .find_map(|given| given.strip_prefix(&prefix))
+    }
+
+    pub fn flag_arg(&self, flag: &str) -> Option<&str> {
+        self.arguments
+            .windows(2)
+            .find(|pair| pair[0] == flag)
+            .map(|pair| pair[1].as_str())
     }
 
     pub fn session(&self) -> SessionId {
@@ -188,6 +205,10 @@ impl Harness {
             max_line_bytes: options.max_line_bytes,
             restart_wait: options.restart_wait,
             max_restarts: options.max_restarts,
+            mcp: match options.mcp {
+                TestMcp::Disabled => None,
+                TestMcp::Enabled(mcp) => Some(mcp),
+            },
         };
         let usage = options
             .clock

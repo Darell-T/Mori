@@ -20,6 +20,10 @@ use crate::config::{PORT_VAR, THREAD_ID_VAR};
 pub const MAX_WAIT_SECONDS: u64 = 1800;
 pub const SUBCOMMAND: &str = "mcp";
 
+pub(crate) fn is_kratos_tool(name: &str) -> bool {
+    tools::is_known(name)
+}
+
 const PROTOCOL_VERSION: &str = "2025-06-18";
 const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
@@ -46,6 +50,10 @@ impl McpServer {
             "env": { (HOME_VAR): self.home, (PORT_VAR): self.port.to_string(),
                      (THREAD_ID_VAR): thread_id.as_str() },
         })
+    }
+
+    pub fn claude_config(&self, thread_id: &ThreadId) -> String {
+        json!({ "mcpServers": { "kratos": self.launch(thread_id) } }).to_string()
     }
 }
 

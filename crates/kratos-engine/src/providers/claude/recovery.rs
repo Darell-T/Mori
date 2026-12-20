@@ -413,6 +413,7 @@ mod tests {
             max_line_bytes: kratos_claude_client::MAX_LINE_BYTES,
             restart_wait: std::time::Duration::from_millis(1),
             max_restarts: 5,
+            mcp: None,
         };
 
         let _actor = Actor::recover(

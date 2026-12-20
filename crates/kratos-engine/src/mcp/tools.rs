@@ -50,6 +50,10 @@ const TOOLS: [Tool; 11] = [
         description: "Decide an approval another thread waits on. Only a Full access thread may." },
 ];
 
+pub(super) fn is_known(name: &str) -> bool {
+    TOOLS.iter().any(|tool| tool.name == name)
+}
+
 pub(super) fn list() -> Vec<Value> {
     TOOLS
         .iter()

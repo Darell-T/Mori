@@ -1,7 +1,9 @@
-use kratos_protocol::{AgentItem, ApprovalDecision, Permission, ThreadEventBody, ThreadSettings};
+use kratos_protocol::{
+    AgentItem, ApprovalDecision, AskReason, Permission, ThreadEventBody, ThreadSettings,
+};
 use serde_json::{Value, json};
 
-use crate::harness::{A, B, C, D, E, Harness, Launch, Options};
+use crate::harness::{A, B, C, D, E, Harness, Launch, Options, TestMcp};
 use crate::requests::{approval, response, send};
 
 #[tokio::test]
@@ -596,5 +598,106 @@ async fn a_shell_command_records_the_exit_code_claude_reports_and_none_for_one_s
             ("sleep 60".to_owned(), None),
             ("rm -rf build".to_owned(), None),
         ]
+    );
+}
+
+#[tokio::test]
+async fn normal_claude_thread_passes_kratos_mcp_config_without_strict_mode() {
+    let mcp = kratos_engine::mcp::McpServer {
+        program: std::path::PathBuf::from("/bin/kratos-engine"),
+        home: std::path::PathBuf::from("/tmp/kratos-home"),
+        port: 49152,
+    };
+    let harness = Harness::start(Options {
+        mcp: TestMcp::Enabled(mcp.clone()),
+        ..Options::default()
+    })
+    .await;
+    let first = harness.begin(A, 1).await;
+    let raw = first
+        .flag_arg("--mcp-config")
+        .expect("Claude launch must pass --mcp-config");
+    let parsed: Value = serde_json::from_str(raw).unwrap();
+    assert_eq!(
+        parsed,
+        json!({
+            "mcpServers": {
+                "kratos": {
+                    "command": mcp.program,
+                    "args": ["mcp"],
+                    "env": {
+                        "KRATOS_HOME": mcp.home,
+                        "KRATOS_PORT": "49152",
+                        "KRATOS_THREAD_ID": harness.thread_id.as_str(),
+                    }
+                }
+            }
+        })
+    );
+    assert!(!first.has("--strict-mcp-config"));
+}
+
+#[tokio::test]
+async fn claude_auto_approves_kratos_mcp_tools_while_asking_for_other_mcp_tools() {
+    let mut harness = Harness::start(Options {
+        settings: ThreadSettings {
+            permission: Permission::AskMe,
+            ..ThreadSettings::default()
+        },
+        ..Options::default()
+    })
+    .await;
+    let first = harness.begin(A, 1).await;
+
+    send(
+        &harness,
+        &first,
+        "kratos-list",
+        "mcp__kratos__list_threads",
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        response(&harness, &first, "kratos-list").await["behavior"],
+        "allow"
+    );
+
+    send(
+        &harness,
+        &first,
+        "github-list",
+        "mcp__github__list_issues",
+        json!({}),
+    )
+    .await;
+    let request = approval(&mut harness).await;
+    harness
+        .provider
+        .decide(request.id, ApprovalDecision::Decline)
+        .await
+        .unwrap();
+    assert_eq!(
+        response(&harness, &first, "github-list").await["behavior"],
+        "deny"
+    );
+
+    send(
+        &harness,
+        &first,
+        "kratos-unknown",
+        "mcp__kratos__run_command",
+        json!({}),
+    )
+    .await;
+    let request = approval(&mut harness).await;
+    assert_eq!(request.why, AskReason::Unchecked);
+    harness
+        .provider
+        .decide(request.id, ApprovalDecision::Decline)
+        .await
+        .unwrap();
+    assert_eq!(
+        response(&harness, &first, "kratos-unknown").await["behavior"],
+        "deny"
     );
 }
