@@ -6,7 +6,8 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::Response;
 use kratos_protocol::{
-    HandOffThread, MessageId, Place, RequiredText, Seq, ThreadEventBody, ThreadId, ThreadSettings,
+    HandOffThread, MessageId, Place, Provider, RequiredText, Seq, ThreadEventBody, ThreadId,
+    ThreadSettings,
 };
 use kratos_store::ProviderThread;
 use uuid::Uuid;
@@ -24,16 +25,11 @@ pub(super) async fn hand_off(
 ) -> Result<Response, ApiError> {
     let thread_id = path(id)?;
     let HandOffThread { provider, model } = read_json(body).await?;
-    let stored = state.active_provider_thread(&thread_id).await?;
-    let destination = state.agent_of(provider)?;
-    destination
-        .check_settings(ThreadSettings {
-            model: model.clone(),
-            ..stored.settings.clone()
-        })
-        .await?;
-    let source = state.providers.agent(stored.thread.provider).ok();
-    refuse_while_running(source.as_ref(), &thread_id).await?;
+    let CheckedHandoff {
+        stored,
+        destination,
+        source,
+    } = CheckedHandoff::check(&state, &thread_id, provider, model.clone()).await?;
     let text = handoff_text(&state, &stored).await?;
     let message = state
         .hub
@@ -45,9 +41,40 @@ pub(super) async fn hand_off(
         .value;
     close(source.as_ref(), &thread_id).await?;
     destination
-        .send_as(thread_id.clone(), message.id, message.input, message.origin)
+        .send(thread_id.clone(), message.id, message.input, message.origin)
         .await?;
     details(&state, thread_id, None).await
+}
+
+struct CheckedHandoff<'a> {
+    stored: ProviderThread,
+    destination: Agent<'a>,
+    source: Option<Agent<'a>>,
+}
+
+impl<'a> CheckedHandoff<'a> {
+    async fn check(
+        state: &'a ServerState,
+        thread_id: &ThreadId,
+        provider: Provider,
+        model: Option<RequiredText>,
+    ) -> Result<CheckedHandoff<'a>, ApiError> {
+        let stored = state.active_provider_thread(thread_id).await?;
+        let destination = state.agent_of(provider)?;
+        destination
+            .check_settings(ThreadSettings {
+                model,
+                ..stored.settings.clone()
+            })
+            .await?;
+        let source = state.providers.agent(stored.thread.provider).ok();
+        refuse_while_running(source.as_ref(), thread_id).await?;
+        Ok(CheckedHandoff {
+            stored,
+            destination,
+            source,
+        })
+    }
 }
 
 async fn refuse_while_running(

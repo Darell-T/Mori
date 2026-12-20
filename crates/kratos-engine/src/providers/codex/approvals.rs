@@ -1,17 +1,22 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use kratos_codex_client::{IncomingRequest, RequestId, ServerRequest, ServerResponse, types};
 use kratos_protocol::{
     AccessLimit, Approval, ApprovalDecision, ApprovalId, ApprovalOutcome, ApprovalRequest,
     QuestionId, QuestionOutcome, ThreadId, TurnId,
 };
-use kratos_store::{Settle, StoreError, ThreadWrite};
+use kratos_store::Settle;
 use uuid::Uuid;
 
 use super::actor::Actor;
-use super::policy::{self, CommandRequest, Verdict};
+use super::policy::{self, CommandRequest, SandboxWidening, Verdict};
 use super::servers::ServerKey;
 use super::{ProviderError, wire};
+use crate::providers::recovery::{Closed, settle_closed};
+use crate::providers::requests::{
+    WaitingMap, check_question_limit, record_approval, settle_approval_write,
+    settle_question_write, stored_approval, stored_question,
+};
 
 pub(super) struct WaitingApproval {
     request: IncomingRequest,
@@ -40,51 +45,15 @@ impl ApprovalAnswer {
     }
 }
 
-#[derive(Default)]
-pub(super) struct WaitingRequests {
-    approvals: HashMap<ApprovalId, WaitingApproval>,
-    questions: HashMap<QuestionId, IncomingRequest>,
-}
+pub(super) type WaitingRequests = WaitingMap<WaitingApproval, IncomingRequest>;
 
-#[derive(Default)]
-pub(super) struct Closed {
-    pub approvals: Vec<ApprovalId>,
-    pub questions: Vec<QuestionId>,
-}
-
-impl WaitingRequests {
-    pub(super) fn is_empty(&self) -> bool {
-        self.approvals.is_empty() && self.questions.is_empty()
-    }
-
-    pub(super) fn ids(&self) -> Closed {
-        Closed {
-            approvals: self.approvals.keys().cloned().collect(),
-            questions: self.questions.keys().cloned().collect(),
-        }
-    }
-
-    pub(super) fn append(&mut self, other: WaitingRequests) {
-        self.approvals.extend(other.approvals);
-        self.questions.extend(other.questions);
-    }
-
-    fn withdraw(&mut self, codex_id: &RequestId, closed: &mut Closed) {
-        self.approvals.retain(|id, waiting| {
-            let withdrawn = &waiting.request.id == codex_id;
-            if withdrawn {
-                closed.approvals.push(id.clone());
-            }
-            !withdrawn
-        });
-        self.questions.retain(|id, request| {
-            let withdrawn = &request.id == codex_id;
-            if withdrawn {
-                closed.questions.push(id.clone());
-            }
-            !withdrawn
-        });
-    }
+fn withdraw_from(requests: &mut WaitingRequests, codex_id: &RequestId, closed: &mut Closed) {
+    let withdrawn = requests.extract_matching(
+        |waiting| &waiting.request.id == codex_id,
+        |request| &request.id == codex_id,
+    );
+    closed.approvals.extend(withdrawn.closed.approvals);
+    closed.questions.extend(withdrawn.closed.questions);
 }
 
 impl Actor {
@@ -97,7 +66,7 @@ impl Actor {
         };
         let mut closed = Closed::default();
         for requests in thread.waiting_requests_mut() {
-            requests.withdraw(codex_id, &mut closed);
+            withdraw_from(requests, codex_id, &mut closed);
         }
         if closed.approvals.is_empty() && closed.questions.is_empty() {
             return;
@@ -121,9 +90,7 @@ impl Actor {
                     let thread = &self.threads[&thread_id];
                     let ask = CommandRequest {
                         command: params.command.as_deref(),
-                        reason: params.reason.as_deref(),
-                        wants_more_permissions: !access.paths.is_empty(),
-                        wants_network: access.network.is_some(),
+                        widening: SandboxWidening::from_access(params.reason.is_some(), &access),
                     };
                     policy::decide_command(thread.turn_settings(), &ask, self.settings.platform)
                 };
@@ -229,11 +196,7 @@ impl Actor {
             why,
         };
         let id = approval.id.clone();
-        if self
-            .write(&thread_id, move |write| write.request_approval(approval))
-            .await
-            .is_err()
-        {
+        if record_approval(self, &thread_id, approval).await.is_err() {
             refuse(request);
             return;
         }
@@ -283,15 +246,10 @@ impl Actor {
         let Some((thread_id, waiting)) =
             self.take_waiting(|requests| requests.approvals.remove(&approval_id))
         else {
-            return self.recorded_approval(&approval_id).await;
+            return stored_approval(&self.store, &approval_id).await;
         };
-        let outcome = {
-            let approval_id = approval_id.clone();
-            self.write(&thread_id, move |write| {
-                write.settle_approval(&approval_id, Settle::Decide(decision))
-            })
-            .await
-        };
+        let outcome =
+            settle_approval_write(self, &thread_id, approval_id, Settle::Decide(decision)).await;
         match &outcome {
             Ok(ApprovalOutcome::Decided { decision: recorded }) if *recorded == decision => {
                 waiting.request.answer(waiting.answer.response(decision));
@@ -301,53 +259,29 @@ impl Actor {
         outcome
     }
 
-    async fn recorded_approval(
-        &self,
-        approval_id: &ApprovalId,
-    ) -> Result<ApprovalOutcome, ProviderError> {
-        let lookup = approval_id.clone();
-        self.store
-            .call(move |store| store.approval(&lookup))
-            .await?
-            .map(|stored| stored.outcome)
-            .ok_or_else(|| ProviderError::UnknownApproval(approval_id.clone()))
-    }
-
     pub(super) async fn answer(
         &mut self,
         question_id: QuestionId,
         answers: BTreeMap<String, Vec<String>>,
         limit: Option<AccessLimit>,
     ) -> Result<QuestionOutcome, ProviderError> {
-        let asking_thread = self.threads.values().find(|thread| {
-            thread
-                .waiting_requests()
-                .any(|requests| requests.questions.contains_key(&question_id))
-        });
-        if let (Some(limit), Some(thread)) = (limit, asking_thread)
-            && !limit.covers(thread.turn_settings().access())
-        {
-            return Err(ProviderError::Forbidden(
-                "A thread cannot answer a question running with more permission than its own."
-                    .to_owned(),
-            ));
-        }
+        let asking_access = self
+            .threads
+            .values()
+            .find(|thread| {
+                thread
+                    .waiting_requests()
+                    .any(|requests| requests.questions.contains_key(&question_id))
+            })
+            .map(|thread| thread.turn_settings().access());
+        check_question_limit(limit, asking_access)?;
         let Some((thread_id, request)) =
             self.take_waiting(|requests| requests.questions.remove(&question_id))
         else {
-            let lookup = question_id.clone();
-            return self
-                .store
-                .call(move |store| store.question(&lookup))
-                .await?
-                .map(|stored| stored.outcome)
-                .ok_or(ProviderError::UnknownQuestion(question_id));
+            return stored_question(&self.store, &question_id).await;
         };
-        let outcome = self
-            .write(&thread_id, move |write| {
-                write.settle_question(&question_id, Settle::Decide(()))
-            })
-            .await;
+        let outcome =
+            settle_question_write(self, &thread_id, question_id, Settle::Decide(())).await;
         if matches!(outcome, Ok(QuestionOutcome::Answered)) {
             request.answer(ServerResponse::UserInput(wire::answers(answers)));
         }
@@ -368,18 +302,4 @@ impl Actor {
 fn refuse(request: IncomingRequest) {
     let refusal = wire::refusal(&request.request);
     request.answer(refusal);
-}
-
-pub(super) fn settle_closed(
-    write: &mut ThreadWrite<'_>,
-    closed: &Closed,
-    reason: &str,
-) -> Result<(), StoreError> {
-    for approval in &closed.approvals {
-        write.settle_approval(approval, Settle::Close(reason.to_owned()))?;
-    }
-    for question in &closed.questions {
-        write.settle_question(question, Settle::Close(reason.to_owned()))?;
-    }
-    Ok(())
 }

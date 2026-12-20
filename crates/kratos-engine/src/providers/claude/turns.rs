@@ -1,19 +1,21 @@
 use kratos_claude_client::{Control, TurnResult};
 use kratos_protocol::{
-    LiveUpdate, Message, MessageId, MessageStatus, Place, Provider, ThreadId, ThreadSettings,
-    TurnId, TurnOrigin,
+    Message, MessageId, MessageStatus, Provider, ThreadId, ThreadSettings, TurnId, TurnOrigin,
 };
 use kratos_store::{StoreError, ThreadWrite};
 
-use super::actor::{Actor, Done, Reply};
+use super::actor::{Actor, Reply, TurnDone};
 use super::ends::{Stop, TurnEnd, end_turn};
-use super::session::answer_stops;
 use super::threads::{
     InFlight, JoinedTurn, ProcessProgress, SessionConfig, StopAtTurnEnd, StopId, ThreadState,
 };
 use super::{ProviderError, wire};
-use crate::providers::queue::mark_refused;
-use crate::providers::worktree_gone;
+use crate::providers::queue::{
+    QueueHost, begin_submission, check_steerable, lowered_settings, mark_refused,
+    next_ready_message, report_format_pause_message,
+};
+use crate::providers::stops::{answer_stops, draft_queued, fail_stops};
+use crate::providers::{publish_context, worktree_gone};
 use crate::usage::LimitStop;
 
 const STOP_FAILED: &str = "Claude did not stop the turn; its process was closed";
@@ -29,7 +31,7 @@ impl Actor {
         if thread.is_busy() || thread.is_closing() {
             return;
         }
-        let Some((next, place)) = self.next_to_start(thread_id).await else {
+        let Some((next, place)) = next_ready_message(&self.store, thread_id).await else {
             self.threads
                 .get_mut(thread_id)
                 .expect("found above")
@@ -47,11 +49,8 @@ impl Actor {
     async fn dispatch_message(&mut self, thread_id: &ThreadId, next: Message) {
         let thread = &self.threads[thread_id];
         if let Err(error) = thread.settings.validate_report_format() {
-            self.pause_unavailable_if_waiting(
-                thread_id,
-                format!("{error}. Replace or clear the report format, then resume the thread."),
-            )
-            .await;
+            let reason = report_format_pause_message(&error);
+            self.pause_unavailable_if_waiting(thread_id, reason).await;
             return;
         }
         let wanted = SessionConfig::of(&thread.settings.limited_by(next.origin.limit()));
@@ -59,7 +58,7 @@ impl Actor {
             if let Some(reason) = open.message_wait_reason(&wanted) {
                 self.hub.publish(
                     thread_id,
-                    LiveUpdate::Waiting {
+                    kratos_protocol::LiveUpdate::Waiting {
                         reason: reason.to_owned(),
                     },
                 );
@@ -74,42 +73,13 @@ impl Actor {
         let _ = self.open_session(thread_id, wanted, Vec::new()).await;
     }
 
-    async fn next_to_start(&self, thread_id: &ThreadId) -> Option<(Message, Place)> {
-        let thread_id = thread_id.clone();
-        let next = self
-            .store
-            .call(move |store| {
-                let thread = store.provider_thread(&thread_id)?;
-                let first = store.pending_messages(&thread_id)?.into_iter().next();
-                let pause_reason = thread.lifecycle.pause_reason().cloned();
-                Ok::<_, kratos_store::StoreError>((pause_reason, thread.place, first))
-            })
-            .await;
-        match next {
-            Ok((None, place, Some(next))) if next.status == MessageStatus::Queued => {
-                Some((next, place))
-            }
-            _ => None,
-        }
-    }
-
     async fn start_turn(&mut self, thread_id: &ThreadId, message: Message) {
         let settings = &self.threads[thread_id].settings;
-        let lowered = message
-            .origin
-            .limit()
-            .map(|limit| settings.limited_to(limit))
-            .filter(|lowered| lowered != settings);
-        let recorded = self
-            .write(thread_id, {
-                let (message_id, lowered) = (message.id.clone(), lowered.clone());
-                move |write| {
-                    write.set_message_status(&message_id, MessageStatus::Submitting)?;
-                    lowered.map_or(Ok(()), |settings| write.set_settings(settings))
-                }
-            })
-            .await;
-        if recorded.is_err() {
+        let lowered = lowered_settings(settings, &message.origin);
+        if begin_submission(self, thread_id, message.id.clone(), lowered.clone())
+            .await
+            .is_err()
+        {
             return;
         }
         let thread = self.threads.get_mut(thread_id).expect("dispatch loaded it");
@@ -139,12 +109,13 @@ impl Actor {
         let content = wire::user_content(message);
         self.spawn(async move {
             let result = claude.send(&native, content).await;
-            Done::Sent {
+            TurnDone::Sent {
                 thread_id,
                 epoch,
                 message_id,
                 result,
             }
+            .into()
         });
     }
 
@@ -195,42 +166,19 @@ impl Actor {
         self.refuse_if_parked()?;
         self.load(thread_id).await?;
         let thread = &self.threads[thread_id];
-        let has_in_flight = thread.open().is_some_and(|open| open.work.has_in_flight());
-        if !has_in_flight || thread.is_stopping() || thread.is_closing() {
+        if !thread.is_steerable() {
             return Err(ProviderError::Conflict(
                 "Only a running turn can be steered".into(),
             ));
         }
         let message = self.message(thread_id, &message_id).await?;
-        if message.status != MessageStatus::Queued {
-            return Err(ProviderError::Conflict(format!(
-                "Only a queued message can steer the turn; message {message_id} is not queued"
-            )));
-        }
-        if message.origin.limit().is_some() {
-            return Err(ProviderError::Conflict(
-                "A message from another thread runs in a turn of its own, with no more than that thread's permission".into(),
-            ));
-        }
+        check_steerable(&message)?;
         let submitting = self
             .set_message_status(thread_id, &message_id, MessageStatus::Submitting)
             .await?;
         let settings = self.threads[thread_id].turn_settings().clone();
         self.deliver(thread_id, &message, settings);
         Ok(submitting)
-    }
-
-    pub(super) async fn set_message_status(
-        &mut self,
-        thread_id: &ThreadId,
-        message_id: &MessageId,
-        status: MessageStatus,
-    ) -> Result<Message, ProviderError> {
-        let message_id = message_id.clone();
-        self.write(thread_id, move |write| {
-            write.set_message_status(&message_id, status)
-        })
-        .await
     }
 
     pub(super) async fn on_replay(&mut self, thread_id: &ThreadId, uuid: &str) {
@@ -288,45 +236,49 @@ impl Actor {
         }
         let thread = self.threads.get_mut(thread_id).expect("found above");
         let end = thread.reported_end(&result);
-        let (context, stop) = (end.context.clone(), end.stop.clone());
-        let Ok(turn_id) = self.record_run(thread_id, ended.clone(), Some(end)).await else {
+        let stop = end.stop();
+        let context = end.context.clone();
+        let Ok(turn_id) = self.record_run(thread_id, ended, Some(end)).await else {
             return;
         };
         if let Some(usage) = context {
-            if let (Some(window), Some(thread)) =
-                (usage.context_window, self.threads.get_mut(thread_id))
-            {
-                thread.context_window = Some(window);
-            }
-            let turn_id = turn_id.clone();
-            self.hub
-                .publish(thread_id, LiveUpdate::Context { turn_id, usage });
+            self.record_turn_context(thread_id, &turn_id, usage);
         }
         if matches!(stop, Stop::UsageLimit { .. }) {
-            LimitStop {
+            let _ = self.limit_stops.send(LimitStop {
                 thread_id: thread_id.clone(),
                 turn_id,
                 provider: Provider::Claude,
-            }
-            .report(&self.limit_stops);
+            });
         }
         self.dispatch(thread_id).await;
     }
 
+    fn record_turn_context(
+        &mut self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        usage: kratos_protocol::ContextUsage,
+    ) {
+        if let Some(window) = usage.context_window
+            && let Some(thread) = self.threads.get_mut(thread_id)
+        {
+            thread.context_window = Some(window);
+        }
+        publish_context(&self.hub, thread_id, turn_id.clone(), usage);
+    }
+
     pub(super) async fn start_background_turn(&mut self, thread_id: &ThreadId) {
-        let Some(thread) = self.threads.get_mut(thread_id) else {
+        let Some(thread) = self.threads.get(thread_id) else {
             return;
         };
-        let Some(open) = thread
-            .open_mut()
-            .filter(|open| open.work.turn_id().is_none())
-        else {
+        let Some(open) = thread.open().filter(|open| open.work.turn_id().is_none()) else {
             return;
         };
         let finished = open
             .report
-            .take()
-            .map(|report| report.finished_tasks)
+            .as_ref()
+            .map(|report| report.finished_tasks.clone())
             .unwrap_or_default();
         let origin = TurnOrigin::BackgroundTask {
             summary: (!finished.is_empty()).then(|| finished.join("\n")),
@@ -343,6 +295,7 @@ impl Actor {
                 .get_mut(thread_id)
                 .and_then(ThreadState::open_mut)
         {
+            open.report = None;
             open.work.start_background_turn(turn_id, settings);
         }
     }
@@ -362,27 +315,33 @@ impl Actor {
                 "No Claude turn runs for this result".into(),
             ));
         };
-        let session =
-            (!thread.recorded).then(|| (thread.session_id.to_string(), open.plan.clone()));
+        let session = (!thread.session_record.is_recorded())
+            .then(|| (thread.session_record.id().to_string(), open.plan.clone()));
         let reported = end.is_some().then(|| accept.clone());
         let end = end.map(|end| {
-            let turn = self
-                .threads
-                .get_mut(thread_id)
-                .and_then(ThreadState::running_turn_mut);
-            let changes = turn
-                .map(|turn| std::mem::take(&mut turn.changes))
+            let changes = thread
+                .running_turn()
+                .map(|turn| turn.changes.snapshot())
                 .unwrap_or_default();
-            (end, changes.finish())
+            (end, changes)
         });
         let recorded = joined.clone();
         self.write(thread_id, move |write| {
             write_run(write, session, &accept, &recorded, end)
         })
         .await?;
+        self.apply_recorded_run(thread_id, reported, joined)
+    }
+
+    fn apply_recorded_run(
+        &mut self,
+        thread_id: &ThreadId,
+        reported: Option<Vec<MessageId>>,
+        joined: JoinedTurn,
+    ) -> Result<TurnId, ProviderError> {
         let turn_id = joined.id().clone();
         let thread = self.threads.get_mut(thread_id).expect("found above");
-        thread.recorded = true;
+        thread.session_record.mark_recorded();
         let Some(open) = thread.open_mut() else {
             return Ok(turn_id);
         };
@@ -408,10 +367,7 @@ impl Actor {
             let _ = reply.send(Ok(()));
             return;
         }
-        let drafted = self
-            .write(thread_id, |write| write.draft_queued_messages())
-            .await;
-        if let Err(error) = drafted {
+        if let Err(error) = draft_queued(self, thread_id).await {
             let _ = reply.send(Err(error));
             return;
         }
@@ -427,11 +383,7 @@ impl Actor {
             .get_mut(thread_id)
             .and_then(ThreadState::open_mut)
         else {
-            for waiter in waiters {
-                let _ = waiter.send(Err(ProviderError::Unavailable(
-                    "Claude is not running".into(),
-                )));
-            }
+            fail_stops(waiters, "Claude is not running");
             return;
         };
         let stop_id = StopId(uuid::Uuid::new_v4());
@@ -449,18 +401,20 @@ impl Actor {
                 .control_within(Control::Interrupt, control_timeout)
                 .await
                 .map(|_| ());
-            Done::Interrupted {
+            TurnDone::Interrupted {
                 thread_id,
                 stop_id,
                 result,
             }
+            .into()
         });
         self.spawn(async move {
             tokio::time::sleep(timeout).await;
-            Done::StopExpired {
+            TurnDone::StopExpired {
                 thread_id: expired,
                 stop_id,
             }
+            .into()
         });
     }
 

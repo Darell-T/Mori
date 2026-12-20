@@ -8,6 +8,8 @@ use tokio::task::AbortHandle;
 use super::actor::Reply;
 use super::requests::WaitingRequests;
 use crate::providers::changes::ChangesRecorder;
+use crate::providers::restarts::backoff_wait;
+pub(super) use crate::providers::stops::StopId;
 
 const LONGEST_RESTART_WAIT: Duration = Duration::from_secs(60);
 
@@ -37,10 +39,36 @@ impl SessionConfig {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Rejection {
-    pub resets_at: Option<Timestamp>,
-    pub is_using_overage: bool,
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) enum Rejection {
+    #[default]
+    None,
+    HardLimit {
+        resets_at: Option<Timestamp>,
+    },
+    UsingOverage,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NativeSession {
+    Unrecorded(SessionId),
+    Recorded(SessionId),
+}
+
+impl NativeSession {
+    pub(super) fn id(self) -> SessionId {
+        match self {
+            NativeSession::Unrecorded(id) | NativeSession::Recorded(id) => id,
+        }
+    }
+
+    pub(super) fn is_recorded(self) -> bool {
+        matches!(self, NativeSession::Recorded(_))
+    }
+
+    pub(super) fn mark_recorded(&mut self) {
+        *self = NativeSession::Recorded(self.id());
+    }
 }
 
 pub(super) enum Waiter {
@@ -63,9 +91,6 @@ impl Waiter {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct ReportId(pub uuid::Uuid);
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct StopId(pub uuid::Uuid);
 
 #[derive(Default)]
 enum StopState {
@@ -101,11 +126,27 @@ pub(super) enum StopAtTurnEnd {
     InterruptAgain(Vec<Reply<()>>),
 }
 
+pub(super) enum EndedTurn {
+    None,
+    Running {
+        id: TurnId,
+        changes: kratos_protocol::TurnChanges,
+        stopped: bool,
+    },
+}
+
+impl EndedTurn {
+    pub(super) fn id(&self) -> Option<&TurnId> {
+        match self {
+            EndedTurn::None => None,
+            EndedTurn::Running { id, .. } => Some(id),
+        }
+    }
+}
+
 pub(super) struct EndedWork {
     pub in_flight: Vec<InFlight>,
-    pub turn_id: Option<TurnId>,
-    pub changes: kratos_protocol::TurnChanges,
-    pub stopped: bool,
+    pub turn: EndedTurn,
     pub stop_waiters: Vec<Reply<()>>,
 }
 
@@ -280,15 +321,17 @@ impl SessionWork {
     pub(super) fn end(mut self) -> EndedWork {
         let stopped = self.is_stopping();
         let stop_waiters = self.finish_stop();
-        let (turn_id, changes) = match self.turn {
-            Some(turn) => (Some(turn.id), turn.changes),
-            None => (None, ChangesRecorder::default()),
+        let turn = match self.turn {
+            Some(turn) => EndedTurn::Running {
+                id: turn.id,
+                changes: turn.changes.finish(),
+                stopped,
+            },
+            None => EndedTurn::None,
         };
         EndedWork {
             stop_waiters,
-            stopped,
-            turn_id,
-            changes: changes.finish(),
+            turn,
             in_flight: self.in_flight,
         }
     }
@@ -492,9 +535,7 @@ impl Restarts {
                 failures, timer, ..
             } => (failures, timer),
         };
-        let wait = first_wait
-            .saturating_mul(1 << failures.min(6))
-            .min(LONGEST_RESTART_WAIT);
+        let wait = backoff_wait(first_wait, LONGEST_RESTART_WAIT, failures);
         *self = Restarts::Failing {
             failures: failures + 1,
             not_before: now + wait,
@@ -534,7 +575,7 @@ pub(super) struct RunningTurn {
     kind: TurnKind,
     settings: ThreadSettings,
     requests: WaitingRequests,
-    pub rejection: Option<Rejection>,
+    pub rejection: Rejection,
     pub answering_model: Option<String>,
     pub changes: ChangesRecorder,
 }
@@ -546,7 +587,7 @@ impl RunningTurn {
             kind,
             settings,
             requests: WaitingRequests::default(),
-            rejection: None,
+            rejection: Rejection::None,
             answering_model: None,
             changes: ChangesRecorder::default(),
         }
@@ -566,8 +607,7 @@ enum TurnKind {
 pub(super) struct ThreadState {
     pub folder: String,
     pub settings: ThreadSettings,
-    pub session_id: SessionId,
-    pub recorded: bool,
+    pub session_record: NativeSession,
     pub session: Session,
     pub epoch: u64,
     pub restarts: Restarts,
@@ -578,14 +618,12 @@ impl ThreadState {
     pub(super) fn new(
         folder: String,
         settings: ThreadSettings,
-        session_id: SessionId,
-        recorded: bool,
+        session_record: NativeSession,
     ) -> ThreadState {
         ThreadState {
             folder,
             settings,
-            recorded,
-            session_id,
+            session_record,
             session: Session::Closed,
             epoch: 0,
             restarts: Restarts::default(),
@@ -603,6 +641,12 @@ impl ThreadState {
 
     pub(super) fn is_closing(&self) -> bool {
         matches!(self.session, Session::Closing { .. })
+    }
+
+    pub(super) fn is_steerable(&self) -> bool {
+        self.open().is_some_and(|open| open.work.has_in_flight())
+            && !self.is_stopping()
+            && !self.is_closing()
     }
 
     pub(super) fn begin_closing(&mut self, reason: &str) -> Option<Claude> {

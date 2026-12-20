@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use kratos_claude_client::IncomingControl;
 use kratos_protocol::{
@@ -11,6 +11,11 @@ use uuid::Uuid;
 
 use super::ProviderError;
 use super::actor::Actor;
+use crate::providers::recovery::settle_closed;
+use crate::providers::requests::{
+    WaitingMap, check_question_limit, record_approval, settle_approval_write,
+    settle_question_write, stored_approval, stored_question,
+};
 
 const NO_LONGER_NEEDED: &str = "Claude no longer needs an answer";
 
@@ -49,11 +54,7 @@ impl PendingQuestion {
     }
 }
 
-#[derive(Default)]
-pub(super) struct WaitingRequests {
-    approvals: HashMap<ApprovalId, PendingApproval>,
-    questions: HashMap<QuestionId, PendingQuestion>,
-}
+pub(super) type WaitingRequests = WaitingMap<PendingApproval, PendingQuestion>;
 
 impl Actor {
     pub(super) async fn request_approval(
@@ -75,9 +76,7 @@ impl Actor {
             why,
         };
         let id = approval.id.clone();
-        let requested = self
-            .write(thread_id, move |write| write.request_approval(approval))
-            .await;
+        let requested = record_approval(self, thread_id, approval).await;
         match (requested, self.waiting_requests(thread_id)) {
             (Ok(_), Some(requests)) => {
                 requests.approvals.insert(id, pending);
@@ -165,41 +164,42 @@ impl Actor {
     ) -> Result<ApprovalOutcome, ProviderError> {
         self.refuse_if_parked()?;
         let Some((thread_id, pending)) = self.take_approval(&id) else {
-            let lookup = id.clone();
-            return self
-                .store
-                .call(move |store| store.approval(&lookup))
-                .await?
-                .map(|stored| stored.outcome)
-                .ok_or(ProviderError::UnknownApproval(id));
+            return stored_approval(&self.store, &id).await;
         };
         let settlement = if self.still_needed(&thread_id, &pending.control) {
             Settle::Decide(decision)
         } else {
             Settle::Close(NO_LONGER_NEEDED.into())
         };
-        let outcome = self
-            .write(&thread_id, move |write| {
-                write.settle_approval(&id, settlement)
-            })
-            .await;
-        match &outcome {
-            Ok(ApprovalOutcome::Decided { decision: recorded })
-                if *recorded == decision && pending.control.is_pending() =>
-            {
-                match decision {
-                    ApprovalDecision::Accept | ApprovalDecision::AcceptForSession => {
-                        self.allow_pending(&thread_id, pending);
-                    }
-                    ApprovalDecision::Decline | ApprovalDecision::Cancel => pending.deny(),
-                }
-                if decision == ApprovalDecision::Cancel {
-                    self.interrupt(&thread_id, Vec::new());
-                }
-            }
-            _ => pending.deny(),
-        }
+        let outcome = settle_approval_write(self, &thread_id, id, settlement).await;
+        self.finish_approval(&thread_id, pending, decision, &outcome);
         outcome
+    }
+
+    fn finish_approval(
+        &mut self,
+        thread_id: &ThreadId,
+        pending: PendingApproval,
+        decision: ApprovalDecision,
+        outcome: &Result<ApprovalOutcome, ProviderError>,
+    ) {
+        let accepted = matches!(
+            outcome,
+            Ok(ApprovalOutcome::Decided { decision: recorded }) if *recorded == decision
+        );
+        if !accepted || !pending.control.is_pending() {
+            pending.deny();
+            return;
+        }
+        match decision {
+            ApprovalDecision::Accept | ApprovalDecision::AcceptForSession => {
+                self.allow_pending(thread_id, pending);
+            }
+            ApprovalDecision::Decline | ApprovalDecision::Cancel => pending.deny(),
+        }
+        if decision == ApprovalDecision::Cancel {
+            self.interrupt(thread_id, Vec::new());
+        }
     }
 
     pub(super) async fn answer(
@@ -209,33 +209,17 @@ impl Actor {
         limit: Option<AccessLimit>,
     ) -> Result<QuestionOutcome, ProviderError> {
         self.refuse_if_parked()?;
-        if let Some(limit) = limit
-            && self.question_runs_above(&id, limit)
-        {
-            return Err(ProviderError::Forbidden(
-                "A thread cannot answer a question running with more permission than its own."
-                    .into(),
-            ));
-        }
+        let asking_access = self.question_asking_access(&id);
+        check_question_limit(limit, asking_access)?;
         let Some((thread_id, pending)) = self.take_question(&id) else {
-            let lookup = id.clone();
-            return self
-                .store
-                .call(move |store| store.question(&lookup))
-                .await?
-                .map(|stored| stored.outcome)
-                .ok_or(ProviderError::UnknownQuestion(id));
+            return stored_question(&self.store, &id).await;
         };
         let settlement = if self.still_needed(&thread_id, &pending.control) {
             Settle::Decide(())
         } else {
             Settle::Close(NO_LONGER_NEEDED.into())
         };
-        let outcome = self
-            .write(&thread_id, move |write| {
-                write.settle_question(&id, settlement)
-            })
-            .await;
+        let outcome = settle_question_write(self, &thread_id, id, settlement).await;
         if matches!(outcome, Ok(QuestionOutcome::Answered)) {
             let body = question_response(pending.asker, answers);
             let _ = pending.control.answer(body);
@@ -245,14 +229,16 @@ impl Actor {
         outcome
     }
 
-    fn question_runs_above(&self, id: &QuestionId, limit: AccessLimit) -> bool {
-        self.threads.values().any(|thread| {
-            thread
-                .open()
-                .and_then(|open| open.work.requests())
-                .is_some_and(|requests| requests.questions.contains_key(id))
-                && !limit.covers(thread.turn_settings().access())
-        })
+    fn question_asking_access(&self, id: &QuestionId) -> Option<AccessLimit> {
+        self.threads
+            .values()
+            .find(|thread| {
+                thread
+                    .open()
+                    .and_then(|open| open.work.requests())
+                    .is_some_and(|requests| requests.questions.contains_key(id))
+            })
+            .map(|thread| thread.turn_settings().access())
     }
 
     pub(super) async fn close_requests(
@@ -265,38 +251,29 @@ impl Actor {
             return Ok(());
         };
         let selected = |control: &IncomingControl| control_id.is_none_or(|id| control.id == id);
-        let approvals: Vec<_> = requests
-            .approvals
-            .extract_if(|_, pending| selected(&pending.control))
-            .collect();
-        let questions: Vec<_> = requests
-            .questions
-            .extract_if(|_, pending| selected(&pending.control))
-            .collect();
-        if approvals.is_empty() && questions.is_empty() {
+        let extracted = requests.extract_matching(
+            |pending| selected(&pending.control),
+            |pending| selected(&pending.control),
+        );
+        if extracted.closed.is_empty() {
             return Ok(());
         }
+        let closed = extracted.closed;
         let reason = reason.to_owned();
-        let approval_ids: Vec<_> = approvals.iter().map(|(id, _)| id.clone()).collect();
-        let question_ids: Vec<_> = questions.iter().map(|(id, _)| id.clone()).collect();
-        let closed = self
+        let result = self
             .write(thread_id, move |write| {
-                for id in approval_ids {
-                    write.settle_approval(&id, Settle::Close(reason.clone()))?;
-                }
-                for id in question_ids {
-                    write.settle_question(&id, Settle::Close(reason.clone()))?;
-                }
-                Ok(())
+                settle_closed(write, &closed, &reason)
             })
             .await;
-        for (_, pending) in approvals {
-            pending.deny();
-        }
-        for (_, pending) in questions {
-            pending.deny();
-        }
-        closed
+        extracted
+            .approvals
+            .into_iter()
+            .for_each(|(_, pending)| pending.deny());
+        extracted
+            .questions
+            .into_iter()
+            .for_each(|(_, pending)| pending.deny());
+        result
     }
 }
 

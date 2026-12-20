@@ -1,7 +1,4 @@
-use std::{
-    path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::path::{Path, PathBuf};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -10,10 +7,7 @@ use gpui::{
     ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, Subscription, Task,
     Window, div, px,
 };
-use gpui_base::{
-    Textarea,
-    input::{InputEvent, TextareaState},
-};
+use gpui_base::input::{InputEvent, TextareaState};
 
 use crate::{
     assets::Icon,
@@ -23,7 +17,7 @@ use crate::{
     github::{self, Account, Gh, SignIn},
     menu,
     pulls::{self, Group, Outcome, PullRequest, Review, State},
-    theme,
+    theme, ui,
 };
 
 const CHECKS_WIDTH: f32 = 128.;
@@ -177,12 +171,19 @@ impl Render for DraggedPull {
     }
 }
 
+#[derive(Default)]
+enum ContextMenu {
+    #[default]
+    Closed,
+    Open(Box<PullRequest>, Point<Pixels>),
+}
+
 pub(crate) struct PullsPage {
     folder: PathBuf,
     shown: Shown,
     filter: Filter,
     in_tabs: Vec<u32>,
-    menu: Option<(PullRequest, Point<Pixels>)>,
+    menu: ContextMenu,
     table_scroll: ScrollHandle,
     search: Entity<TextareaState>,
     _search_changed: Subscription,
@@ -249,7 +250,7 @@ impl PullsPage {
             shown: Shown::Unread,
             filter: Filter::Open,
             in_tabs: Vec::new(),
-            menu: None,
+            menu: ContextMenu::Closed,
             table_scroll: ScrollHandle::new(),
             search,
             _search_changed: search_changed,
@@ -269,12 +270,15 @@ impl PullsPage {
     }
 
     fn open(&mut self, pull: PullRequest, opening: Opening, cx: &mut Context<Self>) {
-        self.menu = None;
+        self.menu = ContextMenu::Closed;
         cx.emit(OpenPull { pull, opening });
     }
 
     fn menu(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let (pull, at) = self.menu.clone()?;
+        let ContextMenu::Open(pull, at) = &self.menu else {
+            return None;
+        };
+        let (pull, at) = ((**pull).clone(), *at);
         let item = |id: &'static str, name: &'static str, keys: Option<&'static str>, opening| {
             let pull = pull.clone();
             menu::item(id)
@@ -288,7 +292,7 @@ impl PullsPage {
             at,
             220.,
             cx.listener(|page, _, _, cx| {
-                page.menu = None;
+                page.menu = ContextMenu::Closed;
                 cx.notify();
             }),
             [
@@ -409,20 +413,7 @@ impl PullsPage {
             })
             .child(div().flex_1())
             .when(self.listed().is_some(), |header| {
-                header.child(
-                    div()
-                        .w(px(220.))
-                        .h(px(30.))
-                        .mr(px(8.))
-                        .px(px(10.))
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .rounded(px(8.))
-                        .bg(theme::on_glass())
-                        .child(Icon::SEARCH.render(13., theme::text_muted()))
-                        .child(div().flex_1().min_w_0().child(Textarea::new(&self.search))),
-                )
+                header.child(ui::search_box(&self.search).w(px(220.)).mr(px(8.)))
             })
             .child(
                 button("refresh", Some(Icon::RETRY), "Refresh")
@@ -636,6 +627,7 @@ mod tests {
             seconds_since_1970("2024-02-29T00:00:00Z"),
             Some(1_709_164_800)
         );
+        assert_eq!(seconds_since_1970("2025-02-29T00:00:00Z"), None);
         assert_eq!(seconds_since_1970("yesterday"), None);
     }
 

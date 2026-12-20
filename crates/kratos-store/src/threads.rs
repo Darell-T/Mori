@@ -8,8 +8,8 @@ use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use uuid::Uuid;
 
 use crate::columns::{
-    from_column, from_stored_name, optional_timestamp_column, permission_name, provider_name,
-    timestamp_column, to_column, unreadable,
+    enum_column, from_column, optional_enum_column, optional_timestamp_column, timestamp_column,
+    to_column, unreadable,
 };
 use crate::worktrees::{NewPlace, attach, place_from_row};
 use crate::{Enqueued, QueuePlace, Store, StoreError, ThreadWrite};
@@ -93,11 +93,11 @@ impl Store {
                 thread.id.as_str(),
                 thread.workspace_id.as_str(),
                 thread.title,
-                provider_name(thread.provider),
+                thread.provider.as_str(),
                 thread.created_at.as_str(),
                 thread.updated_at.as_str(),
                 settings.model.as_ref().map(RequiredText::as_str),
-                permission_name(settings.permission),
+                settings.permission.as_str(),
                 settings.plan_mode,
                 settings.context_limit_tokens.map(i64::from),
                 report_format_text(&settings),
@@ -213,7 +213,7 @@ impl ThreadWrite<'_> {
              WHERE id = ?7",
             params![
                 settings.model.as_ref().map(RequiredText::as_str),
-                permission_name(settings.permission),
+                settings.permission.as_str(),
                 settings.plan_mode,
                 settings.context_limit_tokens.map(i64::from),
                 report_format_text(&settings),
@@ -255,10 +255,10 @@ impl ThreadWrite<'_> {
 
     pub fn archive(&mut self) -> Result<ProviderThread, StoreError> {
         let thread = self.provider_thread()?;
-        let ThreadLifecycle::Active(active) = &thread.lifecycle else {
+        if thread.lifecycle.is_archived() {
             return Ok(thread);
-        };
-        if let Some(why) = self.busy(active)? {
+        }
+        if let Some(why) = self.busy_reason()? {
             return Err(StoreError::ArchiveRefused {
                 thread_id: self.thread_id().clone(),
                 why,
@@ -280,9 +280,8 @@ impl ThreadWrite<'_> {
         message_id: &MessageId,
         text: RequiredText,
     ) -> Result<Message, StoreError> {
-        let thread = self.provider_thread()?;
+        let thread = self.thread_to_hand_off(to)?;
         let from = thread.thread.provider;
-        self.refuse_handoff(&thread, to)?;
         self.cancel_open_continuation(&format!("The thread moved to {}", to.as_str()))?;
         self.resume()?;
         let now = self.at().as_str().to_owned();
@@ -292,7 +291,7 @@ impl ThreadWrite<'_> {
         )?;
         self.transaction.execute(
             "UPDATE threads SET provider = ?1 WHERE id = ?2",
-            params![provider_name(to), self.thread_id().as_str()],
+            params![to.as_str(), self.thread_id().as_str()],
         )?;
         self.append(ThreadEventBody::HandedOff { from, to })?;
         self.set_settings(ThreadSettings {
@@ -310,38 +309,21 @@ impl ThreadWrite<'_> {
         }
     }
 
-    fn refuse_handoff(&self, thread: &ProviderThread, to: Provider) -> Result<(), StoreError> {
-        let ThreadLifecycle::Active(active) = &thread.lifecycle else {
+    fn thread_to_hand_off(&self, to: Provider) -> Result<ProviderThread, StoreError> {
+        let thread = self.provider_thread()?;
+        if thread.lifecycle.is_archived() {
             return Err(StoreError::ThreadArchived(self.thread_id().clone()));
-        };
+        }
         if thread.thread.provider == to {
             return Err(StoreError::AlreadyOnProvider(self.thread_id().clone()));
         }
-        match self.busy(active)? {
+        match self.busy_reason()? {
             Some(why) => Err(StoreError::HandoffRefused {
                 thread_id: self.thread_id().clone(),
                 why,
             }),
-            None => Ok(()),
+            None => Ok(thread),
         }
-    }
-
-    fn busy(&self, active: &ActiveThreadState) -> Result<Option<&'static str>, StoreError> {
-        let refusals = [
-            (active.running_turn.is_some(), "a turn runs; stop it first"),
-            (
-                !self.pending_messages()?.is_empty(),
-                "messages wait in its queue; remove or discard them first",
-            ),
-            (
-                self.waits_on_user()?,
-                "an approval or a question waits on you",
-            ),
-        ];
-        Ok(refusals
-            .iter()
-            .find(|(refused, _)| *refused)
-            .map(|&(_, why)| why))
     }
 
     fn cancel_open_continuation(&mut self, reason: &str) -> Result<(), StoreError> {
@@ -357,13 +339,29 @@ impl ThreadWrite<'_> {
         Ok(())
     }
 
-    fn waits_on_user(&self) -> Result<bool, StoreError> {
-        Ok(self.transaction.query_row(
-            "SELECT EXISTS (SELECT 1 FROM approvals WHERE thread_id = ?1 AND settled_at IS NULL)
-               OR EXISTS (SELECT 1 FROM questions WHERE thread_id = ?1 AND settled_at IS NULL)",
-            [self.thread_id().as_str()],
+    fn busy_reason(&self) -> Result<Option<&'static str>, StoreError> {
+        let id = self.thread_id().as_str();
+        let code: i64 = self.transaction.query_row(
+            "SELECT CASE
+               WHEN running_turn IS NOT NULL THEN 1
+               WHEN EXISTS (SELECT 1 FROM thread_messages
+                            WHERE thread_id = ?1 AND status IN ('queued', 'submitting', 'failed', 'unknown'))
+                 THEN 2
+               WHEN EXISTS (SELECT 1 FROM approvals WHERE thread_id = ?1 AND settled_at IS NULL)
+                 OR EXISTS (SELECT 1 FROM questions WHERE thread_id = ?1 AND settled_at IS NULL)
+                 THEN 3
+               ELSE 0
+             END
+             FROM threads WHERE id = ?1",
+            [id],
             |row| row.get(0),
-        )?)
+        )?;
+        Ok(match code {
+            1 => Some("a turn runs; stop it first"),
+            2 => Some("messages wait in its queue; remove or discard them first"),
+            3 => Some("an approval or a question waits on you"),
+            _ => None,
+        })
     }
 
     pub fn start_turn(&mut self, turn_id: TurnId, origin: TurnOrigin) -> Result<(), StoreError> {
@@ -426,7 +424,7 @@ impl ThreadWrite<'_> {
             params![
                 Uuid::new_v4().to_string(),
                 self.thread_id().as_str(),
-                provider_name(provider),
+                provider.as_str(),
                 native_id,
                 now,
                 plan,
@@ -503,40 +501,24 @@ fn lifecycle_from_row(
 }
 
 fn settings_from_row(row: &Row<'_>) -> rusqlite::Result<ThreadSettings> {
-    let permission: String = row.get(8)?;
     Ok(ThreadSettings {
         model: row
             .get::<_, Option<String>>(7)?
             .and_then(|model| RequiredText::new(&model)),
-        permission: from_stored_name(
-            Permission::ALL,
-            permission_name,
-            &permission,
-            8,
-            "permission",
-        )?,
+        permission: enum_column(row, 8, Permission::ALL, Permission::as_str, "permission")?,
         plan_mode: row.get(9)?,
-        context_limit_tokens: row
-            .get::<_, Option<i64>>(10)?
-            .map(|tokens| {
-                ContextLimit::from_stored(tokens)
-                    .ok_or_else(|| unreadable(10, format!("context limit {tokens} out of range")))
-            })
-            .transpose()?,
-        report_format: row
-            .get::<_, Option<String>>(14)?
-            .map(|text| {
-                serde_json::from_str(&text)
-                    .map_err(|error| unreadable(14, format!("report format: {error}")))
-            })
-            .transpose()?,
-        effort: effort_from_row(row, 21)?,
+        context_limit_tokens: context_limit_from_row(row, 10)?,
+        report_format: from_column(row, 14)?,
+        effort: optional_enum_column(row, 21, Effort::ALL, Effort::as_str, "effort")?,
     })
 }
 
-fn effort_from_row(row: &Row<'_>, index: usize) -> rusqlite::Result<Option<Effort>> {
-    row.get::<_, Option<String>>(index)?
-        .map(|name| from_stored_name(Effort::ALL, Effort::as_str, &name, index, "effort"))
+fn context_limit_from_row(row: &Row<'_>, index: usize) -> rusqlite::Result<Option<ContextLimit>> {
+    row.get::<_, Option<i64>>(index)?
+        .map(|tokens| {
+            ContextLimit::from_stored(tokens)
+                .ok_or_else(|| unreadable(index, format!("context limit {tokens} out of range")))
+        })
         .transpose()
 }
 
@@ -548,12 +530,11 @@ fn report_format_text(settings: &ThreadSettings) -> Option<String> {
 }
 
 fn thread_from_row(row: &Row<'_>) -> rusqlite::Result<Thread> {
-    let provider: String = row.get(3)?;
     Ok(Thread {
         id: ThreadId::new(row.get(0)?),
         workspace_id: WorkspaceId::new(row.get(1)?),
         title: row.get(2)?,
-        provider: from_stored_name(Provider::ALL, provider_name, &provider, 3, "provider")?,
+        provider: enum_column(row, 3, Provider::ALL, Provider::as_str, "provider")?,
         created_at: timestamp_column(row, 4, "created_at")?,
         updated_at: timestamp_column(row, 5, "updated_at")?,
     })

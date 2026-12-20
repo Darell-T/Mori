@@ -2,38 +2,25 @@ use std::time::Duration;
 
 use kratos_codex_client::{Codex, RequestError, methods, rejected_before_execution, types};
 use kratos_protocol::{
-    Message, MessageId, MessageStatus, PauseReason, Place, ThreadEventBody, ThreadId,
-    ThreadSettings, TurnId, TurnOutcome,
+    Message, MessageId, MessageStatus, PauseReason, ThreadId, ThreadSettings, TurnId, TurnOutcome,
 };
-use kratos_store::{StoreError, ThreadWrite};
 use serde_json::json;
 
-use super::actor::{Actor, Done, Reply};
-use super::approvals::settle_closed;
+use super::actor::{Actor, Reply, TurnDone};
 use super::profiles::Profile;
+use super::recovery::{RecordedTurnEnd, settle_recorded_turn};
 use super::servers::{CloseReason, ServerKey};
-use super::threads::{StopRequest, ThreadState, TurnState, TurnWork, answer_stopped};
+use super::threads::{ThreadState, TurnState, TurnWork};
 use super::{ProviderError, policy, wire};
+use crate::providers::queue::{
+    self, QueueHost, begin_submission, check_steerable, lowered_settings, next_ready_message,
+    report_format_pause_message,
+};
+use crate::providers::recovery::{TurnPause, settle_closed};
+use crate::providers::stops::{StopId, answer_stops, draft_queued, fail_stops};
 use crate::providers::worktree_gone;
-use crate::providers::{queue, report_item};
 
 const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(5);
-
-pub(super) enum After {
-    Continue,
-    PauseIfWaiting(PauseReason),
-    Pause(PauseReason),
-}
-
-impl After {
-    fn record(self, write: &mut ThreadWrite<'_>) -> Result<(), StoreError> {
-        match self {
-            After::Continue => Ok(()),
-            After::PauseIfWaiting(reason) => queue::pause_if_waiting(write, reason),
-            After::Pause(reason) => write.pause(reason).map(drop),
-        }
-    }
-}
 
 pub(super) enum Delivery {
     Start,
@@ -53,22 +40,12 @@ pub(super) enum StartTry {
     Last,
 }
 
-pub(super) struct StopWaiters(pub(super) Vec<Reply<()>>);
-
-impl StopWaiters {
-    pub(super) fn tell(self, result: impl Fn() -> Result<(), ProviderError>) {
-        for waiter in self.0 {
-            let _ = waiter.send(result());
-        }
-    }
-}
-
 impl Actor {
     pub(super) async fn dispatch(&mut self, thread_id: &ThreadId) {
         if self.threads.get(thread_id).is_none_or(ThreadState::is_busy) {
             return;
         }
-        let Some((next, place)) = self.next_to_start(thread_id).await else {
+        let Some((next, place)) = next_ready_message(&self.store, thread_id).await else {
             return;
         };
         if let Some(error) = worktree_gone(&self.store, &place).await {
@@ -76,11 +53,8 @@ impl Actor {
             return;
         }
         if let Err(error) = self.threads[thread_id].settings.validate_report_format() {
-            self.pause_unavailable_if_waiting(
-                thread_id,
-                format!("{error}. Replace or clear the report format, then resume the thread."),
-            )
-            .await;
+            let reason = report_format_pause_message(&error);
+            self.pause_unavailable_if_waiting(thread_id, reason).await;
             return;
         }
         let native_id = match self.attached(thread_id, next.origin.limit()).await {
@@ -98,25 +72,6 @@ impl Actor {
         self.start_turn(thread_id, native_id, next).await;
     }
 
-    async fn next_to_start(&self, thread_id: &ThreadId) -> Option<(Message, Place)> {
-        let thread_id = thread_id.clone();
-        let next = self
-            .store
-            .call(move |store| {
-                let thread = store.provider_thread(&thread_id)?;
-                let first = store.pending_messages(&thread_id)?.into_iter().next();
-                let pause_reason = thread.lifecycle.pause_reason().cloned();
-                Ok::<_, kratos_store::StoreError>((pause_reason, thread.place, first))
-            })
-            .await;
-        match next {
-            Ok((None, place, Some(next))) if next.status == MessageStatus::Queued => {
-                Some((next, place))
-            }
-            _ => None,
-        }
-    }
-
     async fn start_turn(&mut self, thread_id: &ThreadId, native_id: String, message: Message) {
         let Some((codex, _)) = self
             .connection(&ServerKey::Thread(thread_id.clone()))
@@ -126,22 +81,11 @@ impl Actor {
             return;
         };
         let message_id = message.id.clone();
-        let settings = &self.threads[thread_id].settings;
-        let lowered = message
-            .origin
-            .limit()
-            .map(|limit| settings.limited_to(limit))
-            .filter(|lowered| lowered != settings);
-        let recorded = self
-            .write(thread_id, {
-                let (message_id, lowered) = (message_id.clone(), lowered.clone());
-                move |write| {
-                    write.set_message_status(&message_id, MessageStatus::Submitting)?;
-                    lowered.map_or(Ok(()), |settings| write.set_settings(settings))
-                }
-            })
-            .await;
-        if recorded.is_err() {
+        let lowered = lowered_settings(&self.threads[thread_id].settings, &message.origin);
+        if begin_submission(self, thread_id, message_id.clone(), lowered.clone())
+            .await
+            .is_err()
+        {
             return;
         }
         let Some(thread) = self.threads.get_mut(thread_id) else {
@@ -175,7 +119,7 @@ impl Actor {
                 .request::<methods::TurnStart>(&request.params)
                 .await
                 .map(|started| Box::new(started.turn));
-            Done::StartAnswered { request, result }
+            TurnDone::StartAnswered { request, result }.into()
         });
     }
 
@@ -300,11 +244,12 @@ impl Actor {
                 .request::<methods::TurnSteer>(&params)
                 .await
                 .map(|_| ());
-            Done::Steered {
+            TurnDone::Steered {
                 thread_id,
                 message_id,
                 result,
             }
+            .into()
         });
         Ok(submitting)
     }
@@ -315,16 +260,7 @@ impl Actor {
         message_id: &MessageId,
     ) -> Result<(Message, Codex, Message), ProviderError> {
         let message = self.message(thread_id, message_id).await?;
-        if message.status != MessageStatus::Queued {
-            return Err(ProviderError::Conflict(format!(
-                "Only a queued message can steer the turn; message {message_id} is not queued"
-            )));
-        }
-        if message.origin.limit().is_some() {
-            return Err(ProviderError::Conflict(
-                "A message from another thread runs in a turn of its own, with no more than that thread's permission".into(),
-            ));
-        }
+        check_steerable(&message)?;
         let (codex, _) = self
             .connection(&ServerKey::Thread(thread_id.clone()))?
             .ok_or_else(|| ProviderError::Unavailable("Codex is starting".into()))?;
@@ -394,13 +330,14 @@ impl Actor {
                     }),
                 _ => None,
             };
-            Done::DeliveryChecked {
+            TurnDone::DeliveryChecked {
                 thread_id,
                 message_id,
                 delivery,
                 error,
                 found,
             }
+            .into()
         });
     }
 
@@ -490,7 +427,7 @@ impl Actor {
         if recorded.is_err() {
             return;
         }
-        let Some((mut completed_before_answer, stop_waiters)) = self
+        let Some((mut completed_before_answer, needs_interrupt)) = self
             .threads
             .get_mut(thread_id)
             .and_then(ThreadState::attached_mut)
@@ -502,12 +439,11 @@ impl Actor {
             .remove(&turn.id)
             .or_else(|| wire::turn_outcome(&turn).is_some().then_some(turn));
         if let Some(finished) = finished {
-            answer_stopped(stop_waiters);
             self.finish_turn(thread_id, finished).await;
             return;
         }
-        if !stop_waiters.is_empty() {
-            self.interrupt(thread_id, StopWaiters(stop_waiters));
+        if needs_interrupt {
+            self.interrupt(thread_id);
         }
     }
 
@@ -517,7 +453,7 @@ impl Actor {
         };
         if let Some(attached) = thread.attached_mut() {
             let (stop_waiters, requests) = attached.turn.end_start();
-            answer_stopped(stop_waiters);
+            answer_stops(stop_waiters);
             thread.requests_outside_turn.append(requests);
         }
     }
@@ -541,32 +477,8 @@ impl Actor {
         let Some((turn_id, work)) = attached.turn.end_running(&turn.id) else {
             return;
         };
-        let stopped = work.is_stop_requested();
-        let outcome = if stopped {
-            TurnOutcome::Interrupted
-        } else {
-            wire::turn_outcome(&turn).unwrap_or(TurnOutcome::Failed {
-                error: "Codex reported the turn finished while still in progress".to_owned(),
-            })
-        };
-        let at_limit = !stopped
-            && matches!(
-                turn.error
-                    .as_ref()
-                    .and_then(|error| error.codex_error_info.as_ref()),
-                Some(types::CodexErrorInfo::UsageLimitExceeded)
-            );
-        let after = match &outcome {
-            _ if at_limit => After::Pause(PauseReason::UsageLimit {
-                turn_id: turn_id.clone(),
-                resets_at: None,
-            }),
-            TurnOutcome::Failed { error } => After::PauseIfWaiting(PauseReason::TurnFailed {
-                turn_id: turn_id.clone(),
-                error: error.clone(),
-            }),
-            TurnOutcome::Completed | TurnOutcome::Interrupted => After::Continue,
-        };
+        let (outcome, after, at_limit) =
+            classify_turn_end(&turn, work.is_stop_requested(), &turn_id);
         if self
             .record_turn_end(thread_id, turn_id.clone(), outcome, work, after)
             .await
@@ -575,12 +487,11 @@ impl Actor {
             return;
         }
         if at_limit {
-            crate::usage::LimitStop {
+            let _ = self.limit_stops.send(crate::usage::LimitStop {
                 thread_id: thread_id.clone(),
                 turn_id,
                 provider: kratos_protocol::Provider::Codex,
-            }
-            .report(&self.limit_stops);
+            });
         }
         self.dispatch(thread_id).await;
     }
@@ -588,10 +499,10 @@ impl Actor {
     pub(super) async fn record_turn_end(
         &mut self,
         thread_id: &ThreadId,
-        turn_id: kratos_protocol::TurnId,
+        turn_id: TurnId,
         outcome: TurnOutcome,
         mut work: TurnWork,
-        after: After,
+        after: TurnPause,
     ) -> Result<(), ProviderError> {
         let report: Option<serde_json::Value> = self
             .threads
@@ -602,23 +513,14 @@ impl Actor {
             .and_then(|reply| serde_json::from_str(&reply).ok());
         let (ending, requests) = work.into_ending(turn_id);
         let closing = requests.ids();
-        let (turn_id, changes, context) = (
-            ending.id.clone(),
-            ending.changes.clone(),
-            ending.context.clone(),
-        );
+        let recorded = RecordedTurnEnd {
+            turn: ending,
+            outcome,
+            report,
+            after,
+        };
         let written = self
-            .write(thread_id, move |write| {
-                settle_closed(write, &closing, "The turn ended")?;
-                if let Some(report) = report {
-                    write.append(ThreadEventBody::ItemCompleted {
-                        item: report_item(&turn_id, report),
-                        turn_id: turn_id.clone(),
-                    })?;
-                }
-                write.complete_turn(turn_id, outcome, changes, context)?;
-                after.record(write)
-            })
+            .write_recorded_turn_end(thread_id, closing, &recorded)
             .await;
         let Some(thread) = self.threads.get_mut(thread_id) else {
             return written;
@@ -632,11 +534,35 @@ impl Actor {
             Err(_) => {
                 thread.requests_outside_turn.append(requests);
                 if let Some(attached) = thread.attached_mut() {
-                    attached.turn = TurnState::EndNotRecorded(ending);
+                    attached.turn = TurnState::EndNotRecorded(Box::new(recorded));
                 }
             }
         }
         written
+    }
+
+    async fn write_recorded_turn_end(
+        &mut self,
+        thread_id: &ThreadId,
+        closing: crate::providers::recovery::Closed,
+        recorded: &RecordedTurnEnd,
+    ) -> Result<(), ProviderError> {
+        let saved = RecordedTurnEnd {
+            turn: super::recovery::EndingTurn {
+                id: recorded.turn.id.clone(),
+                stopped: recorded.turn.stopped,
+                changes: recorded.turn.changes.clone(),
+                context: recorded.turn.context.clone(),
+            },
+            outcome: recorded.outcome.clone(),
+            report: recorded.report.clone(),
+            after: recorded.after.clone(),
+        };
+        self.write(thread_id, move |write| {
+            settle_closed(write, &closing, "The turn ended")?;
+            settle_recorded_turn(write, saved)
+        })
+        .await
     }
 
     pub(super) async fn stop(&mut self, thread_id: &ThreadId, reply: Reply<()>) {
@@ -644,14 +570,11 @@ impl Actor {
             let _ = reply.send(Err(error));
             return;
         }
-        if self.turn_work_mut(thread_id).is_some() {
-            let drafted = self
-                .write(thread_id, |write| write.draft_queued_messages())
-                .await;
-            if let Err(error) = drafted {
-                let _ = reply.send(Err(error));
-                return;
-            }
+        if self.turn_work_mut(thread_id).is_some()
+            && let Err(error) = draft_queued(self, thread_id).await
+        {
+            let _ = reply.send(Err(error));
+            return;
         }
         let turn = self
             .threads
@@ -665,8 +588,10 @@ impl Actor {
             }
             Some(TurnState::Starting { work, .. }) => work.stop.request(Some(reply)),
             Some(TurnState::Running { work, .. }) => {
-                let new_stop = work.stop.request(None);
-                self.interrupt(thread_id, StopWaiters(vec![reply]));
+                let new_stop = work.stop.request(Some(reply));
+                if new_stop.is_some() {
+                    self.interrupt(thread_id);
+                }
                 new_stop
             }
         };
@@ -675,12 +600,12 @@ impl Actor {
         }
     }
 
-    fn start_stop_deadline(&mut self, thread_id: &ThreadId, stop_id: uuid::Uuid) {
+    fn start_stop_deadline(&mut self, thread_id: &ThreadId, stop_id: StopId) {
         let deadline = tokio::time::Instant::now() + self.settings.stop_timeout;
         let thread_id = thread_id.clone();
         self.spawn(&ServerKey::Thread(thread_id.clone()), async move {
             tokio::time::sleep_until(deadline).await;
-            Done::StopExpired { thread_id, stop_id }
+            TurnDone::StopExpired { thread_id, stop_id }.into()
         });
     }
 
@@ -691,7 +616,7 @@ impl Actor {
             .and_then(|attached| attached.turn.work_mut())
     }
 
-    pub(super) fn interrupt(&mut self, thread_id: &ThreadId, waiters: StopWaiters) {
+    pub(super) fn interrupt(&mut self, thread_id: &ThreadId) {
         let running = self
             .threads
             .get(thread_id)
@@ -701,7 +626,7 @@ impl Actor {
                 Some((turn_id.clone(), attached.native_id.clone()))
             });
         let Some((turn_id, native_id)) = running else {
-            waiters.tell(|| Ok(()));
+            self.answer_turn_stops(thread_id);
             return;
         };
         let Some((codex, _)) = self
@@ -709,7 +634,9 @@ impl Actor {
             .ok()
             .flatten()
         else {
-            waiters.tell(|| Err(ProviderError::Unavailable("Codex is not running".into())));
+            if let Some(work) = self.turn_work_mut(thread_id) {
+                fail_stops(work.stop.take_waiters(), "Codex is not running");
+            }
             return;
         };
         let thread_id = thread_id.clone();
@@ -722,19 +649,37 @@ impl Actor {
                 .request_within::<methods::TurnInterrupt>(&params, INTERRUPT_TIMEOUT)
                 .await
                 .map(|_| ());
-            Done::Interrupted {
+            TurnDone::Interrupted {
                 thread_id,
                 turn_id,
                 result,
-                waiters,
             }
+            .into()
         });
     }
 
-    pub(super) fn on_stop_expired(&mut self, thread_id: &ThreadId, stop_id: uuid::Uuid) {
-        let is_current = self.turn_work_mut(thread_id).is_some_and(|work| {
-            matches!(work.stop, StopRequest::Requested { stop_id: current, .. } if current == stop_id)
-        });
+    pub(super) fn on_interrupted(
+        &mut self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        result: Result<(), RequestError>,
+    ) {
+        if let Err(error) = result {
+            eprintln!("Codex did not answer Stop for {thread_id:?} turn {turn_id}: {error}");
+        }
+        self.answer_turn_stops(thread_id);
+    }
+
+    fn answer_turn_stops(&mut self, thread_id: &ThreadId) {
+        if let Some(work) = self.turn_work_mut(thread_id) {
+            answer_stops(work.stop.take_waiters());
+        }
+    }
+
+    pub(super) fn on_stop_expired(&mut self, thread_id: &ThreadId, stop_id: StopId) {
+        let is_current = self
+            .turn_work_mut(thread_id)
+            .is_some_and(|work| work.stop.is_current(stop_id));
         if is_current {
             let key = ServerKey::Thread(thread_id.clone());
             if let Some(codex) = self.servers.begin_close(&key, CloseReason::StopTimeout) {
@@ -742,6 +687,39 @@ impl Actor {
             }
         }
     }
+}
+
+fn classify_turn_end(
+    turn: &types::Turn,
+    stopped: bool,
+    turn_id: &TurnId,
+) -> (TurnOutcome, TurnPause, bool) {
+    let outcome = if stopped {
+        TurnOutcome::Interrupted
+    } else {
+        wire::turn_outcome(turn).unwrap_or(TurnOutcome::Failed {
+            error: "Codex reported the turn finished while still in progress".to_owned(),
+        })
+    };
+    let at_limit = !stopped
+        && matches!(
+            turn.error
+                .as_ref()
+                .and_then(|error| error.codex_error_info.as_ref()),
+            Some(types::CodexErrorInfo::UsageLimitExceeded)
+        );
+    let after = match &outcome {
+        _ if at_limit => TurnPause::Pause(PauseReason::UsageLimit {
+            turn_id: turn_id.clone(),
+            resets_at: None,
+        }),
+        TurnOutcome::Failed { error } => TurnPause::PauseIfWaiting(PauseReason::TurnFailed {
+            turn_id: turn_id.clone(),
+            error: error.clone(),
+        }),
+        TurnOutcome::Completed | TurnOutcome::Interrupted => TurnPause::Continue,
+    };
+    (outcome, after, at_limit)
 }
 
 fn turn_start_params(

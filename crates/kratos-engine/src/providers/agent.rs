@@ -1,8 +1,19 @@
-use kratos_protocol::{ContinuationId, Provider, ThreadId, ThreadSkills};
+use std::collections::BTreeMap;
 
-use super::claude::ClaudeProvider;
-use super::codex::CodexProvider;
-use super::{Continued, ProviderError};
+use kratos_protocol::{
+    AccessLimit, ApprovalDecision, ApprovalId, ApprovalOutcome, ContinuationId, Message, MessageId,
+    MessageInput, MessageOrigin, Provider, QuestionId, QuestionOutcome, ThreadId, ThreadSettings,
+    ThreadSkills,
+};
+use kratos_store::StoreError;
+use tokio::sync::mpsc;
+
+use super::claude::{self, ClaudeProvider, ClaudeSettings};
+use super::codex::{self, CodexProvider, CodexSettings};
+use super::{Continued, ProviderError, Sent};
+use crate::hub::Hub;
+use crate::store_thread::StoreThread;
+use crate::usage::{LimitStop, UsageTracker};
 
 const NO_CODEX_SLASH_COMMANDS: &str =
     "Codex's app-server protocol does not list its slash commands, so Kratos cannot offer them";
@@ -16,6 +27,54 @@ pub struct Providers {
 }
 
 impl Providers {
+    pub async fn start_all(
+        codex_settings: Result<CodexSettings, String>,
+        claude_settings: Result<ClaudeSettings, String>,
+        hub: &Hub,
+        store: &StoreThread,
+        usage: &UsageTracker,
+        limit_stops: mpsc::UnboundedSender<LimitStop>,
+    ) -> Result<Providers, StoreError> {
+        let codex = match codex_settings {
+            Ok(settings) => Ok(codex::start(
+                settings,
+                hub.clone(),
+                store.clone(),
+                usage.clone(),
+                limit_stops.clone(),
+            )
+            .await?),
+            Err(missing) => {
+                eprintln!("Codex threads are unavailable: {missing}");
+                Err(missing)
+            }
+        };
+        let claude = match claude_settings {
+            Ok(settings) => Ok(claude::start(
+                settings,
+                hub.clone(),
+                store.clone(),
+                usage.clone(),
+                limit_stops,
+            )
+            .await?),
+            Err(missing) => {
+                eprintln!("Claude threads are unavailable: {missing}");
+                Err(missing)
+            }
+        };
+        Ok(Providers { codex, claude })
+    }
+
+    pub async fn shutdown(&self) {
+        if let Ok(claude) = &self.claude {
+            claude.shutdown().await;
+        }
+        if let Ok(codex) = &self.codex {
+            codex.shutdown().await;
+        }
+    }
+
     pub(crate) fn agent(&self, provider: Provider) -> Result<Agent<'_>, String> {
         match provider {
             Provider::Codex => self.codex.as_ref().map(Agent::Codex),
@@ -32,6 +91,19 @@ impl Providers {
 pub(crate) enum Agent<'a> {
     Codex(&'a CodexProvider),
     Claude(&'a ClaudeProvider),
+}
+
+macro_rules! delegate_methods {
+    ($($vis:vis async fn $method:ident($($arg:ident : $ty:ty),* $(,)?) -> Result<$ret:ty, ProviderError>;)*) => {
+        $(
+            $vis async fn $method(&self, $($arg: $ty),*) -> Result<$ret, ProviderError> {
+                match self {
+                    Agent::Codex(provider) => provider.$method($($arg),*).await,
+                    Agent::Claude(provider) => provider.$method($($arg),*).await,
+                }
+            }
+        )*
+    };
 }
 
 impl Agent<'_> {
@@ -61,11 +133,11 @@ impl Agent<'_> {
         &self,
         thread_id: ThreadId,
     ) -> Result<(), ProviderError> {
-        let runs = match self {
-            Agent::Codex(codex) => codex.runs_background_work(thread_id.clone()).await?,
-            Agent::Claude(claude) => claude.runs_background_work(thread_id.clone()).await?,
+        let running = match self {
+            Agent::Codex(provider) => provider.runs_background_work(thread_id.clone()).await?,
+            Agent::Claude(provider) => provider.runs_background_work(thread_id.clone()).await?,
         };
-        if runs {
+        if running {
             return Err(ProviderError::Conflict(format!(
                 "Thread {thread_id} cannot be archived while it runs a background command, such \
                  as a dev server. Ask its agent to stop the command, then archive the thread"
@@ -74,21 +146,20 @@ impl Agent<'_> {
         Ok(())
     }
 
-    pub(crate) async fn close_thread(&self, thread_id: ThreadId) -> Result<(), ProviderError> {
-        match self {
-            Agent::Codex(codex) => codex.close_thread(thread_id).await,
-            Agent::Claude(claude) => claude.close_thread(thread_id).await,
-        }
-    }
-
-    pub(crate) async fn continue_thread(
-        &self,
-        thread_id: ThreadId,
-        continuation_id: ContinuationId,
-    ) -> Result<Continued, ProviderError> {
-        match self {
-            Agent::Codex(codex) => codex.continue_thread(thread_id, continuation_id).await,
-            Agent::Claude(claude) => claude.continue_thread(thread_id, continuation_id).await,
-        }
+    delegate_methods! {
+        pub(crate) async fn close_thread(thread_id: ThreadId) -> Result<(), ProviderError>;
+        pub(crate) async fn continue_thread(thread_id: ThreadId, continuation_id: ContinuationId) -> Result<Continued, ProviderError>;
+        pub(crate) async fn decide(id: ApprovalId, decision: ApprovalDecision) -> Result<ApprovalOutcome, ProviderError>;
+        pub(crate) async fn answer(id: QuestionId, answers: BTreeMap<String, Vec<String>>, limit: Option<AccessLimit>) -> Result<QuestionOutcome, ProviderError>;
+        pub(crate) async fn send(thread_id: ThreadId, message_id: MessageId, input: Vec<MessageInput>, origin: MessageOrigin) -> Result<Sent, ProviderError>;
+        pub(crate) async fn steer(thread_id: ThreadId, message_id: MessageId) -> Result<Message, ProviderError>;
+        pub(crate) async fn remove(thread_id: ThreadId, message_id: MessageId) -> Result<Message, ProviderError>;
+        pub(crate) async fn retry(thread_id: ThreadId, message_id: MessageId) -> Result<Message, ProviderError>;
+        pub(crate) async fn discard(thread_id: ThreadId, message_id: MessageId) -> Result<Message, ProviderError>;
+        pub(crate) async fn check_settings(settings: ThreadSettings) -> Result<(), ProviderError>;
+        pub(crate) async fn stop(thread_id: ThreadId) -> Result<(), ProviderError>;
+        pub(crate) async fn resume(thread_id: ThreadId) -> Result<(), ProviderError>;
+        pub(crate) async fn set_settings(thread_id: ThreadId, settings: ThreadSettings) -> Result<(), ProviderError>;
+        pub(crate) async fn access(thread_id: ThreadId) -> Result<AccessLimit, ProviderError>;
     }
 }

@@ -13,6 +13,7 @@ use crate::{
     menu,
     motion::Presence,
     theme,
+    threads::{ProjectPlace, WorkspaceTarget},
     ui::{WindowAction, file_name},
 };
 
@@ -110,23 +111,26 @@ impl Environment {
         }
     }
 
-    pub(crate) fn uses_worktree(&self) -> bool {
-        matches!(self.repo, RepoState::Git { .. })
-            && matches!(self.choice, WorktreeChoice::NewWorktree)
-    }
-
-    pub(crate) fn target_folder(&self) -> PathBuf {
-        match &self.choice {
-            WorktreeChoice::Existing { path, .. } => path.clone(),
-            WorktreeChoice::NewWorktree | WorktreeChoice::LocalCheckout => self.folder.clone(),
+    pub(crate) fn workspace_target(&self) -> WorkspaceTarget {
+        if self.folder.as_os_str().is_empty() {
+            return WorkspaceTarget::NoProject;
         }
-    }
-
-    pub(crate) fn worktree_label(use_worktree: bool) -> &'static str {
-        if use_worktree {
-            "New worktree"
+        let place = if matches!(self.repo, RepoState::Git { .. }) {
+            match &self.choice {
+                WorktreeChoice::NewWorktree => ProjectPlace::NewWorktree,
+                WorktreeChoice::LocalCheckout => ProjectPlace::LocalCheckout,
+                WorktreeChoice::Existing { path, label } => ProjectPlace::ExistingWorktree {
+                    path: path.clone(),
+                    label: label.clone().into(),
+                },
+            }
         } else {
-            "Local checkout"
+            ProjectPlace::LocalCheckout
+        };
+        WorkspaceTarget::Project {
+            name: file_name(&self.folder),
+            folder: self.folder.clone(),
+            place,
         }
     }
 
@@ -413,14 +417,14 @@ impl Environment {
             .min_w_0()
             .child(control)
             .when(is_open, |container| {
-                container.child(div().absolute().top_0().left_0().child(menu::popover(
+                container.child(menu::corner_popover(
                     "environment-menu",
                     Anchor::BottomLeft,
                     point(px(0.), px(-6.)),
                     260.,
                     cx.listener(|this, _, _, cx| this.close_menu(cx)),
                     self.menu_items(section, cx),
-                )))
+                ))
             })
     }
 }

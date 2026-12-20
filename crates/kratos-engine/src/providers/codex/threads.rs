@@ -8,8 +8,9 @@ use kratos_protocol::{
 use super::actor::Reply;
 use super::approvals::WaitingRequests;
 use super::profiles::NpmCache;
-use super::recovery::EndingTurn;
+use super::recovery::{EndingTurn, RecordedTurnEnd, SettlingTurn};
 use crate::providers::changes::ChangesRecorder;
+use crate::providers::stops::{StopRequest, answer_stops};
 
 pub(super) struct ThreadState {
     pub folder: String,
@@ -166,7 +167,7 @@ impl AttachedThread {
         }
     }
 
-    pub(super) fn into_unsettled(self) -> (Vec<MessageId>, Option<EndingTurn>, WaitingRequests) {
+    pub(super) fn into_unsettled(self) -> (Vec<MessageId>, Option<SettlingTurn>, WaitingRequests) {
         let mut sending: Vec<MessageId> = self.steering.into_iter().collect();
         let (running_turn, requests) = match self.turn {
             TurnState::Idle => (None, WaitingRequests::default()),
@@ -176,58 +177,19 @@ impl AttachedThread {
                 ..
             } => {
                 sending.push(message_id);
-                answer_stopped(work.stop.take_waiters());
+                answer_stops(work.stop.take_waiters());
                 (None, work.requests)
             }
             TurnState::Running { turn_id, work } => {
                 let (ending, requests) = work.into_ending(turn_id);
-                (Some(ending), requests)
+                (Some(SettlingTurn::InProgress(ending)), requests)
             }
-            TurnState::EndNotRecorded(ending) => (Some(ending), WaitingRequests::default()),
+            TurnState::EndNotRecorded(recorded) => (
+                Some(SettlingTurn::Finished(recorded)),
+                WaitingRequests::default(),
+            ),
         };
         (sending, running_turn, requests)
-    }
-}
-
-pub(super) fn answer_stopped(stop_waiters: Vec<Reply<()>>) {
-    for waiter in stop_waiters {
-        let _ = waiter.send(Ok(()));
-    }
-}
-
-#[derive(Default)]
-pub(super) enum StopRequest {
-    #[default]
-    NotRequested,
-    Requested {
-        stop_id: uuid::Uuid,
-        waiters: Vec<Reply<()>>,
-    },
-}
-
-impl StopRequest {
-    pub(super) fn request(&mut self, waiter: Option<Reply<()>>) -> Option<uuid::Uuid> {
-        match self {
-            StopRequest::Requested { waiters, .. } => {
-                waiters.extend(waiter);
-                None
-            }
-            StopRequest::NotRequested => {
-                let stop_id = uuid::Uuid::new_v4();
-                *self = StopRequest::Requested {
-                    stop_id,
-                    waiters: waiter.into_iter().collect(),
-                };
-                Some(stop_id)
-            }
-        }
-    }
-
-    fn take_waiters(&mut self) -> Vec<Reply<()>> {
-        match self {
-            StopRequest::Requested { waiters, .. } => std::mem::take(waiters),
-            StopRequest::NotRequested => Vec::new(),
-        }
     }
 }
 
@@ -242,12 +204,13 @@ pub(super) struct TurnWork {
 
 impl TurnWork {
     pub(super) fn is_stop_requested(&self) -> bool {
-        matches!(self.stop, StopRequest::Requested { .. })
+        self.stop.is_requested()
     }
 
-    pub(super) fn into_ending(self, turn_id: TurnId) -> (EndingTurn, WaitingRequests) {
+    pub(super) fn into_ending(mut self, turn_id: TurnId) -> (EndingTurn, WaitingRequests) {
+        answer_stops(self.stop.take_waiters());
         let ending = EndingTurn {
-            stopped: self.is_stop_requested(),
+            stopped: self.stop.is_requested(),
             id: turn_id,
             changes: self.changes.finish(),
             context: self.context,
@@ -269,7 +232,7 @@ pub(super) enum TurnState {
         turn_id: TurnId,
         work: TurnWork,
     },
-    EndNotRecorded(EndingTurn),
+    EndNotRecorded(Box<RecordedTurnEnd>),
 }
 
 impl TurnState {
@@ -313,19 +276,16 @@ impl TurnState {
         }
     }
 
-    pub(super) fn begin_running(
-        &mut self,
-        turn_id: TurnId,
-    ) -> Option<(CompletedTurns, Vec<Reply<()>>)> {
+    pub(super) fn begin_running(&mut self, turn_id: TurnId) -> Option<(CompletedTurns, bool)> {
         match std::mem::replace(self, TurnState::Idle) {
             TurnState::Starting {
                 completed_before_answer,
-                mut work,
+                work,
                 ..
             } => {
-                let stop_waiters = work.stop.take_waiters();
+                let needs_interrupt = work.is_stop_requested();
                 *self = TurnState::Running { turn_id, work };
-                Some((completed_before_answer, stop_waiters))
+                Some((completed_before_answer, needs_interrupt))
             }
             other => {
                 *self = other;

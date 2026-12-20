@@ -543,8 +543,8 @@ mod tests {
     use std::time::Duration;
 
     use kratos_protocol::{
-        CappedText, MessageId, RequiredText, Seq, ThreadId, Timestamp, TurnChanges, TurnId,
-        TurnOrigin, TurnOutcome,
+        CappedText, EditActivity, MessageId, RequiredText, Seq, ThreadId, Timestamp, TurnChanges,
+        TurnId, TurnOrigin, TurnOutcome,
     };
 
     use super::*;
@@ -766,8 +766,7 @@ diff --git a/web/app.test.ts b/web/app.test.ts
             outcome: TurnOutcome::Completed,
             changes: TurnChanges {
                 files: files.iter().map(|file| (*file).to_owned()).collect(),
-                edited_since_command: false,
-                ran_command: false,
+                activity: EditActivity::EditedOnly,
             },
             context: None,
         }
