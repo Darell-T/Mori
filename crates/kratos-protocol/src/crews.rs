@@ -457,3 +457,29 @@ pub enum PhaseSnapshot {
     DecidingAfterReview(Round),
     Landing,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+pub enum McpToolCatalog {
+    Normal,
+    Crew {
+        role: CrewRole,
+        tools: Vec<serde_json::Value>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CrewToolRequest {
+    pub name: String,
+    pub arguments: serde_json::Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+pub enum CrewToolOutcome {
+    Accepted { result: serde_json::Value },
+    RetryMalformed { error: String },
+    FailedMalformed { error: String },
+    Refused { error: String },
+}

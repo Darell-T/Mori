@@ -27,6 +27,8 @@ pub const MESSAGE_DISCARD: &str = "/api/threads/{id}/messages/{message_id}/disca
 pub const APPROVAL: &str = "/api/approvals/{id}";
 pub const QUESTION: &str = "/api/questions/{id}";
 pub const CONTINUATION_SCHEDULE: &str = "/api/continuations/{id}/schedule";
+pub const CREW_MCP_TOOLS: &str = "/api/crews/mcp/tools";
+pub const CREW_MCP_CALL: &str = "/api/crews/mcp/call";
 
 pub fn threads_in(workspace_id: &WorkspaceId) -> String {
     format!("{THREADS}?workspaceId={}", encode(workspace_id.as_str()))

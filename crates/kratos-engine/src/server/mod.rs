@@ -1,6 +1,7 @@
 mod acting;
 mod agents;
 mod auth;
+mod crews;
 mod handoff;
 mod json;
 mod local_only;
@@ -24,11 +25,11 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use kratos_protocol::routes::{
-    APPROVAL, CLAUDE_CLI, CLAUDE_CLI_UPDATE, CONTINUATION_SCHEDULE, EVENTS, HEALTH, MESSAGE,
-    MESSAGE_DISCARD, MESSAGE_RETRY, MESSAGE_STEER, QUESTION, THREAD, THREAD_ARCHIVE, THREAD_COMMIT,
-    THREAD_DIFF, THREAD_EVENTS, THREAD_HANDOFF, THREAD_MESSAGES, THREAD_PULL_REQUEST,
-    THREAD_RESUME, THREAD_SETTINGS, THREAD_SKILLS, THREAD_STOP, THREADS, USAGE,
-    WORKSPACE_WORKTREES, WORKSPACES,
+    APPROVAL, CLAUDE_CLI, CLAUDE_CLI_UPDATE, CONTINUATION_SCHEDULE, CREW_MCP_CALL, CREW_MCP_TOOLS,
+    EVENTS, HEALTH, MESSAGE, MESSAGE_DISCARD, MESSAGE_RETRY, MESSAGE_STEER, QUESTION, THREAD,
+    THREAD_ARCHIVE, THREAD_COMMIT, THREAD_DIFF, THREAD_EVENTS, THREAD_HANDOFF, THREAD_MESSAGES,
+    THREAD_PULL_REQUEST, THREAD_RESUME, THREAD_SETTINGS, THREAD_SKILLS, THREAD_STOP, THREADS,
+    USAGE, WORKSPACE_WORKTREES, WORKSPACES,
 };
 use kratos_protocol::{ErrorBody, Health, MessageId, Provider, ThreadId};
 use kratos_store::{ProviderThread, Refusal, StoreError};
@@ -36,6 +37,7 @@ use serde::Serialize;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
+use crate::crews::CrewToolRouter;
 use crate::hub::Hub;
 use crate::providers::codex::CodexProvider;
 use crate::providers::{Agent, ProviderError, Providers};
@@ -59,6 +61,7 @@ pub struct ServerState {
     pub usage: UsageTracker,
     pub token: ClientToken,
     pub worktrees: Arc<Worktrees>,
+    pub crew_tools: Arc<CrewToolRouter>,
 }
 
 impl ServerState {
@@ -139,7 +142,10 @@ pub async fn serve(
 
 fn router(state: ServerState) -> Router {
     let token = state.token.clone();
+    let crew_guard = middleware::from_fn_with_state(state.clone(), acting::refuse_crew_roles);
     let routes = agent_routes()
+        .route_layer(crew_guard)
+        .merge(crew_mcp_routes())
         .merge(user_routes().route_layer(middleware::from_fn(acting::refuse_agents)))
         .fallback(not_found)
         .method_not_allowed_fallback(not_found)
@@ -195,6 +201,12 @@ fn agent_routes() -> Router<ServerState> {
         .route(THREAD_STOP, post(agents::stop))
         .route(APPROVAL, post(agents::decide))
         .route(QUESTION, post(agents::answer))
+}
+
+fn crew_mcp_routes() -> Router<ServerState> {
+    Router::new()
+        .route(CREW_MCP_TOOLS, get(crews::mcp_tools))
+        .route(CREW_MCP_CALL, post(crews::mcp_call))
 }
 
 fn user_routes() -> Router<ServerState> {

@@ -1,0 +1,690 @@
+use std::collections::{BTreeMap, HashMap};
+use std::num::NonZeroU32;
+use std::sync::{Mutex, PoisonError};
+
+use kratos_crews::findings::FindingReport;
+use kratos_protocol::crews::{
+    CrewRole, CrewRun, CrewToolOutcome, CrewToolRequest, CrewWork, FindingId, Phase, Round,
+    RunState,
+};
+use kratos_protocol::{RequiredText, ThreadId};
+use kratos_store::{CrewMemberRecord, NewCrewFinding, NewFeedEntry, Store, StoreError};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use tokio::sync::broadcast;
+
+use crate::store_thread::StoreThread;
+
+const EVENT_BUFFER: usize = 128;
+
+const ORCHESTRATOR_TOOLS: [&str; 4] = [
+    "declare_done",
+    "dispatch_builder",
+    "send_back",
+    "set_contract",
+];
+const BUILDER_TOOLS: [&str; 1] = ["ready"];
+const REVIEWER_TOOLS: [&str; 1] = ["submit_review"];
+
+enum MalformedState {
+    RetryUsed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CrewToolEvent {
+    pub run_id: kratos_protocol::crews::CrewRunId,
+    pub slot_id: kratos_protocol::crews::RosterSlotId,
+    pub role: CrewRole,
+    pub thread_id: ThreadId,
+    pub action: CrewToolAction,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CrewToolAction {
+    SetContract {
+        version: NonZeroU32,
+        test_command: String,
+    },
+    DispatchBuilder {
+        instructions: String,
+    },
+    DeclareDone {
+        summary: String,
+    },
+    SendBack {
+        feedback: String,
+    },
+    Ready {
+        summary: String,
+    },
+    SubmitReview {
+        summary: String,
+        finding_ids: Vec<FindingId>,
+        findings: Vec<FindingReport>,
+        resolved_finding_ids: Vec<FindingId>,
+    },
+    MalformedFailed {
+        tool: String,
+        error: String,
+    },
+}
+
+pub struct CrewToolRouter {
+    retries: Mutex<HashMap<(ThreadId, String), MalformedState>>,
+    events: broadcast::Sender<CrewToolEvent>,
+}
+
+impl Default for CrewToolRouter {
+    fn default() -> CrewToolRouter {
+        CrewToolRouter::new()
+    }
+}
+
+impl CrewToolRouter {
+    pub fn new() -> CrewToolRouter {
+        let (events, _) = broadcast::channel(EVENT_BUFFER);
+        CrewToolRouter {
+            retries: Mutex::new(HashMap::new()),
+            events,
+        }
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<CrewToolEvent> {
+        self.events.subscribe()
+    }
+
+    pub fn reset_thread(&self, thread_id: &ThreadId) {
+        self.retries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|(id, _), _| id != thread_id);
+    }
+
+    pub async fn call(
+        &self,
+        store: &StoreThread,
+        member: &CrewMemberRecord,
+        request: CrewToolRequest,
+    ) -> Result<CrewToolOutcome, StoreError> {
+        let CrewToolRequest { name, arguments } = request;
+        if !role_owns_tool(member.role, &name) {
+            return Ok(CrewToolOutcome::Refused {
+                error: format!("Crew role `{}` cannot call `{name}`.", member.role.as_str()),
+            });
+        }
+        let parsed = match parse_call(&name, arguments) {
+            Ok(parsed) => {
+                self.clear_retry(&member.thread_id, &name);
+                parsed
+            }
+            Err(error) => return self.record_malformed(store, member, name, error).await,
+        };
+        let (result, action) = persist_call(store, member, parsed).await?;
+        self.emit(member, action);
+        Ok(CrewToolOutcome::Accepted { result })
+    }
+
+    fn clear_retry(&self, thread_id: &ThreadId, tool: &str) {
+        self.retries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&(thread_id.clone(), tool.to_owned()));
+    }
+
+    async fn record_malformed(
+        &self,
+        store: &StoreThread,
+        member: &CrewMemberRecord,
+        tool: String,
+        error: String,
+    ) -> Result<CrewToolOutcome, StoreError> {
+        let key = (member.thread_id.clone(), tool.clone());
+        let first_attempt = {
+            let mut retries = self.retries.lock().unwrap_or_else(PoisonError::into_inner);
+            match retries.get(&key) {
+                None => {
+                    retries.insert(key, MalformedState::RetryUsed);
+                    true
+                }
+                Some(MalformedState::RetryUsed) => false,
+            }
+        };
+        if first_attempt {
+            return Ok(CrewToolOutcome::RetryMalformed { error });
+        }
+        let run_id = member.run_id.clone();
+        let entry = NewFeedEntry {
+            slot_id: member.slot_id.clone(),
+            role: member.role,
+            kind: "tool_failed".to_owned(),
+            summary: format!("{tool} failed after retry: {error}"),
+        };
+        store
+            .call(move |store| store.append_crew_feed(&run_id, &entry).map(drop))
+            .await?;
+        self.emit(
+            member,
+            CrewToolAction::MalformedFailed {
+                tool,
+                error: error.clone(),
+            },
+        );
+        Ok(CrewToolOutcome::FailedMalformed { error })
+    }
+
+    fn emit(&self, member: &CrewMemberRecord, action: CrewToolAction) {
+        let _ = self.events.send(CrewToolEvent {
+            run_id: member.run_id.clone(),
+            slot_id: member.slot_id.clone(),
+            role: member.role,
+            thread_id: member.thread_id.clone(),
+            action,
+        });
+    }
+}
+
+pub fn is_crew_tool(name: &str) -> bool {
+    ORCHESTRATOR_TOOLS.contains(&name)
+        || BUILDER_TOOLS.contains(&name)
+        || REVIEWER_TOOLS.contains(&name)
+}
+
+pub fn tools_for_role(role: CrewRole) -> Vec<Value> {
+    let names: &[&str] = match role {
+        CrewRole::Orchestrator => &ORCHESTRATOR_TOOLS,
+        CrewRole::Builder => &BUILDER_TOOLS,
+        CrewRole::Reviewer => &REVIEWER_TOOLS,
+    };
+    names.iter().map(|name| tool_definition(name)).collect()
+}
+
+fn role_owns_tool(role: CrewRole, name: &str) -> bool {
+    match role {
+        CrewRole::Orchestrator => ORCHESTRATOR_TOOLS.contains(&name),
+        CrewRole::Builder => BUILDER_TOOLS.contains(&name),
+        CrewRole::Reviewer => REVIEWER_TOOLS.contains(&name),
+    }
+}
+
+fn tool_definition(name: &str) -> Value {
+    let (description, schema) = match name {
+        "declare_done" => (
+            "Declare the crew run ready for the user after review passes.",
+            one_string_schema("summary"),
+        ),
+        "dispatch_builder" => (
+            "Dispatch the Builder with instructions for the work.",
+            one_string_schema("instructions"),
+        ),
+        "send_back" => (
+            "Send the work back to the Builder with review feedback.",
+            one_string_schema("feedback"),
+        ),
+        "set_contract" => (
+            "Record the Test command contract for the crew run.",
+            one_string_schema("test_command"),
+        ),
+        "ready" => (
+            "Report that the Builder's round is ready for checks and review.",
+            one_string_schema("summary"),
+        ),
+        "submit_review" => (
+            "Submit typed review findings for the current round.",
+            submit_review_schema(),
+        ),
+        other => unreachable_tool_schema(other),
+    };
+    json!({ "name": name, "description": description, "inputSchema": schema })
+}
+
+fn unreachable_tool_schema(name: &str) -> (&'static str, Value) {
+    debug_assert!(false, "unknown crew tool schema requested: {name}");
+    (
+        "",
+        json!({ "type": "object", "additionalProperties": false }),
+    )
+}
+
+fn one_string_schema(field: &str) -> Value {
+    json!({
+        "type": "object",
+        "required": [field],
+        "additionalProperties": false,
+        "properties": {
+            field: { "type": "string", "minLength": 1 }
+        }
+    })
+}
+
+fn submit_review_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["summary", "findings"],
+        "additionalProperties": false,
+        "properties": {
+            "summary": { "type": "string", "minLength": 1 },
+            "findings": {
+                "type": "array",
+                "items": finding_schema()
+            },
+            "resolved_finding_ids": {
+                "type": "array",
+                "items": { "type": "string" }
+            }
+        }
+    })
+}
+
+fn finding_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["severity", "kind", "class", "location", "problem", "evidence", "fixed_when", "probes"],
+        "additionalProperties": false,
+        "properties": {
+            "severity": { "enum": ["important", "pre_existing", "nit"] },
+            "kind": { "enum": ["bug", "constraint", "requirement", "design"] },
+            "class": { "type": "string", "minLength": 1 },
+            "location": {
+                "type": "object",
+                "required": ["path", "line"],
+                "additionalProperties": false,
+                "properties": {
+                    "path": { "type": "string", "minLength": 1 },
+                    "line": { "type": "integer", "minimum": 1 }
+                }
+            },
+            "problem": { "type": "string", "minLength": 1 },
+            "evidence": { "type": "string", "minLength": 1 },
+            "fixed_when": { "type": "string", "minLength": 1 },
+            "probes": {
+                "type": "array",
+                "items": { "type": "string", "minLength": 1 }
+            }
+        }
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetContractInput {
+    test_command: RequiredText,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DispatchBuilderInput {
+    instructions: RequiredText,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeclareDoneInput {
+    summary: RequiredText,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SendBackInput {
+    feedback: RequiredText,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadyInput {
+    summary: RequiredText,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SubmitReviewInput {
+    summary: RequiredText,
+    findings: Vec<FindingReport>,
+    #[serde(default)]
+    resolved_finding_ids: Vec<FindingId>,
+}
+
+enum ParsedCall {
+    SetContract(SetContractInput),
+    DispatchBuilder(DispatchBuilderInput),
+    DeclareDone(DeclareDoneInput),
+    SendBack(SendBackInput),
+    Ready(ReadyInput),
+    SubmitReview(SubmitReviewInput),
+}
+
+fn parse_input<T: DeserializeOwned>(arguments: Value) -> Result<T, String> {
+    serde_json::from_value(arguments).map_err(|error| format!("Invalid arguments: {error}"))
+}
+
+fn parse_call(name: &str, arguments: Value) -> Result<ParsedCall, String> {
+    match name {
+        "set_contract" => parse_input(arguments).map(ParsedCall::SetContract),
+        "dispatch_builder" => parse_input(arguments).map(ParsedCall::DispatchBuilder),
+        "declare_done" => parse_input(arguments).map(ParsedCall::DeclareDone),
+        "send_back" => parse_input(arguments).map(ParsedCall::SendBack),
+        "ready" => parse_input(arguments).map(ParsedCall::Ready),
+        "submit_review" => {
+            let input: SubmitReviewInput = parse_input(arguments)?;
+            validate_findings(&input.findings)?;
+            Ok(ParsedCall::SubmitReview(input))
+        }
+        other => Err(format!("Unknown crew tool `{other}`")),
+    }
+}
+
+fn validate_findings(findings: &[FindingReport]) -> Result<(), String> {
+    for (index, finding) in findings.iter().enumerate() {
+        validate_finding(index, finding)?;
+    }
+    Ok(())
+}
+
+fn validate_finding(index: usize, finding: &FindingReport) -> Result<(), String> {
+    let required = [
+        ("class", finding.class.as_str()),
+        ("location.path", finding.location.path.as_str()),
+        ("problem", finding.problem.as_str()),
+        ("evidence", finding.evidence.as_str()),
+        ("fixed_when", finding.fixed_when.as_str()),
+    ];
+    if let Some((field, _)) = required.iter().find(|(_, value)| value.trim().is_empty()) {
+        return Err(format!(
+            "Invalid arguments: findings[{index}].{field} must not be blank"
+        ));
+    }
+    if finding.location.line == 0 {
+        return Err(format!(
+            "Invalid arguments: findings[{index}].location.line must be at least 1"
+        ));
+    }
+    if finding.probes.iter().any(|probe| probe.trim().is_empty()) {
+        return Err(format!(
+            "Invalid arguments: findings[{index}].probes entries must not be blank"
+        ));
+    }
+    Ok(())
+}
+
+async fn persist_call(
+    store: &StoreThread,
+    member: &CrewMemberRecord,
+    parsed: ParsedCall,
+) -> Result<(Value, CrewToolAction), StoreError> {
+    let member = member.clone();
+    store
+        .call(move |store| match parsed {
+            ParsedCall::SetContract(input) => persist_set_contract(store, &member, input),
+            ParsedCall::DispatchBuilder(input) => persist_simple_feed(
+                store,
+                &member,
+                "dispatch_builder",
+                input.instructions,
+                |instructions| CrewToolAction::DispatchBuilder { instructions },
+            ),
+            ParsedCall::DeclareDone(input) => {
+                persist_simple_feed(store, &member, "declare_done", input.summary, |summary| {
+                    CrewToolAction::DeclareDone { summary }
+                })
+            }
+            ParsedCall::SendBack(input) => {
+                persist_simple_feed(store, &member, "send_back", input.feedback, |feedback| {
+                    CrewToolAction::SendBack { feedback }
+                })
+            }
+            ParsedCall::Ready(input) => {
+                persist_simple_feed(store, &member, "ready", input.summary, |summary| {
+                    CrewToolAction::Ready { summary }
+                })
+            }
+            ParsedCall::SubmitReview(input) => persist_submit_review(store, &member, input),
+        })
+        .await
+}
+
+fn persist_set_contract(
+    store: &mut Store,
+    member: &CrewMemberRecord,
+    input: SetContractInput,
+) -> Result<(Value, CrewToolAction), StoreError> {
+    let test_command = input.test_command.into_string();
+    let contract = json!({ "test_command": test_command });
+    let saved = store.record_contract_version(&member.run_id, &contract)?;
+    append_feed(store, member, "set_contract", &test_command)?;
+    let result = json!({
+        "status": "accepted",
+        "version": saved.version.get(),
+        "test_command": test_command,
+    });
+    let action = CrewToolAction::SetContract {
+        version: saved.version,
+        test_command,
+    };
+    Ok((result, action))
+}
+
+fn persist_simple_feed(
+    store: &mut Store,
+    member: &CrewMemberRecord,
+    kind: &str,
+    text: RequiredText,
+    make_action: fn(String) -> CrewToolAction,
+) -> Result<(Value, CrewToolAction), StoreError> {
+    append_feed(store, member, kind, text.as_str())?;
+    Ok((
+        json!({ "status": "accepted" }),
+        make_action(text.into_string()),
+    ))
+}
+
+fn persist_submit_review(
+    store: &mut Store,
+    member: &CrewMemberRecord,
+    input: SubmitReviewInput,
+) -> Result<(Value, CrewToolAction), StoreError> {
+    let stored_run = store.crew_run(&member.run_id)?;
+    let round = current_round(&stored_run.run);
+    let mut by_id: BTreeMap<_, _> = store
+        .crew_findings(&member.run_id)?
+        .into_iter()
+        .map(|record| (record.finding_id, record))
+        .collect();
+    let mut next_number = by_id.last_key_value().map_or(0, |(id, _)| id.number());
+
+    let mut finding_ids = Vec::with_capacity(input.findings.len());
+    for report in &input.findings {
+        next_number = next_number.saturating_add(1);
+        let Some(finding_id) = FindingId::new(next_number) else {
+            continue;
+        };
+        let payload = json!({ "status": "open", "report": report });
+        let saved = store.upsert_crew_finding(
+            &member.run_id,
+            &NewCrewFinding {
+                finding_id,
+                round,
+                payload,
+            },
+        )?;
+        by_id.insert(finding_id, saved);
+        finding_ids.push(finding_id);
+    }
+
+    resolve_existing_findings(
+        store,
+        member,
+        round,
+        &input.resolved_finding_ids,
+        &mut by_id,
+    )?;
+
+    let open_blockers = count_open_blockers(by_id.values().map(|record| &record.payload));
+    append_feed(store, member, "submit_review", input.summary.as_str())?;
+    let result = json!({
+        "status": "accepted",
+        "finding_ids": finding_ids,
+        "open_blockers": open_blockers,
+    });
+    let action = CrewToolAction::SubmitReview {
+        summary: input.summary.into_string(),
+        finding_ids,
+        findings: input.findings,
+        resolved_finding_ids: input.resolved_finding_ids,
+    };
+    Ok((result, action))
+}
+
+fn resolve_existing_findings(
+    store: &mut Store,
+    member: &CrewMemberRecord,
+    round: Round,
+    resolved_ids: &[FindingId],
+    by_id: &mut BTreeMap<FindingId, kratos_store::CrewFindingRecord>,
+) -> Result<(), StoreError> {
+    for id in resolved_ids {
+        let Some(previous) = by_id.get(id).cloned() else {
+            continue;
+        };
+        let report = previous
+            .payload
+            .get("report")
+            .cloned()
+            .unwrap_or(Value::Null);
+        let saved = store.upsert_crew_finding(
+            &member.run_id,
+            &NewCrewFinding {
+                finding_id: *id,
+                round,
+                payload: json!({ "status": "resolved", "report": report }),
+            },
+        )?;
+        by_id.insert(*id, saved);
+    }
+    Ok(())
+}
+
+fn count_open_blockers<'a>(payloads: impl Iterator<Item = &'a Value>) -> usize {
+    payloads
+        .filter(|payload| payload.get("status").and_then(Value::as_str) == Some("open"))
+        .filter_map(|payload| payload.get("report"))
+        .filter_map(|report| serde_json::from_value::<FindingReport>(report.clone()).ok())
+        .filter(FindingReport::can_block)
+        .count()
+}
+
+fn append_feed(
+    store: &mut Store,
+    member: &CrewMemberRecord,
+    kind: &str,
+    summary: &str,
+) -> Result<(), StoreError> {
+    store
+        .append_crew_feed(
+            &member.run_id,
+            &NewFeedEntry {
+                slot_id: member.slot_id.clone(),
+                role: member.role,
+                kind: kind.to_owned(),
+                summary: summary.to_owned(),
+            },
+        )
+        .map(drop)
+}
+
+fn current_round(run: &CrewRun) -> Round {
+    let work = match &run.state {
+        RunState::NoPrYet(work) | RunState::PrOpen { work, .. } => work,
+        RunState::WaitingForOtherCrewPr { .. }
+        | RunState::PrMerged { .. }
+        | RunState::Ended { .. } => return Round::FIRST,
+    };
+    let CrewWork::InPhase(phase) = work else {
+        return Round::FIRST;
+    };
+    match phase {
+        Phase::Building { round, .. }
+        | Phase::AutoCheck { round, .. }
+        | Phase::Reviewing { round, .. }
+        | Phase::DecidingAfterReview { round, .. } => *round,
+        Phase::WritingSpec(_) | Phase::CheckingBaseBranch(_) | Phase::Landing(_) => Round::FIRST,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kratos_crews::findings::{Kind, Severity};
+
+    fn sample_finding_value() -> Value {
+        json!({
+            "severity": Severity::Important,
+            "kind": Kind::Bug,
+            "class": "logic",
+            "location": { "path": "src/lib.rs", "line": 3 },
+            "problem": "off by one",
+            "evidence": "test failed",
+            "fixed_when": "test passes",
+            "probes": ["cargo test"]
+        })
+    }
+
+    #[test]
+    fn every_crew_tool_schema_matches_its_parser() {
+        let cases = [
+            ("declare_done", json!({ "summary": "done" })),
+            ("dispatch_builder", json!({ "instructions": "do it" })),
+            ("send_back", json!({ "feedback": "fix it" })),
+            ("set_contract", json!({ "test_command": "cargo test" })),
+            ("ready", json!({ "summary": "ready" })),
+            (
+                "submit_review",
+                json!({
+                    "summary": "reviewed",
+                    "findings": [sample_finding_value()],
+                    "resolved_finding_ids": ["F1"]
+                }),
+            ),
+        ];
+        for role in CrewRole::ALL {
+            for tool in tools_for_role(role) {
+                let name = tool["name"].as_str().unwrap();
+                let valid = cases
+                    .iter()
+                    .find(|(case_name, _)| *case_name == name)
+                    .map(|(_, value)| value.clone())
+                    .unwrap();
+                assert!(is_crew_tool(name));
+                assert!(parse_call(name, valid).is_ok(), "{name} should parse");
+
+                let schema = &tool["inputSchema"];
+                let required = schema["required"].as_array().unwrap();
+                for field in required {
+                    let field_name = field.as_str().unwrap();
+                    let mut missing = cases
+                        .iter()
+                        .find(|(case_name, _)| *case_name == name)
+                        .unwrap()
+                        .1
+                        .clone();
+                    missing.as_object_mut().unwrap().remove(field_name);
+                    assert!(
+                        parse_call(name, missing).is_err(),
+                        "{name} missing {field_name} must fail"
+                    );
+                }
+
+                let mut extra = cases
+                    .iter()
+                    .find(|(case_name, _)| *case_name == name)
+                    .unwrap()
+                    .1
+                    .clone();
+                extra
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("unexpected".to_owned(), json!(true));
+                assert!(parse_call(name, extra).is_err(), "{name} extra must fail");
+            }
+        }
+    }
+}

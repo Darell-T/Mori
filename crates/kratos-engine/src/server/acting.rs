@@ -1,7 +1,7 @@
 use std::io;
 
 use axum::extract::FromRequestParts;
-use axum::extract::Request;
+use axum::extract::{Request, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::Next;
@@ -20,6 +20,51 @@ pub(super) async fn refuse_agents(request: Request, next: Next) -> Response {
             .into_response();
     }
     next.run(request).await
+}
+
+pub(super) async fn refuse_crew_roles(
+    State(state): State<ServerState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let thread_id = match parse_acting_thread_header(request.headers()) {
+        Ok(Some(thread_id)) => thread_id,
+        Ok(None) => return next.run(request).await,
+        Err(error) => return error.into_response(),
+    };
+    let lookup = thread_id.clone();
+    match state
+        .store
+        .call(move |store| store.crew_member_by_thread(&lookup))
+        .await
+    {
+        Ok(Some(_)) => {
+            forbidden("Crew roles cannot call Kratos's cross-thread tools.").into_response()
+        }
+        Ok(None) => next.run(request).await,
+        Err(error) => ApiError::from(error).into_response(),
+    }
+}
+
+pub(super) async fn acting_thread(
+    state: &ServerState,
+    headers: &HeaderMap,
+) -> Result<ThreadId, ApiError> {
+    let thread_id = parse_acting_thread_header(headers)?
+        .ok_or_else(|| ApiError::bad_request("Kratos-Thread header is required"))?;
+    let lookup = thread_id.clone();
+    let thread = state
+        .store
+        .call(move |store| store.provider_thread(&lookup))
+        .await
+        .map_err(|error| match error {
+            StoreError::UnknownThread(_) => ApiError::bad_request("Kratos-Thread: no such thread"),
+            error => error.into(),
+        })?;
+    if thread.lifecycle.is_archived() {
+        return Err(StoreError::ThreadArchived(thread.thread.id).into());
+    }
+    Ok(thread.thread.id)
 }
 
 #[derive(Debug)]
@@ -260,7 +305,7 @@ fn parse_acting_thread_header(headers: &HeaderMap) -> Result<Option<ThreadId>, A
     Ok(Some(thread_id))
 }
 
-fn forbidden(message: &str) -> ApiError {
+pub(super) fn forbidden(message: &str) -> ApiError {
     ApiError::new(StatusCode::FORBIDDEN, message)
 }
 

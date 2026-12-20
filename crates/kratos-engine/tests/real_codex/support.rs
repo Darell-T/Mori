@@ -131,6 +131,7 @@ impl Harness {
             worktrees: std::sync::Arc::new(
                 kratos_engine::worktrees::Worktrees::open(&home, "gh".into()).unwrap(),
             ),
+            crew_tools: std::sync::Arc::new(kratos_engine::crews::CrewToolRouter::new()),
         };
         let (shutdown, stopped) = oneshot::channel();
         let serving = tokio::spawn(server::serve(listener, state, async {

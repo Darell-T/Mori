@@ -21,7 +21,7 @@ pub const MAX_WAIT_SECONDS: u64 = 1800;
 pub const SUBCOMMAND: &str = "mcp";
 
 pub(crate) fn is_kratos_tool(name: &str) -> bool {
-    tools::is_known(name)
+    tools::is_known(name) || crate::crews::is_crew_tool(name)
 }
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -216,7 +216,10 @@ fn answer(call: &Call, request: RpcRequest) -> Value {
             "instructions": INSTRUCTIONS,
         }),
         "ping" => json!({}),
-        "tools/list" => json!({ "tools": tools::list() }),
+        "tools/list" => match tools::list(call) {
+            Ok(tools) => json!({ "tools": tools }),
+            Err(error) => return failure(id, INVALID_REQUEST, &error),
+        },
         "tools/call" => match serde_json::from_value(params) {
             Ok(tool_call) => tools::call(call, tool_call),
             Err(error) => return failure(id, INVALID_PARAMS, &error.to_string()),
