@@ -35,7 +35,7 @@ impl Actor {
             })?;
         let session = match session_id {
             Some(stored) => NativeSession::Recorded(stored),
-            None => NativeSession::Unrecorded(wire::first_session(thread_id)),
+            None => NativeSession::Unrecorded(wire::new_session(thread_id, stored.ended_sessions)),
         };
         self.threads.insert(
             thread_id.clone(),

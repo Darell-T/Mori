@@ -1,8 +1,8 @@
 use kratos_protocol::{
-    ContextLimit, ContextUsage, ContinuationState, CreateThread, Effort, PauseReason, Permission,
-    Place, Provider, RequiredText, Thread, ThreadDetails, ThreadEventBody, ThreadId,
-    ThreadSettings, Timestamp, TurnChanges, TurnId, TurnOrigin, TurnOutcome, WorkspaceId,
-    WorktreeId,
+    ContextLimit, ContextUsage, ContinuationState, CreateThread, Effort, Message, MessageId,
+    MessageInput, MessageOrigin, PauseReason, Permission, Place, Provider, RequiredText, Thread,
+    ThreadDetails, ThreadEventBody, ThreadId, ThreadSettings, Timestamp, TurnChanges, TurnId,
+    TurnOrigin, TurnOutcome, WorkspaceId, WorktreeId,
 };
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use uuid::Uuid;
@@ -12,7 +12,7 @@ use crate::columns::{
     to_column, unreadable,
 };
 use crate::worktrees::{NewPlace, attach, place_from_row};
-use crate::{Store, StoreError, ThreadWrite};
+use crate::{Enqueued, QueuePlace, Store, StoreError, ThreadWrite};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProviderThread {
@@ -22,6 +22,7 @@ pub struct ProviderThread {
     pub lifecycle: ThreadLifecycle,
     pub settings: ThreadSettings,
     pub native_id: Option<String>,
+    pub ended_sessions: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -257,20 +258,13 @@ impl ThreadWrite<'_> {
         if thread.lifecycle.is_archived() {
             return Ok(thread);
         }
-        if let Some(why) = self.archive_blocker()? {
+        if let Some(why) = self.busy_reason()? {
             return Err(StoreError::ArchiveRefused {
                 thread_id: self.thread_id().clone(),
                 why,
             });
         }
-        if let Some(open) = self.open_continuation()? {
-            let reason = "The thread was archived".to_owned();
-            self.update_continuation(
-                &open.id,
-                open.resets_at,
-                ContinuationState::Cancelled { reason },
-            )?;
-        }
+        self.cancel_open_continuation("The thread was archived")?;
         self.transaction.execute(
             "UPDATE threads SET archived_at = ?1, paused = NULL WHERE id = ?2",
             params![self.at().as_str(), self.thread_id().as_str()],
@@ -279,7 +273,73 @@ impl ThreadWrite<'_> {
         self.provider_thread()
     }
 
-    fn archive_blocker(&self) -> Result<Option<&'static str>, StoreError> {
+    pub fn hand_off(
+        &mut self,
+        to: Provider,
+        model: Option<RequiredText>,
+        message_id: &MessageId,
+        text: RequiredText,
+    ) -> Result<Message, StoreError> {
+        let thread = self.provider_thread()?;
+        let from = thread.thread.provider;
+        self.refuse_handoff(&thread, to)?;
+        self.cancel_open_continuation(&format!("The thread moved to {}", to.as_str()))?;
+        self.resume()?;
+        let now = self.at().as_str().to_owned();
+        self.transaction.execute(
+            "UPDATE provider_sessions SET ended_at = ?1 WHERE thread_id = ?2 AND ended_at IS NULL",
+            params![now, self.thread_id().as_str()],
+        )?;
+        self.transaction.execute(
+            "UPDATE threads SET provider = ?1 WHERE id = ?2",
+            params![to.as_str(), self.thread_id().as_str()],
+        )?;
+        self.append(ThreadEventBody::HandedOff { from, to })?;
+        self.set_settings(ThreadSettings {
+            model,
+            ..thread.settings
+        })?;
+        let input = vec![MessageInput::Text { text }];
+        let origin = MessageOrigin::Handoff { from };
+        match self.enqueue_message(message_id, input, origin, QueuePlace::Back, 1)? {
+            Enqueued::Added(message) | Enqueued::Existing(message) => Ok(message),
+            Enqueued::Full { .. } => Err(StoreError::HandoffRefused {
+                thread_id: self.thread_id().clone(),
+                why: "messages wait in its queue; remove or discard them first",
+            }),
+        }
+    }
+
+    fn refuse_handoff(&self, thread: &ProviderThread, to: Provider) -> Result<(), StoreError> {
+        if thread.lifecycle.is_archived() {
+            return Err(StoreError::ThreadArchived(self.thread_id().clone()));
+        }
+        if thread.thread.provider == to {
+            return Err(StoreError::AlreadyOnProvider(self.thread_id().clone()));
+        }
+        match self.busy_reason()? {
+            Some(why) => Err(StoreError::HandoffRefused {
+                thread_id: self.thread_id().clone(),
+                why,
+            }),
+            None => Ok(()),
+        }
+    }
+
+    fn cancel_open_continuation(&mut self, reason: &str) -> Result<(), StoreError> {
+        if let Some(open) = self.open_continuation()? {
+            self.update_continuation(
+                &open.id,
+                open.resets_at,
+                ContinuationState::Cancelled {
+                    reason: reason.to_owned(),
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    fn busy_reason(&self) -> Result<Option<&'static str>, StoreError> {
         let id = self.thread_id().as_str();
         let code: i64 = self.transaction.query_row(
             "SELECT CASE
@@ -391,7 +451,9 @@ fn provider_thread(
                 ORDER BY started_at DESC LIMIT 1),
                threads.report_format,
                worktrees.id, worktrees.path, worktrees.branch, worktrees.ownership, worktrees.base,
-               threads.archived_at, threads.effort
+               threads.archived_at, threads.effort,
+               (SELECT COUNT(*) FROM provider_sessions
+                WHERE thread_id = threads.id AND ended_at IS NOT NULL)
              FROM threads JOIN workspaces ON workspaces.id = threads.workspace_id
                LEFT JOIN worktrees ON worktrees.id = threads.worktree_id
              WHERE threads.id = ?1",
@@ -410,6 +472,7 @@ fn provider_thread_from_row(row: &Row<'_>) -> rusqlite::Result<ProviderThread> {
         lifecycle: lifecycle_from_row(row, 20, 11, 12)?,
         settings: settings_from_row(row)?,
         native_id: row.get(13)?,
+        ended_sessions: row.get(22)?,
     })
 }
 

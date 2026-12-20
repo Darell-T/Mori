@@ -307,6 +307,7 @@ mod tests {
             lifecycle,
             settings: ThreadSettings::default(),
             native_id: None,
+            ended_sessions: 0,
         }
     }
 

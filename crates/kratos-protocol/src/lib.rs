@@ -63,8 +63,8 @@ pub use skills::{Skill, SlashCommand, ThreadSkills};
 pub use socket::{ClientMessage, LiveUpdate, ReplySoFar, ServerMessage};
 pub use text::{RequiredText, is_javascript_whitespace};
 pub use threads::{
-    AccessLimit, CreateThread, Effort, ListEvents, ListThreads, Permission, Provider, Thread,
-    ThreadDetails, ThreadId, ThreadSettings,
+    AccessLimit, CreateThread, Effort, HandOffThread, ListEvents, ListThreads, Permission,
+    Provider, Thread, ThreadDetails, ThreadId, ThreadSettings,
 };
 pub use time::{Timestamp, TimestampError};
 pub use turns::{

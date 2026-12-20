@@ -319,7 +319,7 @@ async fn read_transcript(
     {
         Some(Ok(stored)) => stored,
         Some(Err(_)) => return cut_off,
-        None => wire::first_session(thread_id),
+        None => wire::new_session(thread_id, work.thread.ended_sessions),
     };
     let path = transcript_path(claude_home, Path::new(&work.thread.folder), session);
     delivered_message_ids(&path).await.unwrap_or(cut_off)

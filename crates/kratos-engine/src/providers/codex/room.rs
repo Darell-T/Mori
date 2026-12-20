@@ -173,8 +173,12 @@ impl Actor {
                 slot.server = ServerState::StartingThenArchived { waiters };
                 return;
             }
-            ServerState::Up(RunningServer { codex, .. })
-            | ServerState::ClosingArchived { codex } => (Vec::new(), Some(codex)),
+            ServerState::ClosingArchived { codex, mut waiters } => {
+                waiters.push(reply);
+                slot.server = ServerState::ClosingArchived { codex, waiters };
+                return;
+            }
+            ServerState::Up(RunningServer { codex, .. }) => (Vec::new(), Some(codex)),
             ServerState::Closing {
                 codex, deferred, ..
             } => (deferred, Some(codex)),
@@ -185,11 +189,9 @@ impl Actor {
         if let Some(codex) = closing {
             slot.server = ServerState::ClosingArchived {
                 codex: codex.clone(),
+                waiters: vec![reply],
             };
-            tokio::spawn(async move {
-                codex.close().await;
-                let _ = reply.send(Ok(()));
-            });
+            tokio::spawn(async move { codex.close().await });
         } else {
             self.servers.forget_if_unused(&key);
             let _ = reply.send(Ok(()));

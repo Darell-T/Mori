@@ -147,7 +147,7 @@ impl Agent<'_> {
     }
 
     delegate_methods! {
-        pub(crate) async fn close_archived(thread_id: ThreadId) -> Result<(), ProviderError>;
+        pub(crate) async fn close_thread(thread_id: ThreadId) -> Result<(), ProviderError>;
         pub(crate) async fn continue_thread(thread_id: ThreadId, continuation_id: ContinuationId) -> Result<Continued, ProviderError>;
         pub(crate) async fn decide(id: ApprovalId, decision: ApprovalDecision) -> Result<ApprovalOutcome, ProviderError>;
         pub(crate) async fn answer(id: QuestionId, answers: BTreeMap<String, Vec<String>>, limit: Option<AccessLimit>) -> Result<QuestionOutcome, ProviderError>;

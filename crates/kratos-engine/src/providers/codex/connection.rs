@@ -516,19 +516,21 @@ impl Actor {
         let place = self.servers.next_waiting_place();
         let slot = self.servers.slot(&key);
         let ended = std::mem::replace(&mut slot.server, ServerState::Down);
-        let archived = matches!(ended, ServerState::ClosingArchived { .. });
-        let deferred = deferred_on_exit(ended, &mut slot.restarts);
+        let (deferred, archive_waiters) = waiting_after_exit(ended, &mut slot.restarts);
         if !deferred.is_empty() {
             slot.server = ServerState::WaitingForRoom { place, deferred };
         }
         if let ServerKey::Thread(thread_id) = &key {
             self.detach(thread_id, &exit.to_string()).await;
-            if !archived {
+            if archive_waiters.is_empty() {
                 self.dispatch(thread_id).await;
             }
         }
         self.servers.forget_if_unused(&key);
         self.admit_waiting();
+        for reply in archive_waiters {
+            let _ = reply.send(Ok(()));
+        }
     }
 
     pub(super) async fn stop_server(&mut self, key: &ServerKey, reason: &str) {
@@ -632,7 +634,10 @@ enum AttachTarget {
     },
 }
 
-fn deferred_on_exit(ended: ServerState, restarts: &mut Restarts) -> Vec<DeferrableCommand> {
+fn waiting_after_exit(
+    ended: ServerState,
+    restarts: &mut Restarts,
+) -> (Vec<DeferrableCommand>, Vec<Reply<()>>) {
     match ended {
         ServerState::Closing {
             reason: CloseReason::Idle | CloseReason::StopTimeout,
@@ -640,11 +645,11 @@ fn deferred_on_exit(ended: ServerState, restarts: &mut Restarts) -> Vec<Deferrab
             ..
         } => {
             restarts.reset();
-            deferred
+            (deferred, Vec::new())
         }
-        ServerState::ClosingArchived { .. } => {
+        ServerState::ClosingArchived { waiters, .. } => {
             restarts.reset();
-            Vec::new()
+            (Vec::new(), waiters)
         }
         ServerState::Closing {
             reason: CloseReason::WriteFailed,
@@ -653,19 +658,19 @@ fn deferred_on_exit(ended: ServerState, restarts: &mut Restarts) -> Vec<Deferrab
             ..
         } => {
             restarts.exited(started_at);
-            deferred
+            (deferred, Vec::new())
         }
         ServerState::Up(running) => {
             restarts.exited(running.started_at);
-            Vec::new()
+            (Vec::new(), Vec::new())
         }
         ServerState::Starting { deferred } | ServerState::WaitingForRoom { deferred, .. } => {
             restarts.failed();
-            deferred
+            (deferred, Vec::new())
         }
         ServerState::Down | ServerState::StartingThenArchived { .. } => {
             restarts.failed();
-            Vec::new()
+            (Vec::new(), Vec::new())
         }
     }
 }
@@ -678,8 +683,15 @@ fn collect_shutdown(
 ) -> Vec<DeferrableCommand> {
     let generation = slot.generation;
     match std::mem::replace(&mut slot.server, ServerState::Down) {
-        ServerState::Up(RunningServer { codex, .. }) | ServerState::ClosingArchived { codex } => {
+        ServerState::Up(RunningServer { codex, .. }) => {
             closes.push(codex);
+            Vec::new()
+        }
+        ServerState::ClosingArchived { codex, waiters } => {
+            closes.push(codex);
+            for reply in waiters {
+                let _ = reply.send(Ok(()));
+            }
             Vec::new()
         }
         ServerState::Closing {

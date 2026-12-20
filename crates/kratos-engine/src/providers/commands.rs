@@ -199,11 +199,11 @@ macro_rules! forward_common_methods {
             self.commands.runs_background_work(thread_id).await
         }
 
-        pub async fn close_archived(
+        pub async fn close_thread(
             &self,
             thread_id: kratos_protocol::ThreadId,
         ) -> Result<(), ProviderError> {
-            self.commands.close_archived(thread_id).await
+            self.commands.close_thread(thread_id).await
         }
 
         pub(crate) async fn continue_thread(
@@ -399,7 +399,7 @@ where
             .await
     }
 
-    pub(crate) async fn close_archived(&self, thread_id: ThreadId) -> Result<(), ProviderError> {
+    pub(crate) async fn close_thread(&self, thread_id: ThreadId) -> Result<(), ProviderError> {
         self.ask(|reply| ThreadCommand::Close { thread_id, reply }.into())
             .await
     }
@@ -456,7 +456,7 @@ pub(crate) trait CommonActor: QueueHost {
     fn check_settings(&self, settings: &ThreadSettings) -> Result<(), ProviderError>;
     async fn access(&mut self, thread_id: &ThreadId) -> Result<AccessLimit, ProviderError>;
     fn runs_background_work(&mut self, thread_id: &ThreadId, reply: Reply<bool>);
-    fn close_archived(&mut self, thread_id: &ThreadId, reply: Reply<()>);
+    fn close_thread(&mut self, thread_id: &ThreadId, reply: Reply<()>);
     async fn decide(
         &mut self,
         approval_id: ApprovalId,
@@ -552,7 +552,7 @@ async fn handle_thread<A: CommonActor>(actor: &mut A, command: ThreadCommand) {
         ThreadCommand::RunsBackgroundWork { thread_id, reply } => {
             actor.runs_background_work(&thread_id, reply);
         }
-        ThreadCommand::Close { thread_id, reply } => actor.close_archived(&thread_id, reply),
+        ThreadCommand::Close { thread_id, reply } => actor.close_thread(&thread_id, reply),
         ThreadCommand::Decide {
             approval_id,
             decision,

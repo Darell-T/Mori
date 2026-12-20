@@ -92,6 +92,7 @@ fn apply_event(reply: &mut Option<String>, event: ThreadEventBody) -> Option<Wai
         ThreadEventBody::ThreadArchived => Some(WaitOutcome::Archived),
         ThreadEventBody::UserMessage { .. }
         | ThreadEventBody::MessageQueued { .. }
+        | ThreadEventBody::HandedOff { .. }
         | ThreadEventBody::MessageStatusChanged { .. }
         | ThreadEventBody::TurnStarted { .. }
         | ThreadEventBody::ItemCompleted { .. }
