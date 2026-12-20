@@ -4,10 +4,10 @@ use kratos_protocol::CommandResult;
 use serde::{Deserialize, Serialize};
 
 use crate::diff::Diff;
+use crate::findings::{FindingReport, Kind, Location};
 use crate::paths::{RepoPath, RepoPathError, repo_path};
-use crate::reports::{FindingReport, Kind, Location};
 
-pub(crate) const EVIDENCE_TIMEOUT: Duration = Duration::from_secs(120);
+pub const EVIDENCE_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub(crate) const MIN_QUOTE_LEN: usize = 12;
 
@@ -114,7 +114,7 @@ pub enum DropWhy {
 }
 
 impl DropWhy {
-    pub(crate) fn explanation(self) -> &'static str {
+    pub fn explanation(self) -> &'static str {
         match self {
             DropWhy::Location => "the location does not exist",
             DropWhy::Quote => "the quote is not in the task or the project rules",

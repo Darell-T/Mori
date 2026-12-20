@@ -1,11 +1,9 @@
-use globset::{Glob, GlobBuilder};
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use std::fmt;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[schemars(
-    description = "/// A checked path relative to the repository root, without parent traversal."
-)]
+use globset::{Glob, GlobBuilder, GlobMatcher};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct RepoPath(String);
 
@@ -58,6 +56,55 @@ impl TryFrom<String> for RepoPath {
 impl From<RepoPath> for String {
     fn from(path: RepoPath) -> Self {
         path.0
+    }
+}
+
+#[derive(Clone)]
+pub struct ScopePattern {
+    text: RepoPath,
+    matcher: GlobMatcher,
+}
+
+impl ScopePattern {
+    pub fn new(glob: &str) -> Result<ScopePattern, PatternError> {
+        let text = RepoPath::new(glob.trim())?;
+        let matcher = compile(text.as_str())?.compile_matcher();
+        Ok(ScopePattern { text, matcher })
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.text.as_str()
+    }
+
+    pub fn covers(&self, path: &str) -> bool {
+        self.matcher.is_match(repo_path(path))
+    }
+}
+
+impl fmt::Debug for ScopePattern {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "ScopePattern({:?})", self.text.as_str())
+    }
+}
+
+impl PartialEq for ScopePattern {
+    fn eq(&self, other: &ScopePattern) -> bool {
+        self.text == other.text
+    }
+}
+
+impl Eq for ScopePattern {}
+
+impl Serialize for ScopePattern {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.text.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for ScopePattern {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<ScopePattern, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        ScopePattern::new(&text).map_err(serde::de::Error::custom)
     }
 }
 

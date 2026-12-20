@@ -1,13 +1,56 @@
-use kratos_protocol::CommandResult;
-use kratos_teams::diff::{Diff, GIT_DIFF_ARGS, LineRange};
-use kratos_teams::evidence::{
+use kratos_crews::diff::{Diff, GIT_DIFF_ARGS, LineRange};
+use kratos_crews::evidence::{
     CommandJudgment, DropWhy, EvidenceCheck, LocationProblem, RerunVerdict, Seen, Start,
     finish_check, judge_command, location_problem, quote_appears, rerun, start_check,
 };
-use kratos_teams::paths::RepoPathError;
-use kratos_teams::reports::Location;
+use kratos_crews::findings::{FindingReport, Kind, Location, Severity};
+use kratos_crews::paths::RepoPathError;
+use kratos_protocol::CommandResult;
 
-use crate::support::*;
+fn times_out() -> CommandResult {
+    CommandResult::TimedOut {
+        output: "still running".to_owned(),
+    }
+}
+
+fn refused() -> CommandResult {
+    CommandResult::Refused {
+        error: "write outside the roots".to_owned(),
+    }
+}
+
+fn finding(severity: Severity, kind: Kind, class: &str, evidence: &str) -> FindingReport {
+    FindingReport {
+        severity,
+        kind,
+        class: class.to_owned(),
+        location: location("src/a.rs", 3),
+        problem: "problem".to_owned(),
+        evidence: evidence.to_owned(),
+        fixed_when: "fixed".to_owned(),
+        probes: vec![],
+    }
+}
+
+fn bug(class: &str, evidence: &str) -> FindingReport {
+    finding(Severity::Important, Kind::Bug, class, evidence)
+}
+
+fn requirement(class: &str, evidence: &str) -> FindingReport {
+    finding(Severity::Important, Kind::Requirement, class, evidence)
+}
+
+fn nit(class: &str) -> FindingReport {
+    finding(Severity::Nit, Kind::Design, class, "")
+}
+
+fn design(class: &str) -> FindingReport {
+    finding(Severity::Important, Kind::Design, class, "")
+}
+
+fn pre_existing(class: &str) -> FindingReport {
+    finding(Severity::PreExisting, Kind::Bug, class, "")
+}
 
 fn location(path: &str, line: u32) -> Location {
     Location {

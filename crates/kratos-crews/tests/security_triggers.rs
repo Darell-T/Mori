@@ -1,5 +1,5 @@
-use kratos_teams::diff::{Diff, DiffFile};
-use kratos_teams::security_triggers::{
+use kratos_crews::diff::{Diff, DiffFile};
+use kratos_crews::security_triggers::{
     DEFAULT_PATTERNS, LineProblem, MAX_HIT_LINE, MAX_HITS, Trigger, TriggerError, TriggerHit,
     default_triggers, match_triggers, parse_triggers,
 };
@@ -18,51 +18,6 @@ fn path_trigger(glob: &str) -> Trigger {
 
 fn code_trigger(pattern: &str) -> Trigger {
     Trigger::code(pattern).expect("a valid regex")
-}
-
-#[test]
-fn invalid_security_triggers_are_refused_when_the_task_started_fact_is_read() {
-    let task = crate::support::Task::two().script(Default::default());
-    for (kind, field, pattern) in [("path", "glob", "src/[a"), ("code", "pattern", "spawn(")] {
-        let mut fact = serde_json::to_value(&task.log()[0].fact).unwrap();
-        fact["started"]["triggers"] = serde_json::json!([{ "kind": kind, field: pattern }]);
-        let parsed = serde_json::from_value::<kratos_teams::facts::Fact>(fact);
-        let error = parsed
-            .expect_err("an invalid trigger must be rejected")
-            .to_string();
-        assert!(error.contains(pattern), "{kind}: {error}");
-    }
-}
-
-#[test]
-fn stored_security_triggers_keep_their_wire_shape_and_match_after_reading() {
-    let task = crate::support::Task::two().script(Default::default());
-    let mut fact = serde_json::to_value(&task.log()[0].fact).unwrap();
-    let triggers = serde_json::json!([
-        { "kind": "path", "glob": "src/**" },
-        { "kind": "code", "pattern": " spawn " }
-    ]);
-    fact["started"]["triggers"] = triggers.clone();
-    let kratos_teams::facts::Fact::Task(kratos_teams::facts::TaskFact::TaskStarted { started }) =
-        serde_json::from_value(fact).unwrap()
-    else {
-        panic!("the initial fact starts the task");
-    };
-    assert_eq!(serde_json::to_value(&started.triggers).unwrap(), triggers);
-    assert_eq!(
-        match_triggers(&started.triggers, &[file("src/a.rs", &[" spawn "])]),
-        vec![
-            TriggerHit::Path {
-                glob: "src/**".to_owned(),
-                path: "src/a.rs".to_owned()
-            },
-            TriggerHit::Code {
-                pattern: " spawn ".to_owned(),
-                path: "src/a.rs".to_owned(),
-                line: "spawn".to_owned()
-            },
-        ]
-    );
 }
 
 #[test]

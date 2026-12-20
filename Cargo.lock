@@ -3428,6 +3428,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "kratos-crews"
+version = "0.1.0"
+dependencies = [
+ "fancy-regex",
+ "globset",
+ "kratos-protocol",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "kratos-engine"
 version = "0.1.0"
 dependencies = [
@@ -3486,19 +3498,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "uuid",
-]
-
-[[package]]
-name = "kratos-teams"
-version = "0.1.0"
-dependencies = [
- "fancy-regex",
- "globset",
- "kratos-protocol",
- "schemars 1.2.3",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
 ]
 
 [[package]]

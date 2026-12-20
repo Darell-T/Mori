@@ -1,0 +1,926 @@
+use std::collections::BTreeSet;
+use std::num::NonZeroU8;
+
+use kratos_protocol::Timestamp;
+pub use kratos_protocol::crews::*;
+use thiserror::Error;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutoCheckStatus {
+    Passed,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BlockerStatus {
+    NoneOpen,
+    Open(NonEmpty<FindingId>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpecAnswer {
+    Approve,
+    Revise,
+    ProceedWithoutTest,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SpecEvent {
+    UsageLimitHit { resumes_at: Timestamp },
+    UsageLimitResumed,
+    AskQuestion(SpecQuestion),
+    AnswerQuestion(SpecAnswer),
+    Ready,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BaseBranchEvent {
+    Passed { parts: NonEmpty<PartRun> },
+    FailedInScope,
+    FinishLineTestError,
+    ProceedDespiteFailure { parts: NonEmpty<PartRun> },
+    ReturnToSpec,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PartEvent {
+    Started,
+    UsageLimitHit { resumes_at: Timestamp },
+    UsageLimitResumed,
+    AskQuestion(BuilderQuestion),
+    AnswerQuestion,
+    ReadyForMergeCheck,
+    MergeConflict,
+    CheckFailed,
+    Merged,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AutoCheckEvent {
+    Passed,
+    Failed { parts: NonEmpty<PartRun> },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReviewEvent {
+    UsageLimitHit { resumes_at: Timestamp },
+    UsageLimitResumed,
+    Submitted,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DecisionEvent {
+    UsageLimitHit {
+        resumes_at: Timestamp,
+    },
+    UsageLimitResumed,
+    AskQuestion(DecisionQuestion),
+    AnswerQuestion,
+    DeclareDone {
+        auto_check: AutoCheckStatus,
+        blockers: BlockerStatus,
+    },
+    SendBack {
+        parts: NonEmpty<PartRun>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LandingEvent {
+    MainUpdateConflict,
+    MainUpdateNeedsKeepTestAnswer,
+    MainUpdateReady,
+    UsageLimitHit { resumes_at: Timestamp },
+    UsageLimitResumed,
+    AskQuestion(BuilderQuestion),
+    AnswerQuestion,
+    ConflictResolved,
+    KeepFinishLineTest,
+    DropFinishLineTest,
+    FinishLineTestFitted,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PhaseEvent {
+    Spec(SpecEvent),
+    BaseBranch(BaseBranchEvent),
+    Part { part_id: PartId, event: PartEvent },
+    AutoCheck(AutoCheckEvent),
+    Review(ReviewEvent),
+    Decision(DecisionEvent),
+    Landing(LandingEvent),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EndEvent {
+    StopRun,
+    KeepWorkAfterBreaker,
+    DiscardRun,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RunEvent {
+    Phase(PhaseEvent),
+    BreakerTripped(BreakerTrip),
+    OneMoreRound { parts: NonEmpty<PartRun> },
+    StartFollowUp,
+    WaitForOtherCrewPr { other_crew_pr: PrNumber },
+    OtherCrewPrMerged,
+    OpenPr { pr: PrNumber },
+    PrMerged,
+    End(EndEvent),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum Refused {
+    #[error("declare_done is accepted only in DecidingAfterReview")]
+    NotInDecidingAfterReview,
+    #[error("declare_done is refused while Auto-check fails")]
+    AutoCheckFailed,
+    #[error("declare_done is refused while a blocker is open")]
+    OpenBlockers,
+    #[error("this question is allowed only in a two-member crew")]
+    OnlyInTwoMemberCrew,
+    #[error("the answer does not match the pending question")]
+    MismatchedAnswer,
+    #[error("duplicate part id `{0}`")]
+    DuplicatePartId(PartId),
+    #[error("unknown part id `{0}`")]
+    UnknownPartId(PartId),
+    #[error("more parts are BuilderWorking than max_parallel_builders allows")]
+    ParallelBuilderLimitExceeded,
+    #[error("another part is already CheckingBeforeMerge")]
+    MergeCheckAlreadyRunning,
+    #[error("part dependency `{0}` must refer to another unmerged part")]
+    InvalidPartDependency(PartId),
+    #[error("round limit cannot grow past 255")]
+    RoundLimitOverflow,
+    #[error("event is not allowed in the current run state")]
+    InvalidTransition,
+}
+
+pub fn apply(run: &CrewRun, event: RunEvent) -> Result<CrewRun, Refused> {
+    match event {
+        RunEvent::Phase(phase_event) => apply_phase(run, phase_event),
+        RunEvent::BreakerTripped(trip) => apply_breaker_tripped(run, trip),
+        RunEvent::OneMoreRound { parts } => apply_one_more_round(run, parts),
+        RunEvent::StartFollowUp => apply_start_follow_up(run),
+        RunEvent::WaitForOtherCrewPr { other_crew_pr } => {
+            apply_wait_for_other_pr(run, other_crew_pr)
+        }
+        RunEvent::OtherCrewPrMerged => apply_other_pr_merged(run),
+        RunEvent::OpenPr { pr } => apply_open_pr(run, pr),
+        RunEvent::PrMerged => apply_pr_merged(run),
+        RunEvent::End(end) => apply_end(run, end),
+    }
+}
+
+fn with_work(
+    run: &CrewRun,
+    on_wrong_state: Refused,
+    update: impl FnOnce(&CrewWork) -> Result<(RoundLimit, CrewWork), Refused>,
+) -> Result<CrewRun, Refused> {
+    let (round_limit, state) = match &run.state {
+        RunState::NoPrYet(work) => {
+            let (round_limit, work) = update(work)?;
+            (round_limit, RunState::NoPrYet(work))
+        }
+        RunState::PrOpen { pr, work } => {
+            let (round_limit, work) = update(work)?;
+            (round_limit, RunState::PrOpen { pr: *pr, work })
+        }
+        RunState::WaitingForOtherCrewPr { .. }
+        | RunState::PrMerged { .. }
+        | RunState::Ended { .. } => return Err(on_wrong_state),
+    };
+    Ok(CrewRun {
+        members: run.members,
+        round_limit,
+        max_parallel_builders: run.max_parallel_builders,
+        state,
+    })
+}
+
+fn is_declare_done(event: &PhaseEvent) -> bool {
+    matches!(
+        event,
+        PhaseEvent::Decision(DecisionEvent::DeclareDone { .. })
+    )
+}
+
+fn apply_end(run: &CrewRun, end: EndEvent) -> Result<CrewRun, Refused> {
+    match end {
+        EndEvent::StopRun => apply_stop_run(run),
+        EndEvent::KeepWorkAfterBreaker => apply_keep_work(run),
+        EndEvent::DiscardRun => apply_discard(run),
+    }
+}
+
+fn end_run(run: &CrewRun, ended_in: PhaseSnapshot, reason: EndReason) -> CrewRun {
+    CrewRun {
+        members: run.members,
+        round_limit: run.round_limit,
+        max_parallel_builders: run.max_parallel_builders,
+        state: RunState::Ended { ended_in, reason },
+    }
+}
+
+fn stop_snapshot(work: &CrewWork) -> Result<PhaseSnapshot, Refused> {
+    match work {
+        CrewWork::InPhase(phase) => Ok(phase.snapshot()),
+        CrewWork::PausedByBreaker { paused_in, .. } => Ok(*paused_in),
+        CrewWork::Finished => Err(Refused::InvalidTransition),
+    }
+}
+
+fn apply_stop_run(run: &CrewRun) -> Result<CrewRun, Refused> {
+    let ended_in = match &run.state {
+        RunState::NoPrYet(work) | RunState::PrOpen { work, .. } => stop_snapshot(work)?,
+        RunState::WaitingForOtherCrewPr { .. } => PhaseSnapshot::Landing,
+        RunState::PrMerged { .. } | RunState::Ended { .. } => {
+            return Err(Refused::InvalidTransition);
+        }
+    };
+    Ok(end_run(run, ended_in, EndReason::StoppedByYou))
+}
+
+fn apply_keep_work(run: &CrewRun) -> Result<CrewRun, Refused> {
+    match &run.state {
+        RunState::NoPrYet(CrewWork::PausedByBreaker { paused_in, .. })
+        | RunState::PrOpen {
+            work: CrewWork::PausedByBreaker { paused_in, .. },
+            ..
+        } => Ok(end_run(run, *paused_in, EndReason::KeptWorkAfterBreaker)),
+        _ => Err(Refused::InvalidTransition),
+    }
+}
+
+fn discard_snapshot(work: &CrewWork) -> PhaseSnapshot {
+    match work {
+        CrewWork::InPhase(phase) => phase.snapshot(),
+        CrewWork::PausedByBreaker { paused_in, .. } => *paused_in,
+        CrewWork::Finished => PhaseSnapshot::Landing,
+    }
+}
+
+fn apply_discard(run: &CrewRun) -> Result<CrewRun, Refused> {
+    let ended_in = match &run.state {
+        RunState::NoPrYet(work) | RunState::PrOpen { work, .. } => discard_snapshot(work),
+        RunState::WaitingForOtherCrewPr { .. } => PhaseSnapshot::Landing,
+        RunState::PrMerged { .. } | RunState::Ended { .. } => {
+            return Err(Refused::InvalidTransition);
+        }
+    };
+    Ok(end_run(run, ended_in, EndReason::DiscardedByYou))
+}
+
+fn apply_open_pr(run: &CrewRun, pr: PrNumber) -> Result<CrewRun, Refused> {
+    match &run.state {
+        RunState::NoPrYet(CrewWork::Finished) => Ok(CrewRun {
+            members: run.members,
+            round_limit: run.round_limit,
+            max_parallel_builders: run.max_parallel_builders,
+            state: RunState::PrOpen {
+                pr,
+                work: CrewWork::Finished,
+            },
+        }),
+        _ => Err(Refused::InvalidTransition),
+    }
+}
+
+fn apply_pr_merged(run: &CrewRun) -> Result<CrewRun, Refused> {
+    match &run.state {
+        RunState::PrOpen {
+            pr,
+            work: CrewWork::Finished,
+        } => Ok(CrewRun {
+            members: run.members,
+            round_limit: run.round_limit,
+            max_parallel_builders: run.max_parallel_builders,
+            state: RunState::PrMerged { pr: *pr },
+        }),
+        _ => Err(Refused::InvalidTransition),
+    }
+}
+
+fn apply_wait_for_other_pr(run: &CrewRun, other_crew_pr: PrNumber) -> Result<CrewRun, Refused> {
+    match &run.state {
+        RunState::NoPrYet(CrewWork::InPhase(_) | CrewWork::Finished) => Ok(CrewRun {
+            members: run.members,
+            round_limit: run.round_limit,
+            max_parallel_builders: run.max_parallel_builders,
+            state: RunState::WaitingForOtherCrewPr { other_crew_pr },
+        }),
+        _ => Err(Refused::InvalidTransition),
+    }
+}
+
+fn apply_other_pr_merged(run: &CrewRun) -> Result<CrewRun, Refused> {
+    match &run.state {
+        RunState::WaitingForOtherCrewPr { .. } => Ok(CrewRun {
+            members: run.members,
+            round_limit: run.round_limit,
+            max_parallel_builders: run.max_parallel_builders,
+            state: RunState::NoPrYet(CrewWork::InPhase(Phase::Landing(
+                LandingStep::UpdatingFromMain,
+            ))),
+        }),
+        _ => Err(Refused::InvalidTransition),
+    }
+}
+
+fn apply_start_follow_up(run: &CrewRun) -> Result<CrewRun, Refused> {
+    with_work(run, Refused::InvalidTransition, |work| match work {
+        CrewWork::Finished => Ok((
+            RoundLimit::DEFAULT,
+            CrewWork::InPhase(Phase::WritingSpec(AgentState::Running)),
+        )),
+        _ => Err(Refused::InvalidTransition),
+    })
+}
+
+fn apply_breaker_tripped(run: &CrewRun, trip: BreakerTrip) -> Result<CrewRun, Refused> {
+    with_work(run, Refused::InvalidTransition, |work| match work {
+        CrewWork::InPhase(phase)
+            if matches!(
+                phase,
+                Phase::Building { .. }
+                    | Phase::AutoCheck { .. }
+                    | Phase::Reviewing { .. }
+                    | Phase::DecidingAfterReview { .. }
+            ) =>
+        {
+            Ok((
+                run.round_limit,
+                CrewWork::PausedByBreaker {
+                    paused_in: phase.snapshot(),
+                    trip,
+                },
+            ))
+        }
+        _ => Err(Refused::InvalidTransition),
+    })
+}
+
+fn next_round_from_snapshot(snapshot: PhaseSnapshot) -> Result<Round, Refused> {
+    match snapshot {
+        PhaseSnapshot::WritingSpec | PhaseSnapshot::CheckingBaseBranch | PhaseSnapshot::Landing => {
+            Ok(Round::FIRST)
+        }
+        PhaseSnapshot::Building(round)
+        | PhaseSnapshot::AutoCheck(round)
+        | PhaseSnapshot::Reviewing(round)
+        | PhaseSnapshot::DecidingAfterReview(round) => {
+            round.next().ok_or(Refused::RoundLimitOverflow)
+        }
+    }
+}
+
+fn apply_one_more_round(run: &CrewRun, parts: NonEmpty<PartRun>) -> Result<CrewRun, Refused> {
+    with_work(run, Refused::InvalidTransition, |work| match work {
+        CrewWork::PausedByBreaker { paused_in, .. } => {
+            validate_parts(run.max_parallel_builders, &parts)?;
+            let round_limit = run
+                .round_limit
+                .increment()
+                .ok_or(Refused::RoundLimitOverflow)?;
+            let round = next_round_from_snapshot(*paused_in)?;
+            if round.get() > round_limit.get() {
+                return Err(Refused::InvalidTransition);
+            }
+            Ok((
+                round_limit,
+                CrewWork::InPhase(Phase::Building { round, parts }),
+            ))
+        }
+        _ => Err(Refused::InvalidTransition),
+    })
+}
+
+fn apply_phase(run: &CrewRun, event: PhaseEvent) -> Result<CrewRun, Refused> {
+    let wrong_state = if is_declare_done(&event) {
+        Refused::NotInDecidingAfterReview
+    } else {
+        Refused::InvalidTransition
+    };
+    with_work(run, wrong_state.clone(), |work| match work {
+        CrewWork::InPhase(phase) => {
+            let next_work = dispatch_phase(run, phase, event)?;
+            Ok((run.round_limit, next_work))
+        }
+        _ => Err(wrong_state),
+    })
+}
+
+fn dispatch_phase(run: &CrewRun, phase: &Phase, event: PhaseEvent) -> Result<CrewWork, Refused> {
+    if is_declare_done(&event) && !matches!(phase, Phase::DecidingAfterReview { .. }) {
+        return Err(Refused::NotInDecidingAfterReview);
+    }
+    match (phase, event) {
+        (Phase::WritingSpec(agent), PhaseEvent::Spec(spec_event)) => {
+            apply_writing_spec(run.members, agent, spec_event)
+        }
+        (Phase::CheckingBaseBranch(check), PhaseEvent::BaseBranch(base_event)) => {
+            apply_base_branch(run.max_parallel_builders, *check, base_event)
+        }
+        (Phase::Building { round, parts }, PhaseEvent::Part { part_id, event }) => {
+            apply_building(run.max_parallel_builders, *round, parts, &part_id, event)
+        }
+        (Phase::AutoCheck { round }, PhaseEvent::AutoCheck(auto_event)) => {
+            apply_auto_check(run.max_parallel_builders, *round, auto_event)
+        }
+        (Phase::Reviewing { round, reviewer }, PhaseEvent::Review(review_event)) => {
+            apply_reviewing(*round, reviewer, review_event)
+        }
+        (Phase::DecidingAfterReview { round, decider }, PhaseEvent::Decision(decision_event)) => {
+            apply_deciding(run, *round, decider, decision_event)
+        }
+        (Phase::Landing(step), PhaseEvent::Landing(landing_event)) => {
+            apply_landing(step, landing_event)
+        }
+        _ => Err(Refused::InvalidTransition),
+    }
+}
+
+fn apply_writing_spec(
+    members: CrewMembers,
+    agent: &AgentState<SpecQuestion>,
+    event: SpecEvent,
+) -> Result<CrewWork, Refused> {
+    let phase = match event {
+        SpecEvent::UsageLimitHit { resumes_at } => {
+            Phase::WritingSpec(pause_agent(agent, resumes_at)?)
+        }
+        SpecEvent::UsageLimitResumed => Phase::WritingSpec(resume_agent(agent)?),
+        SpecEvent::AskQuestion(question) => apply_spec_question(members, agent, question)?,
+        SpecEvent::AnswerQuestion(answer) => apply_spec_answer(agent, answer)?,
+        SpecEvent::Ready => apply_spec_ready(members, agent)?,
+    };
+    Ok(CrewWork::InPhase(phase))
+}
+
+fn apply_spec_question(
+    members: CrewMembers,
+    agent: &AgentState<SpecQuestion>,
+    question: SpecQuestion,
+) -> Result<Phase, Refused> {
+    if question == SpecQuestion::ApproveSpec
+        && matches!(members, CrewMembers::OrchestratorBuilderAndReviewer)
+    {
+        return Err(Refused::OnlyInTwoMemberCrew);
+    }
+    match agent {
+        AgentState::Running => Ok(Phase::WritingSpec(AgentState::NeedsYou(question))),
+        _ => Err(Refused::InvalidTransition),
+    }
+}
+
+fn apply_spec_answer(
+    agent: &AgentState<SpecQuestion>,
+    answer: SpecAnswer,
+) -> Result<Phase, Refused> {
+    let AgentState::NeedsYou(question) = agent else {
+        return Err(Refused::InvalidTransition);
+    };
+    match (question, answer) {
+        (SpecQuestion::ApproveSpec, SpecAnswer::Approve)
+        | (SpecQuestion::NoTestCoversChangedCode, SpecAnswer::ProceedWithoutTest) => {
+            Ok(Phase::CheckingBaseBranch(BaseBranchCheck::TestsRunning))
+        }
+        (SpecQuestion::ApproveSpec, SpecAnswer::Revise) => {
+            Ok(Phase::WritingSpec(AgentState::Running))
+        }
+        _ => Err(Refused::MismatchedAnswer),
+    }
+}
+
+fn apply_spec_ready(
+    members: CrewMembers,
+    agent: &AgentState<SpecQuestion>,
+) -> Result<Phase, Refused> {
+    if !matches!(agent, AgentState::Running) {
+        return Err(Refused::InvalidTransition);
+    }
+    match members {
+        CrewMembers::OrchestratorBuilderAndReviewer => {
+            Ok(Phase::CheckingBaseBranch(BaseBranchCheck::TestsRunning))
+        }
+        CrewMembers::BuilderAndReviewer => Ok(Phase::WritingSpec(AgentState::NeedsYou(
+            SpecQuestion::ApproveSpec,
+        ))),
+    }
+}
+
+fn apply_base_branch(
+    max_parallel_builders: NonZeroU8,
+    check: BaseBranchCheck,
+    event: BaseBranchEvent,
+) -> Result<CrewWork, Refused> {
+    let phase = match (check, event) {
+        (BaseBranchCheck::TestsRunning, BaseBranchEvent::Passed { parts })
+        | (
+            BaseBranchCheck::BaseFailsWhereSpecChanges,
+            BaseBranchEvent::ProceedDespiteFailure { parts },
+        ) => {
+            validate_parts(max_parallel_builders, &parts)?;
+            Phase::Building {
+                round: Round::FIRST,
+                parts,
+            }
+        }
+        (BaseBranchCheck::TestsRunning, BaseBranchEvent::FailedInScope) => {
+            Phase::CheckingBaseBranch(BaseBranchCheck::BaseFailsWhereSpecChanges)
+        }
+        (BaseBranchCheck::TestsRunning, BaseBranchEvent::FinishLineTestError)
+        | (BaseBranchCheck::BaseFailsWhereSpecChanges, BaseBranchEvent::ReturnToSpec) => {
+            Phase::WritingSpec(AgentState::Running)
+        }
+        _ => return Err(Refused::InvalidTransition),
+    };
+    Ok(CrewWork::InPhase(phase))
+}
+
+fn apply_building(
+    max_parallel_builders: NonZeroU8,
+    round: Round,
+    parts: &NonEmpty<PartRun>,
+    part_id: &PartId,
+    event: PartEvent,
+) -> Result<CrewWork, Refused> {
+    let is_merged = matches!(event, PartEvent::Merged);
+    let mut updated = parts.clone();
+    let target = updated
+        .iter_mut()
+        .find(|part| &part.part_id == part_id)
+        .ok_or_else(|| Refused::UnknownPartId(part_id.clone()))?;
+    target.state = apply_part_state(&target.state, event)?;
+    if is_merged {
+        unlock_dependents(&mut updated, part_id);
+    }
+    validate_parts(max_parallel_builders, &updated)?;
+    let all_merged = updated
+        .iter()
+        .all(|part| matches!(part.state, PartState::MergedIntoCrewBranch));
+    let phase = if all_merged {
+        Phase::AutoCheck { round }
+    } else {
+        Phase::Building {
+            round,
+            parts: updated,
+        }
+    };
+    Ok(CrewWork::InPhase(phase))
+}
+
+fn apply_part_state(state: &PartState, event: PartEvent) -> Result<PartState, Refused> {
+    match (state, event) {
+        (PartState::WaitingForFreeBuilder, PartEvent::Started)
+        | (PartState::CheckingBeforeMerge, PartEvent::CheckFailed) => {
+            Ok(PartState::BuilderWorking(AgentState::Running))
+        }
+        (PartState::BuilderWorking(AgentState::Running), PartEvent::ReadyForMergeCheck)
+        | (PartState::FixingMergeConflict(AgentState::Running), PartEvent::ReadyForMergeCheck) => {
+            Ok(PartState::CheckingBeforeMerge)
+        }
+        (PartState::CheckingBeforeMerge, PartEvent::MergeConflict) => {
+            Ok(PartState::FixingMergeConflict(AgentState::Running))
+        }
+        (PartState::CheckingBeforeMerge, PartEvent::Merged) => Ok(PartState::MergedIntoCrewBranch),
+        (PartState::BuilderWorking(agent), other) => {
+            apply_builder_agent_part(agent, other).map(PartState::BuilderWorking)
+        }
+        (PartState::FixingMergeConflict(agent), other) => {
+            apply_builder_agent_part(agent, other).map(PartState::FixingMergeConflict)
+        }
+        _ => Err(Refused::InvalidTransition),
+    }
+}
+
+fn apply_builder_agent_part(
+    agent: &AgentState<BuilderQuestion>,
+    event: PartEvent,
+) -> Result<AgentState<BuilderQuestion>, Refused> {
+    match event {
+        PartEvent::UsageLimitHit { resumes_at } => pause_agent(agent, resumes_at),
+        PartEvent::UsageLimitResumed => resume_agent(agent),
+        PartEvent::AskQuestion(question) => ask_agent(agent, question),
+        PartEvent::AnswerQuestion => answer_agent(agent),
+        _ => Err(Refused::InvalidTransition),
+    }
+}
+
+fn unlock_dependents(parts: &mut NonEmpty<PartRun>, merged_id: &PartId) {
+    for part in parts.iter_mut() {
+        let PartState::WaitingForParts(deps) = &part.state else {
+            continue;
+        };
+        let remaining: Vec<PartId> = deps
+            .iter()
+            .filter(|dep| *dep != merged_id)
+            .cloned()
+            .collect();
+        part.state = match NonEmpty::from_vec(remaining) {
+            Some(rest) => PartState::WaitingForParts(rest),
+            None => PartState::WaitingForFreeBuilder,
+        };
+    }
+}
+
+fn validate_parts(
+    max_parallel_builders: NonZeroU8,
+    parts: &NonEmpty<PartRun>,
+) -> Result<(), Refused> {
+    let mut seen = BTreeSet::new();
+    let mut unmerged = BTreeSet::new();
+    let mut working: usize = 0;
+    let mut checking: usize = 0;
+    for part in parts.iter() {
+        if !seen.insert(&part.part_id) {
+            return Err(Refused::DuplicatePartId(part.part_id.clone()));
+        }
+        match &part.state {
+            PartState::MergedIntoCrewBranch => {}
+            PartState::BuilderWorking(_) => {
+                working += 1;
+                unmerged.insert(&part.part_id);
+            }
+            PartState::CheckingBeforeMerge => {
+                checking += 1;
+                unmerged.insert(&part.part_id);
+            }
+            _ => {
+                unmerged.insert(&part.part_id);
+            }
+        }
+    }
+    if working > usize::from(max_parallel_builders.get()) {
+        return Err(Refused::ParallelBuilderLimitExceeded);
+    }
+    if checking > 1 {
+        return Err(Refused::MergeCheckAlreadyRunning);
+    }
+    validate_dependencies(parts, &unmerged)
+}
+
+fn validate_dependencies(
+    parts: &NonEmpty<PartRun>,
+    unmerged: &BTreeSet<&PartId>,
+) -> Result<(), Refused> {
+    for part in parts.iter() {
+        let PartState::WaitingForParts(deps) = &part.state else {
+            continue;
+        };
+        for dep in deps.iter() {
+            if dep == &part.part_id || !unmerged.contains(dep) {
+                return Err(Refused::InvalidPartDependency(dep.clone()));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn apply_auto_check(
+    max_parallel_builders: NonZeroU8,
+    round: Round,
+    event: AutoCheckEvent,
+) -> Result<CrewWork, Refused> {
+    let phase = match event {
+        AutoCheckEvent::Passed => Phase::Reviewing {
+            round,
+            reviewer: AgentState::Running,
+        },
+        AutoCheckEvent::Failed { parts } => {
+            validate_parts(max_parallel_builders, &parts)?;
+            Phase::Building { round, parts }
+        }
+    };
+    Ok(CrewWork::InPhase(phase))
+}
+
+fn apply_reviewing(
+    round: Round,
+    reviewer: &AgentState<ReviewerNeverAsks>,
+    event: ReviewEvent,
+) -> Result<CrewWork, Refused> {
+    let phase = match event {
+        ReviewEvent::UsageLimitHit { resumes_at } => Phase::Reviewing {
+            round,
+            reviewer: pause_agent(reviewer, resumes_at)?,
+        },
+        ReviewEvent::UsageLimitResumed => Phase::Reviewing {
+            round,
+            reviewer: resume_agent(reviewer)?,
+        },
+        ReviewEvent::Submitted if matches!(reviewer, AgentState::Running) => {
+            Phase::DecidingAfterReview {
+                round,
+                decider: AgentState::Running,
+            }
+        }
+        ReviewEvent::Submitted => return Err(Refused::InvalidTransition),
+    };
+    Ok(CrewWork::InPhase(phase))
+}
+
+fn apply_deciding(
+    run: &CrewRun,
+    round: Round,
+    decider: &AgentState<DecisionQuestion>,
+    event: DecisionEvent,
+) -> Result<CrewWork, Refused> {
+    match event {
+        DecisionEvent::UsageLimitHit { resumes_at } => {
+            Ok(CrewWork::InPhase(Phase::DecidingAfterReview {
+                round,
+                decider: pause_agent(decider, resumes_at)?,
+            }))
+        }
+        DecisionEvent::UsageLimitResumed => Ok(CrewWork::InPhase(Phase::DecidingAfterReview {
+            round,
+            decider: resume_agent(decider)?,
+        })),
+        DecisionEvent::AskQuestion(question) => {
+            apply_decision_question(run.members, round, decider, question)
+        }
+        DecisionEvent::AnswerQuestion => Ok(CrewWork::InPhase(Phase::DecidingAfterReview {
+            round,
+            decider: answer_agent(decider)?,
+        })),
+        DecisionEvent::DeclareDone {
+            auto_check,
+            blockers,
+        } => apply_declare_done(decider, auto_check, blockers),
+        DecisionEvent::SendBack { parts } => apply_send_back(run, round, decider, parts),
+    }
+}
+
+fn apply_decision_question(
+    members: CrewMembers,
+    round: Round,
+    decider: &AgentState<DecisionQuestion>,
+    question: DecisionQuestion,
+) -> Result<CrewWork, Refused> {
+    if matches!(question, DecisionQuestion::DeclareDone)
+        && matches!(members, CrewMembers::OrchestratorBuilderAndReviewer)
+    {
+        return Err(Refused::OnlyInTwoMemberCrew);
+    }
+    Ok(CrewWork::InPhase(Phase::DecidingAfterReview {
+        round,
+        decider: ask_agent(decider, question)?,
+    }))
+}
+
+fn can_decide(decider: &AgentState<DecisionQuestion>) -> bool {
+    matches!(
+        decider,
+        AgentState::Running | AgentState::NeedsYou(DecisionQuestion::DeclareDone)
+    )
+}
+
+fn apply_declare_done(
+    decider: &AgentState<DecisionQuestion>,
+    auto_check: AutoCheckStatus,
+    blockers: BlockerStatus,
+) -> Result<CrewWork, Refused> {
+    if !can_decide(decider) {
+        return Err(Refused::InvalidTransition);
+    }
+    if matches!(auto_check, AutoCheckStatus::Failed) {
+        return Err(Refused::AutoCheckFailed);
+    }
+    if matches!(blockers, BlockerStatus::Open(_)) {
+        return Err(Refused::OpenBlockers);
+    }
+    Ok(CrewWork::InPhase(Phase::Landing(
+        LandingStep::UpdatingFromMain,
+    )))
+}
+
+fn apply_send_back(
+    run: &CrewRun,
+    round: Round,
+    decider: &AgentState<DecisionQuestion>,
+    parts: NonEmpty<PartRun>,
+) -> Result<CrewWork, Refused> {
+    if !can_decide(decider) {
+        return Err(Refused::InvalidTransition);
+    }
+    validate_parts(run.max_parallel_builders, &parts)?;
+    match round.next() {
+        Some(next_round) if next_round.get() <= run.round_limit.get() => {
+            Ok(CrewWork::InPhase(Phase::Building {
+                round: next_round,
+                parts,
+            }))
+        }
+        _ => Ok(CrewWork::PausedByBreaker {
+            paused_in: PhaseSnapshot::DecidingAfterReview(round),
+            trip: BreakerTrip::RoundLimitReached,
+        }),
+    }
+}
+
+fn apply_landing(step: &LandingStep, event: LandingEvent) -> Result<CrewWork, Refused> {
+    match step {
+        LandingStep::UpdatingFromMain => apply_updating_from_main(event),
+        LandingStep::FixingConflictWithMain(agent) => apply_fixing_conflict(agent, event),
+        LandingStep::AskingWhetherToKeepFinishLineTest => apply_keep_test_answer(event),
+        LandingStep::FittingFinishLineTestIntoSuite(agent) => apply_fitting_test(agent, event),
+    }
+}
+
+fn apply_updating_from_main(event: LandingEvent) -> Result<CrewWork, Refused> {
+    match event {
+        LandingEvent::MainUpdateConflict => Ok(CrewWork::InPhase(Phase::Landing(
+            LandingStep::FixingConflictWithMain(AgentState::Running),
+        ))),
+        LandingEvent::MainUpdateNeedsKeepTestAnswer => Ok(CrewWork::InPhase(Phase::Landing(
+            LandingStep::AskingWhetherToKeepFinishLineTest,
+        ))),
+        LandingEvent::MainUpdateReady => Ok(CrewWork::Finished),
+        _ => Err(Refused::InvalidTransition),
+    }
+}
+
+fn apply_fixing_conflict(
+    agent: &AgentState<BuilderQuestion>,
+    event: LandingEvent,
+) -> Result<CrewWork, Refused> {
+    let step = match event {
+        LandingEvent::ConflictResolved if matches!(agent, AgentState::Running) => {
+            LandingStep::UpdatingFromMain
+        }
+        other => LandingStep::FixingConflictWithMain(apply_builder_agent_landing(agent, other)?),
+    };
+    Ok(CrewWork::InPhase(Phase::Landing(step)))
+}
+
+fn apply_keep_test_answer(event: LandingEvent) -> Result<CrewWork, Refused> {
+    match event {
+        LandingEvent::KeepFinishLineTest => Ok(CrewWork::InPhase(Phase::Landing(
+            LandingStep::FittingFinishLineTestIntoSuite(AgentState::Running),
+        ))),
+        LandingEvent::DropFinishLineTest => Ok(CrewWork::Finished),
+        _ => Err(Refused::InvalidTransition),
+    }
+}
+
+fn apply_fitting_test(
+    agent: &AgentState<BuilderQuestion>,
+    event: LandingEvent,
+) -> Result<CrewWork, Refused> {
+    match event {
+        LandingEvent::FinishLineTestFitted if matches!(agent, AgentState::Running) => {
+            Ok(CrewWork::Finished)
+        }
+        other => Ok(CrewWork::InPhase(Phase::Landing(
+            LandingStep::FittingFinishLineTestIntoSuite(apply_builder_agent_landing(agent, other)?),
+        ))),
+    }
+}
+
+fn apply_builder_agent_landing(
+    agent: &AgentState<BuilderQuestion>,
+    event: LandingEvent,
+) -> Result<AgentState<BuilderQuestion>, Refused> {
+    match event {
+        LandingEvent::UsageLimitHit { resumes_at } => pause_agent(agent, resumes_at),
+        LandingEvent::UsageLimitResumed => resume_agent(agent),
+        LandingEvent::AskQuestion(question) => ask_agent(agent, question),
+        LandingEvent::AnswerQuestion => answer_agent(agent),
+        _ => Err(Refused::InvalidTransition),
+    }
+}
+
+fn pause_agent<Q: Clone>(
+    agent: &AgentState<Q>,
+    resumes_at: Timestamp,
+) -> Result<AgentState<Q>, Refused> {
+    match agent {
+        AgentState::Running => Ok(AgentState::PausedForUsageLimit { resumes_at }),
+        _ => Err(Refused::InvalidTransition),
+    }
+}
+
+fn resume_agent<Q: Clone>(agent: &AgentState<Q>) -> Result<AgentState<Q>, Refused> {
+    match agent {
+        AgentState::PausedForUsageLimit { .. } => Ok(AgentState::Running),
+        _ => Err(Refused::InvalidTransition),
+    }
+}
+
+fn ask_agent<Q>(agent: &AgentState<Q>, question: Q) -> Result<AgentState<Q>, Refused> {
+    match agent {
+        AgentState::Running => Ok(AgentState::NeedsYou(question)),
+        _ => Err(Refused::InvalidTransition),
+    }
+}
+
+fn answer_agent<Q>(agent: &AgentState<Q>) -> Result<AgentState<Q>, Refused> {
+    match agent {
+        AgentState::NeedsYou(_) => Ok(AgentState::Running),
+        _ => Err(Refused::InvalidTransition),
+    }
+}
