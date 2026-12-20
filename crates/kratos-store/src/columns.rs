@@ -101,6 +101,7 @@ pub(crate) fn required_column<T: DeserializeOwned>(
 
 #[cfg(test)]
 mod tests {
+    use kratos_protocol::crews::CrewRole;
     use kratos_protocol::{ApprovalDecision, Effort, Ownership, Permission, Provider};
 
     use super::*;
@@ -122,5 +123,6 @@ mod tests {
         reads_back(ApprovalDecision::ALL, ApprovalDecision::as_str);
         reads_back(Ownership::ALL, Ownership::as_str);
         reads_back(Effort::ALL, Effort::as_str);
+        reads_back(CrewRole::ALL, CrewRole::as_str);
     }
 }

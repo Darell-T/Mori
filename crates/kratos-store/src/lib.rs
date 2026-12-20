@@ -1,6 +1,7 @@
 mod backups;
 mod columns;
 mod continuations;
+mod crews;
 mod data_directory;
 mod events;
 mod messages;
@@ -13,6 +14,7 @@ mod write;
 
 use std::path::{Path, PathBuf};
 
+use kratos_protocol::crews::CrewRunId;
 use kratos_protocol::{
     ApprovalId, ContinuationId, MessageId, MessageStatus, QuestionId, Seq, ThreadId, TurnId,
     WorkspaceId, WorktreeId,
@@ -23,6 +25,11 @@ pub use backups::{
     Backup, BackupError, BackupId, InvalidBackupId, RestoreError, Restored, restore,
 };
 pub use continuations::{ContinuationNotSendable, ContinueCheckbox};
+pub use crews::{
+    ContractVersion, CrewBoardItem, CrewFeedEntry, CrewFindingRecord, CrewMemberRecord,
+    NewBoardItem, NewCrewFinding, NewCrewMember, NewCrewRun, NewFeedEntry, SpecVersion,
+    StoredCrewRun,
+};
 pub use data_directory::DirectoryError;
 pub use messages::{Enqueued, QueuePlace};
 pub use migrations::SCHEMA_VERSION;
@@ -123,6 +130,8 @@ pub enum StoreError {
     UnknownContinuation(ContinuationId),
     #[error("Unknown worktree {0}")]
     UnknownWorktree(WorktreeId),
+    #[error("Unknown crew run {0}")]
+    UnknownCrewRun(CrewRunId),
     #[error("Worktree {id} is {}, not a reservation a new thread can take", .state.as_sql_str())]
     NotAReservation {
         id: WorktreeId,
@@ -200,7 +209,8 @@ impl StoreError {
             | StoreError::UnknownApproval(_)
             | StoreError::UnknownQuestion(_)
             | StoreError::UnknownContinuation(_)
-            | StoreError::UnknownWorktree(_) => Some(Refusal::Unknown),
+            | StoreError::UnknownWorktree(_)
+            | StoreError::UnknownCrewRun(_) => Some(Refusal::Unknown),
             StoreError::MessageTransition { .. }
             | StoreError::MessageIdTaken(_)
             | StoreError::NotAReservation { .. }

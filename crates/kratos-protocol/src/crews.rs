@@ -8,6 +8,10 @@ use crate::Timestamp;
 
 string_id!(
     #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+    CrewRunId
+);
+string_id!(
+    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
     PartId
 );
 string_id!(
@@ -253,6 +257,30 @@ impl CrewRun {
             round_limit: RoundLimit::DEFAULT,
             max_parallel_builders,
             state: RunState::NoPrYet(CrewWork::InPhase(Phase::WritingSpec(AgentState::Running))),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CrewRole {
+    Orchestrator,
+    Builder,
+    Reviewer,
+}
+
+impl CrewRole {
+    pub const ALL: [CrewRole; 3] = [
+        CrewRole::Orchestrator,
+        CrewRole::Builder,
+        CrewRole::Reviewer,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CrewRole::Orchestrator => "orchestrator",
+            CrewRole::Builder => "builder",
+            CrewRole::Reviewer => "reviewer",
         }
     }
 }
