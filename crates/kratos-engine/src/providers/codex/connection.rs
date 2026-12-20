@@ -14,7 +14,7 @@ use super::approvals::WaitingRequests;
 use super::profiles::{NpmCache, Profile, launch_arguments};
 use super::recovery::{self, EndReason, Unfinished};
 use super::servers::{CloseReason, RunningServer, ServerKey, ServerState, Slot};
-use super::threads::{AttachedThread, ThreadLink, ThreadState};
+use super::threads::{AttachedThread, ThreadKind, ThreadLink, ThreadState};
 use super::{CodexSettings, ProviderError, policy, wire};
 use crate::mcp::{self, McpServer};
 use crate::providers::commands::forward_frames;
@@ -75,16 +75,27 @@ fn thread_config(
     mcp: Option<&McpServer>,
     thread_id: &ThreadId,
     npm_cache: NpmCache,
+    kind: ThreadKind,
+    codex_home: Option<&std::path::Path>,
 ) -> serde_json::Map<String, serde_json::Value> {
     let mut config = serde_json::Map::new();
     if let Some(tokens) = context_limit {
         config.insert("model_context_window".to_owned(), json!(tokens.get()));
     }
+    let mut servers = serde_json::Map::new();
+    if kind == ThreadKind::Crew {
+        for name in disabled_user_mcp_servers(codex_home) {
+            servers.insert(name, json!({ "enabled": false }));
+        }
+    }
     if let Some(mcp) = mcp {
         let mut kratos = mcp.launch(thread_id);
         kratos["default_tools_approval_mode"] = json!("approve");
         kratos["tool_timeout_sec"] = json!(MCP_TOOL_TIMEOUT_SECONDS);
-        config.insert("mcp_servers".to_owned(), json!({ "kratos": kratos }));
+        servers.insert("kratos".to_owned(), kratos);
+    }
+    if !servers.is_empty() {
+        config.insert("mcp_servers".to_owned(), serde_json::Value::Object(servers));
     }
     let env_set = match npm_cache.path() {
         Some(path) => json!({ "npm_config_cache": path.to_string_lossy() }),
@@ -95,6 +106,42 @@ fn thread_config(
         json!({ "set": env_set }),
     );
     config
+}
+
+fn disabled_user_mcp_servers(codex_home: Option<&std::path::Path>) -> Vec<String> {
+    let Some(home) = codex_home else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(home.join("config.toml")) else {
+        return Vec::new();
+    };
+    codex_config_mcp_servers(&text)
+}
+
+fn codex_config_mcp_servers(text: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let Some(inner) = trimmed
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+        else {
+            continue;
+        };
+        let Some(rest) = inner.trim().strip_prefix("mcp_servers.") else {
+            continue;
+        };
+        let raw_name = rest.split('.').next().unwrap_or("").trim();
+        let name = raw_name
+            .trim_matches('"')
+            .trim_matches('\'')
+            .trim()
+            .to_owned();
+        if !name.is_empty() && name != "kratos" && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
 }
 
 pub(super) fn launch(settings: &CodexSettings) -> Launch {
@@ -235,11 +282,14 @@ impl Actor {
         thread.link = ThreadLink::attaching();
         let profile = Profile::for_settings(&effective).id().to_owned();
         let context_limit = effective.context_limit_tokens;
+        let codex_home = crate::config::codex_home_from_env(self.settings.protected.home());
         let config = thread_config(
             context_limit,
             self.settings.mcp.as_ref(),
             thread_id,
             desired_npm_cache,
+            thread.kind,
+            codex_home.as_deref(),
         );
         let folder = thread.folder.clone();
         let model = effective
@@ -399,11 +449,14 @@ impl Actor {
         params.approvals_reviewer = Some(policy::APPROVALS_REVIEWER);
         params.permissions = Some(profile.id().to_owned());
         params.model = settings.model.map(RequiredText::into_string);
+        let codex_home = crate::config::codex_home_from_env(self.settings.protected.home());
         params.config = Some(thread_config(
             context_limit,
             self.settings.mcp.as_ref(),
             thread_id,
             npm_cache,
+            thread.kind,
+            codex_home.as_deref(),
         ));
         let native_id = attached.native_id.clone();
         thread.link = ThreadLink::attaching();
@@ -596,9 +649,18 @@ impl Actor {
             return Ok(());
         }
         let stored = load_stored_thread(&self.store, thread_id, Provider::Codex, "Codex").await?;
+        let lookup = thread_id.clone();
+        let kind = match self
+            .store
+            .call(move |store| store.crew_member_by_thread(&lookup))
+            .await?
+        {
+            Some(_) => ThreadKind::Crew,
+            None => ThreadKind::Normal,
+        };
         self.threads.insert(
             thread_id.clone(),
-            ThreadState::new(stored.folder, stored.settings),
+            ThreadState::new(stored.folder, stored.settings, kind),
         );
         Ok(())
     }
@@ -872,5 +934,26 @@ mod tests {
         restarts.failed();
         restarts.exited(Instant::now() - SETTLED_AFTER);
         assert!(!restarts.in_backoff());
+    }
+
+    #[test]
+    fn codex_config_mcp_servers_extracts_user_server_names() {
+        let toml = r#"
+[mcp_servers.github]
+command = "github-mcp"
+
+[mcp_servers.github.env]
+TOKEN = "abc"
+
+[mcp_servers."my-local"]
+command = "local"
+
+[mcp_servers.kratos]
+command = "kratos-engine"
+"#;
+        assert_eq!(
+            codex_config_mcp_servers(toml),
+            vec!["github".to_owned(), "my-local".to_owned()]
+        );
     }
 }

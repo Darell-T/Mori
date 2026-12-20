@@ -701,3 +701,53 @@ async fn claude_auto_approves_kratos_mcp_tools_while_asking_for_other_mcp_tools(
         "deny"
     );
 }
+
+#[tokio::test]
+async fn crew_claude_thread_uses_strict_mcp_config() {
+    let mcp = kratos_engine::mcp::McpServer {
+        program: std::path::PathBuf::from("/bin/kratos-engine"),
+        home: std::path::PathBuf::from("/tmp/kratos-home"),
+        port: 49152,
+    };
+    let harness = Harness::start(Options {
+        mcp: TestMcp::Enabled(mcp),
+        ..Options::default()
+    })
+    .await;
+    let thread_id = harness.thread_id.clone();
+    harness
+        .store
+        .call(move |store| {
+            let thread = store.provider_thread(&thread_id)?.thread;
+            let run = store.create_crew_run(&kratos_store::NewCrewRun {
+                workspace_id: thread.workspace_id,
+                title: "Strict MCP test".to_owned(),
+                prompt: "Test strict MCP.".to_owned(),
+                crew_branch: "strict-mcp".to_owned(),
+                base_commit: "0000000000000000000000000000000000000000".to_owned(),
+                run_dir: "/tmp/strict-mcp".to_owned(),
+                run: kratos_protocol::crews::CrewRun::start(
+                    kratos_protocol::crews::CrewMembers::OrchestratorBuilderAndReviewer,
+                    std::num::NonZeroU8::MIN,
+                ),
+            })?;
+            store.add_crew_member(
+                &run.id,
+                &kratos_store::NewCrewMember {
+                    slot_id: kratos_protocol::crews::RosterSlotId::new("builder".to_owned()),
+                    role: kratos_protocol::crews::CrewRole::Builder,
+                    thread_id: thread.id,
+                    provider: kratos_protocol::Provider::Claude,
+                    model: "haiku".to_owned(),
+                    effort: kratos_protocol::Effort::Low,
+                },
+            )?;
+            Ok::<_, kratos_store::StoreError>(())
+        })
+        .await
+        .unwrap();
+
+    let first = harness.begin(A, 1).await;
+    assert!(first.flag_arg("--mcp-config").is_some());
+    assert!(first.has("--strict-mcp-config"));
+}

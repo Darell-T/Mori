@@ -1,0 +1,1194 @@
+use std::num::NonZeroU8;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use futures_util::StreamExt;
+use kratos_crews::findings::FindingReport;
+use kratos_crews::run::{
+    self, AutoCheckEvent, AutoCheckStatus, BaseBranchEvent, BlockerStatus, DecisionEvent,
+    LandingEvent, PartEvent, PhaseEvent, Refused, ReviewEvent, RunEvent, SpecEvent,
+};
+use kratos_protocol::crews::{
+    CrewMembers, CrewRole, CrewRun, CrewRunId, FindingId, NonEmpty, PartId, PartRun, PartState,
+    RosterSlotId, Round,
+};
+use kratos_protocol::{
+    CreateThread, Effort, MessageId, MessageInput, MessageOrigin, PauseReason, Permission,
+    Provider, RequiredText, Seq, ThreadEventBody, ThreadId, ThreadSettings, Timestamp, TurnOutcome,
+    WorkspaceId,
+};
+use kratos_store::{
+    NewCrewCommit, NewCrewMember, NewCrewRun, NewFeedEntry, NewPlace, StoreError, StoredCrewRun,
+};
+use tokio::process::Command;
+use tokio::sync::broadcast;
+
+use crate::crews::folders::{BuilderWorktree, CrewFolderError, CrewFolders, RunFolder};
+use crate::crews::prompts::{self, CheckOutcome, CheckReceipt, RepoRules, RosterMemberSummary};
+use crate::crews::tools::{CrewToolAction, CrewToolEvent, CrewToolRouter};
+use crate::hub::{FollowError, Hub};
+use crate::providers::{ProviderError, Providers};
+use crate::store_thread::StoreThread;
+use crate::worktrees::{PlaceError, Worktrees};
+
+const SINGLE_PART_ID: &str = "part-1";
+const CODEX_MCP_WARNING: &str = "Codex may load personal MCP servers if not overridden; Kratos disabled servers found in ~/.codex/config.toml.";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoleAssignment {
+    pub slot_id: RosterSlotId,
+    pub role: CrewRole,
+    pub provider: Provider,
+    pub model: String,
+    pub effort: Effort,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CrewLaunchConfig {
+    pub workspace_id: WorkspaceId,
+    pub project: PathBuf,
+    pub title: String,
+    pub prompt: String,
+    pub crew_branch: String,
+    pub orchestrator: RoleAssignment,
+    pub builder: RoleAssignment,
+    pub reviewer: RoleAssignment,
+}
+
+#[derive(Clone)]
+pub struct CrewRunContext {
+    pub kratos_home: PathBuf,
+    pub store: StoreThread,
+    pub hub: Hub,
+    pub providers: Providers,
+    pub worktrees: Arc<Worktrees>,
+    pub crew_tools: Arc<CrewToolRouter>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CrewRunResult {
+    pub run: StoredCrewRun,
+    pub builder_worktree: BuilderWorktree,
+    pub orchestrator_thread: ThreadId,
+    pub builder_thread: ThreadId,
+    pub reviewer_thread: ThreadId,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum CrewRunnerError {
+    #[error(transparent)]
+    Folder(#[from] CrewFolderError),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error(transparent)]
+    Provider(#[from] ProviderError),
+    #[error(transparent)]
+    Follow(#[from] FollowError),
+    #[error("{0}")]
+    Git(String),
+    #[error("{0}")]
+    Unavailable(String),
+    #[error("crew run transition refused: {0}")]
+    Refused(#[from] Refused),
+    #[error("{0}")]
+    Protocol(String),
+    #[error("turn failed: {0}")]
+    TurnFailed(String),
+}
+
+impl From<PlaceError> for CrewRunnerError {
+    fn from(error: PlaceError) -> CrewRunnerError {
+        CrewRunnerError::Git(error.to_string())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RoleStarted {
+    FirstTurn,
+    Active,
+}
+
+struct RoleSession {
+    thread_id: ThreadId,
+    assignment: RoleAssignment,
+    last_seq: Seq,
+    turn_seq: u64,
+    started: RoleStarted,
+}
+
+impl RoleSession {
+    fn new(thread_id: ThreadId, assignment: RoleAssignment) -> RoleSession {
+        RoleSession {
+            thread_id,
+            assignment,
+            last_seq: Seq::BEFORE_FIRST,
+            turn_seq: 0,
+            started: RoleStarted::FirstTurn,
+        }
+    }
+
+    fn next_message_id(&mut self, run_id: &CrewRunId) -> MessageId {
+        self.turn_seq += 1;
+        let id = uuid::Uuid::new_v5(
+            &uuid::Uuid::NAMESPACE_OID,
+            format!(
+                "{}:{}:{}",
+                run_id.as_str(),
+                self.assignment.role.as_str(),
+                self.turn_seq
+            )
+            .as_bytes(),
+        );
+        MessageId::new(id.to_string())
+    }
+
+    fn mark_active(&mut self) -> RoleStarted {
+        let previous = self.started;
+        self.started = RoleStarted::Active;
+        previous
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TurnWait {
+    Running,
+    PausedForUsageLimit,
+}
+
+#[derive(Clone, Copy)]
+enum LimitPhase {
+    Spec,
+    Builder,
+    Review,
+    Decision,
+}
+
+struct CrewMembersRuntime {
+    orchestrator: RoleSession,
+    builder: RoleSession,
+    reviewer: RoleSession,
+}
+
+struct RoundState {
+    round: Round,
+    prev_commit: String,
+    instructions: String,
+}
+
+struct CrewSetup {
+    run_id: CrewRunId,
+    run_folder: RunFolder,
+    base_commit: String,
+    builder_worktree: BuilderWorktree,
+    folders: CrewFolders,
+    rules: RepoRules,
+    roster: Vec<RosterMemberSummary>,
+    members: CrewMembersRuntime,
+}
+
+pub struct CrewRunner;
+
+impl CrewRunner {
+    pub async fn start_and_run(
+        ctx: &CrewRunContext,
+        config: CrewLaunchConfig,
+    ) -> Result<CrewRunResult, CrewRunnerError> {
+        let mut tool_events = ctx.crew_tools.subscribe();
+        let mut setup = prepare_run(ctx, &config).await?;
+        let (test_command, first_instructions) =
+            run_spec_phase(ctx, &config, &mut setup, &mut tool_events).await?;
+        let final_run = run_rounds(
+            ctx,
+            &config,
+            &mut setup,
+            &mut tool_events,
+            &test_command,
+            first_instructions,
+        )
+        .await?;
+        Ok(CrewRunResult {
+            run: final_run,
+            builder_worktree: setup.builder_worktree,
+            orchestrator_thread: setup.members.orchestrator.thread_id,
+            builder_thread: setup.members.builder.thread_id,
+            reviewer_thread: setup.members.reviewer.thread_id,
+        })
+    }
+}
+
+async fn prepare_run(
+    ctx: &CrewRunContext,
+    config: &CrewLaunchConfig,
+) -> Result<CrewSetup, CrewRunnerError> {
+    let base_commit = ctx.worktrees.head_commit(&config.project).await?;
+    let stored_run = create_run_record(ctx, config, &base_commit, Path::new("")).await?;
+    let folders = CrewFolders::new(
+        ctx.kratos_home.clone(),
+        stored_run.id.clone(),
+        config.project.clone(),
+    )?;
+    let run_folder = folders.ensure_run_folder()?;
+    let run_id_for_dir = stored_run.id.clone();
+    let run_dir_text = path_text(run_folder.dir());
+    ctx.store
+        .call(move |store| store.set_crew_run_dir(&run_id_for_dir, &run_dir_text))
+        .await?;
+    let (builder_worktree, orch_path, rev_path) =
+        prepare_copies(ctx, config, &folders, &base_commit).await?;
+    let repository = ctx.worktrees.shared_dir(&config.project).await?;
+    let members = create_all_members(
+        ctx,
+        config,
+        &stored_run.id,
+        &repository,
+        &orch_path,
+        &builder_worktree.worktree_id,
+        &rev_path,
+    )
+    .await?;
+    record_codex_warning_if_needed(ctx, &stored_run.id, config).await?;
+
+    let roster = vec![
+        roster_summary(&config.orchestrator),
+        roster_summary(&config.builder),
+        roster_summary(&config.reviewer),
+    ];
+    Ok(CrewSetup {
+        run_id: stored_run.id,
+        run_folder,
+        base_commit,
+        builder_worktree,
+        folders,
+        rules: RepoRules::load(&config.project),
+        roster,
+        members,
+    })
+}
+
+async fn prepare_copies(
+    ctx: &CrewRunContext,
+    config: &CrewLaunchConfig,
+    folders: &CrewFolders,
+    base_commit: &str,
+) -> Result<(BuilderWorktree, PathBuf, PathBuf), CrewRunnerError> {
+    let mut builder_worktree = folders
+        .prepare_builder(
+            &ctx.worktrees,
+            &ctx.store,
+            &config.builder.slot_id,
+            &config.crew_branch,
+        )
+        .await?;
+    ctx.worktrees
+        .rename_branch(&builder_worktree.path, &config.crew_branch)
+        .await?;
+    builder_worktree.branch = config.crew_branch.clone();
+    let orch_copy = folders
+        .sync_orchestrator_copy(&ctx.worktrees, &config.crew_branch)
+        .await?;
+    let rev_copy = folders
+        .sync_reviewer_copy(&ctx.worktrees, base_commit)
+        .await?;
+    Ok((builder_worktree, orch_copy.path, rev_copy.path))
+}
+
+async fn create_all_members(
+    ctx: &CrewRunContext,
+    config: &CrewLaunchConfig,
+    run_id: &CrewRunId,
+    repository: &str,
+    orch_path: &Path,
+    builder_worktree_id: &kratos_protocol::WorktreeId,
+    rev_path: &Path,
+) -> Result<CrewMembersRuntime, CrewRunnerError> {
+    let orch_thread = create_member_thread(
+        ctx,
+        config,
+        run_id,
+        &config.orchestrator,
+        NewPlace::Borrowed(kratos_store::Checkout {
+            path: path_text(orch_path),
+            branch: None,
+            repository: repository.to_owned(),
+        }),
+    )
+    .await?;
+    let builder_thread = create_member_thread(
+        ctx,
+        config,
+        run_id,
+        &config.builder,
+        NewPlace::Created(builder_worktree_id.clone()),
+    )
+    .await?;
+    let rev_thread = create_member_thread(
+        ctx,
+        config,
+        run_id,
+        &config.reviewer,
+        NewPlace::Borrowed(kratos_store::Checkout {
+            path: path_text(rev_path),
+            branch: None,
+            repository: repository.to_owned(),
+        }),
+    )
+    .await?;
+    Ok(CrewMembersRuntime {
+        orchestrator: RoleSession::new(orch_thread, config.orchestrator.clone()),
+        builder: RoleSession::new(builder_thread, config.builder.clone()),
+        reviewer: RoleSession::new(rev_thread, config.reviewer.clone()),
+    })
+}
+
+async fn create_run_record(
+    ctx: &CrewRunContext,
+    config: &CrewLaunchConfig,
+    base_commit: &str,
+    run_dir: &Path,
+) -> Result<StoredCrewRun, CrewRunnerError> {
+    let new_run = NewCrewRun {
+        workspace_id: config.workspace_id.clone(),
+        title: config.title.clone(),
+        prompt: config.prompt.clone(),
+        crew_branch: config.crew_branch.clone(),
+        base_commit: base_commit.to_owned(),
+        run_dir: path_text(run_dir),
+        run: CrewRun::start(CrewMembers::OrchestratorBuilderAndReviewer, NonZeroU8::MIN),
+    };
+    Ok(ctx
+        .store
+        .call(move |store| store.create_crew_run(&new_run))
+        .await?)
+}
+
+async fn create_member_thread(
+    ctx: &CrewRunContext,
+    config: &CrewLaunchConfig,
+    run_id: &CrewRunId,
+    assignment: &RoleAssignment,
+    place: NewPlace,
+) -> Result<ThreadId, CrewRunnerError> {
+    let title = RequiredText::new(&format!("{} ({})", config.title, assignment.role.as_str()))
+        .ok_or_else(|| {
+            CrewRunnerError::Protocol("crew thread title must not be blank".to_owned())
+        })?;
+    let model = RequiredText::new(&assignment.model)
+        .ok_or_else(|| CrewRunnerError::Protocol("role model must not be blank".to_owned()))?;
+    let request = CreateThread {
+        workspace_id: config.workspace_id.clone(),
+        title,
+        provider: assignment.provider,
+        settings: Some(ThreadSettings {
+            model: Some(model),
+            permission: Permission::FullAccess,
+            plan_mode: false,
+            effort: Some(assignment.effort),
+            ..ThreadSettings::default()
+        }),
+        place: None,
+    };
+    let member = NewCrewMember {
+        slot_id: assignment.slot_id.clone(),
+        role: assignment.role,
+        thread_id: ThreadId::new(String::new()),
+        provider: assignment.provider,
+        model: assignment.model.clone(),
+        effort: assignment.effort,
+    };
+    let run_id = run_id.clone();
+    ctx.store
+        .call(move |store| {
+            let thread = store.create_thread(&request, &place)?;
+            store.add_crew_member(
+                &run_id,
+                &NewCrewMember {
+                    thread_id: thread.id.clone(),
+                    ..member
+                },
+            )?;
+            Ok::<_, StoreError>(thread.id)
+        })
+        .await
+        .map_err(Into::into)
+}
+
+async fn record_codex_warning_if_needed(
+    ctx: &CrewRunContext,
+    run_id: &CrewRunId,
+    config: &CrewLaunchConfig,
+) -> Result<(), CrewRunnerError> {
+    let uses_codex = [
+        config.orchestrator.provider,
+        config.builder.provider,
+        config.reviewer.provider,
+    ]
+    .contains(&Provider::Codex);
+    if !uses_codex {
+        return Ok(());
+    }
+    let run_id = run_id.clone();
+    let entry = NewFeedEntry {
+        slot_id: config.orchestrator.slot_id.clone(),
+        role: CrewRole::Orchestrator,
+        kind: "mcp_isolation_warning".to_owned(),
+        summary: CODEX_MCP_WARNING.to_owned(),
+    };
+    ctx.store
+        .call(move |store| store.append_crew_feed(&run_id, &entry).map(drop))
+        .await?;
+    Ok(())
+}
+
+async fn run_spec_phase(
+    ctx: &CrewRunContext,
+    config: &CrewLaunchConfig,
+    setup: &mut CrewSetup,
+    tool_events: &mut broadcast::Receiver<CrewToolEvent>,
+) -> Result<(String, String), CrewRunnerError> {
+    let prompt = prompts::opening_instructions(
+        CrewRole::Orchestrator,
+        &config.prompt,
+        &setup.rules,
+        &setup.run_folder.spec_path(),
+        &setup.roster,
+    );
+    setup.members.orchestrator.mark_active();
+    let actions = run_role_turn(
+        ctx,
+        &setup.run_id,
+        &mut setup.members.orchestrator,
+        prompt,
+        LimitPhase::Spec,
+        tool_events,
+    )
+    .await?;
+    let (test_command, instructions) = extract_spec_actions(&actions)?;
+    let spec = setup.run_folder.read_spec()?;
+    let run_id = setup.run_id.clone();
+    ctx.store
+        .call(move |store| store.record_spec_version(&run_id, &spec).map(drop))
+        .await?;
+    transition(
+        ctx,
+        &setup.run_id,
+        RunEvent::Phase(PhaseEvent::Spec(SpecEvent::Ready)),
+    )
+    .await?;
+    transition(
+        ctx,
+        &setup.run_id,
+        RunEvent::Phase(PhaseEvent::BaseBranch(BaseBranchEvent::Passed {
+            parts: single_part(&config.builder.slot_id, PartState::WaitingForFreeBuilder),
+        })),
+    )
+    .await?;
+    Ok((test_command, instructions))
+}
+
+fn extract_spec_actions(actions: &[CrewToolAction]) -> Result<(String, String), CrewRunnerError> {
+    let test_command = actions
+        .iter()
+        .rev()
+        .find_map(|action| match action {
+            CrewToolAction::SetContract { test_command, .. } => Some(test_command.clone()),
+            _ => None,
+        })
+        .ok_or_else(|| {
+            CrewRunnerError::Protocol(
+                "Orchestrator finished without calling set_contract".to_owned(),
+            )
+        })?;
+    let instructions = actions
+        .iter()
+        .rev()
+        .find_map(|action| match action {
+            CrewToolAction::DispatchBuilder { instructions } => Some(instructions.clone()),
+            _ => None,
+        })
+        .ok_or_else(|| {
+            CrewRunnerError::Protocol(
+                "Orchestrator finished without calling dispatch_builder".to_owned(),
+            )
+        })?;
+    Ok((test_command, instructions))
+}
+
+async fn run_rounds(
+    ctx: &CrewRunContext,
+    config: &CrewLaunchConfig,
+    setup: &mut CrewSetup,
+    tool_events: &mut broadcast::Receiver<CrewToolEvent>,
+    test_command: &str,
+    first_instructions: String,
+) -> Result<StoredCrewRun, CrewRunnerError> {
+    let mut state = RoundState {
+        round: Round::FIRST,
+        prev_commit: setup.base_commit.clone(),
+        instructions: first_instructions,
+    };
+    loop {
+        match run_single_round(ctx, config, setup, &mut state, test_command, tool_events).await? {
+            RoundOutcome::Done(run) => return Ok(*run),
+            RoundOutcome::Continue => {}
+        }
+    }
+}
+
+enum RoundOutcome {
+    Done(Box<StoredCrewRun>),
+    Continue,
+}
+
+async fn run_single_round(
+    ctx: &CrewRunContext,
+    config: &CrewLaunchConfig,
+    setup: &mut CrewSetup,
+    state: &mut RoundState,
+    test_command: &str,
+    tool_events: &mut broadcast::Receiver<CrewToolEvent>,
+) -> Result<RoundOutcome, CrewRunnerError> {
+    let ready_summary = run_builder_round(ctx, config, setup, state, tool_events).await?;
+    let commit_sha = finish_builder_commit(ctx, config, setup, state.round, &ready_summary).await?;
+    let receipt = run_auto_check(&setup.builder_worktree, test_command).await?;
+    if matches!(receipt.outcome, CheckOutcome::Failed { .. }) {
+        transition(
+            ctx,
+            &setup.run_id,
+            RunEvent::Phase(PhaseEvent::AutoCheck(AutoCheckEvent::Failed {
+                parts: single_part(&config.builder.slot_id, PartState::WaitingForFreeBuilder),
+            })),
+        )
+        .await?;
+        state.prev_commit = commit_sha;
+        state.instructions = prompts::format_check_receipt(&receipt);
+        return Ok(RoundOutcome::Continue);
+    }
+    transition(
+        ctx,
+        &setup.run_id,
+        RunEvent::Phase(PhaseEvent::AutoCheck(AutoCheckEvent::Passed)),
+    )
+    .await?;
+    advance_after_check_passed(ctx, config, setup, state, commit_sha, &receipt, tool_events).await
+}
+
+async fn advance_after_check_passed(
+    ctx: &CrewRunContext,
+    config: &CrewLaunchConfig,
+    setup: &mut CrewSetup,
+    state: &mut RoundState,
+    commit_sha: String,
+    receipt: &CheckReceipt,
+    tool_events: &mut broadcast::Receiver<CrewToolEvent>,
+) -> Result<RoundOutcome, CrewRunnerError> {
+    let review_summary =
+        run_reviewer_round(ctx, config, setup, state, &commit_sha, receipt, tool_events).await?;
+    match run_decision_round(
+        ctx,
+        config,
+        setup,
+        state.round,
+        receipt,
+        &review_summary,
+        tool_events,
+    )
+    .await?
+    {
+        DecisionOutcome::Done => Ok(RoundOutcome::Done(Box::new(
+            finish_run(ctx, &setup.run_id).await?,
+        ))),
+        DecisionOutcome::SendBack(feedback) => {
+            state.round = state
+                .round
+                .next()
+                .ok_or_else(|| CrewRunnerError::Protocol("round counter overflow".to_owned()))?;
+            state.prev_commit = commit_sha;
+            state.instructions = feedback;
+            Ok(RoundOutcome::Continue)
+        }
+    }
+}
+
+async fn run_builder_round(
+    ctx: &CrewRunContext,
+    config: &CrewLaunchConfig,
+    setup: &mut CrewSetup,
+    state: &RoundState,
+    tool_events: &mut broadcast::Receiver<CrewToolEvent>,
+) -> Result<String, CrewRunnerError> {
+    transition(
+        ctx,
+        &setup.run_id,
+        RunEvent::Phase(PhaseEvent::Part {
+            part_id: PartId::new(SINGLE_PART_ID.to_owned()),
+            event: PartEvent::Started,
+        }),
+    )
+    .await?;
+    let spec = setup.run_folder.read_spec()?;
+    let round_prompt = prompts::builder_round_prompt(state.round, &spec, &state.instructions);
+    let text = match setup.members.builder.mark_active() {
+        RoleStarted::FirstTurn => format!(
+            "{}\n\n{round_prompt}",
+            prompts::opening_instructions(
+                CrewRole::Builder,
+                &config.prompt,
+                &setup.rules,
+                &setup.run_folder.spec_path(),
+                &setup.roster,
+            )
+        ),
+        RoleStarted::Active => round_prompt,
+    };
+    let actions = run_role_turn(
+        ctx,
+        &setup.run_id,
+        &mut setup.members.builder,
+        text,
+        LimitPhase::Builder,
+        tool_events,
+    )
+    .await?;
+    actions
+        .iter()
+        .rev()
+        .find_map(|action| match action {
+            CrewToolAction::Ready { summary } => Some(summary.clone()),
+            _ => None,
+        })
+        .ok_or_else(|| {
+            CrewRunnerError::Protocol("Builder finished without calling ready".to_owned())
+        })
+}
+
+async fn finish_builder_commit(
+    ctx: &CrewRunContext,
+    config: &CrewLaunchConfig,
+    setup: &CrewSetup,
+    round: Round,
+    summary: &str,
+) -> Result<String, CrewRunnerError> {
+    let part_id = PartId::new(SINGLE_PART_ID.to_owned());
+    transition(
+        ctx,
+        &setup.run_id,
+        RunEvent::Phase(PhaseEvent::Part {
+            part_id: part_id.clone(),
+            event: PartEvent::ReadyForMergeCheck,
+        }),
+    )
+    .await?;
+    let message = format!("round {}: {summary}", round.get());
+    let commit_sha = ctx
+        .worktrees
+        .commit_all_if_dirty(&setup.builder_worktree.path, &message)
+        .await?;
+    let run_id = setup.run_id.clone();
+    let commit = NewCrewCommit {
+        round,
+        commit_sha: commit_sha.clone(),
+        slot_id: config.builder.slot_id.clone(),
+        role: CrewRole::Builder,
+        thread_id: setup.members.builder.thread_id.clone(),
+    };
+    ctx.store
+        .call(move |store| store.record_crew_commit(&run_id, &commit).map(drop))
+        .await?;
+    setup
+        .folders
+        .sync_orchestrator_copy(&ctx.worktrees, &config.crew_branch)
+        .await?;
+    transition(
+        ctx,
+        &setup.run_id,
+        RunEvent::Phase(PhaseEvent::Part {
+            part_id,
+            event: PartEvent::Merged,
+        }),
+    )
+    .await?;
+    Ok(commit_sha)
+}
+
+async fn run_reviewer_round(
+    ctx: &CrewRunContext,
+    config: &CrewLaunchConfig,
+    setup: &mut CrewSetup,
+    state: &RoundState,
+    commit_sha: &str,
+    receipt: &CheckReceipt,
+    tool_events: &mut broadcast::Receiver<CrewToolEvent>,
+) -> Result<String, CrewRunnerError> {
+    setup
+        .folders
+        .sync_reviewer_copy(&ctx.worktrees, commit_sha)
+        .await?;
+    let diff = ctx
+        .worktrees
+        .diff_range(&setup.builder_worktree.path, &state.prev_commit, commit_sha)
+        .await?;
+    let diff_label = diff_range_label(state.round);
+    let (open_ids, _) = open_findings(ctx, &setup.run_id).await?;
+    let spec = setup.run_folder.read_spec()?;
+    let round_prompt = prompts::reviewer_round_prompt(
+        state.round,
+        &config.prompt,
+        &spec,
+        receipt,
+        &diff_label,
+        &diff,
+        &open_ids,
+    );
+    let text = role_turn_text(
+        &mut setup.members.reviewer,
+        CrewRole::Reviewer,
+        &config.prompt,
+        &setup.rules,
+        &setup.run_folder.spec_path(),
+        &setup.roster,
+        round_prompt,
+    );
+    let actions = run_role_turn(
+        ctx,
+        &setup.run_id,
+        &mut setup.members.reviewer,
+        text,
+        LimitPhase::Review,
+        tool_events,
+    )
+    .await?;
+    let summary = actions
+        .iter()
+        .rev()
+        .find_map(|action| match action {
+            CrewToolAction::SubmitReview { summary, .. } => Some(summary.clone()),
+            _ => None,
+        })
+        .ok_or_else(|| {
+            CrewRunnerError::Protocol("Reviewer finished without calling submit_review".to_owned())
+        })?;
+    transition(
+        ctx,
+        &setup.run_id,
+        RunEvent::Phase(PhaseEvent::Review(ReviewEvent::Submitted)),
+    )
+    .await?;
+    Ok(summary)
+}
+
+enum DecisionOutcome {
+    Done,
+    SendBack(String),
+}
+
+async fn run_decision_round(
+    ctx: &CrewRunContext,
+    config: &CrewLaunchConfig,
+    setup: &mut CrewSetup,
+    round: Round,
+    receipt: &CheckReceipt,
+    review_summary: &str,
+    tool_events: &mut broadcast::Receiver<CrewToolEvent>,
+) -> Result<DecisionOutcome, CrewRunnerError> {
+    let (open_ids, open_blockers) = open_findings(ctx, &setup.run_id).await?;
+    let prompt = prompts::orchestrator_after_review_prompt(
+        round,
+        receipt,
+        review_summary,
+        &open_ids,
+        open_blockers.len(),
+    );
+    let actions = run_role_turn(
+        ctx,
+        &setup.run_id,
+        &mut setup.members.orchestrator,
+        prompt,
+        LimitPhase::Decision,
+        tool_events,
+    )
+    .await?;
+    for action in actions.iter().rev() {
+        match action {
+            CrewToolAction::DeclareDone { .. } => {
+                let blockers = match NonEmpty::from_vec(open_blockers) {
+                    Some(ids) => BlockerStatus::Open(ids),
+                    None => BlockerStatus::NoneOpen,
+                };
+                transition(
+                    ctx,
+                    &setup.run_id,
+                    RunEvent::Phase(PhaseEvent::Decision(DecisionEvent::DeclareDone {
+                        auto_check: AutoCheckStatus::Passed,
+                        blockers,
+                    })),
+                )
+                .await?;
+                return Ok(DecisionOutcome::Done);
+            }
+            CrewToolAction::SendBack { feedback } => {
+                transition(
+                    ctx,
+                    &setup.run_id,
+                    RunEvent::Phase(PhaseEvent::Decision(DecisionEvent::SendBack {
+                        parts: single_part(
+                            &config.builder.slot_id,
+                            PartState::WaitingForFreeBuilder,
+                        ),
+                    })),
+                )
+                .await?;
+                return Ok(DecisionOutcome::SendBack(feedback.clone()));
+            }
+            _ => {}
+        }
+    }
+    Err(CrewRunnerError::Protocol(
+        "Orchestrator finished without calling declare_done or send_back".to_owned(),
+    ))
+}
+
+async fn finish_run(
+    ctx: &CrewRunContext,
+    run_id: &CrewRunId,
+) -> Result<StoredCrewRun, CrewRunnerError> {
+    transition(
+        ctx,
+        run_id,
+        RunEvent::Phase(PhaseEvent::Landing(LandingEvent::MainUpdateReady)),
+    )
+    .await
+}
+
+async fn run_auto_check(
+    worktree: &BuilderWorktree,
+    command: &str,
+) -> Result<CheckReceipt, CrewRunnerError> {
+    let mut cmd = if cfg!(windows) {
+        let mut c = Command::new("cmd");
+        c.args(["/C", command]);
+        c
+    } else {
+        let mut c = Command::new("sh");
+        c.args(["-c", command]);
+        c
+    };
+    cmd.current_dir(&worktree.path);
+    for (key, value) in worktree.build_env() {
+        cmd.env(key, value);
+    }
+    let output = cmd.output().await.map_err(|error| {
+        CrewRunnerError::Protocol(format!("auto-check failed to start: {error}"))
+    })?;
+    let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !stderr.is_empty() {
+        combined.push_str(&stderr);
+    }
+    let outcome = if output.status.success() {
+        CheckOutcome::Passed
+    } else {
+        CheckOutcome::Failed {
+            exit_code: output.status.code(),
+        }
+    };
+    Ok(CheckReceipt {
+        command: command.to_owned(),
+        outcome,
+        output: combined,
+    })
+}
+
+async fn run_role_turn(
+    ctx: &CrewRunContext,
+    run_id: &CrewRunId,
+    session: &mut RoleSession,
+    text: String,
+    phase: LimitPhase,
+    tool_events: &mut broadcast::Receiver<CrewToolEvent>,
+) -> Result<Vec<CrewToolAction>, CrewRunnerError> {
+    let mut events = ctx
+        .hub
+        .follow(session.thread_id.clone(), session.last_seq)
+        .await?;
+    send_role_message(ctx, run_id, session, &text).await?;
+    let mut actions = Vec::new();
+    let mut wait = TurnWait::Running;
+    while let Some(page) = events.next().await {
+        let page = page?;
+        for event in page {
+            session.last_seq = event.seq;
+            if let Some(done) = handle_turn_event(
+                ctx,
+                run_id,
+                session,
+                phase,
+                event.event,
+                &mut wait,
+                tool_events,
+                &mut actions,
+            )
+            .await?
+            {
+                return Ok(done);
+            }
+        }
+    }
+    Err(CrewRunnerError::TurnFailed(format!(
+        "{} event stream closed",
+        session.assignment.role.as_str()
+    )))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single-turn event stepper forwards active run, session, limit state, and collectors"
+)]
+async fn handle_turn_event(
+    ctx: &CrewRunContext,
+    run_id: &CrewRunId,
+    session: &mut RoleSession,
+    phase: LimitPhase,
+    body: ThreadEventBody,
+    wait: &mut TurnWait,
+    tool_events: &mut broadcast::Receiver<CrewToolEvent>,
+    actions: &mut Vec<CrewToolAction>,
+) -> Result<Option<Vec<CrewToolAction>>, CrewRunnerError> {
+    drain_tool_events(tool_events, &session.thread_id, actions);
+    match body {
+        ThreadEventBody::ThreadPaused { reason } => {
+            handle_thread_paused(ctx, run_id, phase, reason, wait).await
+        }
+        ThreadEventBody::TurnStarted { .. } => {
+            if matches!(wait, TurnWait::PausedForUsageLimit) {
+                transition(ctx, run_id, limit_resumed_event(phase)).await?;
+                *wait = TurnWait::Running;
+            }
+            Ok(None)
+        }
+        ThreadEventBody::TurnCompleted { outcome, .. } => {
+            drain_tool_events(tool_events, &session.thread_id, actions);
+            handle_turn_completed(ctx, run_id, session, phase, outcome, wait, actions).await
+        }
+        _ => Ok(None),
+    }
+}
+
+async fn handle_thread_paused(
+    ctx: &CrewRunContext,
+    run_id: &CrewRunId,
+    phase: LimitPhase,
+    reason: PauseReason,
+    wait: &mut TurnWait,
+) -> Result<Option<Vec<CrewToolAction>>, CrewRunnerError> {
+    let PauseReason::UsageLimit { resets_at, .. } = reason else {
+        return Err(CrewRunnerError::TurnFailed(format!(
+            "thread paused: {reason:?}"
+        )));
+    };
+    if matches!(wait, TurnWait::Running) {
+        let ts = match resets_at {
+            Some(ts) => ts,
+            None => fallback_timestamp()?,
+        };
+        transition(ctx, run_id, limit_hit_event(phase, ts)).await?;
+        *wait = TurnWait::PausedForUsageLimit;
+    }
+    Ok(None)
+}
+
+async fn handle_turn_completed(
+    ctx: &CrewRunContext,
+    run_id: &CrewRunId,
+    session: &RoleSession,
+    phase: LimitPhase,
+    outcome: TurnOutcome,
+    wait: &mut TurnWait,
+    actions: &[CrewToolAction],
+) -> Result<Option<Vec<CrewToolAction>>, CrewRunnerError> {
+    if matches!(wait, TurnWait::PausedForUsageLimit) {
+        return Ok(None);
+    }
+    if matches!(outcome, TurnOutcome::Completed) {
+        return Ok(Some(actions.to_vec()));
+    }
+    if let Some(resets_at) = paused_for_usage_limit(ctx, &session.thread_id).await? {
+        transition(ctx, run_id, limit_hit_event(phase, resets_at)).await?;
+        *wait = TurnWait::PausedForUsageLimit;
+        return Ok(None);
+    }
+    Err(CrewRunnerError::TurnFailed(format!("{outcome:?}")))
+}
+
+async fn paused_for_usage_limit(
+    ctx: &CrewRunContext,
+    thread_id: &ThreadId,
+) -> Result<Option<Timestamp>, CrewRunnerError> {
+    let lookup = thread_id.clone();
+    let stored = ctx
+        .store
+        .call(move |store| store.provider_thread(&lookup))
+        .await?;
+    match stored.lifecycle.pause_reason() {
+        Some(PauseReason::UsageLimit { resets_at, .. }) => match resets_at {
+            Some(ts) => Ok(Some(ts.clone())),
+            None => Ok(Some(fallback_timestamp()?)),
+        },
+        _ => Ok(None),
+    }
+}
+
+fn drain_tool_events(
+    receiver: &mut broadcast::Receiver<CrewToolEvent>,
+    thread_id: &ThreadId,
+    actions: &mut Vec<CrewToolAction>,
+) {
+    loop {
+        match receiver.try_recv() {
+            Ok(event) if event.thread_id == *thread_id => actions.push(event.action),
+            Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => {}
+            Err(broadcast::error::TryRecvError::Empty)
+            | Err(broadcast::error::TryRecvError::Closed) => break,
+        }
+    }
+}
+
+fn limit_hit_event(phase: LimitPhase, resumes_at: Timestamp) -> RunEvent {
+    let phase_event = match phase {
+        LimitPhase::Spec => PhaseEvent::Spec(SpecEvent::UsageLimitHit { resumes_at }),
+        LimitPhase::Builder => PhaseEvent::Part {
+            part_id: PartId::new(SINGLE_PART_ID.to_owned()),
+            event: PartEvent::UsageLimitHit { resumes_at },
+        },
+        LimitPhase::Review => PhaseEvent::Review(ReviewEvent::UsageLimitHit { resumes_at }),
+        LimitPhase::Decision => PhaseEvent::Decision(DecisionEvent::UsageLimitHit { resumes_at }),
+    };
+    RunEvent::Phase(phase_event)
+}
+
+fn limit_resumed_event(phase: LimitPhase) -> RunEvent {
+    let phase_event = match phase {
+        LimitPhase::Spec => PhaseEvent::Spec(SpecEvent::UsageLimitResumed),
+        LimitPhase::Builder => PhaseEvent::Part {
+            part_id: PartId::new(SINGLE_PART_ID.to_owned()),
+            event: PartEvent::UsageLimitResumed,
+        },
+        LimitPhase::Review => PhaseEvent::Review(ReviewEvent::UsageLimitResumed),
+        LimitPhase::Decision => PhaseEvent::Decision(DecisionEvent::UsageLimitResumed),
+    };
+    RunEvent::Phase(phase_event)
+}
+
+async fn transition(
+    ctx: &CrewRunContext,
+    run_id: &CrewRunId,
+    event: RunEvent,
+) -> Result<StoredCrewRun, CrewRunnerError> {
+    let run_id = run_id.clone();
+    let result = ctx
+        .store
+        .call(move |store| store.transition_crew_run(&run_id, |run| run::apply(run, event.clone())))
+        .await?;
+    result.map_err(CrewRunnerError::Refused)
+}
+
+async fn open_findings(
+    ctx: &CrewRunContext,
+    run_id: &CrewRunId,
+) -> Result<(Vec<FindingId>, Vec<FindingId>), StoreError> {
+    let lookup = run_id.clone();
+    let records = ctx
+        .store
+        .call(move |store| store.crew_findings(&lookup))
+        .await?;
+    let mut open = Vec::new();
+    let mut blockers = Vec::new();
+    for record in records {
+        if record.payload.get("status").and_then(|v| v.as_str()) != Some("open") {
+            continue;
+        }
+        open.push(record.finding_id);
+        let is_blocker = record
+            .payload
+            .get("report")
+            .and_then(|report| serde_json::from_value::<FindingReport>(report.clone()).ok())
+            .is_some_and(|report| report.can_block());
+        if is_blocker {
+            blockers.push(record.finding_id);
+        }
+    }
+    Ok((open, blockers))
+}
+
+fn single_part(builder_slot: &RosterSlotId, state: PartState) -> NonEmpty<PartRun> {
+    NonEmpty::singleton(PartRun {
+        part_id: PartId::new(SINGLE_PART_ID.to_owned()),
+        builder: builder_slot.clone(),
+        state,
+    })
+}
+
+fn roster_summary(assignment: &RoleAssignment) -> RosterMemberSummary {
+    RosterMemberSummary {
+        slot_id: assignment.slot_id.clone(),
+        role: assignment.role,
+        provider: assignment.provider,
+        model: assignment.model.clone(),
+        effort: assignment.effort,
+    }
+}
+
+fn path_text(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+fn diff_range_label(round: Round) -> String {
+    if round == Round::FIRST {
+        format!("base..r{}", round.get())
+    } else {
+        format!("r{}..r{}", round.get() - 1, round.get())
+    }
+}
+
+fn role_turn_text(
+    session: &mut RoleSession,
+    role: CrewRole,
+    prompt: &str,
+    rules: &RepoRules,
+    spec_path: &Path,
+    roster: &[RosterMemberSummary],
+    round_prompt: String,
+) -> String {
+    match session.mark_active() {
+        RoleStarted::FirstTurn => format!(
+            "{}\n\n{round_prompt}",
+            prompts::opening_instructions(role, prompt, rules, spec_path, roster)
+        ),
+        RoleStarted::Active => round_prompt,
+    }
+}
+
+async fn send_role_message(
+    ctx: &CrewRunContext,
+    run_id: &CrewRunId,
+    session: &mut RoleSession,
+    text: &str,
+) -> Result<(), CrewRunnerError> {
+    let message_id = session.next_message_id(run_id);
+    let required = RequiredText::new(text)
+        .ok_or_else(|| CrewRunnerError::Protocol("role prompt must not be blank".to_owned()))?;
+    ctx.providers
+        .agent(session.assignment.provider)
+        .map_err(CrewRunnerError::Unavailable)?
+        .send(
+            session.thread_id.clone(),
+            message_id,
+            vec![MessageInput::Text { text: required }],
+            MessageOrigin::User,
+        )
+        .await?;
+    Ok(())
+}
+
+fn fallback_timestamp() -> Result<Timestamp, CrewRunnerError> {
+    Timestamp::now().map_err(|error| CrewRunnerError::Protocol(error.to_string()))
+}

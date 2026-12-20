@@ -9,8 +9,8 @@ use kratos_protocol::{
     CreateThread, CreateWorkspace, Effort, Provider, Seq, Thread, Workspace, WorkspaceId,
 };
 use kratos_store::{
-    NewBoardItem, NewCrewFinding, NewCrewMember, NewCrewRun, NewFeedEntry, NewPlace, Store,
-    StoreError,
+    NewBoardItem, NewCrewCommit, NewCrewFinding, NewCrewMember, NewCrewRun, NewFeedEntry, NewPlace,
+    Store, StoreError,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -420,4 +420,42 @@ fn unknown_crew_run_and_unknown_workspace_return_unknown_refusals() {
     assert_unknown_run(store.board_items(&missing_run), &missing_run);
     assert_unknown_run(store.crew_findings(&missing_run), &missing_run);
     assert_unknown_run(store.crew_feed(&missing_run), &missing_run);
+    assert_unknown_run(store.crew_commits(&missing_run), &missing_run);
+}
+
+#[test]
+fn crew_commits_survive_reopening() {
+    let home = tempfile::tempdir().unwrap();
+    let (run_id, thread_id) = {
+        let mut store = Store::open(home.path()).unwrap();
+        let workspace = seed_workspace(&mut store);
+        let builder = seed_thread(&mut store, &workspace, "builder", "claude");
+        let run = store
+            .create_crew_run(&sample_new_run(&workspace.id))
+            .unwrap();
+        store
+            .record_crew_commit(
+                &run.id,
+                &NewCrewCommit {
+                    round: Round::FIRST,
+                    commit_sha: "1111111111111111111111111111111111111111".to_owned(),
+                    slot_id: RosterSlotId::new("builder".to_owned()),
+                    role: CrewRole::Builder,
+                    thread_id: builder.id.clone(),
+                },
+            )
+            .unwrap();
+        (run.id, builder.id)
+    };
+
+    let reopened = Store::open(home.path()).unwrap();
+    let commits = reopened.crew_commits(&run_id).unwrap();
+    assert_eq!(commits.len(), 1);
+    assert_eq!(commits[0].round, Round::FIRST);
+    assert_eq!(
+        commits[0].commit_sha,
+        "1111111111111111111111111111111111111111"
+    );
+    assert_eq!(commits[0].role, CrewRole::Builder);
+    assert_eq!(commits[0].thread_id, thread_id);
 }

@@ -1,0 +1,828 @@
+#[expect(
+    clippy::unreachable,
+    reason = "shared test harness uses unreachable! on a variant it already ruled out"
+)]
+#[path = "common/mod.rs"]
+mod common;
+
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+
+use kratos_api_client::Client;
+use kratos_engine::crews::runner::{
+    CrewLaunchConfig, CrewRunContext, CrewRunResult, CrewRunner, CrewRunnerError, RoleAssignment,
+};
+use kratos_engine::crews::tools::CrewToolRouter;
+use kratos_engine::hub::Hub;
+use kratos_engine::mcp::McpServer;
+use kratos_engine::providers::claude::ClaudeSettings;
+use kratos_engine::providers::{ProtectedFolders, Providers};
+use kratos_engine::scheduler;
+use kratos_engine::server::{self, ClientToken, ServerState};
+use kratos_engine::store_thread::{self, StoreThread};
+use kratos_engine::usage::UsageTracker;
+use kratos_engine::worktrees::Worktrees;
+use kratos_protocol::crews::{
+    AgentState, CrewRole, CrewRunId, CrewToolRequest, CrewWork, PartState, Phase, RosterSlotId,
+    Round, RunState,
+};
+use kratos_protocol::{
+    Allowance, CreateWorkspace, Effort, Provider, RequiredText, ThreadId, Timestamp, routes,
+};
+use kratos_store::Store;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, oneshot};
+
+use common::{HOUR, ManualClock, RESET, at, fake_rpc, poll_until};
+
+#[derive(Clone, Debug)]
+struct Launch {
+    port: u16,
+    arguments: Vec<String>,
+}
+
+impl Launch {
+    fn flag_arg(&self, flag: &str) -> Option<&str> {
+        self.arguments
+            .windows(2)
+            .find(|pair| pair[0] == flag)
+            .map(|pair| pair[1].as_str())
+    }
+
+    fn has(&self, flag: &str) -> bool {
+        self.arguments.iter().any(|arg| arg == flag)
+    }
+
+    fn thread_id(&self) -> ThreadId {
+        let raw = self
+            .flag_arg("--mcp-config")
+            .expect("crew launch must pass --mcp-config");
+        let parsed: Value = serde_json::from_str(raw).unwrap();
+        let id = parsed["mcpServers"]["kratos"]["env"]["KRATOS_THREAD_ID"]
+            .as_str()
+            .unwrap();
+        ThreadId::new(id.to_owned())
+    }
+
+    fn session_id(&self) -> String {
+        for flag in ["--session-id=", "--resume="] {
+            if let Some(arg) = self.arguments.iter().find(|arg| arg.starts_with(flag)) {
+                return arg.trim_start_matches(flag).to_owned();
+            }
+        }
+        panic!("launch missing session id: {:?}", self.arguments);
+    }
+}
+
+struct TestRig {
+    _root: TempDir,
+    repo: PathBuf,
+    kratos_home: PathBuf,
+    log: PathBuf,
+    clock: Arc<ManualClock>,
+    ctx: CrewRunContext,
+    client: Client,
+    workspace_id: kratos_protocol::WorkspaceId,
+    shutdown: Option<oneshot::Sender<()>>,
+    serving: tokio::task::JoinHandle<std::io::Result<()>>,
+}
+
+impl TestRig {
+    async fn start(test_command: &str) -> TestRig {
+        #[cfg(windows)]
+        kratos_process::contain_current_process().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let kratos_home = root.path().join("kratos");
+        let repo = root.path().join("repo");
+        fs::create_dir_all(&kratos_home).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo, test_command);
+
+        let raw_store = Store::open(&kratos_home).unwrap();
+        let (store, jobs) = store_thread::channel();
+        std::thread::spawn(move || jobs.run(raw_store));
+        let hub = Hub::new(store.clone());
+        let clock = ManualClock::starting_at(at(RESET - HOUR));
+        let usage = UsageTracker::with_clock(clock.clone());
+        let token = ClientToken::issue(&kratos_home).unwrap();
+        let worktrees = Arc::new(Worktrees::open(&kratos_home, "gh".into()).unwrap());
+        let crew_tools = Arc::new(CrewToolRouter::new());
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let log = root.path().join("fake-claude.log");
+        let feed = root.path().join("feed");
+        fs::create_dir_all(&feed).unwrap();
+        let feed_url = format!(
+            "file:///{}",
+            feed.to_string_lossy()
+                .replace('\\', "/")
+                .trim_start_matches('/')
+        );
+        let claude_settings = ClaudeSettings {
+            protected: ProtectedFolders::new(
+                kratos_home.clone(),
+                Some(root.path().join("home/.codex")),
+                Some(root.path().join("home")),
+            ),
+            program: fake_agents::executable("fake-claude"),
+            release_feed: feed_url,
+            claude_home: root.path().join("home"),
+            env_set: vec![
+                ("FAKE_CLAUDE_LOG".into(), log.clone().into()),
+                (
+                    "FAKE_CLAUDE_PLAN".into(),
+                    root.path().join("plan").into_os_string(),
+                ),
+                (
+                    "FAKE_CLAUDE_RELEASE".into(),
+                    root.path().join("release").into_os_string(),
+                ),
+                ("FAKE_CLAUDE_UPDATE_TO".into(), "".into()),
+                ("FAKE_CLAUDE_INSTALL".into(), "".into()),
+                ("FAKE_CLAUDE_UPDATE_DELAY_MS".into(), "0".into()),
+                ("FAKE_CLAUDE_EXIT_DELAY_MS".into(), "0".into()),
+            ],
+            stop_timeout: Duration::from_secs(5),
+            idle_close: Duration::from_secs(30 * 60),
+            report_turn_wait: Duration::from_secs(10),
+            control_timeout: Duration::from_secs(10),
+            max_line_bytes: kratos_claude_client::MAX_LINE_BYTES,
+            restart_wait: Duration::from_millis(1),
+            max_restarts: 5,
+            mcp: Some(McpServer {
+                program: PathBuf::from(env!("CARGO_BIN_EXE_kratos-engine")),
+                home: kratos_home.clone(),
+                port,
+            }),
+        };
+        let (limit_stops, stops) = mpsc::unbounded_channel();
+        let providers = Providers::start_all(
+            Err("codex disabled in crew_first_run test".to_owned()),
+            Ok(claude_settings),
+            &hub,
+            &store,
+            &usage,
+            limit_stops,
+        )
+        .await
+        .unwrap();
+        let scheduler_handle = scheduler::start(
+            hub.clone(),
+            store.clone(),
+            usage.clone(),
+            providers.clone(),
+            stops,
+        )
+        .await
+        .unwrap();
+
+        let state = ServerState {
+            store: store.clone(),
+            hub: hub.clone(),
+            providers: providers.clone(),
+            scheduler: Some(scheduler_handle),
+            usage,
+            token,
+            worktrees: worktrees.clone(),
+            crew_tools: crew_tools.clone(),
+        };
+        let (shutdown, stopped) = oneshot::channel();
+        let serving = tokio::spawn(server::serve(listener, state, async {
+            let _ = stopped.await;
+        }));
+        let client = Client::new(&format!("http://127.0.0.1:{port}"))
+            .unwrap()
+            .with_token_from(&kratos_home);
+        let ws_path = repo.to_string_lossy().into_owned();
+        let workspace = store
+            .call(move |store| {
+                store.create_workspace(&CreateWorkspace {
+                    name: RequiredText::new("repo").unwrap(),
+                    path: RequiredText::new(&ws_path).unwrap(),
+                })
+            })
+            .await
+            .unwrap();
+        let ctx = CrewRunContext {
+            kratos_home,
+            store,
+            hub,
+            providers,
+            worktrees,
+            crew_tools,
+        };
+        TestRig {
+            _root: root,
+            repo,
+            kratos_home: ctx.kratos_home.clone(),
+            log,
+            clock,
+            ctx,
+            client,
+            workspace_id: workspace.id,
+            shutdown: Some(shutdown),
+            serving,
+        }
+    }
+
+    fn launch_config(&self, prompt: &str, branch: &str) -> CrewLaunchConfig {
+        CrewLaunchConfig {
+            workspace_id: self.workspace_id.clone(),
+            project: self.repo.clone(),
+            title: "Add greeting".to_owned(),
+            prompt: prompt.to_owned(),
+            crew_branch: branch.to_owned(),
+            orchestrator: role("orchestrator", CrewRole::Orchestrator, "claude-opus-4-6"),
+            builder: role("builder", CrewRole::Builder, "claude-sonnet-4-6"),
+            reviewer: role("reviewer", CrewRole::Reviewer, "claude-haiku-4-5"),
+        }
+    }
+
+    fn launches(&self) -> Vec<Launch> {
+        let Ok(text) = fs::read_to_string(&self.log) else {
+            return Vec::new();
+        };
+        text.lines()
+            .map(|line| {
+                let value: Value = serde_json::from_str(line).unwrap();
+                Launch {
+                    port: value["port"].as_u64().unwrap().try_into().unwrap(),
+                    arguments: serde_json::from_value(value["arguments"].clone()).unwrap(),
+                }
+            })
+            .collect()
+    }
+
+    async fn wait_launch(
+        &self,
+        index: usize,
+        run_task: &mut tokio::task::JoinHandle<Result<CrewRunResult, CrewRunnerError>>,
+    ) -> Launch {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(launch) = self.launches().get(index).cloned() {
+                return launch;
+            }
+            if run_task.is_finished() {
+                let outcome = run_task.await.unwrap();
+                panic!(
+                    "crew runner exited before fake-claude launch {}: {outcome:?}",
+                    index + 1
+                );
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "expected fake-claude launch {}",
+                index + 1
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn role_of(&self, thread_id: &ThreadId) -> (CrewRunId, CrewRole) {
+        let lookup = thread_id.clone();
+        let member = self
+            .ctx
+            .store
+            .call(move |store| store.crew_member_by_thread(&lookup))
+            .await
+            .unwrap()
+            .expect("launch thread must belong to crew run");
+        (member.run_id, member.role)
+    }
+
+    async fn call_crew_tool(&self, thread_id: &ThreadId, name: &str, arguments: Value) -> Value {
+        let client = self.client.clone().acting_for(thread_id.clone());
+        let request = CrewToolRequest {
+            name: name.to_owned(),
+            arguments,
+        };
+        tokio::task::spawn_blocking(move || {
+            let reply = client.post(routes::CREW_MCP_CALL, &request).unwrap();
+            assert_eq!(reply.status, 200, "crew tool refused: {:?}", reply.body);
+            reply.body
+        })
+        .await
+        .unwrap()
+    }
+
+    async fn stop(mut self) {
+        self.ctx.providers.shutdown().await;
+        if let Some(sender) = self.shutdown.take() {
+            let _ = sender.send(());
+        }
+        let _ = self.serving.await;
+    }
+}
+
+fn role(slot: &str, role: CrewRole, model: &str) -> RoleAssignment {
+    RoleAssignment {
+        slot_id: RosterSlotId::new(slot.to_owned()),
+        role,
+        provider: Provider::Claude,
+        model: model.to_owned(),
+        effort: Effort::Low,
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+fn init_repo(dir: &Path, test_command: &str) {
+    git(dir, &["init", "-b", "main"]);
+    git(dir, &["config", "user.name", "Test"]);
+    git(dir, &["config", "user.email", "test@example.com"]);
+    fs::write(
+        dir.join("AGENTS.md"),
+        "# Repo AGENTS rule: keep it simple\n",
+    )
+    .unwrap();
+    fs::write(dir.join("CLAUDE.md"), "# Repo CLAUDE rule: write tests\n").unwrap();
+    fs::write(dir.join("app.txt"), "v1\n").unwrap();
+    fs::write(dir.join("check.txt"), test_command).unwrap();
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-m", "base"]);
+}
+
+async fn next_user_message(launch: &Launch, seen: &mut HashSet<String>) -> (String, String) {
+    let found = poll_until(|| {
+        let already_seen = seen.clone();
+        async move {
+            let frames = fake_rpc(launch.port, "test/received", json!({}))
+                .await
+                .ok_or_else(|| "fake_rpc returned None".to_owned())?;
+            let Some(rows) = frames.as_array() else {
+                return Err("received frames not array".to_owned());
+            };
+            for row in rows {
+                if row["type"] == "user" {
+                    let uuid = row["uuid"].as_str().unwrap_or("").to_owned();
+                    if !uuid.is_empty() && !already_seen.contains(&uuid) {
+                        let text = row["message"]["content"][0]["text"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_owned();
+                        return Ok((uuid, text));
+                    }
+                }
+            }
+            Err("waiting for next user message on fake-claude".to_owned())
+        }
+    })
+    .await;
+    seen.insert(found.0.clone());
+    found
+}
+
+async fn emit_init(launch: &Launch) {
+    let session = launch.session_id();
+    fake_rpc(
+        launch.port,
+        "test/emit",
+        json!({
+            "message": {
+                "type": "system",
+                "subtype": "init",
+                "model": "claude-test",
+                "session_id": session
+            }
+        }),
+    )
+    .await
+    .unwrap();
+}
+
+async fn emit_accept_and_finish(launch: &Launch, uuid: &str) {
+    let session = launch.session_id();
+    fake_rpc(
+        launch.port,
+        "test/emit",
+        json!({
+            "message": {
+                "type": "user",
+                "isReplay": true,
+                "uuid": uuid,
+                "session_id": session,
+                "message": { "role": "user", "content": [] },
+                "parent_tool_use_id": null
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    fake_rpc(
+        launch.port,
+        "test/emit",
+        json!({
+            "message": {
+                "type": "result",
+                "subtype": "success",
+                "is_error": false,
+                "result": "Done",
+                "user_message_uuids": [uuid]
+            }
+        }),
+    )
+    .await
+    .unwrap();
+}
+
+async fn emit_limit_stop(launch: &Launch, uuid: &str) {
+    let session = launch.session_id();
+    fake_rpc(
+        launch.port,
+        "test/emit",
+        json!({
+            "message": {
+                "type": "user",
+                "isReplay": true,
+                "uuid": uuid,
+                "session_id": session,
+                "message": { "role": "user", "content": [] },
+                "parent_tool_use_id": null
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    fake_rpc(
+        launch.port,
+        "test/emit",
+        json!({
+            "message": {
+                "type": "rate_limit_event",
+                "uuid": "00000000-0000-4000-8000-0000000000e1",
+                "session_id": session,
+                "rate_limit_info": {
+                    "status": "rejected",
+                    "rateLimitType": "five_hour",
+                    "resetsAt": RESET
+                }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    fake_rpc(
+        launch.port,
+        "test/emit",
+        json!({
+            "message": {
+                "type": "result",
+                "subtype": "error_during_execution",
+                "is_error": true,
+                "errors": ["Claude usage limit reached"],
+                "user_message_uuids": [uuid]
+            }
+        }),
+    )
+    .await
+    .unwrap();
+}
+
+fn measured(seconds: u64) -> String {
+    let stamp = Timestamp::at(at(seconds)).unwrap();
+    format!("{}.000000+00:00", &stamp.as_str()[..19])
+}
+
+fn sample_finding(problem: &str) -> Value {
+    json!({
+        "severity": "important",
+        "kind": "bug",
+        "class": "logic",
+        "location": { "path": "app.txt", "line": 1 },
+        "problem": problem,
+        "evidence": "observed r1-buggy",
+        "fixed_when": "app.txt contains r2-fixed",
+        "probes": ["check app.txt"]
+    })
+}
+
+fn pass_command() -> &'static str {
+    if cfg!(windows) {
+        "cmd /C exit 0"
+    } else {
+        "true"
+    }
+}
+
+#[tokio::test]
+async fn the_round_2_reviewer_gets_r1_to_r2_and_the_open_ids() {
+    let prompt = "Add a clean greeting helper without touching unrelated files.";
+    let rig = TestRig::start(pass_command()).await;
+    let ctx = rig.ctx.clone();
+    let config = rig.launch_config(prompt, "add-greeting");
+    let mut run_task = tokio::spawn(async move { CrewRunner::start_and_run(&ctx, config).await });
+
+    let orch_launch = rig.wait_launch(0, &mut run_task).await;
+    assert!(orch_launch.has("--strict-mcp-config"));
+    assert!(orch_launch.flag_arg("--mcp-config").is_some());
+    let orch_id = orch_launch.thread_id();
+    let (run_id, orch_role) = rig.role_of(&orch_id).await;
+    assert_eq!(orch_role, CrewRole::Orchestrator);
+
+    let mut orch_seen = HashSet::new();
+    let (u1, orch_text) = next_user_message(&orch_launch, &mut orch_seen).await;
+    assert!(orch_text.starts_with(prompt), "{orch_text}");
+    assert!(orch_text.contains("AGENTS.md"), "{orch_text}");
+    assert!(orch_text.contains("CLAUDE.md"), "{orch_text}");
+    assert!(orch_text.contains("claude-sonnet-4-6"), "{orch_text}");
+    assert!(orch_text.contains("claude-haiku-4-5"), "{orch_text}");
+    assert!(orch_text.contains("low"), "{orch_text}");
+
+    let spec_path = rig
+        .kratos_home
+        .join("crews")
+        .join(run_id.as_str())
+        .join("spec.md");
+    fs::write(&spec_path, "# Spec\nUpdate app.txt.\n").unwrap();
+    rig.call_crew_tool(
+        &orch_id,
+        "set_contract",
+        json!({ "test_command": pass_command() }),
+    )
+    .await;
+    rig.call_crew_tool(
+        &orch_id,
+        "dispatch_builder",
+        json!({ "instructions": "Update app.txt to implement greeting." }),
+    )
+    .await;
+    emit_init(&orch_launch).await;
+    emit_accept_and_finish(&orch_launch, &u1).await;
+
+    let builder_launch = rig.wait_launch(1, &mut run_task).await;
+    assert!(builder_launch.has("--strict-mcp-config"));
+    let builder_id = builder_launch.thread_id();
+    let (_, builder_role) = rig.role_of(&builder_id).await;
+    assert_eq!(builder_role, CrewRole::Builder);
+
+    let put_status = {
+        let client = rig.client.clone();
+        let target = builder_id.clone();
+        tokio::task::spawn_blocking(move || {
+            client
+                .put(
+                    &routes::thread_settings(&target),
+                    &json!({ "permission": "ask_me" }),
+                )
+                .unwrap()
+                .status
+        })
+        .await
+        .unwrap()
+    };
+    assert_eq!(put_status, 409);
+
+    let mut builder_seen = HashSet::new();
+    let (b1, _) = next_user_message(&builder_launch, &mut builder_seen).await;
+    let wt_path = find_builder_worktree(&rig.ctx.store, &builder_id).await;
+    assert_eq!(git(&wt_path, &["branch", "--show-current"]), "add-greeting");
+    fs::write(wt_path.join("app.txt"), "r1-buggy\n").unwrap();
+    rig.call_crew_tool(&builder_id, "ready", json!({ "summary": "Round 1 done" }))
+        .await;
+    emit_init(&builder_launch).await;
+    emit_accept_and_finish(&builder_launch, &b1).await;
+
+    let rev_launch = rig.wait_launch(2, &mut run_task).await;
+    assert!(rev_launch.has("--strict-mcp-config"));
+    let rev_id = rev_launch.thread_id();
+    let (_, rev_role) = rig.role_of(&rev_id).await;
+    assert_eq!(rev_role, CrewRole::Reviewer);
+
+    let mut rev_seen = HashSet::new();
+    let (r1, rev1_text) = next_user_message(&rev_launch, &mut rev_seen).await;
+    assert!(rev1_text.contains(prompt), "{rev1_text}");
+    assert!(rev1_text.contains("r1-buggy"), "{rev1_text}");
+    rig.call_crew_tool(
+        &rev_id,
+        "submit_review",
+        json!({ "summary": "Found F1", "findings": [sample_finding("buggy greeting")] }),
+    )
+    .await;
+    emit_init(&rev_launch).await;
+    emit_accept_and_finish(&rev_launch, &r1).await;
+
+    let (u2, _) = next_user_message(&orch_launch, &mut orch_seen).await;
+    rig.call_crew_tool(&orch_id, "send_back", json!({ "feedback": "Fix F1" }))
+        .await;
+    emit_accept_and_finish(&orch_launch, &u2).await;
+
+    let (b2, _) = next_user_message(&builder_launch, &mut builder_seen).await;
+    fs::write(wt_path.join("app.txt"), "r2-fixed\n").unwrap();
+    rig.call_crew_tool(&builder_id, "ready", json!({ "summary": "Fixed F1" }))
+        .await;
+    emit_accept_and_finish(&builder_launch, &b2).await;
+
+    let (r2, rev2_text) = next_user_message(&rev_launch, &mut rev_seen).await;
+    assert!(rev2_text.contains("r1-buggy"), "{rev2_text}");
+    assert!(rev2_text.contains("r2-fixed"), "{rev2_text}");
+    assert!(!rev2_text.contains("-v1\n"), "{rev2_text}");
+    assert!(rev2_text.contains("F1"), "{rev2_text}");
+    rig.call_crew_tool(
+        &rev_id,
+        "submit_review",
+        json!({ "summary": "F1 resolved", "findings": [], "resolved_finding_ids": ["F1"] }),
+    )
+    .await;
+    emit_accept_and_finish(&rev_launch, &r2).await;
+
+    let (u3, _) = next_user_message(&orch_launch, &mut orch_seen).await;
+    rig.call_crew_tool(
+        &orch_id,
+        "declare_done",
+        json!({ "summary": "Greeting complete" }),
+    )
+    .await;
+    emit_accept_and_finish(&orch_launch, &u3).await;
+
+    let result = run_task.await.unwrap().unwrap();
+    assert_eq!(result.run.run.state, RunState::NoPrYet(CrewWork::Finished));
+    assert_eq!(result.builder_worktree.branch, "add-greeting");
+
+    let commits = rig
+        .ctx
+        .store
+        .call(move |store| store.crew_commits(&run_id))
+        .await
+        .unwrap();
+    assert_eq!(commits.len(), 2);
+    assert_eq!(commits[0].round, Round::FIRST);
+    assert_eq!(commits[0].role, CrewRole::Builder);
+    assert_eq!(commits[0].thread_id, result.builder_thread);
+    assert_eq!(commits[1].round, Round::new(2).unwrap());
+    assert_eq!(commits[1].role, CrewRole::Builder);
+    assert_eq!(commits[1].thread_id, result.builder_thread);
+
+    let log_text = git(
+        &result.builder_worktree.path,
+        &["log", "-n", "2", "--format=%B"],
+    );
+    assert!(!log_text.contains("Kratos-Agent:"), "{log_text}");
+    assert!(!log_text.contains("Kratos-Thread:"), "{log_text}");
+
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn a_usage_limit_waits_and_resumes_in_the_same_place() {
+    let rig = TestRig::start(pass_command()).await;
+    let ctx = rig.ctx.clone();
+    let config = rig.launch_config("Implement feature X.", "feature-x");
+    let mut run_task = tokio::spawn(async move { CrewRunner::start_and_run(&ctx, config).await });
+
+    let orch_launch = rig.wait_launch(0, &mut run_task).await;
+    let orch_id = orch_launch.thread_id();
+    let (run_id, _) = rig.role_of(&orch_id).await;
+    let mut orch_seen = HashSet::new();
+    let (u1, _) = next_user_message(&orch_launch, &mut orch_seen).await;
+    let spec_path = rig
+        .kratos_home
+        .join("crews")
+        .join(run_id.as_str())
+        .join("spec.md");
+    fs::write(&spec_path, "# Spec\nUpdate app.txt.\n").unwrap();
+    rig.call_crew_tool(
+        &orch_id,
+        "set_contract",
+        json!({ "test_command": pass_command() }),
+    )
+    .await;
+    rig.call_crew_tool(
+        &orch_id,
+        "dispatch_builder",
+        json!({ "instructions": "Implement feature X." }),
+    )
+    .await;
+    emit_init(&orch_launch).await;
+    emit_accept_and_finish(&orch_launch, &u1).await;
+
+    let builder_launch = rig.wait_launch(1, &mut run_task).await;
+    let builder_id = builder_launch.thread_id();
+    let wt_path = find_builder_worktree(&rig.ctx.store, &builder_id).await;
+    let mut builder_seen = HashSet::new();
+    let (b1, _) = next_user_message(&builder_launch, &mut builder_seen).await;
+    emit_init(&builder_launch).await;
+    poll_until(|| async {
+        match rig.ctx.providers.claude.as_ref().ok() {
+            Some(_) => Ok(()),
+            None => Err("claude unavailable".to_owned()),
+        }
+    })
+    .await;
+    fake_rpc(
+        builder_launch.port,
+        "test/usage",
+        json!({
+            "fiveHour": { "utilization": 5, "resetsAt": measured(RESET + 5 * HOUR) },
+            "sevenDay": { "utilization": 7, "resetsAt": measured(RESET + 100 * HOUR) }
+        }),
+    )
+    .await
+    .unwrap();
+    let _ = Allowance::Allowed;
+    emit_limit_stop(&builder_launch, &b1).await;
+
+    let waiting_run_id = run_id.clone();
+    poll_until(|| async {
+        let lookup = waiting_run_id.clone();
+        let stored = rig
+            .ctx
+            .store
+            .call(move |store| store.crew_run(&lookup))
+            .await
+            .map_err(|e| e.to_string())?;
+        let waiting = matches!(
+            stored.run.state,
+            RunState::NoPrYet(CrewWork::InPhase(Phase::Building { round, ref parts }))
+                if round == Round::FIRST
+                    && matches!(
+                        parts.head().state,
+                        PartState::BuilderWorking(AgentState::PausedForUsageLimit { .. })
+                    )
+        );
+        if waiting {
+            Ok(())
+        } else {
+            Err(format!(
+                "expected WaitingForUsageLimit, got {:?}",
+                stored.run.state
+            ))
+        }
+    })
+    .await;
+
+    rig.clock.wait_for_wake_up_at(at(RESET)).await;
+    fake_rpc(
+        builder_launch.port,
+        "test/usage",
+        json!({
+            "fiveHour": { "utilization": 0, "resetsAt": measured(RESET + 5 * HOUR) },
+            "sevenDay": { "utilization": 7, "resetsAt": measured(RESET + 100 * HOUR) }
+        }),
+    )
+    .await
+    .unwrap();
+    rig.clock.advance_to(at(RESET + 1));
+
+    let (b2, _) = next_user_message(&builder_launch, &mut builder_seen).await;
+    fs::write(wt_path.join("app.txt"), "feature-x-done\n").unwrap();
+    rig.call_crew_tool(
+        &builder_id,
+        "ready",
+        json!({ "summary": "Done after wait" }),
+    )
+    .await;
+    emit_accept_and_finish(&builder_launch, &b2).await;
+
+    let rev_launch = rig.wait_launch(2, &mut run_task).await;
+    let rev_id = rev_launch.thread_id();
+    let mut rev_seen = HashSet::new();
+    let (r1, _) = next_user_message(&rev_launch, &mut rev_seen).await;
+    rig.call_crew_tool(
+        &rev_id,
+        "submit_review",
+        json!({ "summary": "Looks good", "findings": [] }),
+    )
+    .await;
+    emit_init(&rev_launch).await;
+    emit_accept_and_finish(&rev_launch, &r1).await;
+
+    let (u2, _) = next_user_message(&orch_launch, &mut orch_seen).await;
+    rig.call_crew_tool(&orch_id, "declare_done", json!({ "summary": "All done" }))
+        .await;
+    emit_accept_and_finish(&orch_launch, &u2).await;
+
+    let result = run_task.await.unwrap().unwrap();
+    assert_eq!(result.run.run.state, RunState::NoPrYet(CrewWork::Finished));
+
+    rig.stop().await;
+}
+
+async fn find_builder_worktree(store: &StoreThread, builder_id: &ThreadId) -> PathBuf {
+    let lookup = builder_id.clone();
+    let stored = store
+        .call(move |store| store.provider_thread(&lookup))
+        .await
+        .unwrap();
+    PathBuf::from(stored.folder)
+}

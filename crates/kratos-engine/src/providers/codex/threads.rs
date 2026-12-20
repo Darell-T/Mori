@@ -12,20 +12,28 @@ use super::recovery::{EndingTurn, RecordedTurnEnd, SettlingTurn};
 use crate::providers::changes::ChangesRecorder;
 use crate::providers::stops::{StopRequest, answer_stops};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ThreadKind {
+    Normal,
+    Crew,
+}
+
 pub(super) struct ThreadState {
     pub folder: String,
     pub settings: ThreadSettings,
     pub turn_settings: Option<ThreadSettings>,
+    pub kind: ThreadKind,
     pub link: ThreadLink,
     pub requests_outside_turn: WaitingRequests,
 }
 
 impl ThreadState {
-    pub(super) fn new(folder: String, settings: ThreadSettings) -> ThreadState {
+    pub(super) fn new(folder: String, settings: ThreadSettings, kind: ThreadKind) -> ThreadState {
         ThreadState {
             folder,
             turn_settings: None,
             settings,
+            kind,
             link: ThreadLink::Detached,
             requests_outside_turn: WaitingRequests::default(),
         }

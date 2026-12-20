@@ -8,7 +8,7 @@ use tokio::sync::{mpsc, oneshot};
 use super::actor::{Actor, Connected, Done, ProviderLifecycle, Reply, SessionEvent};
 use super::threads::{
     NativeSession, OpenSession, OpeningSession, Session, SessionConfig, Start, TakenProcess,
-    TakenSession, ThreadState, Waiter,
+    TakenSession, ThreadKind, ThreadState, Waiter,
 };
 use super::{ClaudeSettings, ProviderError, hooks, permissions, release, wire};
 
@@ -37,9 +37,21 @@ impl Actor {
             Some(stored) => NativeSession::Recorded(stored),
             None => NativeSession::Unrecorded(wire::new_session(thread_id, stored.ended_sessions)),
         };
+        let lookup = thread_id.clone();
+        let kind = match self
+            .store
+            .call(move |store| store.crew_member_by_thread(&lookup))
+            .await?
+        {
+            Some(member) => ThreadKind::Crew {
+                role: member.role,
+                run_id: member.run_id,
+            },
+            None => ThreadKind::Normal,
+        };
         self.threads.insert(
             thread_id.clone(),
-            ThreadState::new(stored.folder, stored.settings, session),
+            ThreadState::new(stored.folder, stored.settings, kind, session),
         );
         Ok(())
     }
@@ -475,7 +487,11 @@ fn launch(
     launch.permission_mode = config.mode;
     launch.setting_sources = vec![SettingSource::User];
     if let Some(mcp) = &settings.mcp {
-        launch.mcp_config = McpConfig::Add(mcp.claude_config(thread_id));
+        let config_json = mcp.claude_config(thread_id);
+        launch.mcp_config = match thread.kind {
+            ThreadKind::Normal => McpConfig::Add(config_json),
+            ThreadKind::Crew { .. } => McpConfig::Only(config_json),
+        };
     }
     launch.disallowed_tools = DISALLOWED_TOOLS.map(str::to_owned).to_vec();
     launch.env_set = settings.env_set.clone();

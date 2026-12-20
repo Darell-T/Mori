@@ -117,6 +117,17 @@ pub(super) async fn put_settings(
     body: Body,
 ) -> Result<Response, ApiError> {
     let thread_id = path(id)?;
+    let lookup = thread_id.clone();
+    if state
+        .store
+        .call(move |store| store.crew_member_by_thread(&lookup))
+        .await?
+        .is_some()
+    {
+        return Err(ApiError::conflict(
+            "Crew thread settings are fixed for the run.",
+        ));
+    }
     let agent = state.agent(&thread_id).await?;
     let settings: ThreadSettings = read_json(body).await?;
     agent.set_settings(thread_id.clone(), settings).await?;

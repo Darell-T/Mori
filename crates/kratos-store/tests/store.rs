@@ -16,7 +16,7 @@ use rusqlite::types::Value;
 use serde_json::json;
 use tempfile::TempDir;
 
-const STEPS: [&str; 13] = [
+const STEPS: [&str; 14] = [
     include_str!("../migrations/0001_workspaces_and_threads.sql"),
     include_str!("../migrations/0002_codex_threads.sql"),
     include_str!("../migrations/0003_claude_threads.sql"),
@@ -30,6 +30,7 @@ const STEPS: [&str; 13] = [
     include_str!("../migrations/0011_thread_effort.sql"),
     include_str!("../migrations/0012_thread_effort_ultra.sql"),
     include_str!("../migrations/0013_crews.sql"),
+    include_str!("../migrations/0014_crew_commits.sql"),
 ];
 
 fn home() -> TempDir {

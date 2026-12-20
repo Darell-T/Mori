@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use kratos_claude_client::{CanUseTool, ControlRequest, IncomingControl};
+use kratos_protocol::crews::CrewRole;
 use kratos_protocol::{
     ApprovalRequest, CappedText, ExtraAccess, Question, QuestionId, QuestionItem, QuestionOption,
     ThreadId,
@@ -15,6 +16,8 @@ use super::paths;
 use super::policy::{self, Action, Decision};
 use super::requests::{PendingApproval, PendingQuestion, QuestionAsker};
 use super::shell::{self, Shell};
+use super::threads::ThreadKind;
+use crate::providers::paths::resolve_destination;
 use crate::providers::writes;
 
 pub(super) fn startup(control: IncomingControl) {
@@ -42,7 +45,12 @@ pub(super) fn edit_path<'a>(tool: &str, input: &'a Value) -> Option<&'a str> {
     input[key].as_str().filter(|path| is_clean_text(path))
 }
 
-fn action(tool: &CanUseTool, folder: &str, protected: &ProtectedFolders) -> Action {
+fn action(
+    tool: &CanUseTool,
+    folder: &str,
+    protected: &ProtectedFolders,
+    kind: &ThreadKind,
+) -> Action {
     if !tool.input.is_object() {
         return Action::Invalid;
     }
@@ -50,7 +58,9 @@ fn action(tool: &CanUseTool, folder: &str, protected: &ProtectedFolders) -> Acti
         return shell::action(shell, &tool.input);
     }
     match tool.tool_name.as_str() {
-        "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => file_action(tool, folder, protected),
+        "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => {
+            file_action(tool, folder, protected, kind)
+        }
         "Read" | "Glob" | "Grep" => local_read_action(tool, folder, protected),
         _ => simple_tool_action(tool),
     }
@@ -272,7 +282,12 @@ impl Actor {
         };
         let decision = policy::decide(
             thread.turn_settings(),
-            action(&tool, &thread.folder, &self.settings.protected),
+            action(
+                &tool,
+                &thread.folder,
+                &self.settings.protected,
+                &thread.kind,
+            ),
         );
         let approval = |control| PendingApproval {
             control,
@@ -337,15 +352,42 @@ fn approval_text(text: &str) -> String {
     )
 }
 
-fn file_action(tool: &CanUseTool, folder: &str, protected: &ProtectedFolders) -> Action {
+fn file_action(
+    tool: &CanUseTool,
+    folder: &str,
+    protected: &ProtectedFolders,
+    kind: &ThreadKind,
+) -> Action {
     let Some(path) = edit_path(&tool.tool_name, &tool.input) else {
         return Action::Invalid;
     };
     let Some(target) = paths::expand(path, Path::new(folder), protected.home()) else {
         return Action::Invalid;
     };
+    if is_orchestrator_spec(&target, protected, kind) {
+        return Action::Free;
+    }
     match writes::destination(&target, Path::new(folder), protected) {
         Ok(destination) => Action::File(destination),
         Err(_) => Action::Invalid,
+    }
+}
+
+fn is_orchestrator_spec(target: &Path, protected: &ProtectedFolders, kind: &ThreadKind) -> bool {
+    let ThreadKind::Crew {
+        role: CrewRole::Orchestrator,
+        run_id,
+    } = kind
+    else {
+        return false;
+    };
+    let spec_path = protected
+        .kratos_home()
+        .join("crews")
+        .join(run_id.as_str())
+        .join("spec.md");
+    match (resolve_destination(target), resolve_destination(&spec_path)) {
+        (Ok(actual), Ok(expected)) => actual == expected,
+        _ => false,
     }
 }

@@ -319,6 +319,13 @@ impl ApiError {
         }
     }
 
+    pub(super) fn conflict(message: impl Into<String>) -> ApiError {
+        ApiError {
+            status: StatusCode::CONFLICT,
+            message: message.into(),
+        }
+    }
+
     pub(crate) fn body_too_large() -> ApiError {
         ApiError {
             status: StatusCode::PAYLOAD_TOO_LARGE,

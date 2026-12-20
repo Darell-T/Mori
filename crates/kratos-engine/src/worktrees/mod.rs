@@ -220,6 +220,51 @@ impl Worktrees {
         self.branch_of(worktree).await
     }
 
+    pub(crate) async fn shared_dir(&self, project: &Path) -> Result<String, PlaceError> {
+        let repository = self.repository_of(project).await?;
+        text(&repository.shared)
+    }
+
+    pub(crate) async fn rename_branch(
+        &self,
+        worktree: &Path,
+        new_branch: &str,
+    ) -> Result<(), PlaceError> {
+        let check = ["check-ref-format", "--branch", new_branch];
+        self.git.run(worktree, &check, git::QUICK).await?;
+        let rename = ["branch", "-m", "--", new_branch];
+        self.git.run(worktree, &rename, git::QUICK).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn commit_all_if_dirty(
+        &self,
+        worktree: &Path,
+        message: &str,
+    ) -> Result<String, PlaceError> {
+        let status = self
+            .git
+            .run(worktree, &["status", "--porcelain"], git::QUICK)
+            .await?;
+        if !status.trim().is_empty() {
+            self.git.run(worktree, &["add", "-A"], git::QUICK).await?;
+            self.git
+                .run(worktree, &["commit", "-m", message], CHECKOUT)
+                .await?;
+        }
+        self.head_commit(worktree).await
+    }
+
+    pub(crate) async fn diff_range(
+        &self,
+        folder: &Path,
+        from_commit: &str,
+        to_commit: &str,
+    ) -> Result<String, PlaceError> {
+        let range = format!("{from_commit}..{to_commit}");
+        Ok(self.git.run(folder, &["diff", &range], git::QUICK).await?)
+    }
+
     pub(crate) async fn sync_detached_copy(
         &self,
         project: &Path,
@@ -305,7 +350,7 @@ impl Worktrees {
         Err(PlaceError::NoFreeName(stem))
     }
 
-    async fn head_commit(&self, top: &Path) -> Result<String, PlaceError> {
+    pub(crate) async fn head_commit(&self, top: &Path) -> Result<String, PlaceError> {
         let args = ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"];
         self.git.run(top, &args, git::QUICK).await.map_err(|error| {
             if error.exited_with(1) {

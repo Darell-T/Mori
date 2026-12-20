@@ -1,0 +1,29 @@
+param(
+    [ValidateSet('all-claude', 'mixed', 'both')]
+    [string]$Lane = 'both',
+    [string]$ClaudeModel = 'haiku',
+    [string]$CodexModel = 'gpt-5.4-mini'
+)
+
+$ErrorActionPreference = 'Stop'
+Write-Warning 'Running real crew CLI lanes spends real usage on your Claude/Codex accounts.'
+
+$env:KRATOS_REAL_CLAUDE_MODEL = $ClaudeModel
+$env:KRATOS_REAL_CODEX_MODEL = $CodexModel
+
+$filter = switch ($Lane) {
+    'all-claude' { 'real_crew_all_claude_adds_a_function_and_reaches_ready' }
+    'mixed' { 'real_crew_mixed_claude_builder_and_codex_reviewer_reaches_ready' }
+    'both' { '' }
+}
+
+$args = @('test', '-p', 'kratos-engine', '--test', 'real_crew', '--locked')
+if ($filter -ne '') {
+    $args += $filter
+}
+$args += @('--', '--ignored', '--nocapture')
+
+& cargo @args
+if ($LASTEXITCODE -ne 0) {
+    exit $LASTEXITCODE
+}

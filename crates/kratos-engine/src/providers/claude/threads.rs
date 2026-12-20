@@ -1,6 +1,7 @@
 use std::time::{Duration, Instant};
 
 use kratos_claude_client::{Claude, PermissionMode, SessionId};
+use kratos_protocol::crews::{CrewRole, CrewRunId};
 use kratos_protocol::{MessageId, ReportFormat, SlashCommand, ThreadSettings, Timestamp, TurnId};
 use tokio::sync::oneshot;
 use tokio::task::AbortHandle;
@@ -604,9 +605,16 @@ enum TurnKind {
     BackgroundReport,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ThreadKind {
+    Normal,
+    Crew { role: CrewRole, run_id: CrewRunId },
+}
+
 pub(super) struct ThreadState {
     pub folder: String,
     pub settings: ThreadSettings,
+    pub kind: ThreadKind,
     pub session_record: NativeSession,
     pub session: Session,
     pub epoch: u64,
@@ -618,11 +626,13 @@ impl ThreadState {
     pub(super) fn new(
         folder: String,
         settings: ThreadSettings,
+        kind: ThreadKind,
         session_record: NativeSession,
     ) -> ThreadState {
         ThreadState {
             folder,
             settings,
+            kind,
             session_record,
             session: Session::Closed,
             epoch: 0,

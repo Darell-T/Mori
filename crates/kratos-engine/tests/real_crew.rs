@@ -1,0 +1,336 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+
+use kratos_claude_client::locate_claude;
+use kratos_codex_client::locate_codex;
+use kratos_command_safety::DangerousCommandPlatform;
+use kratos_engine::config::codex_home_from_env;
+use kratos_engine::crews::runner::{CrewLaunchConfig, CrewRunContext, CrewRunner, RoleAssignment};
+use kratos_engine::crews::tools::CrewToolRouter;
+use kratos_engine::hub::Hub;
+use kratos_engine::mcp::McpServer;
+use kratos_engine::providers::claude::ClaudeSettings;
+use kratos_engine::providers::codex::CodexSettings;
+use kratos_engine::providers::{ProtectedFolders, Providers};
+use kratos_engine::scheduler;
+use kratos_engine::server::{self, ClientToken, ServerState};
+use kratos_engine::store_thread;
+use kratos_engine::usage::UsageTracker;
+use kratos_engine::worktrees::Worktrees;
+use kratos_protocol::crews::{CrewRole, CrewWork, RosterSlotId, RunState};
+use kratos_protocol::{CreateWorkspace, Effort, Provider, RequiredText};
+use kratos_store::Store;
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, oneshot};
+
+fn claude_model() -> String {
+    std::env::var("KRATOS_REAL_CLAUDE_MODEL")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "haiku".to_owned())
+}
+
+fn codex_model() -> String {
+    std::env::var("KRATOS_REAL_CODEX_MODEL")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "gpt-5.4-mini".to_owned())
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+fn init_tiny_crate(dir: &Path) {
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname = \"tiny-crew-sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src/lib.rs"),
+        "pub fn greet(name: &str) -> String {\n    format!(\"hello, {name}\")\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("AGENTS.md"),
+        "Keep changes minimal and run `cargo test`.\n",
+    )
+    .unwrap();
+    git(dir, &["init", "-b", "main"]);
+    git(dir, &["config", "user.name", "Test"]);
+    git(dir, &["config", "user.email", "test@example.com"]);
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-m", "initial tiny crate"]);
+}
+
+struct RealRig {
+    _root: TempDir,
+    repo: PathBuf,
+    workspace_id: kratos_protocol::WorkspaceId,
+    ctx: CrewRunContext,
+    shutdown: Option<oneshot::Sender<()>>,
+    serving: tokio::task::JoinHandle<std::io::Result<()>>,
+}
+
+impl RealRig {
+    async fn start(include_codex: bool) -> RealRig {
+        #[cfg(windows)]
+        kratos_process::contain_current_process().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let kratos_home = root.path().join("kratos");
+        let repo = root.path().join("repo");
+        let server_dir = root.path().join("server");
+        fs::create_dir_all(&kratos_home).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&server_dir).unwrap();
+        init_tiny_crate(&repo);
+
+        let user_home = std::env::home_dir();
+        let codex_home = codex_home_from_env(user_home.as_deref());
+        let protected = ProtectedFolders::new(kratos_home.clone(), codex_home, user_home.clone());
+
+        let raw_store = Store::open(&kratos_home).unwrap();
+        let (store, jobs) = store_thread::channel();
+        std::thread::spawn(move || jobs.run(raw_store));
+        let hub = Hub::new(store.clone());
+        let usage = UsageTracker::default();
+        let token = ClientToken::issue(&kratos_home).unwrap();
+        let worktrees = Arc::new(Worktrees::open(&kratos_home, "gh".into()).unwrap());
+        let crew_tools = Arc::new(CrewToolRouter::new());
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mcp = McpServer {
+            program: PathBuf::from(env!("CARGO_BIN_EXE_kratos-engine")),
+            home: kratos_home.clone(),
+            port,
+        };
+        let path_env = std::env::var_os("PATH");
+        let claude_exe = locate_claude(
+            std::env::var_os("KRATOS_REAL_CLAUDE_EXE").as_deref(),
+            path_env.as_deref(),
+        )
+        .unwrap();
+        let claude_settings = ClaudeSettings {
+            protected: protected.clone(),
+            program: claude_exe,
+            release_feed: "https://downloads.claude.ai/claude-code-releases".to_owned(),
+            claude_home: user_home.expect("user home required").join(".claude"),
+            env_set: Vec::new(),
+            stop_timeout: Duration::from_secs(10),
+            idle_close: Duration::from_secs(30 * 60),
+            report_turn_wait: Duration::from_secs(10),
+            control_timeout: Duration::from_secs(30),
+            max_line_bytes: kratos_claude_client::MAX_LINE_BYTES,
+            restart_wait: Duration::from_secs(1),
+            max_restarts: 2,
+            mcp: Some(mcp.clone()),
+        };
+        let codex_settings = if include_codex {
+            let codex_exe = locate_codex(
+                std::env::var_os("KRATOS_REAL_CODEX_EXE").as_deref(),
+                path_env.as_deref(),
+            )
+            .unwrap();
+            Ok(CodexSettings {
+                program: codex_exe,
+                extra_args: Vec::new(),
+                env_set: Vec::new(),
+                server_folder: server_dir,
+                protected,
+                stop_timeout: Duration::from_secs(10),
+                request_timeout: Duration::from_secs(30),
+                platform: DangerousCommandPlatform::host(),
+                mcp: Some(mcp),
+            })
+        } else {
+            Err("codex lane disabled".to_owned())
+        };
+        let (limit_stops, stops) = mpsc::unbounded_channel();
+        let providers = Providers::start_all(
+            codex_settings,
+            Ok(claude_settings),
+            &hub,
+            &store,
+            &usage,
+            limit_stops,
+        )
+        .await
+        .unwrap();
+        let scheduler_handle = scheduler::start(
+            hub.clone(),
+            store.clone(),
+            usage.clone(),
+            providers.clone(),
+            stops,
+        )
+        .await
+        .unwrap();
+        let state = ServerState {
+            store: store.clone(),
+            hub: hub.clone(),
+            providers: providers.clone(),
+            scheduler: Some(scheduler_handle),
+            usage,
+            token,
+            worktrees: worktrees.clone(),
+            crew_tools: crew_tools.clone(),
+        };
+        let (shutdown, stopped) = oneshot::channel();
+        let serving = tokio::spawn(server::serve(listener, state, async {
+            let _ = stopped.await;
+        }));
+        let ws_path = repo.to_string_lossy().into_owned();
+        let workspace = store
+            .call(move |store| {
+                store.create_workspace(&CreateWorkspace {
+                    name: RequiredText::new("tiny-crew-sample").unwrap(),
+                    path: RequiredText::new(&ws_path).unwrap(),
+                })
+            })
+            .await
+            .unwrap();
+        RealRig {
+            _root: root,
+            repo,
+            workspace_id: workspace.id,
+            ctx: CrewRunContext {
+                kratos_home,
+                store,
+                hub,
+                providers,
+                worktrees,
+                crew_tools,
+            },
+            shutdown: Some(shutdown),
+            serving,
+        }
+    }
+
+    async fn stop(mut self) {
+        self.ctx.providers.shutdown().await;
+        if let Some(sender) = self.shutdown.take() {
+            let _ = sender.send(());
+        }
+        let _ = self.serving.await;
+    }
+}
+
+fn role(slot: &str, role: CrewRole, provider: Provider, model: String) -> RoleAssignment {
+    RoleAssignment {
+        slot_id: RosterSlotId::new(slot.to_owned()),
+        role,
+        provider,
+        model,
+        effort: Effort::Low,
+    }
+}
+
+fn assert_clean_branch_and_commits(
+    result: &kratos_engine::crews::runner::CrewRunResult,
+    branch: &str,
+) {
+    assert_eq!(result.run.run.state, RunState::NoPrYet(CrewWork::Finished));
+    assert_eq!(result.builder_worktree.branch, branch);
+    assert_eq!(
+        git(&result.builder_worktree.path, &["branch", "--show-current"]),
+        branch
+    );
+    let log = git(
+        &result.builder_worktree.path,
+        &["log", "-n", "5", "--format=%B"],
+    );
+    assert!(!log.contains("Kratos-Agent:"), "{log}");
+    assert!(!log.contains("Kratos-Thread:"), "{log}");
+    let status = Command::new("cargo")
+        .arg("test")
+        .current_dir(&result.builder_worktree.path)
+        .env("CARGO_TARGET_DIR", &result.builder_worktree.build_dir)
+        .status()
+        .unwrap();
+    assert!(status.success(), "cargo test failed in builder worktree");
+}
+
+#[tokio::test]
+#[ignore = "costs real Claude/Codex usage; run via scripts/run-real-crew-lane.ps1"]
+async fn real_crew_all_claude_adds_a_function_and_reaches_ready() {
+    let rig = RealRig::start(false).await;
+    let model = claude_model();
+    let config = CrewLaunchConfig {
+        workspace_id: rig.workspace_id.clone(),
+        project: rig.repo.clone(),
+        title: "Add farewell function".to_owned(),
+        prompt: "Add `pub fn farewell(name: &str) -> String` returning `bye, {name}` with a unit test, and run `cargo test`.".to_owned(),
+        crew_branch: "add-farewell".to_owned(),
+        orchestrator: role("orchestrator", CrewRole::Orchestrator, Provider::Claude, model.clone()),
+        builder: role("builder", CrewRole::Builder, Provider::Claude, model.clone()),
+        reviewer: role("reviewer", CrewRole::Reviewer, Provider::Claude, model),
+    };
+    let result = CrewRunner::start_and_run(&rig.ctx, config).await.unwrap();
+    assert_clean_branch_and_commits(&result, "add-farewell");
+    let run_id = result.run.id;
+    let commits = rig
+        .ctx
+        .store
+        .call(move |store| store.crew_commits(&run_id))
+        .await
+        .unwrap();
+    assert!(!commits.is_empty());
+    rig.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "costs real Claude/Codex usage; run via scripts/run-real-crew-lane.ps1"]
+async fn real_crew_mixed_claude_builder_and_codex_reviewer_reaches_ready() {
+    let rig = RealRig::start(true).await;
+    let claude = claude_model();
+    let codex = codex_model();
+    let config = CrewLaunchConfig {
+        workspace_id: rig.workspace_id.clone(),
+        project: rig.repo.clone(),
+        title: "Add add helper".to_owned(),
+        prompt: "Add `pub fn add(a: i32, b: i32) -> i32` with a unit test, and run `cargo test`."
+            .to_owned(),
+        crew_branch: "add-helper".to_owned(),
+        orchestrator: role(
+            "orchestrator",
+            CrewRole::Orchestrator,
+            Provider::Claude,
+            claude.clone(),
+        ),
+        builder: role("builder", CrewRole::Builder, Provider::Claude, claude),
+        reviewer: role("reviewer", CrewRole::Reviewer, Provider::Codex, codex),
+    };
+    let result = CrewRunner::start_and_run(&rig.ctx, config).await.unwrap();
+    assert_clean_branch_and_commits(&result, "add-helper");
+    let run_id = result.run.id;
+    let feed = rig
+        .ctx
+        .store
+        .call(move |store| store.crew_feed(&run_id))
+        .await
+        .unwrap();
+    assert!(
+        feed.iter()
+            .any(|entry| entry.kind == "mcp_isolation_warning"),
+        "mixed lane must record Codex MCP isolation warning"
+    );
+    rig.stop().await;
+}

@@ -132,6 +132,26 @@ pub struct CrewFeedEntry {
     pub created_at: Timestamp,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewCrewCommit {
+    pub round: Round,
+    pub commit_sha: String,
+    pub slot_id: RosterSlotId,
+    pub role: CrewRole,
+    pub thread_id: ThreadId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CrewCommitRecord {
+    pub run_id: CrewRunId,
+    pub round: Round,
+    pub commit_sha: String,
+    pub slot_id: RosterSlotId,
+    pub role: CrewRole,
+    pub thread_id: ThreadId,
+    pub created_at: Timestamp,
+}
+
 const RUN_COLUMNS: &str = "id, workspace_id, title, prompt, crew_branch, base_commit, run_dir, run_state, created_at, updated_at";
 const MEMBER_COLUMNS: &str =
     "run_id, slot_id, role, thread_id, provider, model, effort, created_at";
@@ -178,6 +198,24 @@ impl Store {
 
     pub fn crew_run(&self, run_id: &CrewRunId) -> Result<StoredCrewRun, StoreError> {
         read_crew_run(&self.connection, run_id)
+    }
+
+    pub fn set_crew_run_dir(
+        &mut self,
+        run_id: &CrewRunId,
+        run_dir: &str,
+    ) -> Result<(), StoreError> {
+        let now = timestamp_now()?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure_run_exists(&transaction, run_id)?;
+        transaction.execute(
+            "UPDATE crew_runs SET run_dir = ?1, updated_at = ?2 WHERE id = ?3",
+            params![run_dir, now.as_str(), run_id.as_str()],
+        )?;
+        transaction.commit()?;
+        Ok(())
     }
 
     pub fn list_crew_runs(
@@ -533,6 +571,59 @@ impl Store {
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(Into::into)
     }
+
+    pub fn record_crew_commit(
+        &mut self,
+        run_id: &CrewRunId,
+        commit: &NewCrewCommit,
+    ) -> Result<CrewCommitRecord, StoreError> {
+        let now = timestamp_now()?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure_run_exists(&transaction, run_id)?;
+        ensure_thread_exists(&transaction, &commit.thread_id)?;
+        transaction.execute(
+            "INSERT INTO crew_commits (run_id, round, commit_sha, slot_id, role, thread_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT (run_id, round) DO UPDATE SET
+               commit_sha = excluded.commit_sha,
+               slot_id = excluded.slot_id,
+               role = excluded.role,
+               thread_id = excluded.thread_id,
+               created_at = excluded.created_at",
+            params![
+                run_id.as_str(),
+                u32::from(commit.round.get()),
+                commit.commit_sha,
+                commit.slot_id.as_str(),
+                commit.role.as_str(),
+                commit.thread_id.as_str(),
+                now.as_str(),
+            ],
+        )?;
+        transaction.commit()?;
+        Ok(CrewCommitRecord {
+            run_id: run_id.clone(),
+            round: commit.round,
+            commit_sha: commit.commit_sha.clone(),
+            slot_id: commit.slot_id.clone(),
+            role: commit.role,
+            thread_id: commit.thread_id.clone(),
+            created_at: now,
+        })
+    }
+
+    pub fn crew_commits(&self, run_id: &CrewRunId) -> Result<Vec<CrewCommitRecord>, StoreError> {
+        ensure_run_exists(&self.connection, run_id)?;
+        let mut statement = self.connection.prepare(
+            "SELECT run_id, round, commit_sha, slot_id, role, thread_id, created_at
+             FROM crew_commits WHERE run_id = ?1 ORDER BY round",
+        )?;
+        let rows = statement.query_map([run_id.as_str()], commit_from_row)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
 }
 
 fn ensure_exists(connection: &Connection, sql: &str, id: &str) -> rusqlite::Result<bool> {
@@ -747,6 +838,18 @@ fn feed_from_row(row: &Row<'_>) -> rusqlite::Result<CrewFeedEntry> {
         role: enum_column(row, 3, CrewRole::ALL, CrewRole::as_str, "crew role")?,
         kind: row.get(4)?,
         summary: row.get(5)?,
+        created_at: timestamp_column(row, 6, "created_at")?,
+    })
+}
+
+fn commit_from_row(row: &Row<'_>) -> rusqlite::Result<CrewCommitRecord> {
+    Ok(CrewCommitRecord {
+        run_id: CrewRunId::new(row.get(0)?),
+        round: round_column(row, 1)?,
+        commit_sha: row.get(2)?,
+        slot_id: RosterSlotId::new(row.get(3)?),
+        role: enum_column(row, 4, CrewRole::ALL, CrewRole::as_str, "crew role")?,
+        thread_id: ThreadId::new(row.get(5)?),
         created_at: timestamp_column(row, 6, "created_at")?,
     })
 }
