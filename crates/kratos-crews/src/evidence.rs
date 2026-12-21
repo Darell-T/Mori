@@ -11,7 +11,7 @@ pub const EVIDENCE_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub(crate) const MIN_QUOTE_LEN: usize = 12;
 
-const OUTPUT_TAIL_CHARS: usize = 4000;
+pub const OUTPUT_TAIL_CHARS: usize = 4000;
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum LocationProblem {
@@ -98,7 +98,7 @@ pub fn judge_command(result: &CommandResult) -> CommandJudgment {
     }
 }
 
-pub(crate) fn tail_chars(text: &str, limit: usize) -> String {
+pub fn tail_chars(text: &str, limit: usize) -> String {
     let skipped = text.chars().count().saturating_sub(limit);
     text.chars().skip(skipped).collect()
 }

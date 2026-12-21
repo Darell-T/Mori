@@ -873,8 +873,11 @@ async fn run_reviewer_round(
         &config.prompt,
         &spec,
         receipt,
-        &diff_label,
-        &diff,
+        prompts::DiffContext {
+            base_commit: &setup.base_commit,
+            label: &diff_label,
+            text: &diff,
+        },
         &open_ids,
     );
     let text = role_turn_text(

@@ -139,13 +139,19 @@ pub fn builder_round_prompt(round: Round, spec: &str, instructions: &str) -> Str
     )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiffContext<'a> {
+    pub base_commit: &'a str,
+    pub label: &'a str,
+    pub text: &'a str,
+}
+
 pub fn reviewer_round_prompt(
     round: Round,
     prompt: &str,
     spec: &str,
     receipt: &CheckReceipt,
-    diff_label: &str,
-    diff: &str,
+    diff: DiffContext<'_>,
     open_finding_ids: &[FindingId],
 ) -> String {
     let open_line = if open_finding_ids.is_empty() {
@@ -159,8 +165,10 @@ pub fn reviewer_round_prompt(
     };
     let note = if round.get() > 1 {
         format!(
-            "\nNote: full diff `base..r{}` is available on request.\n",
-            round.get()
+            "\nBase commit: `{}` (for the full `base..r{}` diff, run `git diff {}..HEAD`).\n",
+            diff.base_commit,
+            round.get(),
+            diff.base_commit
         )
     } else {
         String::new()
@@ -172,8 +180,8 @@ pub fn reviewer_round_prompt(
         spec.trim_end(),
         format_check_receipt(receipt),
         open_line,
-        diff_label,
-        diff.trim_end(),
+        diff.label,
+        diff.text.trim_end(),
         note,
     )
 }
@@ -210,7 +218,10 @@ pub fn format_check_receipt(receipt: &CheckReceipt) -> String {
         CheckOutcome::Failed { exit_code: Some(c) } => format!("failed (exit code {c})"),
         CheckOutcome::Failed { exit_code: None } => "failed (terminated)".to_owned(),
     };
-    let tail = receipt.output.trim();
+    let tail = kratos_crews::evidence::tail_chars(
+        receipt.output.trim(),
+        kratos_crews::evidence::OUTPUT_TAIL_CHARS,
+    );
     if tail.is_empty() {
         format!("command: {}\nstatus: {status}", receipt.command)
     } else {
@@ -281,13 +292,36 @@ mod tests {
             "Add add()",
             "# Spec",
             &receipt,
-            "r1..r2",
-            "-old\n+new\n",
+            DiffContext {
+                base_commit: "abc1234",
+                label: "r1..r2",
+                text: "-old\n+new\n",
+            },
             &open,
         );
         assert!(text.contains("r1..r2"));
         assert!(text.contains("F1, F3"));
         assert!(text.contains("-old\n+new"));
         assert!(text.contains("base..r2"));
+        assert!(text.contains("abc1234"));
+        assert!(text.contains("git diff abc1234..HEAD"));
+        assert!(!text.contains("available on request"));
+    }
+
+    #[test]
+    fn format_check_receipt_keeps_only_output_tail() {
+        let output = format!("HEAD_MARKER\n{}\nTAIL_MARKER", "x".repeat(10_000));
+        let receipt = CheckReceipt {
+            command: "cargo test".to_owned(),
+            outcome: CheckOutcome::Failed { exit_code: Some(1) },
+            output,
+        };
+        let formatted = format_check_receipt(&receipt);
+        assert!(
+            !formatted.contains("HEAD_MARKER"),
+            "expected head to be trimmed"
+        );
+        assert!(formatted.contains("TAIL_MARKER"));
+        assert!(formatted.len() <= kratos_crews::evidence::OUTPUT_TAIL_CHARS + 128);
     }
 }
