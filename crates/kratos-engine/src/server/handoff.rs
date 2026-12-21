@@ -25,10 +25,13 @@ pub(super) async fn hand_off(
 ) -> Result<Response, ApiError> {
     let thread_id = path(id)?;
     let HandOffThread { provider, model } = read_json(body).await?;
-    let checked = CheckedHandoff::check(&state, &thread_id, provider, model.clone()).await?;
     let is_crew = crate::crews::thread_kind(&state.store, &thread_id)
         .await?
         .is_crew();
+    if is_crew && model.is_none() {
+        return Err(ApiError::conflict("Crew threads must specify a model."));
+    }
+    let checked = CheckedHandoff::check(&state, &thread_id, provider, model.clone()).await?;
     if is_crew && checked.stored.lifecycle.pause_reason().is_none() {
         return hand_off_idle_crew_role(&state, thread_id, checked, provider, model).await;
     }

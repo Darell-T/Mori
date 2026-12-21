@@ -143,10 +143,11 @@ fn validate_crew_settings(
     current: &ThreadSettings,
     requested: &ThreadSettings,
 ) -> Result<(), ApiError> {
-    let fixed_unchanged = requested.permission == current.permission
-        && requested.plan_mode == current.plan_mode
-        && requested.context_limit_tokens == current.context_limit_tokens
-        && requested.report_format == current.report_format;
+    let fixed_unchanged = ThreadSettings {
+        model: current.model.clone(),
+        effort: current.effort,
+        ..requested.clone()
+    } == *current;
     if !fixed_unchanged {
         return Err(ApiError::conflict(
             "Only model and effort can be changed on a crew thread.",
@@ -154,6 +155,9 @@ fn validate_crew_settings(
     }
     if requested.model.is_none() {
         return Err(ApiError::conflict("Crew threads must specify a model."));
+    }
+    if requested.effort.is_none() {
+        return Err(ApiError::conflict("Crew threads must specify an effort."));
     }
     Ok(())
 }

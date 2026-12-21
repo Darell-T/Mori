@@ -3493,3 +3493,80 @@ async fn replacing_or_deleting_spec_does_not_leak_overwrite_or_crash_run() {
         rig.stop().await;
     }
 }
+
+#[tokio::test]
+async fn crew_handoff_without_model_and_settings_without_effort_return_conflict() {
+    let rig = TestRig::start(pass_command()).await;
+    let ctx = rig.ctx.clone();
+    let config = rig.launch_config("Reject missing model or effort.", "missing-model-effort");
+    let mut run_task = tokio::spawn(async move { CrewRunner::start_and_run(&ctx, config).await });
+
+    let orch_launch = rig.wait_launch(0, &mut run_task).await;
+    let mut orch_seen = HashSet::new();
+    let (_, orch_id) =
+        write_spec_and_dispatch(&rig, &orch_launch, &mut orch_seen, pass_command(), true).await;
+
+    let builder_launch = rig.wait_launch(1, &mut run_task).await;
+    let builder_id = builder_launch.thread_id();
+    let mut builder_seen = HashSet::new();
+    let (b1, _) = next_user_message(&builder_launch, &mut builder_seen).await;
+    rig.call_crew_tool(&builder_id, "ready", json!({ "summary": "R1" }))
+        .await;
+    emit_init(&builder_launch).await;
+    emit_accept_and_finish(&builder_launch, &b1).await;
+
+    let rev_launch = rig.wait_launch(2, &mut run_task).await;
+    let rev_id = rev_launch.thread_id();
+    let mut rev_seen = HashSet::new();
+    let (r1, _) = next_user_message(&rev_launch, &mut rev_seen).await;
+
+    let effort_status = put_settings_http(
+        &rig,
+        &builder_id,
+        json!({
+            "model": "claude-sonnet-4-6",
+            "permission": "fullAccess",
+            "planMode": false,
+            "contextLimitTokens": null,
+            "effort": null
+        }),
+    )
+    .await;
+    assert_eq!(effort_status, 409);
+
+    let (handoff_status, handoff_body) =
+        handoff_http(&rig, &builder_id, json!({ "provider": "codex" })).await;
+    assert_eq!(handoff_status, 409, "{handoff_body}");
+
+    let lookup = builder_id.clone();
+    let stored = rig
+        .ctx
+        .store
+        .call(move |store| store.provider_thread(&lookup))
+        .await
+        .unwrap();
+    assert_eq!(stored.thread.provider, Provider::Claude);
+    assert_eq!(
+        stored.settings.model.as_ref().map(RequiredText::as_str),
+        Some("claude-sonnet-4-6")
+    );
+    assert_eq!(stored.settings.effort, Some(Effort::Low));
+
+    rig.call_crew_tool(
+        &rev_id,
+        "submit_review",
+        json!({ "summary": "Clean", "findings": [] }),
+    )
+    .await;
+    emit_init(&rev_launch).await;
+    emit_accept_and_finish(&rev_launch, &r1).await;
+
+    let (u2, _) = next_user_message(&orch_launch, &mut orch_seen).await;
+    rig.call_crew_tool(&orch_id, "declare_done", json!({ "summary": "Done" }))
+        .await;
+    emit_accept_and_finish(&orch_launch, &u2).await;
+
+    let result = run_task.await.unwrap().unwrap();
+    assert_eq!(result.run.run.state, RunState::NoPrYet(CrewWork::Finished));
+    rig.stop().await;
+}
