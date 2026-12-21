@@ -6,9 +6,9 @@ use kratos_crews::run::{
     DecisionQuestion, EndEvent, EndReason, FindingId, LandingEvent, LandingStep, NonEmpty,
     PartEvent, PartId, PartRun, PartState, Phase, PhaseEvent, PhaseSnapshot, PrNumber, ProposalId,
     Refused, ReviewEvent, ReviewerNeverAsks, RosterSlotId, Round, RoundLimit, RunEvent, RunState,
-    SpecAnswer, SpecEvent, SpecQuestion, apply,
+    SpecAnswer, SpecEvent, SpecQuestion, UserRequestId, apply,
 };
-use kratos_protocol::{ApprovalId, Timestamp};
+use kratos_protocol::{ApprovalId, QuestionId, Timestamp};
 
 fn one() -> NonZeroU8 {
     NonZeroU8::MIN
@@ -615,22 +615,21 @@ fn stop_on_error_ends_live_and_breaker_runs_with_phase_snapshot() {
 }
 
 #[test]
-fn waiting_for_approval_transitions_and_resolves_across_phases() {
-    let approval_id = ApprovalId::new("a-1".to_owned());
+fn waiting_for_user_transitions_and_resolves_across_phases() {
+    let approval = UserRequestId::Approval(ApprovalId::new("a-1".to_owned()));
+    let question = UserRequestId::Question(QuestionId::new("q-1".to_owned()));
     let spec = CrewRun::start(CrewMembers::OrchestratorBuilderAndReviewer, one());
     let spec_waiting = apply(
         &spec,
-        RunEvent::Phase(PhaseEvent::Spec(SpecEvent::ApprovalRequested {
-            approval_id: approval_id.clone(),
+        RunEvent::Phase(PhaseEvent::Spec(SpecEvent::UserInputRequested {
+            request: approval.clone(),
         })),
     )
     .unwrap();
     assert_eq!(
         spec_waiting.state,
         RunState::NoPrYet(CrewWork::InPhase(Phase::WritingSpec(
-            AgentState::WaitingForApproval {
-                approval_id: approval_id.clone()
-            }
+            AgentState::WaitingForUser(NonEmpty::singleton(approval.clone()))
         )))
     );
     assert_eq!(
@@ -640,9 +639,47 @@ fn waiting_for_approval_transitions_and_resolves_across_phases() {
         ),
         Err(Refused::InvalidTransition)
     );
-    let spec_running = apply(
+    let spec_both = apply(
         &spec_waiting,
-        RunEvent::Phase(PhaseEvent::Spec(SpecEvent::ApprovalResolved)),
+        RunEvent::Phase(PhaseEvent::Spec(SpecEvent::UserInputRequested {
+            request: question.clone(),
+        })),
+    )
+    .unwrap();
+    assert_eq!(
+        spec_both.state,
+        RunState::NoPrYet(CrewWork::InPhase(Phase::WritingSpec(
+            AgentState::WaitingForUser(NonEmpty::new(approval.clone(), vec![question.clone()]))
+        )))
+    );
+    let unknown = UserRequestId::Question(QuestionId::new("missing".to_owned()));
+    assert_eq!(
+        apply(
+            &spec_both,
+            RunEvent::Phase(PhaseEvent::Spec(SpecEvent::UserInputResolved {
+                request: unknown
+            }))
+        ),
+        Err(Refused::InvalidTransition)
+    );
+    let spec_only_question = apply(
+        &spec_both,
+        RunEvent::Phase(PhaseEvent::Spec(SpecEvent::UserInputResolved {
+            request: approval.clone(),
+        })),
+    )
+    .unwrap();
+    assert_eq!(
+        spec_only_question.state,
+        RunState::NoPrYet(CrewWork::InPhase(Phase::WritingSpec(
+            AgentState::WaitingForUser(NonEmpty::singleton(question.clone()))
+        )))
+    );
+    let spec_running = apply(
+        &spec_only_question,
+        RunEvent::Phase(PhaseEvent::Spec(SpecEvent::UserInputResolved {
+            request: question,
+        })),
     )
     .unwrap();
     assert_eq!(spec_running, spec);
@@ -660,8 +697,8 @@ fn waiting_for_approval_transitions_and_resolves_across_phases() {
         &building,
         RunEvent::Phase(PhaseEvent::Part {
             part_id: PartId::new("p1".to_owned()),
-            event: PartEvent::ApprovalRequested {
-                approval_id: approval_id.clone(),
+            event: PartEvent::UserInputRequested {
+                request: approval.clone(),
             },
         }),
     )
@@ -670,7 +707,9 @@ fn waiting_for_approval_transitions_and_resolves_across_phases() {
         &builder_waiting,
         RunEvent::Phase(PhaseEvent::Part {
             part_id: PartId::new("p1".to_owned()),
-            event: PartEvent::ApprovalResolved,
+            event: PartEvent::UserInputResolved {
+                request: approval.clone(),
+            },
         }),
     )
     .unwrap();
@@ -686,14 +725,16 @@ fn waiting_for_approval_transitions_and_resolves_across_phases() {
     );
     let reviewer_waiting = apply(
         &reviewing,
-        RunEvent::Phase(PhaseEvent::Review(ReviewEvent::ApprovalRequested {
-            approval_id: approval_id.clone(),
+        RunEvent::Phase(PhaseEvent::Review(ReviewEvent::UserInputRequested {
+            request: approval.clone(),
         })),
     )
     .unwrap();
     let reviewer_back = apply(
         &reviewer_waiting,
-        RunEvent::Phase(PhaseEvent::Review(ReviewEvent::ApprovalResolved)),
+        RunEvent::Phase(PhaseEvent::Review(ReviewEvent::UserInputResolved {
+            request: approval.clone(),
+        })),
     )
     .unwrap();
     assert_eq!(reviewer_back, reviewing);
@@ -701,14 +742,16 @@ fn waiting_for_approval_transitions_and_resolves_across_phases() {
     let deciding = run_deciding_round(1);
     let deciding_waiting = apply(
         &deciding,
-        RunEvent::Phase(PhaseEvent::Decision(DecisionEvent::ApprovalRequested {
-            approval_id: approval_id.clone(),
+        RunEvent::Phase(PhaseEvent::Decision(DecisionEvent::UserInputRequested {
+            request: approval.clone(),
         })),
     )
     .unwrap();
     let deciding_back = apply(
         &deciding_waiting,
-        RunEvent::Phase(PhaseEvent::Decision(DecisionEvent::ApprovalResolved)),
+        RunEvent::Phase(PhaseEvent::Decision(DecisionEvent::UserInputResolved {
+            request: approval.clone(),
+        })),
     )
     .unwrap();
     assert_eq!(deciding_back, deciding);
@@ -720,14 +763,16 @@ fn waiting_for_approval_transitions_and_resolves_across_phases() {
     );
     let landing_waiting = apply(
         &landing,
-        RunEvent::Phase(PhaseEvent::Landing(LandingEvent::ApprovalRequested {
-            approval_id,
+        RunEvent::Phase(PhaseEvent::Landing(LandingEvent::UserInputRequested {
+            request: approval.clone(),
         })),
     )
     .unwrap();
     let landing_back = apply(
         &landing_waiting,
-        RunEvent::Phase(PhaseEvent::Landing(LandingEvent::ApprovalResolved)),
+        RunEvent::Phase(PhaseEvent::Landing(LandingEvent::UserInputResolved {
+            request: approval,
+        })),
     )
     .unwrap();
     assert_eq!(landing_back, landing);

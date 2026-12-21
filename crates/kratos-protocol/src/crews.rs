@@ -4,7 +4,7 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::{ApprovalId, Timestamp};
+use crate::{ApprovalId, QuestionId, Timestamp};
 
 string_id!(
     #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -221,6 +221,17 @@ impl<T> NonEmpty<T> {
         std::iter::once(&mut self.head).chain(&mut self.tail)
     }
 
+    pub fn push(&mut self, item: T) {
+        self.tail.push(item);
+    }
+
+    pub fn contains(&self, item: &T) -> bool
+    where
+        T: PartialEq,
+    {
+        self.iter().any(|existing| existing == item)
+    }
+
     pub fn into_vec(self) -> Vec<T> {
         let mut items = Vec::with_capacity(1 + self.tail.len());
         items.push(self.head);
@@ -378,12 +389,19 @@ pub enum PartState {
     MergedIntoCrewBranch,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "id", rename_all = "snake_case")]
+pub enum UserRequestId {
+    Approval(ApprovalId),
+    Question(QuestionId),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum AgentState<Q> {
     Running,
     PausedForUsageLimit { resumes_at: Timestamp },
-    WaitingForApproval { approval_id: ApprovalId },
+    WaitingForUser(NonEmpty<UserRequestId>),
     NeedsYou(Q),
 }
 

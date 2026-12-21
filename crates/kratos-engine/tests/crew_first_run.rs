@@ -32,11 +32,11 @@ use kratos_engine::usage::UsageTracker;
 use kratos_engine::worktrees::Worktrees;
 use kratos_protocol::crews::{
     AgentState, BreakerTrip, CrewRole, CrewRunId, CrewToolRequest, CrewWork, EndReason, PartState,
-    Phase, PhaseSnapshot, RosterSlotId, Round, RunState,
+    Phase, PhaseSnapshot, RosterSlotId, Round, RunState, UserRequestId,
 };
 use kratos_protocol::{
-    ApprovalDecision, CreateWorkspace, DecideApproval, Effort, Permission, Provider, RequiredText,
-    Seq, ThreadEventBody, ThreadId, Timestamp, routes,
+    AnswerQuestion, ApprovalDecision, CreateWorkspace, DecideApproval, Effort, Permission,
+    Provider, QuestionId, RequiredText, Seq, ThreadEventBody, ThreadId, Timestamp, routes,
 };
 use kratos_store::Store;
 use serde_json::{Value, json};
@@ -1499,10 +1499,14 @@ async fn wait_for_approval_id(rig: &TestRig, run_id: &CrewRunId) -> kratos_proto
             match stored.run.state {
                 RunState::NoPrYet(CrewWork::InPhase(Phase::Building { parts, .. })) => {
                     match &parts.head().state {
-                        PartState::BuilderWorking(AgentState::WaitingForApproval {
-                            approval_id,
-                        }) => Ok(approval_id.clone()),
-                        other => Err(format!("expected WaitingForApproval, got {other:?}")),
+                        PartState::BuilderWorking(AgentState::WaitingForUser(pending)) => pending
+                            .iter()
+                            .find_map(|id| match id {
+                                UserRequestId::Approval(approval_id) => Some(approval_id.clone()),
+                                UserRequestId::Question(_) => None,
+                            })
+                            .ok_or_else(|| format!("expected approval in {pending:?}")),
+                        other => Err(format!("expected WaitingForUser, got {other:?}")),
                     }
                 }
                 other => Err(format!("expected Building, got {other:?}")),
@@ -1510,7 +1514,57 @@ async fn wait_for_approval_id(rig: &TestRig, run_id: &CrewRunId) -> kratos_proto
         }),
     )
     .await
-    .expect("runner should record WaitingForApproval instead of hanging")
+    .expect("runner should record WaitingForUser instead of hanging")
+}
+
+async fn wait_for_question_id(rig: &TestRig, run_id: &CrewRunId) -> QuestionId {
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        poll_until(|| async {
+            let lookup = run_id.clone();
+            let stored = rig
+                .ctx
+                .store
+                .call(move |store| store.crew_run(&lookup))
+                .await
+                .map_err(|e| e.to_string())?;
+            match stored.run.state {
+                RunState::NoPrYet(CrewWork::InPhase(Phase::Building { parts, .. })) => {
+                    match &parts.head().state {
+                        PartState::BuilderWorking(AgentState::WaitingForUser(pending)) => pending
+                            .iter()
+                            .find_map(|id| match id {
+                                UserRequestId::Question(question_id) => Some(question_id.clone()),
+                                UserRequestId::Approval(_) => None,
+                            })
+                            .ok_or_else(|| format!("expected question in {pending:?}")),
+                        other => Err(format!("expected WaitingForUser, got {other:?}")),
+                    }
+                }
+                other => Err(format!("expected Building, got {other:?}")),
+            }
+        }),
+    )
+    .await
+    .expect("runner should record WaitingForUser for question instead of hanging")
+}
+
+async fn answer_question_http(
+    rig: &TestRig,
+    question_id: &QuestionId,
+    answers: std::collections::BTreeMap<String, Vec<String>>,
+) {
+    let client = rig.client.clone();
+    let answer_id = question_id.clone();
+    let status = tokio::task::spawn_blocking(move || {
+        client
+            .post(&routes::question(&answer_id), &AnswerQuestion { answers })
+            .unwrap()
+            .status
+    })
+    .await
+    .unwrap();
+    assert_eq!(status, 200);
 }
 
 async fn decide_approval_http(
@@ -1892,6 +1946,175 @@ async fn codex_roles_under_ask_me_access_own_folders_and_spec_without_widening_k
         .expect("codex crew should finish")
         .unwrap()
         .unwrap();
+    assert_eq!(result.run.run.state, RunState::NoPrYet(CrewWork::Finished));
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn a_role_question_records_waiting_emits_crew_event_and_resumes_when_answered_or_closed() {
+    let rig = TestRig::start(pass_command()).await;
+    let ctx = rig.ctx.clone();
+    let config = rig.launch_config("Ask user a question.", "role-question");
+    let mut run_task = tokio::spawn(async move { CrewRunner::start_and_run(&ctx, config).await });
+
+    let orch_launch = rig.wait_launch(0, &mut run_task).await;
+    let mut orch_seen = HashSet::new();
+    let (run_id, orch_id) =
+        write_spec_and_dispatch(&rig, &orch_launch, &mut orch_seen, pass_command(), true).await;
+    let mut crew_events = rig
+        .ctx
+        .hub
+        .follow(orch_id.clone(), Seq::BEFORE_FIRST)
+        .await
+        .unwrap();
+
+    let builder_launch = rig.wait_launch(1, &mut run_task).await;
+    let builder_id = builder_launch.thread_id();
+    let mut builder_seen = HashSet::new();
+    let (b1, _) = next_user_message(&builder_launch, &mut builder_seen).await;
+    let mut builder_events = rig
+        .ctx
+        .hub
+        .follow(builder_id.clone(), Seq::BEFORE_FIRST)
+        .await
+        .unwrap();
+    emit_init(&builder_launch).await;
+    emit_accept(&builder_launch, &b1).await;
+    wait_for_crew_event(&mut builder_events, |body| {
+        matches!(body, ThreadEventBody::TurnStarted { .. }).then_some(())
+    })
+    .await;
+
+    let questions = json!([{
+        "question": "Which format?",
+        "header": "Format",
+        "options": [{ "label": "JSON", "description": "Structured" }],
+        "multiSelect": false
+    }]);
+    fake_rpc(
+        builder_launch.port,
+        "test/ask",
+        json!({
+            "requestId": "question-1",
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_name": "AskUserQuestion",
+                "input": { "questions": questions },
+                "tool_use_id": "question-1"
+            }
+        }),
+    )
+    .await
+    .unwrap();
+
+    let q1_id = wait_for_question_id(&rig, &run_id).await;
+    let asked_event = wait_for_crew_event(&mut crew_events, |body| match body {
+        ThreadEventBody::CrewQuestionAsked {
+            role,
+            thread_id,
+            question,
+            ..
+        } if *role == CrewRole::Builder && *thread_id == builder_id && question.id == q1_id => {
+            Some(question.id.clone())
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(asked_event, q1_id);
+
+    let answers =
+        std::collections::BTreeMap::from([("Which format?".to_owned(), vec!["JSON".to_owned()])]);
+    answer_question_http(&rig, &q1_id, answers).await;
+    let answer = wait_for_control_response(builder_launch.port, "question-1").await;
+    assert_eq!(answer["behavior"], "allow");
+    assert_eq!(answer["updatedInput"]["answers"]["Which format?"], "JSON");
+
+    let resolved_q1 = wait_for_crew_event(&mut crew_events, |body| match body {
+        ThreadEventBody::CrewQuestionResolved {
+            question_id: id, ..
+        } if *id == q1_id => Some(id.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(resolved_q1, q1_id);
+
+    fake_rpc(
+        builder_launch.port,
+        "test/ask",
+        json!({
+            "requestId": "question-2",
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_name": "AskUserQuestion",
+                "input": { "questions": questions },
+                "tool_use_id": "question-2"
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let q2_id = wait_for_question_id(&rig, &run_id).await;
+    fake_rpc(
+        builder_launch.port,
+        "test/emit",
+        json!({
+            "message": {
+                "type": "control_cancel_request",
+                "request_id": "question-2"
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let resolved_q2 = wait_for_crew_event(&mut crew_events, |body| match body {
+        ThreadEventBody::CrewQuestionResolved {
+            question_id: id, ..
+        } if *id == q2_id => Some(id.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(resolved_q2, q2_id);
+
+    let lookup = run_id.clone();
+    let after_q2 = rig
+        .ctx
+        .store
+        .call(move |store| store.crew_run(&lookup))
+        .await
+        .unwrap();
+    assert!(matches!(
+        after_q2.run.state,
+        RunState::NoPrYet(CrewWork::InPhase(Phase::Building { parts, .. }))
+            if matches!(parts.head().state, PartState::BuilderWorking(AgentState::Running))
+    ));
+
+    rig.call_crew_tool(
+        &builder_id,
+        "ready",
+        json!({ "summary": "Built after questions" }),
+    )
+    .await;
+    emit_finish(&builder_launch, &b1).await;
+
+    let rev_launch = rig.wait_launch(2, &mut run_task).await;
+    let rev_id = rev_launch.thread_id();
+    let mut rev_seen = HashSet::new();
+    let (r1, _) = next_user_message(&rev_launch, &mut rev_seen).await;
+    rig.call_crew_tool(
+        &rev_id,
+        "submit_review",
+        json!({ "summary": "Looks good", "findings": [] }),
+    )
+    .await;
+    emit_init(&rev_launch).await;
+    emit_accept_and_finish(&rev_launch, &r1).await;
+
+    let (u2, _) = next_user_message(&orch_launch, &mut orch_seen).await;
+    rig.call_crew_tool(&orch_id, "declare_done", json!({ "summary": "Done" }))
+        .await;
+    emit_accept_and_finish(&orch_launch, &u2).await;
+
+    let result = run_task.await.unwrap().unwrap();
     assert_eq!(result.run.run.state, RunState::NoPrYet(CrewWork::Finished));
     rig.stop().await;
 }

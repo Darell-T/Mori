@@ -120,6 +120,22 @@ pub enum ThreadEventBody {
         thread_id: ThreadId,
         approval_id: ApprovalId,
     },
+    #[serde(rename = "crew.questionAsked", rename_all = "camelCase")]
+    CrewQuestionAsked {
+        run_id: CrewRunId,
+        role: CrewRole,
+        slot_id: RosterSlotId,
+        thread_id: ThreadId,
+        question: Box<Question>,
+    },
+    #[serde(rename = "crew.questionResolved", rename_all = "camelCase")]
+    CrewQuestionResolved {
+        run_id: CrewRunId,
+        role: CrewRole,
+        slot_id: RosterSlotId,
+        thread_id: ThreadId,
+        question_id: QuestionId,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

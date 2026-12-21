@@ -1,8 +1,8 @@
 use std::collections::BTreeSet;
 use std::num::NonZeroU8;
 
+use kratos_protocol::Timestamp;
 pub use kratos_protocol::crews::*;
-use kratos_protocol::{ApprovalId, Timestamp};
 use thiserror::Error;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,8 +28,8 @@ pub enum SpecAnswer {
 pub enum SpecEvent {
     UsageLimitHit { resumes_at: Timestamp },
     UsageLimitResumed,
-    ApprovalRequested { approval_id: ApprovalId },
-    ApprovalResolved,
+    UserInputRequested { request: UserRequestId },
+    UserInputResolved { request: UserRequestId },
     AskQuestion(SpecQuestion),
     AnswerQuestion(SpecAnswer),
     Ready,
@@ -49,8 +49,8 @@ pub enum PartEvent {
     Started,
     UsageLimitHit { resumes_at: Timestamp },
     UsageLimitResumed,
-    ApprovalRequested { approval_id: ApprovalId },
-    ApprovalResolved,
+    UserInputRequested { request: UserRequestId },
+    UserInputResolved { request: UserRequestId },
     AskQuestion(BuilderQuestion),
     AnswerQuestion,
     ReadyForMergeCheck,
@@ -69,8 +69,8 @@ pub enum AutoCheckEvent {
 pub enum ReviewEvent {
     UsageLimitHit { resumes_at: Timestamp },
     UsageLimitResumed,
-    ApprovalRequested { approval_id: ApprovalId },
-    ApprovalResolved,
+    UserInputRequested { request: UserRequestId },
+    UserInputResolved { request: UserRequestId },
     Submitted,
 }
 
@@ -80,10 +80,12 @@ pub enum DecisionEvent {
         resumes_at: Timestamp,
     },
     UsageLimitResumed,
-    ApprovalRequested {
-        approval_id: ApprovalId,
+    UserInputRequested {
+        request: UserRequestId,
     },
-    ApprovalResolved,
+    UserInputResolved {
+        request: UserRequestId,
+    },
     AskQuestion(DecisionQuestion),
     AnswerQuestion,
     DeclareDone {
@@ -102,8 +104,8 @@ pub enum LandingEvent {
     MainUpdateReady,
     UsageLimitHit { resumes_at: Timestamp },
     UsageLimitResumed,
-    ApprovalRequested { approval_id: ApprovalId },
-    ApprovalResolved,
+    UserInputRequested { request: UserRequestId },
+    UserInputResolved { request: UserRequestId },
     AskQuestion(BuilderQuestion),
     AnswerQuestion,
     ConflictResolved,
@@ -467,10 +469,12 @@ fn apply_writing_spec(
             Phase::WritingSpec(pause_agent(agent, resumes_at)?)
         }
         SpecEvent::UsageLimitResumed => Phase::WritingSpec(resume_agent(agent)?),
-        SpecEvent::ApprovalRequested { approval_id } => {
-            Phase::WritingSpec(wait_for_approval(agent, approval_id)?)
+        SpecEvent::UserInputRequested { request } => {
+            Phase::WritingSpec(wait_for_user(agent, request)?)
         }
-        SpecEvent::ApprovalResolved => Phase::WritingSpec(resolve_approval(agent)?),
+        SpecEvent::UserInputResolved { request } => {
+            Phase::WritingSpec(resolve_user_input(agent, &request)?)
+        }
         other => apply_spec_step(members, agent, other)?,
     };
     Ok(CrewWork::InPhase(phase))
@@ -487,8 +491,8 @@ fn apply_spec_step(
         SpecEvent::Ready => apply_spec_ready(members, agent),
         SpecEvent::UsageLimitHit { .. }
         | SpecEvent::UsageLimitResumed
-        | SpecEvent::ApprovalRequested { .. }
-        | SpecEvent::ApprovalResolved => Err(Refused::InvalidTransition),
+        | SpecEvent::UserInputRequested { .. }
+        | SpecEvent::UserInputResolved { .. } => Err(Refused::InvalidTransition),
     }
 }
 
@@ -636,8 +640,8 @@ fn apply_builder_agent_part(
     match event {
         PartEvent::UsageLimitHit { resumes_at } => pause_agent(agent, resumes_at),
         PartEvent::UsageLimitResumed => resume_agent(agent),
-        PartEvent::ApprovalRequested { approval_id } => wait_for_approval(agent, approval_id),
-        PartEvent::ApprovalResolved => resolve_approval(agent),
+        PartEvent::UserInputRequested { request } => wait_for_user(agent, request),
+        PartEvent::UserInputResolved { request } => resolve_user_input(agent, &request),
         PartEvent::AskQuestion(question) => ask_agent(agent, question),
         PartEvent::AnswerQuestion => answer_agent(agent),
         _ => Err(Refused::InvalidTransition),
@@ -760,8 +764,8 @@ fn apply_reviewer_wait(
     match event {
         ReviewEvent::UsageLimitHit { resumes_at } => pause_agent(reviewer, resumes_at),
         ReviewEvent::UsageLimitResumed => resume_agent(reviewer),
-        ReviewEvent::ApprovalRequested { approval_id } => wait_for_approval(reviewer, approval_id),
-        ReviewEvent::ApprovalResolved => resolve_approval(reviewer),
+        ReviewEvent::UserInputRequested { request } => wait_for_user(reviewer, request),
+        ReviewEvent::UserInputResolved { request } => resolve_user_input(reviewer, &request),
         ReviewEvent::Submitted => Err(Refused::InvalidTransition),
     }
 }
@@ -795,8 +799,8 @@ fn apply_decision_agent(
     match event {
         DecisionEvent::UsageLimitHit { resumes_at } => pause_agent(decider, resumes_at),
         DecisionEvent::UsageLimitResumed => resume_agent(decider),
-        DecisionEvent::ApprovalRequested { approval_id } => wait_for_approval(decider, approval_id),
-        DecisionEvent::ApprovalResolved => resolve_approval(decider),
+        DecisionEvent::UserInputRequested { request } => wait_for_user(decider, request),
+        DecisionEvent::UserInputResolved { request } => resolve_user_input(decider, &request),
         DecisionEvent::AnswerQuestion => answer_agent(decider),
         DecisionEvent::AskQuestion(_)
         | DecisionEvent::DeclareDone { .. }
@@ -937,8 +941,8 @@ fn apply_builder_agent_landing(
     match event {
         LandingEvent::UsageLimitHit { resumes_at } => pause_agent(agent, resumes_at),
         LandingEvent::UsageLimitResumed => resume_agent(agent),
-        LandingEvent::ApprovalRequested { approval_id } => wait_for_approval(agent, approval_id),
-        LandingEvent::ApprovalResolved => resolve_approval(agent),
+        LandingEvent::UserInputRequested { request } => wait_for_user(agent, request),
+        LandingEvent::UserInputResolved { request } => resolve_user_input(agent, &request),
         LandingEvent::AskQuestion(question) => ask_agent(agent, question),
         LandingEvent::AnswerQuestion => answer_agent(agent),
         _ => Err(Refused::InvalidTransition),
@@ -962,20 +966,43 @@ fn resume_agent<Q: Clone>(agent: &AgentState<Q>) -> Result<AgentState<Q>, Refuse
     }
 }
 
-fn wait_for_approval<Q>(
+fn wait_for_user<Q>(
     agent: &AgentState<Q>,
-    approval_id: ApprovalId,
+    request: UserRequestId,
 ) -> Result<AgentState<Q>, Refused> {
     match agent {
-        AgentState::Running => Ok(AgentState::WaitingForApproval { approval_id }),
-        _ => Err(Refused::InvalidTransition),
+        AgentState::Running => Ok(AgentState::WaitingForUser(NonEmpty::singleton(request))),
+        AgentState::WaitingForUser(pending) => {
+            let mut next = pending.clone();
+            if !next.contains(&request) {
+                next.push(request);
+            }
+            Ok(AgentState::WaitingForUser(next))
+        }
+        AgentState::PausedForUsageLimit { .. } | AgentState::NeedsYou(_) => {
+            Err(Refused::InvalidTransition)
+        }
     }
 }
 
-fn resolve_approval<Q>(agent: &AgentState<Q>) -> Result<AgentState<Q>, Refused> {
-    match agent {
-        AgentState::WaitingForApproval { .. } => Ok(AgentState::Running),
-        _ => Err(Refused::InvalidTransition),
+fn resolve_user_input<Q>(
+    agent: &AgentState<Q>,
+    request: &UserRequestId,
+) -> Result<AgentState<Q>, Refused> {
+    let AgentState::WaitingForUser(pending) = agent else {
+        return Err(Refused::InvalidTransition);
+    };
+    if !pending.contains(request) {
+        return Err(Refused::InvalidTransition);
+    }
+    let remaining: Vec<UserRequestId> = pending
+        .iter()
+        .filter(|existing| *existing != request)
+        .cloned()
+        .collect();
+    match NonEmpty::from_vec(remaining) {
+        Some(rest) => Ok(AgentState::WaitingForUser(rest)),
+        None => Ok(AgentState::Running),
     }
 }
 

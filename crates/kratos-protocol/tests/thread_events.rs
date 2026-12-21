@@ -320,6 +320,42 @@ fn approval_and_question_events_keep_their_stored_shape() {
         },
         r#"{"kind":"crew.approvalResolved","runId":"run-1","role":"builder","slotId":"builder","threadId":"t-1","approvalId":"a-9"}"#,
     );
+    let crew_question = Question {
+        id: QuestionId::new("q-9".into()),
+        turn_id: turn(),
+        items: vec![QuestionItem {
+            id: "db".into(),
+            header: "Database".into(),
+            question: "Which database?".into(),
+            options: vec![QuestionOption {
+                label: "SQLite".into(),
+                description: "One file".into(),
+            }],
+            allows_other: true,
+            secret: false,
+        }],
+        blocking: true,
+    };
+    assert_wire(
+        ThreadEventBody::CrewQuestionAsked {
+            run_id: kratos_protocol::crews::CrewRunId::new("run-1".into()),
+            role: kratos_protocol::crews::CrewRole::Builder,
+            slot_id: kratos_protocol::crews::RosterSlotId::new("builder".into()),
+            thread_id: kratos_protocol::ThreadId::new("t-1".into()),
+            question: Box::new(crew_question),
+        },
+        r#"{"kind":"crew.questionAsked","runId":"run-1","role":"builder","slotId":"builder","threadId":"t-1","question":{"id":"q-9","turnId":"turn-1","items":[{"id":"db","header":"Database","question":"Which database?","options":[{"label":"SQLite","description":"One file"}],"allowsOther":true,"secret":false}],"blocking":true}}"#,
+    );
+    assert_wire(
+        ThreadEventBody::CrewQuestionResolved {
+            run_id: kratos_protocol::crews::CrewRunId::new("run-1".into()),
+            role: kratos_protocol::crews::CrewRole::Builder,
+            slot_id: kratos_protocol::crews::RosterSlotId::new("builder".into()),
+            thread_id: kratos_protocol::ThreadId::new("t-1".into()),
+            question_id: QuestionId::new("q-9".into()),
+        },
+        r#"{"kind":"crew.questionResolved","runId":"run-1","role":"builder","slotId":"builder","threadId":"t-1","questionId":"q-9"}"#,
+    );
     let question = Question {
         id: QuestionId::new("q-1".into()),
         turn_id: turn(),

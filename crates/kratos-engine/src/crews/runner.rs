@@ -13,12 +13,12 @@ use kratos_crews::run::{
 use kratos_process::OwnedChild;
 use kratos_protocol::crews::{
     BreakerTrip, CrewMembers, CrewRole, CrewRun, CrewRunId, FindingId, NonEmpty, PartId, PartRun,
-    PartState, RosterSlotId, Round,
+    PartState, RosterSlotId, Round, UserRequestId,
 };
 use kratos_protocol::{
     Approval, ApprovalId, CreateThread, Effort, MessageId, MessageInput, MessageOrigin,
-    PauseReason, Permission, Provider, RequiredText, Seq, ThreadEventBody, ThreadId,
-    ThreadSettings, Timestamp, TurnOutcome, WorkspaceId,
+    PauseReason, Permission, Provider, Question, QuestionId, RequiredText, Seq, ThreadEventBody,
+    ThreadId, ThreadSettings, Timestamp, TurnOutcome, WorkspaceId,
 };
 use kratos_store::{
     NewCrewCommit, NewCrewMember, NewCrewRun, NewFeedEntry, NewPlace, StoreError, StoredCrewRun,
@@ -156,22 +156,56 @@ impl RoleSession {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum TurnWait {
     Running,
     PausedForUsageLimit,
-    WaitingForApproval,
+    WaitingForUser(NonEmpty<UserRequestId>),
+}
+
+impl TurnWait {
+    fn add_request(&mut self, request: UserRequestId) {
+        match self {
+            TurnWait::WaitingForUser(pending) => {
+                if !pending.contains(&request) {
+                    pending.push(request);
+                }
+            }
+            TurnWait::Running | TurnWait::PausedForUsageLimit => {
+                *self = TurnWait::WaitingForUser(NonEmpty::singleton(request));
+            }
+        }
+    }
+
+    fn remove_request(&mut self, request: &UserRequestId) -> bool {
+        let TurnWait::WaitingForUser(pending) = self else {
+            return false;
+        };
+        if !pending.contains(request) {
+            return false;
+        }
+        let remaining: Vec<UserRequestId> = pending
+            .iter()
+            .filter(|existing| *existing != request)
+            .cloned()
+            .collect();
+        *self = match NonEmpty::from_vec(remaining) {
+            Some(rest) => TurnWait::WaitingForUser(rest),
+            None => TurnWait::Running,
+        };
+        true
+    }
 }
 
 struct TurnContext<'a> {
     ctx: &'a CrewRunContext,
     run_id: &'a CrewRunId,
     crew_thread_id: &'a ThreadId,
-    phase: LimitPhase,
+    phase: TurnPhase,
 }
 
 #[derive(Clone, Copy)]
-enum LimitPhase {
+enum TurnPhase {
     Spec,
     Builder,
     Review,
@@ -558,7 +592,7 @@ async fn run_spec_phase(
         ctx,
         run_id: &setup.run_id,
         crew_thread_id: &crew_thread_id,
-        phase: LimitPhase::Spec,
+        phase: TurnPhase::Spec,
     };
     let spec = NudgeSpec {
         prompt,
@@ -789,7 +823,7 @@ async fn run_builder_round(
         ctx,
         run_id: &setup.run_id,
         crew_thread_id: &crew_thread_id,
-        phase: LimitPhase::Builder,
+        phase: TurnPhase::Builder,
     };
     let nudge = NudgeSpec {
         prompt: text,
@@ -908,7 +942,7 @@ async fn run_reviewer_round(
         ctx,
         run_id: &setup.run_id,
         crew_thread_id: &crew_thread_id,
-        phase: LimitPhase::Review,
+        phase: TurnPhase::Review,
     };
     let nudge = NudgeSpec {
         prompt: text,
@@ -975,7 +1009,7 @@ async fn run_decision_round(
         ctx,
         run_id: &setup.run_id,
         crew_thread_id: &crew_thread_id,
-        phase: LimitPhase::Decision,
+        phase: TurnPhase::Decision,
     };
     let nudge = NudgeSpec {
         prompt,
@@ -1202,7 +1236,6 @@ async fn run_role_turn(
     send_role_message(turn.ctx, turn.run_id, session, &text).await?;
     let mut state = TurnEventState {
         wait: TurnWait::Running,
-        pending_approvals: Vec::new(),
         actions: Vec::new(),
     };
     while let Some(page) = events.next().await {
@@ -1224,7 +1257,6 @@ async fn run_role_turn(
 
 struct TurnEventState {
     wait: TurnWait,
-    pending_approvals: Vec<ApprovalId>,
     actions: Vec<CrewToolAction>,
 }
 
@@ -1236,16 +1268,10 @@ async fn handle_turn_event(
     state: &mut TurnEventState,
 ) -> Result<Option<Vec<CrewToolAction>>, CrewRunnerError> {
     drain_tool_events(tool_events, &session.thread_id, &mut state.actions);
+    if handle_user_input_event(turn, session, &body, state).await? {
+        return Ok(None);
+    }
     match body {
-        ThreadEventBody::ApprovalRequested { approval } => {
-            handle_approval_requested(turn, session, approval, state).await?;
-            Ok(None)
-        }
-        ThreadEventBody::ApprovalDecided { approval_id, .. }
-        | ThreadEventBody::ApprovalClosed { approval_id, .. } => {
-            handle_approval_resolved(turn, session, approval_id, state).await?;
-            Ok(None)
-        }
         ThreadEventBody::ThreadPaused { reason } => {
             handle_thread_paused(turn.ctx, turn.run_id, turn.phase, reason, &mut state.wait).await
         }
@@ -1264,6 +1290,32 @@ async fn handle_turn_event(
     }
 }
 
+async fn handle_user_input_event(
+    turn: &TurnContext<'_>,
+    session: &RoleSession,
+    body: &ThreadEventBody,
+    state: &mut TurnEventState,
+) -> Result<bool, CrewRunnerError> {
+    match body {
+        ThreadEventBody::ApprovalRequested { approval } => {
+            handle_approval_requested(turn, session, approval.clone(), state).await?;
+        }
+        ThreadEventBody::ApprovalDecided { approval_id, .. }
+        | ThreadEventBody::ApprovalClosed { approval_id, .. } => {
+            handle_approval_resolved(turn, session, approval_id.clone(), state).await?;
+        }
+        ThreadEventBody::QuestionAsked { question } => {
+            handle_question_asked(turn, session, question.clone(), state).await?;
+        }
+        ThreadEventBody::QuestionAnswered { question_id }
+        | ThreadEventBody::QuestionClosed { question_id, .. } => {
+            handle_question_resolved(turn, session, question_id.clone(), state).await?;
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
 async fn handle_approval_requested(
     turn: &TurnContext<'_>,
     session: &RoleSession,
@@ -1271,44 +1323,29 @@ async fn handle_approval_requested(
     state: &mut TurnEventState,
 ) -> Result<(), CrewRunnerError> {
     let approval_id = approval.id.clone();
-    state.pending_approvals.push(approval_id.clone());
-    if matches!(state.wait, TurnWait::Running) {
-        transition(
-            turn.ctx,
-            turn.run_id,
-            approval_requested_event(turn.phase, approval_id.clone()),
-        )
-        .await?;
-        state.wait = TurnWait::WaitingForApproval;
-    }
+    let request = UserRequestId::Approval(approval_id.clone());
     let summary = format!(
         "{} is waiting for approval {}.",
         session.assignment.role.as_str(),
         approval_id
     );
-    append_feed_entry(
-        turn.ctx,
-        turn.run_id,
-        &session.assignment.slot_id,
-        session.assignment.role,
+    let event = ThreadEventBody::CrewApprovalRequested {
+        run_id: turn.run_id.clone(),
+        role: session.assignment.role,
+        slot_id: session.assignment.slot_id.clone(),
+        thread_id: session.thread_id.clone(),
+        approval: Box::new(approval),
+    };
+    record_user_input_requested(
+        turn,
+        session,
+        state,
+        request,
         "approval_requested",
         summary,
+        event,
     )
-    .await?;
-    turn.ctx
-        .hub
-        .append(
-            turn.crew_thread_id.clone(),
-            ThreadEventBody::CrewApprovalRequested {
-                run_id: turn.run_id.clone(),
-                role: session.assignment.role,
-                slot_id: session.assignment.slot_id.clone(),
-                thread_id: session.thread_id.clone(),
-                approval: Box::new(approval),
-            },
-        )
-        .await?;
-    Ok(())
+    .await
 }
 
 async fn handle_approval_resolved(
@@ -1317,38 +1354,156 @@ async fn handle_approval_resolved(
     approval_id: ApprovalId,
     state: &mut TurnEventState,
 ) -> Result<(), CrewRunnerError> {
-    state.pending_approvals.retain(|id| *id != approval_id);
+    let request = UserRequestId::Approval(approval_id.clone());
     let summary = format!(
         "{} approval {} resolved.",
         session.assignment.role.as_str(),
         approval_id
     );
+    let event = ThreadEventBody::CrewApprovalResolved {
+        run_id: turn.run_id.clone(),
+        role: session.assignment.role,
+        slot_id: session.assignment.slot_id.clone(),
+        thread_id: session.thread_id.clone(),
+        approval_id,
+    };
+    record_user_input_resolved(
+        turn,
+        session,
+        state,
+        request,
+        "approval_resolved",
+        summary,
+        event,
+    )
+    .await
+}
+
+async fn handle_question_asked(
+    turn: &TurnContext<'_>,
+    session: &RoleSession,
+    question: Question,
+    state: &mut TurnEventState,
+) -> Result<(), CrewRunnerError> {
+    let question_id = question.id.clone();
+    let request = UserRequestId::Question(question_id.clone());
+    let summary = format!(
+        "{} is waiting for an answer to question {}.",
+        session.assignment.role.as_str(),
+        question_id
+    );
+    let event = ThreadEventBody::CrewQuestionAsked {
+        run_id: turn.run_id.clone(),
+        role: session.assignment.role,
+        slot_id: session.assignment.slot_id.clone(),
+        thread_id: session.thread_id.clone(),
+        question: Box::new(question),
+    };
+    record_user_input_requested(
+        turn,
+        session,
+        state,
+        request,
+        "question_asked",
+        summary,
+        event,
+    )
+    .await
+}
+
+async fn handle_question_resolved(
+    turn: &TurnContext<'_>,
+    session: &RoleSession,
+    question_id: QuestionId,
+    state: &mut TurnEventState,
+) -> Result<(), CrewRunnerError> {
+    let request = UserRequestId::Question(question_id.clone());
+    let summary = format!(
+        "{} question {} resolved.",
+        session.assignment.role.as_str(),
+        question_id
+    );
+    let event = ThreadEventBody::CrewQuestionResolved {
+        run_id: turn.run_id.clone(),
+        role: session.assignment.role,
+        slot_id: session.assignment.slot_id.clone(),
+        thread_id: session.thread_id.clone(),
+        question_id,
+    };
+    record_user_input_resolved(
+        turn,
+        session,
+        state,
+        request,
+        "question_resolved",
+        summary,
+        event,
+    )
+    .await
+}
+
+async fn record_user_input_requested(
+    turn: &TurnContext<'_>,
+    session: &RoleSession,
+    state: &mut TurnEventState,
+    request: UserRequestId,
+    kind: &str,
+    summary: String,
+    event: ThreadEventBody,
+) -> Result<(), CrewRunnerError> {
+    transition(
+        turn.ctx,
+        turn.run_id,
+        user_input_requested_event(turn.phase, request.clone()),
+    )
+    .await?;
+    state.wait.add_request(request);
     append_feed_entry(
         turn.ctx,
         turn.run_id,
         &session.assignment.slot_id,
         session.assignment.role,
-        "approval_resolved",
+        kind,
         summary,
     )
     .await?;
     turn.ctx
         .hub
-        .append(
-            turn.crew_thread_id.clone(),
-            ThreadEventBody::CrewApprovalResolved {
-                run_id: turn.run_id.clone(),
-                role: session.assignment.role,
-                slot_id: session.assignment.slot_id.clone(),
-                thread_id: session.thread_id.clone(),
-                approval_id,
-            },
+        .append(turn.crew_thread_id.clone(), event)
+        .await?;
+    Ok(())
+}
+
+async fn record_user_input_resolved(
+    turn: &TurnContext<'_>,
+    session: &RoleSession,
+    state: &mut TurnEventState,
+    request: UserRequestId,
+    kind: &str,
+    summary: String,
+    event: ThreadEventBody,
+) -> Result<(), CrewRunnerError> {
+    if state.wait.remove_request(&request) {
+        transition(
+            turn.ctx,
+            turn.run_id,
+            user_input_resolved_event(turn.phase, request),
         )
         .await?;
-    if state.pending_approvals.is_empty() && matches!(state.wait, TurnWait::WaitingForApproval) {
-        transition(turn.ctx, turn.run_id, approval_resolved_event(turn.phase)).await?;
-        state.wait = TurnWait::Running;
     }
+    append_feed_entry(
+        turn.ctx,
+        turn.run_id,
+        &session.assignment.slot_id,
+        session.assignment.role,
+        kind,
+        summary,
+    )
+    .await?;
+    turn.ctx
+        .hub
+        .append(turn.crew_thread_id.clone(), event)
+        .await?;
     Ok(())
 }
 
@@ -1376,7 +1531,7 @@ async fn append_feed_entry(
 async fn handle_thread_paused(
     ctx: &CrewRunContext,
     run_id: &CrewRunId,
-    phase: LimitPhase,
+    phase: TurnPhase,
     reason: PauseReason,
     wait: &mut TurnWait,
 ) -> Result<Option<Vec<CrewToolAction>>, CrewRunnerError> {
@@ -1402,10 +1557,16 @@ async fn handle_turn_completed(
     outcome: TurnOutcome,
     state: &mut TurnEventState,
 ) -> Result<Option<Vec<CrewToolAction>>, CrewRunnerError> {
-    if matches!(state.wait, TurnWait::WaitingForApproval) {
-        state.pending_approvals.clear();
-        transition(turn.ctx, turn.run_id, approval_resolved_event(turn.phase)).await?;
-        state.wait = TurnWait::Running;
+    if let TurnWait::WaitingForUser(pending) = std::mem::replace(&mut state.wait, TurnWait::Running)
+    {
+        for request in pending.into_vec() {
+            transition(
+                turn.ctx,
+                turn.run_id,
+                user_input_resolved_event(turn.phase, request),
+            )
+            .await?;
+        }
     }
     if matches!(state.wait, TurnWait::PausedForUsageLimit) {
         return Ok(None);
@@ -1459,56 +1620,54 @@ fn drain_tool_events(
     }
 }
 
-fn limit_hit_event(phase: LimitPhase, resumes_at: Timestamp) -> RunEvent {
+fn limit_hit_event(phase: TurnPhase, resumes_at: Timestamp) -> RunEvent {
     let phase_event = match phase {
-        LimitPhase::Spec => PhaseEvent::Spec(SpecEvent::UsageLimitHit { resumes_at }),
-        LimitPhase::Builder => PhaseEvent::Part {
+        TurnPhase::Spec => PhaseEvent::Spec(SpecEvent::UsageLimitHit { resumes_at }),
+        TurnPhase::Builder => PhaseEvent::Part {
             part_id: PartId::new(SINGLE_PART_ID.to_owned()),
             event: PartEvent::UsageLimitHit { resumes_at },
         },
-        LimitPhase::Review => PhaseEvent::Review(ReviewEvent::UsageLimitHit { resumes_at }),
-        LimitPhase::Decision => PhaseEvent::Decision(DecisionEvent::UsageLimitHit { resumes_at }),
+        TurnPhase::Review => PhaseEvent::Review(ReviewEvent::UsageLimitHit { resumes_at }),
+        TurnPhase::Decision => PhaseEvent::Decision(DecisionEvent::UsageLimitHit { resumes_at }),
     };
     RunEvent::Phase(phase_event)
 }
 
-fn limit_resumed_event(phase: LimitPhase) -> RunEvent {
+fn limit_resumed_event(phase: TurnPhase) -> RunEvent {
     let phase_event = match phase {
-        LimitPhase::Spec => PhaseEvent::Spec(SpecEvent::UsageLimitResumed),
-        LimitPhase::Builder => PhaseEvent::Part {
+        TurnPhase::Spec => PhaseEvent::Spec(SpecEvent::UsageLimitResumed),
+        TurnPhase::Builder => PhaseEvent::Part {
             part_id: PartId::new(SINGLE_PART_ID.to_owned()),
             event: PartEvent::UsageLimitResumed,
         },
-        LimitPhase::Review => PhaseEvent::Review(ReviewEvent::UsageLimitResumed),
-        LimitPhase::Decision => PhaseEvent::Decision(DecisionEvent::UsageLimitResumed),
+        TurnPhase::Review => PhaseEvent::Review(ReviewEvent::UsageLimitResumed),
+        TurnPhase::Decision => PhaseEvent::Decision(DecisionEvent::UsageLimitResumed),
     };
     RunEvent::Phase(phase_event)
 }
 
-fn approval_requested_event(phase: LimitPhase, approval_id: ApprovalId) -> RunEvent {
+fn user_input_requested_event(phase: TurnPhase, request: UserRequestId) -> RunEvent {
     let phase_event = match phase {
-        LimitPhase::Spec => PhaseEvent::Spec(SpecEvent::ApprovalRequested { approval_id }),
-        LimitPhase::Builder => PhaseEvent::Part {
+        TurnPhase::Spec => PhaseEvent::Spec(SpecEvent::UserInputRequested { request }),
+        TurnPhase::Builder => PhaseEvent::Part {
             part_id: PartId::new(SINGLE_PART_ID.to_owned()),
-            event: PartEvent::ApprovalRequested { approval_id },
+            event: PartEvent::UserInputRequested { request },
         },
-        LimitPhase::Review => PhaseEvent::Review(ReviewEvent::ApprovalRequested { approval_id }),
-        LimitPhase::Decision => {
-            PhaseEvent::Decision(DecisionEvent::ApprovalRequested { approval_id })
-        }
+        TurnPhase::Review => PhaseEvent::Review(ReviewEvent::UserInputRequested { request }),
+        TurnPhase::Decision => PhaseEvent::Decision(DecisionEvent::UserInputRequested { request }),
     };
     RunEvent::Phase(phase_event)
 }
 
-fn approval_resolved_event(phase: LimitPhase) -> RunEvent {
+fn user_input_resolved_event(phase: TurnPhase, request: UserRequestId) -> RunEvent {
     let phase_event = match phase {
-        LimitPhase::Spec => PhaseEvent::Spec(SpecEvent::ApprovalResolved),
-        LimitPhase::Builder => PhaseEvent::Part {
+        TurnPhase::Spec => PhaseEvent::Spec(SpecEvent::UserInputResolved { request }),
+        TurnPhase::Builder => PhaseEvent::Part {
             part_id: PartId::new(SINGLE_PART_ID.to_owned()),
-            event: PartEvent::ApprovalResolved,
+            event: PartEvent::UserInputResolved { request },
         },
-        LimitPhase::Review => PhaseEvent::Review(ReviewEvent::ApprovalResolved),
-        LimitPhase::Decision => PhaseEvent::Decision(DecisionEvent::ApprovalResolved),
+        TurnPhase::Review => PhaseEvent::Review(ReviewEvent::UserInputResolved { request }),
+        TurnPhase::Decision => PhaseEvent::Decision(DecisionEvent::UserInputResolved { request }),
     };
     RunEvent::Phase(phase_event)
 }
