@@ -2339,3 +2339,175 @@ async fn runner_error_records_run_stopped_feed_entry_with_error_reason() {
     );
     rig.stop().await;
 }
+
+async fn wait_for_writing_spec_approval_id(
+    rig: &TestRig,
+    run_id: &CrewRunId,
+) -> kratos_protocol::ApprovalId {
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        poll_until(|| async {
+            let lookup = run_id.clone();
+            let stored = rig
+                .ctx
+                .store
+                .call(move |store| store.crew_run(&lookup))
+                .await
+                .map_err(|e| e.to_string())?;
+            match stored.run.state {
+                RunState::NoPrYet(CrewWork::InPhase(Phase::WritingSpec(
+                    AgentState::WaitingForUser(pending),
+                ))) => pending
+                    .iter()
+                    .find_map(|id| match id {
+                        UserRequestId::Approval(id) => Some(id.clone()),
+                        UserRequestId::Question(_) => None,
+                    })
+                    .ok_or_else(|| format!("expected approval in {pending:?}")),
+                other => Err(format!(
+                    "expected WritingSpec WaitingForUser, got {other:?}"
+                )),
+            }
+        }),
+    )
+    .await
+    .expect("runner should record orchestrator WaitingForUser")
+}
+
+#[tokio::test]
+async fn orchestrator_approval_emits_only_one_decision_event_on_crew_thread() {
+    let rig = TestRig::start(pass_command()).await;
+    let ctx = rig.ctx.clone();
+    let config = rig.launch_config_with_permission(
+        "Orchestrator approval should show once.",
+        "orch-single-approval",
+        Permission::AskMe,
+    );
+    let mut run_task = tokio::spawn(async move { CrewRunner::start_and_run(&ctx, config).await });
+
+    let orch_launch = rig.wait_launch(0, &mut run_task).await;
+    let orch_id = orch_launch.thread_id();
+    let (run_id, _) = rig.role_of(&orch_id).await;
+    let mut orch_seen = HashSet::new();
+    let (u1, _) = next_user_message(&orch_launch, &mut orch_seen).await;
+    let mut orch_events = rig
+        .ctx
+        .hub
+        .follow(orch_id.clone(), Seq::BEFORE_FIRST)
+        .await
+        .unwrap();
+    emit_init(&orch_launch).await;
+    emit_accept(&orch_launch, &u1).await;
+    wait_for_crew_event(&mut orch_events, |body| {
+        matches!(body, ThreadEventBody::TurnStarted { .. }).then_some(())
+    })
+    .await;
+
+    fake_rpc(
+        orch_launch.port,
+        "test/ask",
+        json!({
+            "requestId": "orch-write-1",
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_name": "Write",
+                "input": { "file_path": "app.txt", "content": "nope\n" },
+                "tool_use_id": "orch-write-1"
+            }
+        }),
+    )
+    .await
+    .unwrap();
+
+    let approval_id = wait_for_writing_spec_approval_id(&rig, &run_id).await;
+
+    decide_approval_http(&rig, &approval_id, ApprovalDecision::Decline).await;
+    let answer = wait_for_control_response(orch_launch.port, "orch-write-1").await;
+    assert_eq!(answer["behavior"], "deny");
+
+    let spec_path = rig
+        .kratos_home
+        .join("crews")
+        .join(run_id.as_str())
+        .join("spec.md");
+    fs::write(&spec_path, "# Spec\nUpdate app.txt.\n").unwrap();
+    rig.call_crew_tool(
+        &orch_id,
+        "set_contract",
+        json!({ "test_command": pass_command() }),
+    )
+    .await;
+    rig.call_crew_tool(
+        &orch_id,
+        "dispatch_builder",
+        json!({ "instructions": "Update app.txt." }),
+    )
+    .await;
+    emit_finish(&orch_launch, &u1).await;
+
+    let builder_launch = rig.wait_launch(1, &mut run_task).await;
+    let builder_id = builder_launch.thread_id();
+    let mut builder_seen = HashSet::new();
+    let (b1, _) = next_user_message(&builder_launch, &mut builder_seen).await;
+    rig.call_crew_tool(&builder_id, "ready", json!({ "summary": "Built" }))
+        .await;
+    emit_init(&builder_launch).await;
+    emit_accept_and_finish(&builder_launch, &b1).await;
+
+    let rev_launch = rig.wait_launch(2, &mut run_task).await;
+    let rev_id = rev_launch.thread_id();
+    let mut rev_seen = HashSet::new();
+    let (r1, _) = next_user_message(&rev_launch, &mut rev_seen).await;
+    rig.call_crew_tool(
+        &rev_id,
+        "submit_review",
+        json!({ "summary": "Clean", "findings": [] }),
+    )
+    .await;
+    emit_init(&rev_launch).await;
+    emit_accept_and_finish(&rev_launch, &r1).await;
+
+    let (u2, _) = next_user_message(&orch_launch, &mut orch_seen).await;
+    rig.call_crew_tool(&orch_id, "declare_done", json!({ "summary": "Done" }))
+        .await;
+    emit_accept_and_finish(&orch_launch, &u2).await;
+
+    let result = run_task.await.unwrap().unwrap();
+    assert_eq!(result.run.run.state, RunState::NoPrYet(CrewWork::Finished));
+
+    let lookup_orch = orch_id.clone();
+    let lookup_run = run_id.clone();
+    let (events, feed) = rig
+        .ctx
+        .store
+        .call(move |store| {
+            Ok::<_, kratos_store::StoreError>((
+                store.events_after(&lookup_orch, Seq::BEFORE_FIRST, 1024 * 1024)?,
+                store.crew_feed(&lookup_run)?,
+            ))
+        })
+        .await
+        .unwrap();
+    let approval_requested_count = events
+        .iter()
+        .filter(|ev| matches!(&ev.event, ThreadEventBody::ApprovalRequested { approval } if approval.id == approval_id))
+        .count();
+    let crew_requested_count = events
+        .iter()
+        .filter(|ev| matches!(&ev.event, ThreadEventBody::CrewApprovalRequested { .. }))
+        .count();
+    let crew_resolved_count = events
+        .iter()
+        .filter(|ev| matches!(&ev.event, ThreadEventBody::CrewApprovalResolved { .. }))
+        .count();
+    assert_eq!(approval_requested_count, 1);
+    assert_eq!(crew_requested_count, 0);
+    assert_eq!(crew_resolved_count, 0);
+    assert!(feed.iter().any(|entry| {
+        entry.role == CrewRole::Orchestrator && entry.kind == "approval_requested"
+    }));
+    assert!(feed.iter().any(|entry| {
+        entry.role == CrewRole::Orchestrator && entry.kind == "approval_resolved"
+    }));
+    rig.stop().await;
+}

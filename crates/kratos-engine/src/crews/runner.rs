@@ -225,10 +225,15 @@ struct RoundState {
     check_failures: u8,
 }
 
+enum SavedSpec {
+    Unsaved,
+    Saved(String),
+}
+
 struct CrewSetup {
     run_id: CrewRunId,
     run_folder: RunFolder,
-    last_saved_spec: String,
+    last_saved_spec: SavedSpec,
     base_commit: String,
     builder_worktree: BuilderWorktree,
     folders: CrewFolders,
@@ -380,7 +385,7 @@ async fn prepare_run(
     Ok(CrewSetup {
         run_id: stored_run.id,
         run_folder,
-        last_saved_spec: String::new(),
+        last_saved_spec: SavedSpec::Unsaved,
         base_commit,
         builder_worktree,
         folders,
@@ -609,7 +614,7 @@ async fn run_spec_phase(
         StepResult::Ok(pair) => pair,
         StepResult::Stopped(run) => return Ok(StepResult::Stopped(run)),
     };
-    save_spec_version(ctx, setup).await?;
+    save_spec_if_changed(ctx, setup).await?;
     transition(
         ctx,
         &setup.run_id,
@@ -1030,34 +1035,35 @@ async fn run_decision_round(
     apply_decision_choice(ctx, config, setup, choice, open_blockers).await
 }
 
-async fn save_spec_version(
-    ctx: &CrewRunContext,
-    setup: &mut CrewSetup,
-) -> Result<(), CrewRunnerError> {
-    let spec = setup.run_folder.read_spec()?;
-    let run_id = setup.run_id.clone();
-    let markdown = spec.clone();
-    ctx.store
-        .call(move |store| store.record_spec_version(&run_id, &markdown).map(drop))
-        .await?;
-    setup.last_saved_spec = spec;
-    Ok(())
-}
-
 async fn save_spec_if_changed(
     ctx: &CrewRunContext,
     setup: &mut CrewSetup,
 ) -> Result<(), CrewRunnerError> {
-    let spec = setup.run_folder.read_spec()?;
-    if spec == setup.last_saved_spec {
+    save_spec_file_if_changed(
+        &ctx.store,
+        &setup.run_id,
+        &setup.run_folder,
+        &mut setup.last_saved_spec,
+    )
+    .await
+}
+
+async fn save_spec_file_if_changed(
+    store: &StoreThread,
+    run_id: &CrewRunId,
+    run_folder: &RunFolder,
+    last_saved_spec: &mut SavedSpec,
+) -> Result<(), CrewRunnerError> {
+    let spec = run_folder.read_spec()?;
+    if matches!(last_saved_spec, SavedSpec::Saved(previous) if previous == &spec) {
         return Ok(());
     }
-    let run_id = setup.run_id.clone();
+    let run_id = run_id.clone();
     let markdown = spec.clone();
-    ctx.store
+    store
         .call(move |store| store.record_spec_version(&run_id, &markdown).map(drop))
         .await?;
-    setup.last_saved_spec = spec;
+    *last_saved_spec = SavedSpec::Saved(spec);
     Ok(())
 }
 
@@ -1465,10 +1471,12 @@ async fn record_user_input_requested(
         summary,
     )
     .await?;
-    turn.ctx
-        .hub
-        .append(turn.crew_thread_id.clone(), event)
-        .await?;
+    if session.thread_id != *turn.crew_thread_id {
+        turn.ctx
+            .hub
+            .append(turn.crew_thread_id.clone(), event)
+            .await?;
+    }
     Ok(())
 }
 
@@ -1498,10 +1506,12 @@ async fn record_user_input_resolved(
         summary,
     )
     .await?;
-    turn.ctx
-        .hub
-        .append(turn.crew_thread_id.clone(), event)
-        .await?;
+    if session.thread_id != *turn.crew_thread_id {
+        turn.ctx
+            .hub
+            .append(turn.crew_thread_id.clone(), event)
+            .await?;
+    }
     Ok(())
 }
 
@@ -1941,5 +1951,37 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(receipt.outcome, CheckOutcome::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn save_spec_if_changed_records_empty_initial_spec_and_skips_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = kratos_store::Store::open(dir.path()).unwrap();
+        let (_, run_id) = seed_run(&mut store, "run-spec", dir.path());
+        let run_folder = RunFolder::open(dir.path(), &run_id).unwrap();
+        let (store_thread, jobs) = crate::store_thread::channel();
+        let worker = std::thread::spawn(move || jobs.run(store));
+        let mut last_saved = SavedSpec::Unsaved;
+
+        save_spec_file_if_changed(&store_thread, &run_id, &run_folder, &mut last_saved)
+            .await
+            .unwrap();
+        save_spec_file_if_changed(&store_thread, &run_id, &run_folder, &mut last_saved)
+            .await
+            .unwrap();
+        run_folder.write_spec("# v2\n").unwrap();
+        save_spec_file_if_changed(&store_thread, &run_id, &run_folder, &mut last_saved)
+            .await
+            .unwrap();
+
+        let versions = store_thread
+            .call(move |store| store.spec_versions(&run_id))
+            .await
+            .unwrap();
+        drop(store_thread);
+        worker.join().unwrap();
+
+        let contents: Vec<&str> = versions.iter().map(|v| v.markdown.as_str()).collect();
+        assert_eq!(contents, vec!["", "# v2\n"]);
     }
 }
