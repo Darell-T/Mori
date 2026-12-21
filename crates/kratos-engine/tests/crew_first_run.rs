@@ -525,6 +525,49 @@ fn pass_command() -> &'static str {
     }
 }
 
+fn require_fixed_command() -> &'static str {
+    if cfg!(windows) {
+        "findstr /C:fixed app.txt"
+    } else {
+        "grep -q fixed app.txt"
+    }
+}
+
+async fn write_spec_and_dispatch(
+    rig: &TestRig,
+    orch_launch: &Launch,
+    orch_seen: &mut HashSet<String>,
+    test_command: &str,
+    emit_session_init: bool,
+) -> (CrewRunId, ThreadId) {
+    let orch_id = orch_launch.thread_id();
+    let (run_id, _) = rig.role_of(&orch_id).await;
+    let (u1, _) = next_user_message(orch_launch, orch_seen).await;
+    let spec_path = rig
+        .kratos_home
+        .join("crews")
+        .join(run_id.as_str())
+        .join("spec.md");
+    fs::write(&spec_path, "# Spec\nUpdate app.txt.\n").unwrap();
+    rig.call_crew_tool(
+        &orch_id,
+        "set_contract",
+        json!({ "test_command": test_command }),
+    )
+    .await;
+    rig.call_crew_tool(
+        &orch_id,
+        "dispatch_builder",
+        json!({ "instructions": "Update app.txt." }),
+    )
+    .await;
+    if emit_session_init {
+        emit_init(orch_launch).await;
+    }
+    emit_accept_and_finish(orch_launch, &u1).await;
+    (run_id, orch_id)
+}
+
 #[tokio::test]
 async fn the_round_2_reviewer_gets_r1_to_r2_and_the_open_ids() {
     let prompt = "Add a clean greeting helper without touching unrelated files.";
@@ -815,6 +858,63 @@ async fn a_usage_limit_waits_and_resumes_in_the_same_place() {
     let result = run_task.await.unwrap().unwrap();
     assert_eq!(result.run.run.state, RunState::NoPrYet(CrewWork::Finished));
 
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn reviewer_sees_full_diff_from_base_after_auto_check_failure() {
+    let command = require_fixed_command();
+    let rig = TestRig::start(command).await;
+    let ctx = rig.ctx.clone();
+    let config = rig.launch_config("Add first.txt and fix app.txt.", "diff-after-fail");
+    let mut run_task = tokio::spawn(async move { CrewRunner::start_and_run(&ctx, config).await });
+
+    let orch_launch = rig.wait_launch(0, &mut run_task).await;
+    let mut orch_seen = HashSet::new();
+    let (_, orch_id) =
+        write_spec_and_dispatch(&rig, &orch_launch, &mut orch_seen, command, true).await;
+
+    let builder_launch = rig.wait_launch(1, &mut run_task).await;
+    let builder_id = builder_launch.thread_id();
+    let wt_path = find_builder_worktree(&rig.ctx.store, &builder_id).await;
+    let mut builder_seen = HashSet::new();
+
+    let (b1, _) = next_user_message(&builder_launch, &mut builder_seen).await;
+    fs::write(wt_path.join("first.txt"), "part-1-work\n").unwrap();
+    fs::write(wt_path.join("app.txt"), "broken\n").unwrap();
+    rig.call_crew_tool(&builder_id, "ready", json!({ "summary": "Attempt 1" }))
+        .await;
+    emit_init(&builder_launch).await;
+    emit_accept_and_finish(&builder_launch, &b1).await;
+
+    let (b2, _) = next_user_message(&builder_launch, &mut builder_seen).await;
+    fs::write(wt_path.join("app.txt"), "fixed\n").unwrap();
+    rig.call_crew_tool(&builder_id, "ready", json!({ "summary": "Attempt 2" }))
+        .await;
+    emit_accept_and_finish(&builder_launch, &b2).await;
+
+    let rev_launch = rig.wait_launch(2, &mut run_task).await;
+    let rev_id = rev_launch.thread_id();
+    let mut rev_seen = HashSet::new();
+    let (r1, rev_text) = next_user_message(&rev_launch, &mut rev_seen).await;
+    assert!(rev_text.contains("part-1-work"), "{rev_text}");
+    assert!(rev_text.contains("fixed"), "{rev_text}");
+    rig.call_crew_tool(
+        &rev_id,
+        "submit_review",
+        json!({ "summary": "Looks good", "findings": [] }),
+    )
+    .await;
+    emit_init(&rev_launch).await;
+    emit_accept_and_finish(&rev_launch, &r1).await;
+
+    let (u2, _) = next_user_message(&orch_launch, &mut orch_seen).await;
+    rig.call_crew_tool(&orch_id, "declare_done", json!({ "summary": "Done" }))
+        .await;
+    emit_accept_and_finish(&orch_launch, &u2).await;
+
+    let result = run_task.await.unwrap().unwrap();
+    assert_eq!(result.run.run.state, RunState::NoPrYet(CrewWork::Finished));
     rig.stop().await;
 }
 

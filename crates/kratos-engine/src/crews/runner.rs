@@ -559,7 +559,6 @@ async fn run_single_round(
             })),
         )
         .await?;
-        state.prev_commit = commit_sha;
         state.instructions = prompts::format_check_receipt(&receipt);
         return Ok(RoundOutcome::Continue);
     }
