@@ -914,9 +914,6 @@ mod tests {
             slot_id: kratos_protocol::crews::RosterSlotId::new("builder".to_owned()),
             role: CrewRole::Builder,
             thread_id: ThreadId::new(thread_id.to_owned()),
-            provider: kratos_protocol::Provider::Claude,
-            model: "test-model".to_owned(),
-            effort: kratos_protocol::Effort::Medium,
             created_at: kratos_protocol::Timestamp::now().unwrap(),
         }
     }

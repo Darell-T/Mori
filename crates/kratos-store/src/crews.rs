@@ -4,7 +4,7 @@ use kratos_protocol::crews::{
     BoardPostId, CrewBoardKind, CrewFeedKind, CrewRole, CrewRun, CrewRunId, FindingId,
     RosterSlotId, Round,
 };
-use kratos_protocol::{Effort, Provider, Seq, ThreadId, Timestamp, WorkspaceId};
+use kratos_protocol::{Seq, ThreadId, Timestamp, WorkspaceId};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
 use crate::columns::{
@@ -43,9 +43,6 @@ pub struct NewCrewMember {
     pub slot_id: RosterSlotId,
     pub role: CrewRole,
     pub thread_id: ThreadId,
-    pub provider: Provider,
-    pub model: String,
-    pub effort: Effort,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,9 +51,6 @@ pub struct CrewMemberRecord {
     pub slot_id: RosterSlotId,
     pub role: CrewRole,
     pub thread_id: ThreadId,
-    pub provider: Provider,
-    pub model: String,
-    pub effort: Effort,
     pub created_at: Timestamp,
 }
 
@@ -154,8 +148,7 @@ pub struct CrewCommitRecord {
 }
 
 const RUN_COLUMNS: &str = "id, workspace_id, title, prompt, crew_branch, base_commit, run_dir, run_state, created_at, updated_at";
-const MEMBER_COLUMNS: &str =
-    "run_id, slot_id, role, thread_id, provider, model, effort, created_at";
+const MEMBER_COLUMNS: &str = "run_id, slot_id, role, thread_id, created_at";
 
 impl Store {
     pub fn create_crew_run(&mut self, new_run: &NewCrewRun) -> Result<StoredCrewRun, StoreError> {
@@ -267,16 +260,13 @@ impl Store {
         ensure_run_exists(&transaction, run_id)?;
         ensure_thread_exists(&transaction, &member.thread_id)?;
         transaction.execute(
-            "INSERT INTO crew_members (run_id, slot_id, role, thread_id, provider, model, effort, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO crew_members (run_id, slot_id, role, thread_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
             params![
                 run_id.as_str(),
                 member.slot_id.as_str(),
                 member.role.as_str(),
                 member.thread_id.as_str(),
-                member.provider.as_str(),
-                member.model,
-                member.effort.as_str(),
                 now.as_str(),
             ],
         )?;
@@ -286,9 +276,6 @@ impl Store {
             slot_id: member.slot_id.clone(),
             role: member.role,
             thread_id: member.thread_id.clone(),
-            provider: member.provider,
-            model: member.model.clone(),
-            effort: member.effort,
             created_at: now,
         })
     }
@@ -315,29 +302,6 @@ impl Store {
             )
             .optional()
             .map_err(Into::into)
-    }
-
-    pub fn update_crew_member_runtime(
-        &mut self,
-        thread_id: &ThreadId,
-        provider: Provider,
-        model: &str,
-        effort: Effort,
-    ) -> Result<(), StoreError> {
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute(
-            "UPDATE crew_members SET provider = ?1, model = ?2, effort = ?3 WHERE thread_id = ?4",
-            params![
-                provider.as_str(),
-                model,
-                effort.as_str(),
-                thread_id.as_str()
-            ],
-        )?;
-        transaction.commit()?;
-        Ok(())
     }
 
     pub fn record_contract_version(
@@ -841,10 +805,7 @@ fn member_from_row(row: &Row<'_>) -> rusqlite::Result<CrewMemberRecord> {
         slot_id: RosterSlotId::new(row.get(1)?),
         role: enum_column(row, 2, CrewRole::ALL, CrewRole::as_str, "crew role")?,
         thread_id: ThreadId::new(row.get(3)?),
-        provider: enum_column(row, 4, Provider::ALL, Provider::as_str, "provider")?,
-        model: row.get(5)?,
-        effort: enum_column(row, 6, Effort::ALL, Effort::as_str, "effort")?,
-        created_at: timestamp_column(row, 7, "created_at")?,
+        created_at: timestamp_column(row, 4, "created_at")?,
     })
 }
 

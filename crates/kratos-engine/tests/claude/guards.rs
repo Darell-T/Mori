@@ -738,9 +738,6 @@ async fn crew_claude_thread_uses_strict_mcp_config() {
                     slot_id: kratos_protocol::crews::RosterSlotId::new("builder".to_owned()),
                     role: kratos_protocol::crews::CrewRole::Builder,
                     thread_id: thread.id,
-                    provider: kratos_protocol::Provider::Claude,
-                    model: "haiku".to_owned(),
-                    effort: kratos_protocol::Effort::Low,
                 },
             )?;
             Ok::<_, kratos_store::StoreError>(())

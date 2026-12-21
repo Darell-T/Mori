@@ -663,9 +663,6 @@ async fn create_member_thread(
         slot_id: assignment.slot_id.clone(),
         role: assignment.role,
         thread_id: ThreadId::new(String::new()),
-        provider: assignment.provider,
-        model: assignment.model.clone(),
-        effort: assignment.effort,
     };
     let run_id = run_id.clone();
     ctx.store
@@ -2174,24 +2171,40 @@ fn roster_summary(assignment: &RoleAssignment) -> RosterMemberSummary {
     }
 }
 
+fn role_runtime_from_thread(
+    thread: &kratos_store::ProviderThread,
+    role: CrewRole,
+) -> Result<(Provider, String, Effort), CrewRunnerError> {
+    let model = thread
+        .settings
+        .model
+        .as_ref()
+        .map(|model| model.as_str().to_owned())
+        .ok_or_else(|| {
+            CrewRunnerError::Protocol(format!("{} thread is missing a model", role.as_str()))
+        })?;
+    let effort = thread.settings.effort.ok_or_else(|| {
+        CrewRunnerError::Protocol(format!("{} thread is missing an effort", role.as_str()))
+    })?;
+    Ok((thread.thread.provider, model, effort))
+}
+
 async fn sync_role_session(
     ctx: &CrewRunContext,
     session: &mut RoleSession,
 ) -> Result<(), CrewRunnerError> {
     let lookup = session.thread_id.clone();
-    let Some(member) = ctx
+    let thread = ctx
         .store
-        .call(move |store| store.crew_member_by_thread(&lookup))
-        .await?
-    else {
-        return Ok(());
-    };
-    if member.provider != session.assignment.provider {
+        .call(move |store| store.provider_thread(&lookup))
+        .await?;
+    let (provider, model, effort) = role_runtime_from_thread(&thread, session.assignment.role)?;
+    if provider != session.assignment.provider {
         session.started = RoleStarted::FirstTurn;
     }
-    session.assignment.provider = member.provider;
-    session.assignment.model = member.model;
-    session.assignment.effort = member.effort;
+    session.assignment.provider = provider;
+    session.assignment.model = model;
+    session.assignment.effort = effort;
     Ok(())
 }
 
@@ -2203,16 +2216,25 @@ async fn refresh_roster(
     let lookup = run_id.clone();
     let members = ctx
         .store
-        .call(move |store| store.crew_members(&lookup))
+        .call(move |store| {
+            let members = store.crew_members(&lookup)?;
+            let mut resolved = Vec::with_capacity(members.len());
+            for member in members {
+                let thread = store.provider_thread(&member.thread_id)?;
+                resolved.push((member, thread));
+            }
+            Ok::<_, StoreError>(resolved)
+        })
         .await?;
     for entry in roster.iter_mut() {
-        if let Some(member) = members
+        if let Some((_, thread)) = members
             .iter()
-            .find(|member| member.slot_id == entry.slot_id)
+            .find(|(member, _)| member.slot_id == entry.slot_id)
         {
-            entry.provider = member.provider;
-            entry.model = member.model.clone();
-            entry.effort = member.effort;
+            let (provider, model, effort) = role_runtime_from_thread(thread, entry.role)?;
+            entry.provider = provider;
+            entry.model = model;
+            entry.effort = effort;
         }
     }
     Ok(())
@@ -2701,5 +2723,84 @@ mod tests {
             bytes.len()
         );
         assert!(bytes.ends_with(b"TAIL-END"));
+    }
+
+    #[tokio::test]
+    async fn sync_role_session_and_roster_read_thread_row_directly() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, worker) = test_context(dir.path());
+        let path = dir.path().to_path_buf();
+        let (ws_id, run_id) = ctx
+            .store
+            .call(move |store| seed_run(store, "run-single-home", &path))
+            .await;
+        let builder_thread = create_test_thread(&ctx.store, &ws_id, dir.path(), "builder").await;
+        let initial_model = RequiredText::new("model-a").unwrap();
+        ctx.hub
+            .write(builder_thread.clone(), move |write| {
+                write.set_settings(ThreadSettings {
+                    model: Some(initial_model),
+                    effort: Some(Effort::Low),
+                    ..ThreadSettings::default()
+                })
+            })
+            .await
+            .unwrap();
+        let add_run = run_id.clone();
+        let add_thread = builder_thread.clone();
+        ctx.store
+            .call(move |store| {
+                store.add_crew_member(
+                    &add_run,
+                    &NewCrewMember {
+                        slot_id: RosterSlotId::new("builder".to_owned()),
+                        role: CrewRole::Builder,
+                        thread_id: add_thread,
+                    },
+                )
+            })
+            .await
+            .unwrap();
+
+        let next_model = RequiredText::new("model-b").unwrap();
+        ctx.hub
+            .write(builder_thread.clone(), move |write| {
+                write.hand_off_between_turns(Provider::Codex, Some(next_model))
+            })
+            .await
+            .unwrap();
+        ctx.hub
+            .write(builder_thread.clone(), |write| {
+                let mut settings = write.provider_thread()?.settings;
+                settings.effort = Some(Effort::High);
+                write.set_settings(settings)
+            })
+            .await
+            .unwrap();
+
+        let mut session = RoleSession::new(
+            builder_thread,
+            RoleAssignment {
+                slot_id: RosterSlotId::new("builder".to_owned()),
+                role: CrewRole::Builder,
+                provider: Provider::Claude,
+                model: "model-a".to_owned(),
+                effort: Effort::Low,
+            },
+        );
+        let mut roster = vec![roster_summary(&session.assignment)];
+
+        sync_role_session(&ctx, &mut session).await.unwrap();
+        refresh_roster(&ctx, &run_id, &mut roster).await.unwrap();
+
+        assert_eq!(session.assignment.provider, Provider::Codex);
+        assert_eq!(session.assignment.model, "model-b");
+        assert_eq!(session.assignment.effort, Effort::High);
+        assert_eq!(roster[0].provider, Provider::Codex);
+        assert_eq!(roster[0].model, "model-b");
+        assert_eq!(roster[0].effort, Effort::High);
+
+        drop(ctx);
+        worker.join().unwrap();
     }
 }

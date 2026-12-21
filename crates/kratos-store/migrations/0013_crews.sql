@@ -17,9 +17,6 @@
     slot_id TEXT NOT NULL,
     role TEXT NOT NULL CHECK (role IN ('orchestrator', 'builder', 'reviewer')),
     thread_id TEXT NOT NULL REFERENCES threads (id),
-    provider TEXT NOT NULL CHECK (provider IN ('codex', 'claude')),
-    model TEXT NOT NULL,
-    effort TEXT NOT NULL CHECK (effort IN ('low', 'medium', 'high', 'xhigh', 'max', 'ultra')),
     created_at TEXT NOT NULL,
     PRIMARY KEY (run_id, slot_id)
   ) WITHOUT ROWID;

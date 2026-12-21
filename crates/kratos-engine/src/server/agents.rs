@@ -118,51 +118,25 @@ pub(super) async fn put_settings(
 ) -> Result<Response, ApiError> {
     let thread_id = path(id)?;
     let settings: ThreadSettings = read_json(body).await?;
-    let crew_member = crew_member_for_settings(&state, &thread_id, &settings).await?;
+    validate_if_crew_thread(&state, &thread_id, &settings).await?;
     let agent = state.agent(&thread_id).await?;
-    agent
-        .set_settings(thread_id.clone(), settings.clone())
-        .await?;
-    if let Some(member) = crew_member {
-        sync_crew_member_settings(&state, &thread_id, member, settings).await?;
-    }
+    agent.set_settings(thread_id.clone(), settings).await?;
     details(&state, thread_id, None).await
 }
 
-async fn crew_member_for_settings(
+async fn validate_if_crew_thread(
     state: &ServerState,
     thread_id: &kratos_protocol::ThreadId,
     settings: &ThreadSettings,
-) -> Result<Option<kratos_store::CrewMemberRecord>, ApiError> {
-    let crate::crews::ThreadKind::Crew(member) =
-        crate::crews::thread_kind(&state.store, thread_id).await?
-    else {
-        return Ok(None);
-    };
-    let current = state.active_provider_thread(thread_id).await?;
-    validate_crew_settings(&current.settings, settings)?;
-    Ok(Some(member))
-}
-
-async fn sync_crew_member_settings(
-    state: &ServerState,
-    thread_id: &kratos_protocol::ThreadId,
-    member: kratos_store::CrewMemberRecord,
-    settings: ThreadSettings,
 ) -> Result<(), ApiError> {
-    let model = settings
-        .model
-        .map(kratos_protocol::RequiredText::into_string)
-        .unwrap_or(member.model);
-    let effort = settings.effort.unwrap_or(member.effort);
-    let lookup = thread_id.clone();
-    state
-        .store
-        .call(move |store| {
-            store.update_crew_member_runtime(&lookup, member.provider, &model, effort)
-        })
-        .await?;
-    Ok(())
+    if !crate::crews::thread_kind(&state.store, thread_id)
+        .await?
+        .is_crew()
+    {
+        return Ok(());
+    }
+    let current = state.active_provider_thread(thread_id).await?;
+    validate_crew_settings(&current.settings, settings)
 }
 
 fn validate_crew_settings(

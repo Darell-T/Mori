@@ -986,9 +986,6 @@ mcp_servers.kratos.command = "kratos-engine"
                 slot_id: RosterSlotId::new("slot-1".to_owned()),
                 role,
                 thread_id: thread_id.clone(),
-                provider: Provider::Codex,
-                model: "gpt-5.4-mini".to_owned(),
-                effort: kratos_protocol::Effort::Low,
                 created_at: kratos_protocol::Timestamp::try_from(
                     "2026-12-20T00:00:00.000Z".to_owned(),
                 )

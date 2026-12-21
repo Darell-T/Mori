@@ -17,8 +17,8 @@ use kratos_protocol::crews::{
     RosterSlotId,
 };
 use kratos_protocol::{
-    ACTING_THREAD_HEADER, CreateThread, CreateWorkspace, Effort, Provider, RequiredText, Thread,
-    ThreadId, Workspace, routes,
+    ACTING_THREAD_HEADER, CreateThread, CreateWorkspace, Provider, RequiredText, Thread, ThreadId,
+    Workspace, routes,
 };
 use kratos_store::{NewCrewMember, NewCrewRun, NewPlace, Store};
 use serde_json::{Value, json};
@@ -181,9 +181,6 @@ fn add_member(store: &mut Store, run_id: &CrewRunId, slot: &str, role: CrewRole,
                 slot_id: RosterSlotId::new(slot.to_owned()),
                 role,
                 thread_id: thread.id.clone(),
-                provider: thread.provider,
-                model: "test-model".to_owned(),
-                effort: Effort::Low,
             },
         )
         .unwrap();

@@ -26,35 +26,29 @@ pub(super) async fn hand_off(
     let thread_id = path(id)?;
     let HandOffThread { provider, model } = read_json(body).await?;
     let checked = CheckedHandoff::check(&state, &thread_id, provider, model.clone()).await?;
-    let crew_member = match crate::crews::thread_kind(&state.store, &thread_id).await? {
-        crate::crews::ThreadKind::Crew(member) => Some(member),
-        crate::crews::ThreadKind::Normal => None,
-    };
-    if let Some(ref member) = crew_member
-        && checked.stored.lifecycle.pause_reason().is_none()
-    {
-        return hand_off_idle_crew_role(&state, thread_id, checked, member, provider, model).await;
+    let is_crew = crate::crews::thread_kind(&state.store, &thread_id)
+        .await?
+        .is_crew();
+    if is_crew && checked.stored.lifecycle.pause_reason().is_none() {
+        return hand_off_idle_crew_role(&state, thread_id, checked, provider, model).await;
     }
-    hand_off_with_packet(&state, thread_id, checked, crew_member, provider, model).await
+    hand_off_with_packet(&state, thread_id, checked, provider, model).await
 }
 
 async fn hand_off_idle_crew_role(
     state: &ServerState,
     thread_id: ThreadId,
     checked: CheckedHandoff<'_>,
-    member: &kratos_store::CrewMemberRecord,
     provider: Provider,
     model: Option<RequiredText>,
 ) -> Result<Response, ApiError> {
-    let switch_model = model.clone();
     state
         .hub
         .write(thread_id.clone(), move |write| {
-            write.hand_off_between_turns(provider, switch_model)
+            write.hand_off_between_turns(provider, model)
         })
         .await?;
     close(checked.source.as_ref(), &thread_id).await?;
-    update_crew_member(state, &thread_id, member, provider, model).await?;
     details(state, thread_id, None).await
 }
 
@@ -62,48 +56,24 @@ async fn hand_off_with_packet(
     state: &ServerState,
     thread_id: ThreadId,
     checked: CheckedHandoff<'_>,
-    crew_member: Option<kratos_store::CrewMemberRecord>,
     provider: Provider,
     model: Option<RequiredText>,
 ) -> Result<Response, ApiError> {
     let text = handoff_text(state, &checked.stored).await?;
-    let switch_model = model.clone();
     let message = state
         .hub
         .write(thread_id.clone(), move |write| {
             let message_id = MessageId::new(Uuid::new_v4().to_string());
-            write.hand_off(provider, switch_model, &message_id, text)
+            write.hand_off(provider, model, &message_id, text)
         })
         .await?
         .value;
     close(checked.source.as_ref(), &thread_id).await?;
-    if let Some(member) = crew_member {
-        update_crew_member(state, &thread_id, &member, provider, model).await?;
-    }
     checked
         .destination
         .send(thread_id.clone(), message.id, message.input, message.origin)
         .await?;
     details(state, thread_id, None).await
-}
-
-async fn update_crew_member(
-    state: &ServerState,
-    thread_id: &ThreadId,
-    member: &kratos_store::CrewMemberRecord,
-    provider: Provider,
-    model: Option<RequiredText>,
-) -> Result<(), ApiError> {
-    let next_model = model
-        .map(RequiredText::into_string)
-        .unwrap_or_else(|| member.model.clone());
-    let effort = member.effort;
-    let lookup = thread_id.clone();
-    state
-        .store
-        .call(move |store| store.update_crew_member_runtime(&lookup, provider, &next_model, effort))
-        .await?;
-    Ok(())
 }
 
 struct CheckedHandoff<'a> {

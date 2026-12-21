@@ -510,7 +510,7 @@ mod tests {
     use super::*;
     use crate::providers::ProtectedFolders;
     use kratos_protocol::crews::{CrewRunId, RosterSlotId};
-    use kratos_protocol::{Effort, ThreadSettings, Timestamp};
+    use kratos_protocol::{ThreadSettings, Timestamp};
     use kratos_store::CrewMemberRecord;
 
     fn test_settings(kratos_home: PathBuf, claude_home: PathBuf) -> ClaudeSettings {
@@ -537,9 +537,6 @@ mod tests {
             slot_id: RosterSlotId::new("slot-1".to_owned()),
             role,
             thread_id: ThreadId::new("t-1".to_owned()),
-            provider: Provider::Claude,
-            model: "sonnet".to_owned(),
-            effort: Effort::Low,
             created_at: Timestamp::try_from("2026-12-20T00:00:00.000Z".to_owned()).unwrap(),
         })
     }

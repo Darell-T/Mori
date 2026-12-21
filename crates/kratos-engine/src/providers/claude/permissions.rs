@@ -421,7 +421,7 @@ fn file_action(
 mod tests {
     use super::*;
     use kratos_protocol::crews::{CrewRole, CrewRunId, RosterSlotId};
-    use kratos_protocol::{AskReason, Effort, Permission, Provider, ThreadSettings, Timestamp};
+    use kratos_protocol::{AskReason, Permission, ThreadSettings, Timestamp};
     use kratos_store::CrewMemberRecord;
 
     fn tool(name: &str, input: Value) -> CanUseTool {
@@ -441,9 +441,6 @@ mod tests {
             slot_id: RosterSlotId::new(role.as_str().to_owned()),
             role,
             thread_id: ThreadId::new(format!("t-{}", role.as_str())),
-            provider: Provider::Claude,
-            model: "sonnet".to_owned(),
-            effort: Effort::Medium,
             created_at: Timestamp::try_from("2026-12-21T00:00:00.000Z".to_owned()).unwrap(),
         })
     }

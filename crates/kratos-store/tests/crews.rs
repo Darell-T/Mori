@@ -5,9 +5,7 @@ use kratos_protocol::crews::{
     CrewRun, CrewRunId, CrewWork, FindingId, NonEmpty, PartId, PartRun, PartState, Phase,
     PhaseSnapshot, PrNumber, RosterSlotId, Round, RoundLimit, RunState,
 };
-use kratos_protocol::{
-    CreateThread, CreateWorkspace, Effort, Provider, Seq, Thread, Workspace, WorkspaceId,
-};
+use kratos_protocol::{CreateThread, CreateWorkspace, Seq, Thread, Workspace, WorkspaceId};
 use kratos_store::{
     NewBoardItem, NewCrewCommit, NewCrewFinding, NewCrewMember, NewCrewRun, NewFeedEntry, NewPlace,
     Store, StoreError,
@@ -178,9 +176,6 @@ fn members_contracts_board_findings_and_feed_survive_reopening() {
                     slot_id: RosterSlotId::new("orchestrator".to_owned()),
                     role: CrewRole::Orchestrator,
                     thread_id: orch_thread.id,
-                    provider: Provider::Claude,
-                    model: "claude-opus-4-6".to_owned(),
-                    effort: Effort::High,
                 },
             )
             .unwrap();
@@ -191,9 +186,6 @@ fn members_contracts_board_findings_and_feed_survive_reopening() {
                     slot_id: RosterSlotId::new("builder-1".to_owned()),
                     role: CrewRole::Builder,
                     thread_id: build_thread.id,
-                    provider: Provider::Codex,
-                    model: "gpt-5.4".to_owned(),
-                    effort: Effort::Xhigh,
                 },
             )
             .unwrap();
@@ -204,9 +196,6 @@ fn members_contracts_board_findings_and_feed_survive_reopening() {
                     slot_id: RosterSlotId::new("reviewer".to_owned()),
                     role: CrewRole::Reviewer,
                     thread_id: rev_thread.id,
-                    provider: Provider::Claude,
-                    model: "claude-sonnet-4-6".to_owned(),
-                    effort: Effort::Medium,
                 },
             )
             .unwrap();

@@ -441,7 +441,7 @@ mod tests {
     #[test]
     fn only_an_orchestrator_patching_its_own_spec_is_accepted_without_asking() {
         use kratos_protocol::crews::{CrewRole, CrewRunId, RosterSlotId};
-        use kratos_protocol::{Effort, Provider, ThreadId, Timestamp};
+        use kratos_protocol::{ThreadId, Timestamp};
         use kratos_store::CrewMemberRecord;
 
         let root = tempfile::tempdir().unwrap();
@@ -462,9 +462,6 @@ mod tests {
                 slot_id: RosterSlotId::new("slot".to_owned()),
                 role,
                 thread_id: ThreadId::new("t-1".to_owned()),
-                provider: Provider::Codex,
-                model: "gpt-5.4".to_owned(),
-                effort: Effort::Low,
                 created_at: Timestamp::try_from("2026-12-20T00:00:00.000Z".to_owned()).unwrap(),
             })
         };
