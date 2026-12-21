@@ -561,6 +561,60 @@ fn stop_run_and_keep_work_after_breaker_end_with_different_reasons() {
 }
 
 #[test]
+fn stop_on_error_ends_live_and_breaker_runs_with_phase_snapshot() {
+    let r2 = Round::new(2).unwrap();
+    let building = run_in_phase(
+        CrewMembers::OrchestratorBuilderAndReviewer,
+        one(),
+        Phase::Building {
+            round: r2,
+            parts: single_working(),
+        },
+    );
+    let stopped_building = apply(&building, RunEvent::End(EndEvent::StopOnError)).unwrap();
+    assert_eq!(
+        stopped_building.state,
+        RunState::Ended {
+            ended_in: PhaseSnapshot::Building(r2),
+            reason: EndReason::StoppedOnError,
+        }
+    );
+
+    let deciding = run_deciding_round(2);
+    let stopped_deciding = apply(&deciding, RunEvent::End(EndEvent::StopOnError)).unwrap();
+    assert_eq!(
+        stopped_deciding.state,
+        RunState::Ended {
+            ended_in: PhaseSnapshot::DecidingAfterReview(r2),
+            reason: EndReason::StoppedOnError,
+        }
+    );
+
+    let paused = CrewRun {
+        members: CrewMembers::OrchestratorBuilderAndReviewer,
+        round_limit: RoundLimit::DEFAULT,
+        max_parallel_builders: one(),
+        state: RunState::NoPrYet(CrewWork::PausedByBreaker {
+            paused_in: PhaseSnapshot::AutoCheck(r2),
+            trip: BreakerTrip::TooManyCheckFailures,
+        }),
+    };
+    let stopped_paused = apply(&paused, RunEvent::End(EndEvent::StopOnError)).unwrap();
+    assert_eq!(
+        stopped_paused.state,
+        RunState::Ended {
+            ended_in: PhaseSnapshot::AutoCheck(r2),
+            reason: EndReason::StoppedOnError,
+        }
+    );
+
+    assert_eq!(
+        apply(&stopped_paused, RunEvent::End(EndEvent::StopOnError)),
+        Err(Refused::InvalidTransition)
+    );
+}
+
+#[test]
 fn a_one_builder_run_has_exactly_one_part() {
     let base = run_in_phase(
         CrewMembers::OrchestratorBuilderAndReviewer,

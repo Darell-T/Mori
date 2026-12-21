@@ -27,6 +27,16 @@ const ORCHESTRATOR_TOOLS: [&str; 4] = [
 const BUILDER_TOOLS: [&str; 1] = ["ready"];
 const REVIEWER_TOOLS: [&str; 1] = ["submit_review"];
 
+enum PersistOutcome {
+    Accepted {
+        result: Value,
+        action: CrewToolAction,
+    },
+    Refused {
+        error: String,
+    },
+}
+
 enum MalformedState {
     RetryUsed,
 }
@@ -120,9 +130,13 @@ impl CrewToolRouter {
             }
             Err(error) => return self.record_malformed(store, member, name, error).await,
         };
-        let (result, action) = persist_call(store, member, parsed).await?;
-        self.emit(member, action);
-        Ok(CrewToolOutcome::Accepted { result })
+        match persist_call(store, member, parsed).await? {
+            PersistOutcome::Accepted { result, action } => {
+                self.emit(member, action);
+                Ok(CrewToolOutcome::Accepted { result })
+            }
+            PersistOutcome::Refused { error } => Ok(CrewToolOutcome::Refused { error }),
+        }
     }
 
     fn clear_retry(&self, thread_id: &ThreadId, tool: &str) {
@@ -410,36 +424,84 @@ async fn persist_call(
     store: &StoreThread,
     member: &CrewMemberRecord,
     parsed: ParsedCall,
-) -> Result<(Value, CrewToolAction), StoreError> {
+) -> Result<PersistOutcome, StoreError> {
     let member = member.clone();
     store
         .call(move |store| match parsed {
-            ParsedCall::SetContract(input) => persist_set_contract(store, &member, input),
+            ParsedCall::SetContract(input) => {
+                persist_set_contract(store, &member, input).map(accepted_outcome)
+            }
             ParsedCall::DispatchBuilder(input) => persist_simple_feed(
                 store,
                 &member,
                 "dispatch_builder",
                 input.instructions,
                 |instructions| CrewToolAction::DispatchBuilder { instructions },
-            ),
-            ParsedCall::DeclareDone(input) => {
-                persist_simple_feed(store, &member, "declare_done", input.summary, |summary| {
-                    CrewToolAction::DeclareDone { summary }
-                })
-            }
+            )
+            .map(accepted_outcome),
+            ParsedCall::DeclareDone(input) => persist_declare_done(store, &member, input),
             ParsedCall::SendBack(input) => {
                 persist_simple_feed(store, &member, "send_back", input.feedback, |feedback| {
                     CrewToolAction::SendBack { feedback }
                 })
+                .map(accepted_outcome)
             }
             ParsedCall::Ready(input) => {
                 persist_simple_feed(store, &member, "ready", input.summary, |summary| {
                     CrewToolAction::Ready { summary }
                 })
+                .map(accepted_outcome)
             }
-            ParsedCall::SubmitReview(input) => persist_submit_review(store, &member, input),
+            ParsedCall::SubmitReview(input) => {
+                persist_submit_review(store, &member, input).map(accepted_outcome)
+            }
         })
         .await
+}
+
+fn accepted_outcome((result, action): (Value, CrewToolAction)) -> PersistOutcome {
+    PersistOutcome::Accepted { result, action }
+}
+
+fn persist_declare_done(
+    store: &mut Store,
+    member: &CrewMemberRecord,
+    input: DeclareDoneInput,
+) -> Result<PersistOutcome, StoreError> {
+    let blockers = open_blocker_ids(store, &member.run_id)?;
+    if !blockers.is_empty() {
+        return Ok(PersistOutcome::Refused {
+            error: format!(
+                "Cannot declare done while blocker(s) remain open: {}. Call send_back instead.",
+                blockers.join(", ")
+            ),
+        });
+    }
+    persist_simple_feed(store, member, "declare_done", input.summary, |summary| {
+        CrewToolAction::DeclareDone { summary }
+    })
+    .map(accepted_outcome)
+}
+
+fn open_blocker_ids(
+    store: &Store,
+    run_id: &kratos_protocol::crews::CrewRunId,
+) -> Result<Vec<String>, StoreError> {
+    let mut ids = Vec::new();
+    for record in store.crew_findings(run_id)? {
+        if record.payload.get("status").and_then(Value::as_str) != Some("open") {
+            continue;
+        }
+        let is_blocker = record
+            .payload
+            .get("report")
+            .and_then(|report| serde_json::from_value::<FindingReport>(report.clone()).ok())
+            .is_some_and(|report| report.can_block());
+        if is_blocker {
+            ids.push(record.finding_id.to_string());
+        }
+    }
+    Ok(ids)
 }
 
 fn persist_set_contract(

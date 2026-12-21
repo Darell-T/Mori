@@ -27,8 +27,8 @@ use kratos_engine::store_thread::{self, StoreThread};
 use kratos_engine::usage::UsageTracker;
 use kratos_engine::worktrees::Worktrees;
 use kratos_protocol::crews::{
-    AgentState, BreakerTrip, CrewRole, CrewRunId, CrewToolRequest, CrewWork, PartState, Phase,
-    PhaseSnapshot, RosterSlotId, Round, RunState,
+    AgentState, BreakerTrip, CrewRole, CrewRunId, CrewToolRequest, CrewWork, EndReason, PartState,
+    Phase, PhaseSnapshot, RosterSlotId, Round, RunState,
 };
 use kratos_protocol::{
     Allowance, CreateWorkspace, Effort, Provider, RequiredText, ThreadId, Timestamp, routes,
@@ -299,6 +299,17 @@ impl TestRig {
     }
 
     async fn call_crew_tool(&self, thread_id: &ThreadId, name: &str, arguments: Value) -> Value {
+        let (status, body) = self.call_crew_tool_raw(thread_id, name, arguments).await;
+        assert_eq!(status, 200, "crew tool refused: {body:?}");
+        body
+    }
+
+    async fn call_crew_tool_raw(
+        &self,
+        thread_id: &ThreadId,
+        name: &str,
+        arguments: Value,
+    ) -> (u16, Value) {
         let client = self.client.clone().acting_for(thread_id.clone());
         let request = CrewToolRequest {
             name: name.to_owned(),
@@ -306,8 +317,7 @@ impl TestRig {
         };
         tokio::task::spawn_blocking(move || {
             let reply = client.post(routes::CREW_MCP_CALL, &request).unwrap();
-            assert_eq!(reply.status, 200, "crew tool refused: {:?}", reply.body);
-            reply.body
+            (reply.status, reply.body)
         })
         .await
         .unwrap()
@@ -975,6 +985,159 @@ async fn auto_check_trips_breaker_after_three_failures_in_one_round() {
         .unwrap();
     assert_eq!(stored.run.state, expected);
     assert_eq!(builder_seen.len(), 3);
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn missing_tool_call_nudges_once_and_recovers() {
+    let rig = TestRig::start(pass_command()).await;
+    let ctx = rig.ctx.clone();
+    let config = rig.launch_config("Make change with a nudge.", "nudge-recover");
+    let mut run_task = tokio::spawn(async move { CrewRunner::start_and_run(&ctx, config).await });
+
+    let orch_launch = rig.wait_launch(0, &mut run_task).await;
+    let mut orch_seen = HashSet::new();
+    let (_, orch_id) =
+        write_spec_and_dispatch(&rig, &orch_launch, &mut orch_seen, pass_command(), true).await;
+
+    let builder_launch = rig.wait_launch(1, &mut run_task).await;
+    let builder_id = builder_launch.thread_id();
+    let mut builder_seen = HashSet::new();
+    let (b1, _) = next_user_message(&builder_launch, &mut builder_seen).await;
+    emit_init(&builder_launch).await;
+    emit_accept_and_finish(&builder_launch, &b1).await;
+
+    let (b2, nudge_text) = next_user_message(&builder_launch, &mut builder_seen).await;
+    assert!(nudge_text.contains("ready"), "{nudge_text}");
+    rig.call_crew_tool(
+        &builder_id,
+        "ready",
+        json!({ "summary": "Ready after nudge" }),
+    )
+    .await;
+    emit_accept_and_finish(&builder_launch, &b2).await;
+
+    let rev_launch = rig.wait_launch(2, &mut run_task).await;
+    let rev_id = rev_launch.thread_id();
+    let mut rev_seen = HashSet::new();
+    let (r1, _) = next_user_message(&rev_launch, &mut rev_seen).await;
+    rig.call_crew_tool(
+        &rev_id,
+        "submit_review",
+        json!({ "summary": "Clean", "findings": [] }),
+    )
+    .await;
+    emit_init(&rev_launch).await;
+    emit_accept_and_finish(&rev_launch, &r1).await;
+
+    let (u2, _) = next_user_message(&orch_launch, &mut orch_seen).await;
+    rig.call_crew_tool(&orch_id, "declare_done", json!({ "summary": "Done" }))
+        .await;
+    emit_accept_and_finish(&orch_launch, &u2).await;
+
+    let result = run_task.await.unwrap().unwrap();
+    assert_eq!(result.run.run.state, RunState::NoPrYet(CrewWork::Finished));
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn missing_tool_call_after_nudge_marks_run_stopped_on_error() {
+    let rig = TestRig::start(pass_command()).await;
+    let ctx = rig.ctx.clone();
+    let config = rig.launch_config("Forget ready twice.", "nudge-stop");
+    let mut run_task = tokio::spawn(async move { CrewRunner::start_and_run(&ctx, config).await });
+
+    let orch_launch = rig.wait_launch(0, &mut run_task).await;
+    let mut orch_seen = HashSet::new();
+    let (run_id, _) =
+        write_spec_and_dispatch(&rig, &orch_launch, &mut orch_seen, pass_command(), true).await;
+
+    let builder_launch = rig.wait_launch(1, &mut run_task).await;
+    let mut builder_seen = HashSet::new();
+    let (b1, _) = next_user_message(&builder_launch, &mut builder_seen).await;
+    emit_init(&builder_launch).await;
+    emit_accept_and_finish(&builder_launch, &b1).await;
+
+    let (b2, nudge_text) = next_user_message(&builder_launch, &mut builder_seen).await;
+    assert!(nudge_text.contains("ready"), "{nudge_text}");
+    emit_accept_and_finish(&builder_launch, &b2).await;
+
+    let result = run_task.await.unwrap().unwrap();
+    let expected = RunState::Ended {
+        ended_in: PhaseSnapshot::Building(Round::FIRST),
+        reason: EndReason::StoppedOnError,
+    };
+    assert_eq!(result.run.run.state, expected);
+
+    let stored = rig
+        .ctx
+        .store
+        .call(move |store| store.crew_run(&run_id))
+        .await
+        .unwrap();
+    assert_eq!(stored.run.state, expected);
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn declare_done_with_open_blocker_is_refused_nudges_once_and_stops_if_ignored() {
+    let rig = TestRig::start(pass_command()).await;
+    let ctx = rig.ctx.clone();
+    let config = rig.launch_config("Try done with blocker.", "done-with-blocker");
+    let mut run_task = tokio::spawn(async move { CrewRunner::start_and_run(&ctx, config).await });
+
+    let orch_launch = rig.wait_launch(0, &mut run_task).await;
+    let mut orch_seen = HashSet::new();
+    let (run_id, orch_id) =
+        write_spec_and_dispatch(&rig, &orch_launch, &mut orch_seen, pass_command(), true).await;
+
+    let builder_launch = rig.wait_launch(1, &mut run_task).await;
+    let builder_id = builder_launch.thread_id();
+    let mut builder_seen = HashSet::new();
+    let (b1, _) = next_user_message(&builder_launch, &mut builder_seen).await;
+    rig.call_crew_tool(&builder_id, "ready", json!({ "summary": "Built" }))
+        .await;
+    emit_init(&builder_launch).await;
+    emit_accept_and_finish(&builder_launch, &b1).await;
+
+    let rev_launch = rig.wait_launch(2, &mut run_task).await;
+    let rev_id = rev_launch.thread_id();
+    let mut rev_seen = HashSet::new();
+    let (r1, _) = next_user_message(&rev_launch, &mut rev_seen).await;
+    rig.call_crew_tool(
+        &rev_id,
+        "submit_review",
+        json!({ "summary": "Blocker F1", "findings": [sample_finding("broken logic")] }),
+    )
+    .await;
+    emit_init(&rev_launch).await;
+    emit_accept_and_finish(&rev_launch, &r1).await;
+
+    let (u2, _) = next_user_message(&orch_launch, &mut orch_seen).await;
+    let (status, body) = rig
+        .call_crew_tool_raw(&orch_id, "declare_done", json!({ "summary": "Premature" }))
+        .await;
+    assert_eq!(status, 403, "expected 403 refusal, got {status}: {body}");
+    emit_accept_and_finish(&orch_launch, &u2).await;
+
+    let (u3, nudge_text) = next_user_message(&orch_launch, &mut orch_seen).await;
+    assert!(nudge_text.contains("send_back"), "{nudge_text}");
+    emit_accept_and_finish(&orch_launch, &u3).await;
+
+    let result = run_task.await.unwrap().unwrap();
+    let expected = RunState::Ended {
+        ended_in: PhaseSnapshot::DecidingAfterReview(Round::FIRST),
+        reason: EndReason::StoppedOnError,
+    };
+    assert_eq!(result.run.run.state, expected);
+
+    let stored = rig
+        .ctx
+        .store
+        .call(move |store| store.crew_run(&run_id))
+        .await
+        .unwrap();
+    assert_eq!(stored.run.state, expected);
     rig.stop().await;
 }
 

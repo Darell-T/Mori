@@ -445,6 +445,7 @@ pub enum EndReason {
     StoppedByYou,
     KeptWorkAfterBreaker,
     DiscardedByYou,
+    StoppedOnError,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

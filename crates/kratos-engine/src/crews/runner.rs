@@ -5,7 +5,7 @@ use std::sync::Arc;
 use futures_util::StreamExt;
 use kratos_crews::findings::FindingReport;
 use kratos_crews::run::{
-    self, AutoCheckEvent, AutoCheckStatus, BaseBranchEvent, BlockerStatus, DecisionEvent,
+    self, AutoCheckEvent, AutoCheckStatus, BaseBranchEvent, BlockerStatus, DecisionEvent, EndEvent,
     LandingEvent, PartEvent, PhaseEvent, Refused, ReviewEvent, RunEvent, SpecEvent,
 };
 use kratos_protocol::crews::{
@@ -197,17 +197,13 @@ impl CrewRunner {
     ) -> Result<CrewRunResult, CrewRunnerError> {
         let mut tool_events = ctx.crew_tools.subscribe();
         let mut setup = prepare_run(ctx, &config).await?;
-        let (test_command, first_instructions) =
-            run_spec_phase(ctx, &config, &mut setup, &mut tool_events).await?;
-        let final_run = run_rounds(
-            ctx,
-            &config,
-            &mut setup,
-            &mut tool_events,
-            &test_command,
-            first_instructions,
-        )
-        .await?;
+        let final_run = match execute_run(ctx, &config, &mut setup, &mut tool_events).await {
+            Ok(run) => run,
+            Err(error) => {
+                let _ = transition(ctx, &setup.run_id, RunEvent::End(EndEvent::StopOnError)).await;
+                return Err(error);
+            }
+        };
         Ok(CrewRunResult {
             run: final_run,
             builder_worktree: setup.builder_worktree,
@@ -216,6 +212,97 @@ impl CrewRunner {
             reviewer_thread: setup.members.reviewer.thread_id,
         })
     }
+}
+
+async fn execute_run(
+    ctx: &CrewRunContext,
+    config: &CrewLaunchConfig,
+    setup: &mut CrewSetup,
+    tool_events: &mut broadcast::Receiver<CrewToolEvent>,
+) -> Result<StoredCrewRun, CrewRunnerError> {
+    let (test_command, first_instructions) =
+        match run_spec_phase(ctx, config, setup, tool_events).await? {
+            StepResult::Ok(spec) => spec,
+            StepResult::Stopped(run) => return Ok(*run),
+        };
+    run_rounds(
+        ctx,
+        config,
+        setup,
+        tool_events,
+        &test_command,
+        first_instructions,
+    )
+    .await
+}
+
+enum StepResult<T> {
+    Ok(T),
+    Stopped(Box<StoredCrewRun>),
+}
+
+struct NudgeSpec<'a> {
+    prompt: String,
+    nudge: &'static str,
+    phase: LimitPhase,
+    missing_reason: &'a str,
+}
+
+async fn run_turn_with_nudge<T>(
+    ctx: &CrewRunContext,
+    run_id: &CrewRunId,
+    session: &mut RoleSession,
+    spec: NudgeSpec<'_>,
+    tool_events: &mut broadcast::Receiver<CrewToolEvent>,
+    extract: impl Fn(&[CrewToolAction]) -> Option<T>,
+) -> Result<StepResult<T>, CrewRunnerError> {
+    let mut actions =
+        run_role_turn(ctx, run_id, session, spec.prompt, spec.phase, tool_events).await?;
+    if let Some(value) = extract(&actions) {
+        return Ok(StepResult::Ok(value));
+    }
+    let retry = run_role_turn(
+        ctx,
+        run_id,
+        session,
+        spec.nudge.to_owned(),
+        spec.phase,
+        tool_events,
+    )
+    .await?;
+    actions.extend(retry);
+    if let Some(value) = extract(&actions) {
+        return Ok(StepResult::Ok(value));
+    }
+    let stopped = stop_run_on_error(
+        ctx,
+        run_id,
+        &session.assignment.slot_id,
+        session.assignment.role,
+        spec.missing_reason,
+    )
+    .await?;
+    Ok(StepResult::Stopped(Box::new(stopped)))
+}
+
+async fn stop_run_on_error(
+    ctx: &CrewRunContext,
+    run_id: &CrewRunId,
+    slot_id: &RosterSlotId,
+    role: CrewRole,
+    reason: &str,
+) -> Result<StoredCrewRun, CrewRunnerError> {
+    let feed_run_id = run_id.clone();
+    let entry = NewFeedEntry {
+        slot_id: slot_id.clone(),
+        role,
+        kind: "run_stopped".to_owned(),
+        summary: reason.to_owned(),
+    };
+    ctx.store
+        .call(move |store| store.append_crew_feed(&feed_run_id, &entry).map(drop))
+        .await?;
+    transition(ctx, run_id, RunEvent::End(EndEvent::StopOnError)).await
 }
 
 async fn prepare_run(
@@ -446,7 +533,7 @@ async fn run_spec_phase(
     config: &CrewLaunchConfig,
     setup: &mut CrewSetup,
     tool_events: &mut broadcast::Receiver<CrewToolEvent>,
-) -> Result<(String, String), CrewRunnerError> {
+) -> Result<StepResult<(String, String)>, CrewRunnerError> {
     let prompt = prompts::opening_instructions(
         CrewRole::Orchestrator,
         &config.prompt,
@@ -455,16 +542,25 @@ async fn run_spec_phase(
         &setup.roster,
     );
     setup.members.orchestrator.mark_active();
-    let actions = run_role_turn(
+    let spec = NudgeSpec {
+        prompt,
+        nudge: "Call `set_contract` (if not already called) and `dispatch_builder` now.",
+        phase: LimitPhase::Spec,
+        missing_reason: "Orchestrator finished without calling set_contract and dispatch_builder.",
+    };
+    let (test_command, instructions) = match run_turn_with_nudge(
         ctx,
         &setup.run_id,
         &mut setup.members.orchestrator,
-        prompt,
-        LimitPhase::Spec,
+        spec,
         tool_events,
+        extract_spec_actions,
     )
-    .await?;
-    let (test_command, instructions) = extract_spec_actions(&actions)?;
+    .await?
+    {
+        StepResult::Ok(pair) => pair,
+        StepResult::Stopped(run) => return Ok(StepResult::Stopped(run)),
+    };
     let spec = setup.run_folder.read_spec()?;
     let run_id = setup.run_id.clone();
     ctx.store
@@ -484,35 +580,19 @@ async fn run_spec_phase(
         })),
     )
     .await?;
-    Ok((test_command, instructions))
+    Ok(StepResult::Ok((test_command, instructions)))
 }
 
-fn extract_spec_actions(actions: &[CrewToolAction]) -> Result<(String, String), CrewRunnerError> {
-    let test_command = actions
-        .iter()
-        .rev()
-        .find_map(|action| match action {
-            CrewToolAction::SetContract { test_command, .. } => Some(test_command.clone()),
-            _ => None,
-        })
-        .ok_or_else(|| {
-            CrewRunnerError::Protocol(
-                "Orchestrator finished without calling set_contract".to_owned(),
-            )
-        })?;
-    let instructions = actions
-        .iter()
-        .rev()
-        .find_map(|action| match action {
-            CrewToolAction::DispatchBuilder { instructions } => Some(instructions.clone()),
-            _ => None,
-        })
-        .ok_or_else(|| {
-            CrewRunnerError::Protocol(
-                "Orchestrator finished without calling dispatch_builder".to_owned(),
-            )
-        })?;
-    Ok((test_command, instructions))
+fn extract_spec_actions(actions: &[CrewToolAction]) -> Option<(String, String)> {
+    let test_command = actions.iter().rev().find_map(|action| match action {
+        CrewToolAction::SetContract { test_command, .. } => Some(test_command.clone()),
+        _ => None,
+    })?;
+    let instructions = actions.iter().rev().find_map(|action| match action {
+        CrewToolAction::DispatchBuilder { instructions } => Some(instructions.clone()),
+        _ => None,
+    })?;
+    Some((test_command, instructions))
 }
 
 async fn run_rounds(
@@ -550,7 +630,10 @@ async fn run_single_round(
     test_command: &str,
     tool_events: &mut broadcast::Receiver<CrewToolEvent>,
 ) -> Result<RoundOutcome, CrewRunnerError> {
-    let ready_summary = run_builder_round(ctx, config, setup, state, tool_events).await?;
+    let ready_summary = match run_builder_round(ctx, config, setup, state, tool_events).await? {
+        StepResult::Ok(summary) => summary,
+        StepResult::Stopped(run) => return Ok(RoundOutcome::Done(run)),
+    };
     let commit_sha = finish_builder_commit(ctx, config, setup, state.round, &ready_summary).await?;
     let receipt = run_auto_check(&setup.builder_worktree, test_command).await?;
     if matches!(receipt.outcome, CheckOutcome::Failed { .. }) {
@@ -575,8 +658,13 @@ async fn advance_after_check_passed(
     tool_events: &mut broadcast::Receiver<CrewToolEvent>,
 ) -> Result<RoundOutcome, CrewRunnerError> {
     let review_summary =
-        run_reviewer_round(ctx, config, setup, state, &commit_sha, receipt, tool_events).await?;
-    match run_decision_round(
+        match run_reviewer_round(ctx, config, setup, state, &commit_sha, receipt, tool_events)
+            .await?
+        {
+            StepResult::Ok(summary) => summary,
+            StepResult::Stopped(run) => return Ok(RoundOutcome::Done(run)),
+        };
+    let decision = match run_decision_round(
         ctx,
         config,
         setup,
@@ -587,6 +675,10 @@ async fn advance_after_check_passed(
     )
     .await?
     {
+        StepResult::Ok(decision) => decision,
+        StepResult::Stopped(run) => return Ok(RoundOutcome::Done(run)),
+    };
+    match decision {
         DecisionOutcome::Done => Ok(RoundOutcome::Done(Box::new(
             finish_run(ctx, &setup.run_id).await?,
         ))),
@@ -652,7 +744,7 @@ async fn run_builder_round(
     setup: &mut CrewSetup,
     state: &RoundState,
     tool_events: &mut broadcast::Receiver<CrewToolEvent>,
-) -> Result<String, CrewRunnerError> {
+) -> Result<StepResult<String>, CrewRunnerError> {
     transition(
         ctx,
         &setup.run_id,
@@ -677,25 +769,28 @@ async fn run_builder_round(
         ),
         RoleStarted::Active => round_prompt,
     };
-    let actions = run_role_turn(
+    let nudge = NudgeSpec {
+        prompt: text,
+        nudge: "Call `ready` now with a short summary of your work.",
+        phase: LimitPhase::Builder,
+        missing_reason: "Builder finished without calling ready.",
+    };
+    run_turn_with_nudge(
         ctx,
         &setup.run_id,
         &mut setup.members.builder,
-        text,
-        LimitPhase::Builder,
+        nudge,
         tool_events,
+        extract_ready_summary,
     )
-    .await?;
-    actions
-        .iter()
-        .rev()
-        .find_map(|action| match action {
-            CrewToolAction::Ready { summary } => Some(summary.clone()),
-            _ => None,
-        })
-        .ok_or_else(|| {
-            CrewRunnerError::Protocol("Builder finished without calling ready".to_owned())
-        })
+    .await
+}
+
+fn extract_ready_summary(actions: &[CrewToolAction]) -> Option<String> {
+    actions.iter().rev().find_map(|action| match action {
+        CrewToolAction::Ready { summary } => Some(summary.clone()),
+        _ => None,
+    })
 }
 
 async fn finish_builder_commit(
@@ -755,7 +850,7 @@ async fn run_reviewer_round(
     commit_sha: &str,
     receipt: &CheckReceipt,
     tool_events: &mut broadcast::Receiver<CrewToolEvent>,
-) -> Result<String, CrewRunnerError> {
+) -> Result<StepResult<String>, CrewRunnerError> {
     setup
         .folders
         .sync_reviewer_copy(&ctx.worktrees, commit_sha)
@@ -785,32 +880,39 @@ async fn run_reviewer_round(
         &setup.roster,
         round_prompt,
     );
-    let actions = run_role_turn(
+    let nudge = NudgeSpec {
+        prompt: text,
+        nudge: "Call `submit_review` now with your findings and any resolved finding IDs.",
+        phase: LimitPhase::Review,
+        missing_reason: "Reviewer finished without calling submit_review.",
+    };
+    let summary = match run_turn_with_nudge(
         ctx,
         &setup.run_id,
         &mut setup.members.reviewer,
-        text,
-        LimitPhase::Review,
+        nudge,
         tool_events,
+        extract_review_summary,
     )
-    .await?;
-    let summary = actions
-        .iter()
-        .rev()
-        .find_map(|action| match action {
-            CrewToolAction::SubmitReview { summary, .. } => Some(summary.clone()),
-            _ => None,
-        })
-        .ok_or_else(|| {
-            CrewRunnerError::Protocol("Reviewer finished without calling submit_review".to_owned())
-        })?;
+    .await?
+    {
+        StepResult::Ok(summary) => summary,
+        StepResult::Stopped(run) => return Ok(StepResult::Stopped(run)),
+    };
     transition(
         ctx,
         &setup.run_id,
         RunEvent::Phase(PhaseEvent::Review(ReviewEvent::Submitted)),
     )
     .await?;
-    Ok(summary)
+    Ok(StepResult::Ok(summary))
+}
+
+fn extract_review_summary(actions: &[CrewToolAction]) -> Option<String> {
+    actions.iter().rev().find_map(|action| match action {
+        CrewToolAction::SubmitReview { summary, .. } => Some(summary.clone()),
+        _ => None,
+    })
 }
 
 enum DecisionOutcome {
@@ -826,7 +928,7 @@ async fn run_decision_round(
     receipt: &CheckReceipt,
     review_summary: &str,
     tool_events: &mut broadcast::Receiver<CrewToolEvent>,
-) -> Result<DecisionOutcome, CrewRunnerError> {
+) -> Result<StepResult<DecisionOutcome>, CrewRunnerError> {
     let (open_ids, open_blockers) = open_findings(ctx, &setup.run_id).await?;
     let prompt = prompts::orchestrator_after_review_prompt(
         round,
@@ -835,53 +937,91 @@ async fn run_decision_round(
         &open_ids,
         open_blockers.len(),
     );
-    let actions = run_role_turn(
+    let nudge_text = if open_blockers.is_empty() {
+        "Call `declare_done` or `send_back` now."
+    } else {
+        "Blockers are still open, so `declare_done` cannot be accepted. Call `send_back` now with feedback."
+    };
+    let nudge = NudgeSpec {
+        prompt,
+        nudge: nudge_text,
+        phase: LimitPhase::Decision,
+        missing_reason: "Orchestrator finished without calling declare_done or send_back.",
+    };
+    let choice = match run_turn_with_nudge(
         ctx,
         &setup.run_id,
         &mut setup.members.orchestrator,
-        prompt,
-        LimitPhase::Decision,
+        nudge,
         tool_events,
+        extract_decision_choice,
     )
-    .await?;
-    for action in actions.iter().rev() {
-        match action {
-            CrewToolAction::DeclareDone { .. } => {
-                let blockers = match NonEmpty::from_vec(open_blockers) {
-                    Some(ids) => BlockerStatus::Open(ids),
-                    None => BlockerStatus::NoneOpen,
-                };
-                transition(
-                    ctx,
-                    &setup.run_id,
-                    RunEvent::Phase(PhaseEvent::Decision(DecisionEvent::DeclareDone {
-                        auto_check: AutoCheckStatus::Passed,
-                        blockers,
-                    })),
-                )
-                .await?;
-                return Ok(DecisionOutcome::Done);
+    .await?
+    {
+        StepResult::Ok(choice) => choice,
+        StepResult::Stopped(run) => return Ok(StepResult::Stopped(run)),
+    };
+    apply_decision_choice(ctx, config, setup, choice, open_blockers).await
+}
+
+fn extract_decision_choice(actions: &[CrewToolAction]) -> Option<DecisionOutcome> {
+    actions.iter().rev().find_map(|action| match action {
+        CrewToolAction::DeclareDone { .. } => Some(DecisionOutcome::Done),
+        CrewToolAction::SendBack { feedback } => Some(DecisionOutcome::SendBack(feedback.clone())),
+        _ => None,
+    })
+}
+
+async fn apply_decision_choice(
+    ctx: &CrewRunContext,
+    config: &CrewLaunchConfig,
+    setup: &CrewSetup,
+    choice: DecisionOutcome,
+    open_blockers: Vec<FindingId>,
+) -> Result<StepResult<DecisionOutcome>, CrewRunnerError> {
+    match choice {
+        DecisionOutcome::Done => {
+            let blockers = match NonEmpty::from_vec(open_blockers) {
+                Some(ids) => BlockerStatus::Open(ids),
+                None => BlockerStatus::NoneOpen,
+            };
+            match transition(
+                ctx,
+                &setup.run_id,
+                RunEvent::Phase(PhaseEvent::Decision(DecisionEvent::DeclareDone {
+                    auto_check: AutoCheckStatus::Passed,
+                    blockers,
+                })),
+            )
+            .await
+            {
+                Ok(_) => Ok(StepResult::Ok(DecisionOutcome::Done)),
+                Err(CrewRunnerError::Refused(Refused::OpenBlockers)) => {
+                    let stopped = stop_run_on_error(
+                        ctx,
+                        &setup.run_id,
+                        &config.orchestrator.slot_id,
+                        CrewRole::Orchestrator,
+                        "Orchestrator tried to declare done while a blocker remained open.",
+                    )
+                    .await?;
+                    Ok(StepResult::Stopped(Box::new(stopped)))
+                }
+                Err(error) => Err(error),
             }
-            CrewToolAction::SendBack { feedback } => {
-                transition(
-                    ctx,
-                    &setup.run_id,
-                    RunEvent::Phase(PhaseEvent::Decision(DecisionEvent::SendBack {
-                        parts: single_part(
-                            &config.builder.slot_id,
-                            PartState::WaitingForFreeBuilder,
-                        ),
-                    })),
-                )
-                .await?;
-                return Ok(DecisionOutcome::SendBack(feedback.clone()));
-            }
-            _ => {}
+        }
+        DecisionOutcome::SendBack(feedback) => {
+            transition(
+                ctx,
+                &setup.run_id,
+                RunEvent::Phase(PhaseEvent::Decision(DecisionEvent::SendBack {
+                    parts: single_part(&config.builder.slot_id, PartState::WaitingForFreeBuilder),
+                })),
+            )
+            .await?;
+            Ok(StepResult::Ok(DecisionOutcome::SendBack(feedback)))
         }
     }
-    Err(CrewRunnerError::Protocol(
-        "Orchestrator finished without calling declare_done or send_back".to_owned(),
-    ))
 }
 
 async fn finish_run(

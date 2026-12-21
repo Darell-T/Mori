@@ -116,6 +116,7 @@ pub enum EndEvent {
     StopRun,
     KeepWorkAfterBreaker,
     DiscardRun,
+    StopOnError,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -210,9 +211,10 @@ fn is_declare_done(event: &PhaseEvent) -> bool {
 
 fn apply_end(run: &CrewRun, end: EndEvent) -> Result<CrewRun, Refused> {
     match end {
-        EndEvent::StopRun => apply_stop_run(run),
+        EndEvent::StopRun => apply_stop_with_reason(run, EndReason::StoppedByYou),
         EndEvent::KeepWorkAfterBreaker => apply_keep_work(run),
         EndEvent::DiscardRun => apply_discard(run),
+        EndEvent::StopOnError => apply_stop_with_reason(run, EndReason::StoppedOnError),
     }
 }
 
@@ -233,7 +235,7 @@ fn stop_snapshot(work: &CrewWork) -> Result<PhaseSnapshot, Refused> {
     }
 }
 
-fn apply_stop_run(run: &CrewRun) -> Result<CrewRun, Refused> {
+fn apply_stop_with_reason(run: &CrewRun, reason: EndReason) -> Result<CrewRun, Refused> {
     let ended_in = match &run.state {
         RunState::NoPrYet(work) | RunState::PrOpen { work, .. } => stop_snapshot(work)?,
         RunState::WaitingForOtherCrewPr { .. } => PhaseSnapshot::Landing,
@@ -241,7 +243,7 @@ fn apply_stop_run(run: &CrewRun) -> Result<CrewRun, Refused> {
             return Err(Refused::InvalidTransition);
         }
     };
-    Ok(end_run(run, ended_in, EndReason::StoppedByYou))
+    Ok(end_run(run, ended_in, reason))
 }
 
 fn apply_keep_work(run: &CrewRun) -> Result<CrewRun, Refused> {
