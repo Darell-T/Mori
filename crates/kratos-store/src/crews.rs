@@ -5,7 +5,6 @@ use kratos_protocol::crews::{
 };
 use kratos_protocol::{Effort, Provider, Seq, ThreadId, Timestamp, WorkspaceId};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
-use uuid::Uuid;
 
 use crate::columns::{
     enum_column, required_column, timestamp_column, timestamp_now, to_column, unreadable,
@@ -14,6 +13,7 @@ use crate::{Store, StoreError};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewCrewRun {
+    pub id: CrewRunId,
     pub workspace_id: WorkspaceId,
     pub title: String,
     pub prompt: String,
@@ -160,7 +160,7 @@ impl Store {
     pub fn create_crew_run(&mut self, new_run: &NewCrewRun) -> Result<StoredCrewRun, StoreError> {
         let now = timestamp_now()?;
         let stored = StoredCrewRun {
-            id: CrewRunId::new(Uuid::new_v4().to_string()),
+            id: new_run.id.clone(),
             workspace_id: new_run.workspace_id.clone(),
             title: new_run.title.clone(),
             prompt: new_run.prompt.clone(),
@@ -200,24 +200,6 @@ impl Store {
         read_crew_run(&self.connection, run_id)
     }
 
-    pub fn set_crew_run_dir(
-        &mut self,
-        run_id: &CrewRunId,
-        run_dir: &str,
-    ) -> Result<(), StoreError> {
-        let now = timestamp_now()?;
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        ensure_run_exists(&transaction, run_id)?;
-        transaction.execute(
-            "UPDATE crew_runs SET run_dir = ?1, updated_at = ?2 WHERE id = ?3",
-            params![run_dir, now.as_str(), run_id.as_str()],
-        )?;
-        transaction.commit()?;
-        Ok(())
-    }
-
     pub fn list_crew_runs(
         &self,
         workspace_id: &WorkspaceId,
@@ -229,23 +211,6 @@ impl Store {
         let rows = statement.query_map([workspace_id.as_str()], run_from_row)?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(Into::into)
-    }
-
-    pub fn save_crew_run_state(
-        &mut self,
-        run_id: &CrewRunId,
-        run: &CrewRun,
-    ) -> Result<StoredCrewRun, StoreError> {
-        let now = timestamp_now()?;
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut stored = read_crew_run(&transaction, run_id)?;
-        update_run_state(&transaction, run_id, run, &now)?;
-        transaction.commit()?;
-        stored.run = run.clone();
-        stored.updated_at = now;
-        Ok(stored)
     }
 
     pub fn transition_crew_run<E>(

@@ -94,6 +94,7 @@ impl TestServer {
                 let reviewer = make_thread(store, &workspace, "reviewer", Provider::Codex);
                 let normal = make_thread(store, &workspace, "normal", Provider::Claude);
                 let run = store.create_crew_run(&NewCrewRun {
+                    id: CrewRunId::new("crew-tools-run".to_owned()),
                     workspace_id: workspace.id.clone(),
                     title: "Crew tools test".to_owned(),
                     prompt: "Implement the feature.".to_owned(),

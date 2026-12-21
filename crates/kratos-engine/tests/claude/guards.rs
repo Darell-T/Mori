@@ -720,6 +720,7 @@ async fn crew_claude_thread_uses_strict_mcp_config() {
         .call(move |store| {
             let thread = store.provider_thread(&thread_id)?.thread;
             let run = store.create_crew_run(&kratos_store::NewCrewRun {
+                id: kratos_protocol::crews::CrewRunId::new("strict-mcp-run".to_owned()),
                 workspace_id: thread.workspace_id,
                 title: "Strict MCP test".to_owned(),
                 prompt: "Test strict MCP.".to_owned(),

@@ -44,6 +44,7 @@ fn seed_thread(store: &mut Store, workspace: &Workspace, title: &str, provider: 
 
 fn sample_new_run(workspace_id: &WorkspaceId) -> NewCrewRun {
     NewCrewRun {
+        id: CrewRunId::new(uuid::Uuid::new_v4().to_string()),
         workspace_id: workspace_id.clone(),
         title: "Add crew store".to_owned(),
         prompt: "Build the SQLite store for crew runs.".to_owned(),
@@ -75,7 +76,10 @@ fn a_run_reopened_after_a_crash_is_in_the_same_state() {
                 },
             },
         };
-        let saved = store.save_crew_run_state(&first.id, &paused_run).unwrap();
+        let saved = store
+            .transition_crew_run::<&'static str>(&first.id, |_| Ok(paused_run.clone()))
+            .unwrap()
+            .unwrap();
         assert_eq!(saved.run, paused_run);
 
         let second = store
@@ -395,13 +399,6 @@ fn unknown_crew_run_and_unknown_workspace_return_unknown_refusals() {
     );
     assert_unknown_workspace(store.list_crew_runs(&missing_workspace), &missing_workspace);
     assert_unknown_run(store.crew_run(&missing_run), &missing_run);
-    assert_unknown_run(
-        store.save_crew_run_state(
-            &missing_run,
-            &CrewRun::start(CrewMembers::OrchestratorBuilderAndReviewer, NonZeroU8::MIN),
-        ),
-        &missing_run,
-    );
     assert_unknown_run(
         store.transition_crew_run::<&'static str>(&missing_run, |r| Ok(r.clone())),
         &missing_run,

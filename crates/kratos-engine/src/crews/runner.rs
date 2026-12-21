@@ -308,18 +308,14 @@ async fn prepare_run(
     config: &CrewLaunchConfig,
 ) -> Result<CrewSetup, CrewRunnerError> {
     let base_commit = ctx.worktrees.head_commit(&config.project).await?;
-    let stored_run = create_run_record(ctx, config, &base_commit, Path::new("")).await?;
+    let run_id = CrewRunId::new(uuid::Uuid::new_v4().to_string());
     let folders = CrewFolders::new(
         ctx.kratos_home.clone(),
-        stored_run.id.clone(),
+        run_id.clone(),
         config.project.clone(),
     )?;
     let run_folder = folders.ensure_run_folder()?;
-    let run_id_for_dir = stored_run.id.clone();
-    let run_dir_text = path_text(run_folder.dir());
-    ctx.store
-        .call(move |store| store.set_crew_run_dir(&run_id_for_dir, &run_dir_text))
-        .await?;
+    let stored_run = create_run_record(ctx, config, run_id, &base_commit, run_folder.dir()).await?;
     let (builder_worktree, orch_path, rev_path) =
         prepare_copies(ctx, config, &folders, &base_commit).await?;
     let repository = ctx.worktrees.shared_dir(&config.project).await?;
@@ -430,10 +426,12 @@ async fn create_all_members(
 async fn create_run_record(
     ctx: &CrewRunContext,
     config: &CrewLaunchConfig,
+    run_id: CrewRunId,
     base_commit: &str,
     run_dir: &Path,
 ) -> Result<StoredCrewRun, CrewRunnerError> {
     let new_run = NewCrewRun {
+        id: run_id,
         workspace_id: config.workspace_id.clone(),
         title: config.title.clone(),
         prompt: config.prompt.clone(),

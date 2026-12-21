@@ -738,6 +738,10 @@ async fn the_round_2_reviewer_gets_r1_to_r2_and_the_open_ids() {
     let result = run_task.await.unwrap().unwrap();
     assert_eq!(result.run.run.state, RunState::NoPrYet(CrewWork::Finished));
     assert_eq!(result.builder_worktree.branch, "add-greeting");
+    assert_eq!(
+        PathBuf::from(&result.run.run_dir),
+        rig.kratos_home.join("crews").join(result.run.id.as_str())
+    );
 
     let commits = rig
         .ctx
