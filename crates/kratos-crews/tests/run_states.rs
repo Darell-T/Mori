@@ -389,7 +389,7 @@ fn stop_run_from_any_live_state_ends_and_keeps_the_phase_snapshot() {
                     work: CrewWork::InPhase(Phase::Reviewing {
                         round: r2,
                         reviewer: AgentState::PausedForUsageLimit {
-                            resume: kratos_protocol::crews::UsageLimitResume::At(Some(ts())),
+                            resume: kratos_protocol::crews::UsageLimitResume::At(ts()),
                         },
                     }),
                 },
@@ -1087,9 +1087,16 @@ fn serde_round_trip_preserves_every_state_shape() {
             Phase::Reviewing {
                 round: r2,
                 reviewer: AgentState::PausedForUsageLimit {
-                    resume: kratos_protocol::crews::UsageLimitResume::At(Some(ts())),
+                    resume: kratos_protocol::crews::UsageLimitResume::At(ts()),
                 },
             },
+        ),
+        run_in_phase(
+            CrewMembers::OrchestratorBuilderAndReviewer,
+            one(),
+            Phase::WritingSpec(AgentState::PausedForUsageLimit {
+                resume: kratos_protocol::crews::UsageLimitResume::WaitingForSchedule,
+            }),
         ),
         run_in_phase(
             CrewMembers::OrchestratorBuilderAndReviewer,
@@ -1148,13 +1155,36 @@ fn paused_for_usage_limit_tracks_resume_mode_and_refuses_user_requests() {
     use kratos_protocol::crews::UsageLimitResume;
 
     let run = CrewRun::start(CrewMembers::OrchestratorBuilderAndReviewer, one());
-    let at_ts = apply(
+    let waiting = apply(
         &run,
         RunEvent::Phase(PhaseEvent::Spec(SpecEvent::UsageLimitHit {
-            resume: UsageLimitResume::At(Some(ts())),
+            resume: UsageLimitResume::WaitingForSchedule,
         })),
     )
     .unwrap();
+    assert_eq!(
+        waiting.state,
+        RunState::NoPrYet(CrewWork::InPhase(Phase::WritingSpec(
+            AgentState::PausedForUsageLimit {
+                resume: UsageLimitResume::WaitingForSchedule,
+            }
+        )))
+    );
+    let at_ts = apply(
+        &waiting,
+        RunEvent::Phase(PhaseEvent::Spec(SpecEvent::UsageLimitHit {
+            resume: UsageLimitResume::At(ts()),
+        })),
+    )
+    .unwrap();
+    assert_eq!(
+        at_ts.state,
+        RunState::NoPrYet(CrewWork::InPhase(Phase::WritingSpec(
+            AgentState::PausedForUsageLimit {
+                resume: UsageLimitResume::At(ts()),
+            }
+        )))
+    );
     let cont = ContinuationId::new("c-1".to_owned());
     let needs_you = apply(
         &at_ts,

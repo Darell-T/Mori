@@ -1756,7 +1756,7 @@ async fn apply_continuation_state(
                 turn.run_id,
                 limit_hit_event(
                     turn.phase,
-                    UsageLimitResume::At(continuation.resets_at.clone()),
+                    UsageLimitResume::from_reset_time(continuation.resets_at.clone()),
                 ),
             )
             .await?;
@@ -2167,7 +2167,7 @@ async fn handle_thread_paused(
         transition(
             turn.ctx,
             turn.run_id,
-            limit_hit_event(turn.phase, UsageLimitResume::At(resets_at)),
+            limit_hit_event(turn.phase, UsageLimitResume::from_reset_time(resets_at)),
         )
         .await?;
     }
@@ -2201,7 +2201,7 @@ async fn handle_turn_completed(
         transition(
             turn.ctx,
             turn.run_id,
-            limit_hit_event(turn.phase, UsageLimitResume::At(resets_at)),
+            limit_hit_event(turn.phase, UsageLimitResume::from_reset_time(resets_at)),
         )
         .await?;
         return Ok(None);
@@ -2827,7 +2827,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             active_agent_wait(&stored.run, TurnPhase::Spec),
-            ActiveAgentWait::PausedForUsageLimit(UsageLimitResume::At(None))
+            ActiveAgentWait::PausedForUsageLimit(UsageLimitResume::WaitingForSchedule)
         );
         drop(ctx);
         worker.join().unwrap();

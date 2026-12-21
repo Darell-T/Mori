@@ -2690,7 +2690,7 @@ async fn wait_for_builder_resumes_at(
                         if matches!(
                             &parts.head().state,
                             PartState::BuilderWorking(AgentState::PausedForUsageLimit {
-                                resume: UsageLimitResume::At(Some(ts)),
+                                resume: UsageLimitResume::At(ts),
                             }) if *ts == expected_reset
                         ) =>
                     {
