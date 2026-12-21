@@ -14,8 +14,8 @@ use kratos_crews::run::{
 use kratos_process::OwnedChild;
 use kratos_protocol::crews::{
     AgentState, BreakerTrip, CrewFeedKind, CrewMembers, CrewRole, CrewRun, CrewRunId, CrewWork,
-    FindingId, NonEmpty, PartId, PartRun, PartState, Phase, RosterSlotId, Round, RunState,
-    UsageLimitResume, UserRequestId,
+    FindingId, NonEmpty, PartId, PartRun, PartState, Phase, PhaseSnapshot, RosterSlotId, Round,
+    RunState, UsageLimitResume, UserRequestId,
 };
 use kratos_protocol::{
     Approval, ApprovalId, Continuation, ContinuationState, CreateThread, Effort, MessageId,
@@ -284,7 +284,6 @@ struct CrewSetup {
     rules: RepoRules,
     roster: Vec<RosterMemberSummary>,
     members: CrewMembersRuntime,
-    active_member: (RosterSlotId, CrewRole),
 }
 
 pub struct CrewRunner;
@@ -305,14 +304,8 @@ impl CrewRunner {
         let final_run = match outcome {
             Ok(run) => run,
             Err(error) => {
-                let _ = stop_run_on_error(
-                    ctx,
-                    &setup.run_id,
-                    &setup.active_member.0,
-                    setup.active_member.1,
-                    &error.to_string(),
-                )
-                .await;
+                let _ =
+                    stop_stored_run_on_error(ctx, &config, &setup.run_id, &error.to_string()).await;
                 return Err(error);
             }
         };
@@ -384,6 +377,45 @@ async fn run_turn_with_nudge<T>(
     )
     .await?;
     Ok(StepResult::Stopped(Box::new(stopped)))
+}
+
+fn role_for_error(run: &CrewRun) -> CrewRole {
+    let snapshot = match &run.state {
+        RunState::NoPrYet(work) | RunState::PrOpen { work, .. } => match work {
+            CrewWork::InPhase(phase) => phase.snapshot(),
+            CrewWork::PausedByBreaker { paused_in, .. } => *paused_in,
+            CrewWork::Finished => return CrewRole::Orchestrator,
+        },
+        RunState::WaitingForOtherCrewPr { .. }
+        | RunState::PrMerged { .. }
+        | RunState::Ended { .. } => return CrewRole::Orchestrator,
+    };
+    match snapshot {
+        PhaseSnapshot::Building(_) => CrewRole::Builder,
+        PhaseSnapshot::Reviewing(_) => CrewRole::Reviewer,
+        PhaseSnapshot::WritingSpec
+        | PhaseSnapshot::CheckingBaseBranch
+        | PhaseSnapshot::AutoCheck(_)
+        | PhaseSnapshot::DecidingAfterReview(_)
+        | PhaseSnapshot::Landing => CrewRole::Orchestrator,
+    }
+}
+
+async fn stop_stored_run_on_error(
+    ctx: &CrewRunContext,
+    config: &CrewLaunchConfig,
+    run_id: &CrewRunId,
+    reason: &str,
+) -> Result<StoredCrewRun, CrewRunnerError> {
+    let lookup = run_id.clone();
+    let stored = ctx.store.call(move |store| store.crew_run(&lookup)).await?;
+    let role = role_for_error(&stored.run);
+    let slot_id = match role {
+        CrewRole::Orchestrator => &config.orchestrator.slot_id,
+        CrewRole::Builder => &config.builder.slot_id,
+        CrewRole::Reviewer => &config.reviewer.slot_id,
+    };
+    stop_run_on_error(ctx, run_id, slot_id, role, reason).await
 }
 
 async fn stop_run_on_error(
@@ -521,7 +553,6 @@ async fn prepare_run(
         rules: RepoRules::load(&config.project),
         roster,
         members,
-        active_member: (config.orchestrator.slot_id.clone(), CrewRole::Orchestrator),
     })
 }
 
@@ -1007,7 +1038,6 @@ async fn run_builder_round(
     state: &RoundState,
     tool_events: &mut RunToolReceiver,
 ) -> Result<StepResult<String>, CrewRunnerError> {
-    setup.active_member = (config.builder.slot_id.clone(), CrewRole::Builder);
     transition(
         ctx,
         &setup.run_id,
@@ -1129,7 +1159,6 @@ async fn run_reviewer_round(
     receipt: &CheckReceipt,
     tool_events: &mut RunToolReceiver,
 ) -> Result<StepResult<String>, CrewRunnerError> {
-    setup.active_member = (config.reviewer.slot_id.clone(), CrewRole::Reviewer);
     let spec_path = setup.run_folder.spec_path();
     let (text, round_prompt) =
         build_reviewer_prompt(ctx, config, setup, state, commit_sha, receipt, &spec_path).await?;
@@ -1244,7 +1273,6 @@ async fn run_decision_round(
     review_summary: &str,
     tool_events: &mut RunToolReceiver,
 ) -> Result<StepResult<DecisionOutcome>, CrewRunnerError> {
-    setup.active_member = (config.orchestrator.slot_id.clone(), CrewRole::Orchestrator);
     refresh_roster(ctx, &setup.run_id, &mut setup.roster).await?;
     sync_role_session(ctx, &mut setup.members.orchestrator).await?;
     let (open_ids, open_blockers) = open_findings(ctx, &setup.run_id).await?;
@@ -3342,5 +3370,155 @@ mod tests {
 
         drop(ctx);
         worker.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn stop_stored_run_on_error_credits_orchestrator_during_auto_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, worker) = test_context(dir.path());
+        let path = dir.path().to_path_buf();
+        let (ws_id, run_id) = ctx
+            .store
+            .call(move |store| seed_run(store, "run-auto-check-err", &path))
+            .await;
+        let config = sample_config(ws_id, dir.path().to_path_buf(), Provider::Claude);
+        let part_id = PartId::new(SINGLE_PART_ID.to_owned());
+        transition(
+            &ctx,
+            &run_id,
+            RunEvent::Phase(PhaseEvent::Spec(SpecEvent::Ready)),
+        )
+        .await
+        .unwrap();
+        transition(
+            &ctx,
+            &run_id,
+            RunEvent::Phase(PhaseEvent::BaseBranch(BaseBranchEvent::Passed {
+                parts: single_part(&config.builder.slot_id, PartState::WaitingForFreeBuilder),
+            })),
+        )
+        .await
+        .unwrap();
+        transition(
+            &ctx,
+            &run_id,
+            RunEvent::Phase(PhaseEvent::Part {
+                part_id: part_id.clone(),
+                event: PartEvent::Started,
+            }),
+        )
+        .await
+        .unwrap();
+        transition(
+            &ctx,
+            &run_id,
+            RunEvent::Phase(PhaseEvent::Part {
+                part_id: part_id.clone(),
+                event: PartEvent::ReadyForMergeCheck,
+            }),
+        )
+        .await
+        .unwrap();
+        transition(
+            &ctx,
+            &run_id,
+            RunEvent::Phase(PhaseEvent::Part {
+                part_id,
+                event: PartEvent::Merged,
+            }),
+        )
+        .await
+        .unwrap();
+
+        let stopped =
+            stop_stored_run_on_error(&ctx, &config, &run_id, "auto-check failed to start")
+                .await
+                .unwrap();
+        assert_eq!(
+            stopped.run.state,
+            RunState::Ended {
+                ended_in: PhaseSnapshot::AutoCheck(Round::FIRST),
+                reason: kratos_protocol::crews::EndReason::StoppedOnError,
+            }
+        );
+
+        let lookup = run_id.clone();
+        let feed = ctx
+            .store
+            .call(move |store| store.crew_feed(&lookup))
+            .await
+            .unwrap();
+        assert_eq!(feed.len(), 1);
+        assert_eq!(feed[0].kind, CrewFeedKind::RunStopped);
+        assert_eq!(feed[0].role, CrewRole::Orchestrator);
+        assert_eq!(feed[0].slot_id, config.orchestrator.slot_id);
+        assert_eq!(feed[0].summary, "auto-check failed to start");
+
+        drop(ctx);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn role_for_error_maps_all_phases_and_breaker_snapshots() {
+        use kratos_protocol::crews::{BaseBranchCheck, LandingStep};
+        let builder_slot = RosterSlotId::new("builder".to_owned());
+        let cases = [
+            (
+                RunState::NoPrYet(CrewWork::InPhase(Phase::WritingSpec(AgentState::Running))),
+                CrewRole::Orchestrator,
+            ),
+            (
+                RunState::NoPrYet(CrewWork::InPhase(Phase::CheckingBaseBranch(
+                    BaseBranchCheck::TestsRunning,
+                ))),
+                CrewRole::Orchestrator,
+            ),
+            (
+                RunState::NoPrYet(CrewWork::InPhase(Phase::Building {
+                    round: Round::FIRST,
+                    parts: single_part(&builder_slot, PartState::WaitingForFreeBuilder),
+                })),
+                CrewRole::Builder,
+            ),
+            (
+                RunState::NoPrYet(CrewWork::InPhase(Phase::AutoCheck {
+                    round: Round::FIRST,
+                })),
+                CrewRole::Orchestrator,
+            ),
+            (
+                RunState::NoPrYet(CrewWork::InPhase(Phase::Reviewing {
+                    round: Round::FIRST,
+                    reviewer: AgentState::Running,
+                })),
+                CrewRole::Reviewer,
+            ),
+            (
+                RunState::NoPrYet(CrewWork::InPhase(Phase::DecidingAfterReview {
+                    round: Round::FIRST,
+                    decider: AgentState::Running,
+                })),
+                CrewRole::Orchestrator,
+            ),
+            (
+                RunState::NoPrYet(CrewWork::InPhase(Phase::Landing(
+                    LandingStep::UpdatingFromMain,
+                ))),
+                CrewRole::Orchestrator,
+            ),
+            (
+                RunState::NoPrYet(CrewWork::PausedByBreaker {
+                    paused_in: PhaseSnapshot::Reviewing(Round::FIRST),
+                    trip: BreakerTrip::RoundLimitReached,
+                }),
+                CrewRole::Reviewer,
+            ),
+        ];
+        for (state, expected) in cases {
+            let mut run =
+                CrewRun::start(CrewMembers::OrchestratorBuilderAndReviewer, NonZeroU8::MIN);
+            run.state = state;
+            assert_eq!(role_for_error(&run), expected);
+        }
     }
 }
