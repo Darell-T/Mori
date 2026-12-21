@@ -12,8 +12,8 @@ use kratos_crews::run::{
 };
 use kratos_process::OwnedChild;
 use kratos_protocol::crews::{
-    BreakerTrip, CrewMembers, CrewRole, CrewRun, CrewRunId, CrewWork, FindingId, NonEmpty, PartId,
-    PartRun, PartState, RosterSlotId, Round, RunState, UserRequestId,
+    AgentState, BreakerTrip, CrewMembers, CrewRole, CrewRun, CrewRunId, CrewWork, FindingId,
+    NonEmpty, PartId, PartRun, PartState, Phase, RosterSlotId, Round, RunState, UserRequestId,
 };
 use kratos_protocol::{
     Approval, ApprovalId, Continuation, ContinuationState, CreateThread, Effort, MessageId,
@@ -26,11 +26,10 @@ use kratos_store::{
 };
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
-use tokio::sync::broadcast;
 
 use crate::crews::folders::{BuilderWorktree, CrewFolderError, CrewFolders, RunFolder};
 use crate::crews::prompts::{self, CheckOutcome, CheckReceipt, RepoRules, RosterMemberSummary};
-use crate::crews::tools::{CrewToolAction, CrewToolEvent, CrewToolRouter, parse_crew_findings};
+use crate::crews::tools::{CrewToolAction, CrewToolRouter, RunToolReceiver, parse_crew_findings};
 use crate::hub::{FollowError, Hub};
 use crate::providers::{ProviderError, Providers};
 use crate::store_thread::StoreThread;
@@ -158,44 +157,58 @@ impl RoleSession {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum TurnWait {
+enum ActiveAgentWait {
     Running,
     PausedForUsageLimit,
     WaitingForUser(NonEmpty<UserRequestId>),
 }
 
-impl TurnWait {
-    fn add_request(&mut self, request: UserRequestId) {
-        match self {
-            TurnWait::WaitingForUser(pending) => {
-                if !pending.contains(&request) {
-                    pending.push(request);
-                }
-            }
-            TurnWait::Running | TurnWait::PausedForUsageLimit => {
-                *self = TurnWait::WaitingForUser(NonEmpty::singleton(request));
-            }
-        }
+fn active_agent_wait(run: &CrewRun, phase: TurnPhase) -> ActiveAgentWait {
+    let (RunState::NoPrYet(CrewWork::InPhase(active))
+    | RunState::PrOpen {
+        work: CrewWork::InPhase(active),
+        ..
+    }) = &run.state
+    else {
+        return ActiveAgentWait::Running;
+    };
+    match (phase, active) {
+        (TurnPhase::Spec, Phase::WritingSpec(agent)) => agent_wait(agent),
+        (TurnPhase::Builder, Phase::Building { parts, .. }) => building_part_wait(parts),
+        (TurnPhase::Review, Phase::Reviewing { reviewer, .. }) => agent_wait(reviewer),
+        (TurnPhase::Decision, Phase::DecidingAfterReview { decider, .. }) => agent_wait(decider),
+        _ => ActiveAgentWait::Running,
     }
+}
 
-    fn remove_request(&mut self, request: &UserRequestId) -> bool {
-        let TurnWait::WaitingForUser(pending) = self else {
-            return false;
-        };
-        if !pending.contains(request) {
-            return false;
-        }
-        let remaining: Vec<UserRequestId> = pending
-            .iter()
-            .filter(|existing| *existing != request)
-            .cloned()
-            .collect();
-        *self = match NonEmpty::from_vec(remaining) {
-            Some(rest) => TurnWait::WaitingForUser(rest),
-            None => TurnWait::Running,
-        };
-        true
+fn building_part_wait(parts: &NonEmpty<PartRun>) -> ActiveAgentWait {
+    parts
+        .iter()
+        .find(|part| part.part_id.as_str() == SINGLE_PART_ID)
+        .map_or(ActiveAgentWait::Running, |part| match &part.state {
+            PartState::BuilderWorking(agent) | PartState::FixingMergeConflict(agent) => {
+                agent_wait(agent)
+            }
+            _ => ActiveAgentWait::Running,
+        })
+}
+
+fn agent_wait<Q>(state: &AgentState<Q>) -> ActiveAgentWait {
+    match state {
+        AgentState::Running | AgentState::NeedsYou(_) => ActiveAgentWait::Running,
+        AgentState::PausedForUsageLimit { .. } => ActiveAgentWait::PausedForUsageLimit,
+        AgentState::WaitingForUser(pending) => ActiveAgentWait::WaitingForUser(pending.clone()),
     }
+}
+
+async fn current_agent_wait(turn: &TurnContext<'_>) -> Result<ActiveAgentWait, CrewRunnerError> {
+    let run_id = turn.run_id.clone();
+    let stored = turn
+        .ctx
+        .store
+        .call(move |store| store.crew_run(&run_id))
+        .await?;
+    Ok(active_agent_wait(&stored.run, turn.phase))
 }
 
 struct TurnContext<'a> {
@@ -250,9 +263,15 @@ impl CrewRunner {
         ctx: &CrewRunContext,
         config: CrewLaunchConfig,
     ) -> Result<CrewRunResult, CrewRunnerError> {
-        let mut tool_events = ctx.crew_tools.subscribe();
         let mut setup = prepare_run(ctx, &config).await?;
-        let final_run = match execute_run(ctx, &config, &mut setup, &mut tool_events).await {
+        let mut tool_events = ctx.crew_tools.register_run(setup.run_id.clone());
+        let outcome = execute_run(ctx, &config, &mut setup, &mut tool_events).await;
+        ctx.crew_tools.evict_threads(&[
+            setup.members.orchestrator.thread_id.clone(),
+            setup.members.builder.thread_id.clone(),
+            setup.members.reviewer.thread_id.clone(),
+        ]);
+        let final_run = match outcome {
             Ok(run) => run,
             Err(error) => {
                 let _ = stop_run_on_error(
@@ -280,7 +299,7 @@ async fn execute_run(
     ctx: &CrewRunContext,
     config: &CrewLaunchConfig,
     setup: &mut CrewSetup,
-    tool_events: &mut broadcast::Receiver<CrewToolEvent>,
+    tool_events: &mut RunToolReceiver,
 ) -> Result<StoredCrewRun, CrewRunnerError> {
     let (test_command, first_instructions) =
         match run_spec_phase(ctx, config, setup, tool_events).await? {
@@ -313,7 +332,7 @@ async fn run_turn_with_nudge<T>(
     turn: &TurnContext<'_>,
     session: &mut RoleSession,
     spec: NudgeSpec<'_>,
-    tool_events: &mut broadcast::Receiver<CrewToolEvent>,
+    tool_events: &mut RunToolReceiver,
     extract: impl Fn(&[CrewToolAction]) -> Option<T>,
 ) -> Result<StepResult<T>, CrewRunnerError> {
     let mut actions = run_role_turn(turn, session, spec.prompt, tool_events).await?;
@@ -586,7 +605,7 @@ async fn run_spec_phase(
     ctx: &CrewRunContext,
     config: &CrewLaunchConfig,
     setup: &mut CrewSetup,
-    tool_events: &mut broadcast::Receiver<CrewToolEvent>,
+    tool_events: &mut RunToolReceiver,
 ) -> Result<StepResult<(String, String)>, CrewRunnerError> {
     let prompt = prompts::opening_instructions(
         CrewRole::Orchestrator,
@@ -654,7 +673,7 @@ async fn run_rounds(
     ctx: &CrewRunContext,
     config: &CrewLaunchConfig,
     setup: &mut CrewSetup,
-    tool_events: &mut broadcast::Receiver<CrewToolEvent>,
+    tool_events: &mut RunToolReceiver,
     test_command: &str,
     first_instructions: String,
 ) -> Result<StoredCrewRun, CrewRunnerError> {
@@ -683,7 +702,7 @@ async fn run_single_round(
     setup: &mut CrewSetup,
     state: &mut RoundState,
     test_command: &str,
-    tool_events: &mut broadcast::Receiver<CrewToolEvent>,
+    tool_events: &mut RunToolReceiver,
 ) -> Result<RoundOutcome, CrewRunnerError> {
     let ready_summary = match run_builder_round(ctx, config, setup, state, tool_events).await? {
         StepResult::Ok(summary) => summary,
@@ -713,7 +732,7 @@ async fn advance_after_check_passed(
     state: &mut RoundState,
     commit_sha: String,
     receipt: &CheckReceipt,
-    tool_events: &mut broadcast::Receiver<CrewToolEvent>,
+    tool_events: &mut RunToolReceiver,
 ) -> Result<RoundOutcome, CrewRunnerError> {
     let review_summary =
         match run_reviewer_round(ctx, config, setup, state, &commit_sha, receipt, tool_events)
@@ -801,7 +820,7 @@ async fn run_builder_round(
     config: &CrewLaunchConfig,
     setup: &mut CrewSetup,
     state: &RoundState,
-    tool_events: &mut broadcast::Receiver<CrewToolEvent>,
+    tool_events: &mut RunToolReceiver,
 ) -> Result<StepResult<String>, CrewRunnerError> {
     transition(
         ctx,
@@ -911,7 +930,7 @@ async fn run_reviewer_round(
     state: &RoundState,
     commit_sha: &str,
     receipt: &CheckReceipt,
-    tool_events: &mut broadcast::Receiver<CrewToolEvent>,
+    tool_events: &mut RunToolReceiver,
 ) -> Result<StepResult<String>, CrewRunnerError> {
     let text = build_reviewer_prompt(ctx, config, setup, state, commit_sha, receipt).await?;
     let crew_thread_id = setup.members.orchestrator.thread_id.clone();
@@ -1010,7 +1029,7 @@ async fn run_decision_round(
     round: Round,
     receipt: &CheckReceipt,
     review_summary: &str,
-    tool_events: &mut broadcast::Receiver<CrewToolEvent>,
+    tool_events: &mut RunToolReceiver,
 ) -> Result<StepResult<DecisionOutcome>, CrewRunnerError> {
     refresh_roster(ctx, &setup.run_id, &mut setup.roster).await?;
     sync_role_session(ctx, &mut setup.members.orchestrator).await?;
@@ -1296,7 +1315,7 @@ async fn run_role_turn(
     turn: &TurnContext<'_>,
     session: &mut RoleSession,
     text: String,
-    tool_events: &mut broadcast::Receiver<CrewToolEvent>,
+    tool_events: &mut RunToolReceiver,
 ) -> Result<Vec<CrewToolAction>, CrewRunnerError> {
     let mut events = turn
         .ctx
@@ -1304,16 +1323,13 @@ async fn run_role_turn(
         .follow(session.thread_id.clone(), session.last_seq)
         .await?;
     send_role_message(turn.ctx, turn.run_id, session, &text).await?;
-    let mut state = TurnEventState {
-        wait: TurnWait::Running,
-        actions: Vec::new(),
-    };
+    let mut actions = Vec::new();
     while let Some(page) = events.next().await {
         let page = page?;
         for event in page {
             session.last_seq = event.seq;
             if let Some(done) =
-                handle_turn_event(turn, session, event.event, tool_events, &mut state).await?
+                handle_turn_event(turn, session, event.event, tool_events, &mut actions).await?
             {
                 return Ok(done);
             }
@@ -1325,29 +1341,24 @@ async fn run_role_turn(
     )))
 }
 
-struct TurnEventState {
-    wait: TurnWait,
-    actions: Vec<CrewToolAction>,
-}
-
 async fn handle_turn_event(
     turn: &TurnContext<'_>,
     session: &mut RoleSession,
     body: ThreadEventBody,
-    tool_events: &mut broadcast::Receiver<CrewToolEvent>,
-    state: &mut TurnEventState,
+    tool_events: &mut RunToolReceiver,
+    actions: &mut Vec<CrewToolAction>,
 ) -> Result<Option<Vec<CrewToolAction>>, CrewRunnerError> {
-    drain_tool_events(tool_events, &session.thread_id, &mut state.actions);
-    if handle_user_input_event(turn, session, &body, state).await? {
+    drain_tool_events(tool_events, &session.thread_id, actions);
+    if handle_user_input_event(turn, session, &body).await? {
         return Ok(None);
     }
     match body {
         ThreadEventBody::TurnCompleted { outcome, .. } => {
-            drain_tool_events(tool_events, &session.thread_id, &mut state.actions);
-            handle_turn_completed(turn, session, outcome, state).await
+            drain_tool_events(tool_events, &session.thread_id, actions);
+            handle_turn_completed(turn, session, outcome, actions).await
         }
         other => {
-            handle_lifecycle_event(turn, session, other, state).await?;
+            handle_lifecycle_event(turn, session, other).await?;
             Ok(None)
         }
     }
@@ -1357,23 +1368,18 @@ async fn handle_lifecycle_event(
     turn: &TurnContext<'_>,
     session: &mut RoleSession,
     body: ThreadEventBody,
-    state: &mut TurnEventState,
 ) -> Result<(), CrewRunnerError> {
     match body {
-        ThreadEventBody::ThreadPaused { reason } => {
-            handle_thread_paused(turn.ctx, turn.run_id, turn.phase, reason, &mut state.wait).await
-        }
+        ThreadEventBody::ThreadPaused { reason } => handle_thread_paused(turn, reason).await,
         ThreadEventBody::ContinuationChanged { continuation } => {
-            handle_continuation_changed(turn, session, continuation, state).await
+            handle_continuation_changed(turn, session, continuation).await
         }
-        ThreadEventBody::ThreadResumed => handle_thread_resumed(turn, session, state).await,
+        ThreadEventBody::ThreadResumed => handle_thread_resumed(turn, session).await,
         ThreadEventBody::ThreadArchived => Err(CrewRunnerError::TurnFailed(format!(
             "{} thread was archived",
             session.assignment.role.as_str()
         ))),
-        ThreadEventBody::TurnStarted { .. } => {
-            resume_after_limit_if_needed(turn, &mut state.wait).await
-        }
+        ThreadEventBody::TurnStarted { .. } => resume_after_limit_if_needed(turn).await,
         ThreadEventBody::HandedOff { to, .. } => {
             session.assignment.provider = to;
             sync_role_session(turn.ctx, session).await
@@ -1382,24 +1388,21 @@ async fn handle_lifecycle_event(
     }
 }
 
-async fn resume_after_limit_if_needed(
-    turn: &TurnContext<'_>,
-    wait: &mut TurnWait,
-) -> Result<(), CrewRunnerError> {
-    if is_usage_limit_wait(wait) {
+async fn resume_after_limit_if_needed(turn: &TurnContext<'_>) -> Result<(), CrewRunnerError> {
+    let wait = current_agent_wait(turn).await?;
+    if is_usage_limit_wait(&wait) {
         transition(turn.ctx, turn.run_id, limit_resumed_event(turn.phase)).await?;
-        *wait = TurnWait::Running;
     }
     Ok(())
 }
 
-fn is_usage_limit_wait(wait: &TurnWait) -> bool {
+fn is_usage_limit_wait(wait: &ActiveAgentWait) -> bool {
     match wait {
-        TurnWait::PausedForUsageLimit => true,
-        TurnWait::WaitingForUser(pending) => pending
+        ActiveAgentWait::PausedForUsageLimit => true,
+        ActiveAgentWait::WaitingForUser(pending) => pending
             .iter()
             .all(|request| matches!(request, UserRequestId::UsageLimit(_))),
-        TurnWait::Running => false,
+        ActiveAgentWait::Running => false,
     }
 }
 
@@ -1407,9 +1410,8 @@ async fn handle_continuation_changed(
     turn: &TurnContext<'_>,
     session: &RoleSession,
     continuation: Continuation,
-    state: &mut TurnEventState,
 ) -> Result<(), CrewRunnerError> {
-    apply_continuation_state(turn, session, &continuation, state).await?;
+    apply_continuation_state(turn, session, &continuation).await?;
     surface_continuation_on_crew(turn, session, continuation).await
 }
 
@@ -1417,7 +1419,6 @@ async fn apply_continuation_state(
     turn: &TurnContext<'_>,
     session: &RoleSession,
     continuation: &Continuation,
-    state: &mut TurnEventState,
 ) -> Result<(), CrewRunnerError> {
     let request = UserRequestId::UsageLimit(continuation.id.clone());
     match &continuation.state {
@@ -1428,13 +1429,12 @@ async fn apply_continuation_state(
                 limit_hit_event(turn.phase, continuation.resets_at.clone()),
             )
             .await?;
-            state.wait = TurnWait::PausedForUsageLimit;
         }
         ContinuationState::AwaitingUser { why } => {
-            record_continuation_awaiting_user(turn, session, state, request, why).await?;
+            record_continuation_awaiting_user(turn, session, request, why).await?;
         }
         ContinuationState::Cancelled { reason } => {
-            record_continuation_cancelled(turn, session, state, request, reason).await?;
+            record_continuation_cancelled(turn, session, request, reason).await?;
         }
         ContinuationState::Sent { .. } => {}
     }
@@ -1444,17 +1444,15 @@ async fn apply_continuation_state(
 async fn record_continuation_awaiting_user(
     turn: &TurnContext<'_>,
     session: &RoleSession,
-    state: &mut TurnEventState,
     request: UserRequestId,
     why: &str,
 ) -> Result<(), CrewRunnerError> {
     transition(
         turn.ctx,
         turn.run_id,
-        user_input_requested_event(turn.phase, request.clone()),
+        user_input_requested_event(turn.phase, request),
     )
     .await?;
-    state.wait = TurnWait::WaitingForUser(NonEmpty::singleton(request));
     append_feed_entry(
         turn.ctx,
         turn.run_id,
@@ -1472,11 +1470,10 @@ async fn record_continuation_awaiting_user(
 async fn record_continuation_cancelled(
     turn: &TurnContext<'_>,
     session: &RoleSession,
-    state: &mut TurnEventState,
     request: UserRequestId,
     reason: &str,
 ) -> Result<(), CrewRunnerError> {
-    if state.wait.remove_request(&request) {
+    if has_pending_request(&current_agent_wait(turn).await?, &request) {
         transition(
             turn.ctx,
             turn.run_id,
@@ -1496,6 +1493,10 @@ async fn record_continuation_cancelled(
         ),
     )
     .await
+}
+
+fn has_pending_request(wait: &ActiveAgentWait, request: &UserRequestId) -> bool {
+    matches!(wait, ActiveAgentWait::WaitingForUser(pending) if pending.contains(request))
 }
 
 async fn surface_continuation_on_crew(
@@ -1523,9 +1524,8 @@ async fn surface_continuation_on_crew(
 async fn handle_thread_resumed(
     turn: &TurnContext<'_>,
     session: &mut RoleSession,
-    state: &mut TurnEventState,
 ) -> Result<(), CrewRunnerError> {
-    if !is_usage_limit_wait(&state.wait) {
+    if !is_usage_limit_wait(&current_agent_wait(turn).await?) {
         return Ok(());
     }
     let lookup = session.thread_id.clone();
@@ -1539,7 +1539,7 @@ async fn handle_thread_resumed(
         })
         .await?;
     if needs_kick {
-        resume_after_limit_if_needed(turn, &mut state.wait).await?;
+        resume_after_limit_if_needed(turn).await?;
         send_role_message(turn.ctx, turn.run_id, session, "Continue the task.").await?;
     }
     Ok(())
@@ -1549,22 +1549,21 @@ async fn handle_user_input_event(
     turn: &TurnContext<'_>,
     session: &RoleSession,
     body: &ThreadEventBody,
-    state: &mut TurnEventState,
 ) -> Result<bool, CrewRunnerError> {
     match body {
         ThreadEventBody::ApprovalRequested { approval } => {
-            handle_approval_requested(turn, session, approval.clone(), state).await?;
+            handle_approval_requested(turn, session, approval.clone()).await?;
         }
         ThreadEventBody::ApprovalDecided { approval_id, .. }
         | ThreadEventBody::ApprovalClosed { approval_id, .. } => {
-            handle_approval_resolved(turn, session, approval_id.clone(), state).await?;
+            handle_approval_resolved(turn, session, approval_id.clone()).await?;
         }
         ThreadEventBody::QuestionAsked { question } => {
-            handle_question_asked(turn, session, question.clone(), state).await?;
+            handle_question_asked(turn, session, question.clone()).await?;
         }
         ThreadEventBody::QuestionAnswered { question_id }
         | ThreadEventBody::QuestionClosed { question_id, .. } => {
-            handle_question_resolved(turn, session, question_id.clone(), state).await?;
+            handle_question_resolved(turn, session, question_id.clone()).await?;
         }
         _ => return Ok(false),
     }
@@ -1575,7 +1574,6 @@ async fn handle_approval_requested(
     turn: &TurnContext<'_>,
     session: &RoleSession,
     approval: Approval,
-    state: &mut TurnEventState,
 ) -> Result<(), CrewRunnerError> {
     let approval_id = approval.id.clone();
     let request = UserRequestId::Approval(approval_id.clone());
@@ -1591,23 +1589,13 @@ async fn handle_approval_requested(
         thread_id: session.thread_id.clone(),
         approval: Box::new(approval),
     };
-    record_user_input_requested(
-        turn,
-        session,
-        state,
-        request,
-        "approval_requested",
-        summary,
-        event,
-    )
-    .await
+    record_user_input_requested(turn, session, request, "approval_requested", summary, event).await
 }
 
 async fn handle_approval_resolved(
     turn: &TurnContext<'_>,
     session: &RoleSession,
     approval_id: ApprovalId,
-    state: &mut TurnEventState,
 ) -> Result<(), CrewRunnerError> {
     let request = UserRequestId::Approval(approval_id.clone());
     let summary = format!(
@@ -1622,23 +1610,13 @@ async fn handle_approval_resolved(
         thread_id: session.thread_id.clone(),
         approval_id,
     };
-    record_user_input_resolved(
-        turn,
-        session,
-        state,
-        request,
-        "approval_resolved",
-        summary,
-        event,
-    )
-    .await
+    record_user_input_resolved(turn, session, request, "approval_resolved", summary, event).await
 }
 
 async fn handle_question_asked(
     turn: &TurnContext<'_>,
     session: &RoleSession,
     question: Question,
-    state: &mut TurnEventState,
 ) -> Result<(), CrewRunnerError> {
     let question_id = question.id.clone();
     let request = UserRequestId::Question(question_id.clone());
@@ -1654,23 +1632,13 @@ async fn handle_question_asked(
         thread_id: session.thread_id.clone(),
         question: Box::new(question),
     };
-    record_user_input_requested(
-        turn,
-        session,
-        state,
-        request,
-        "question_asked",
-        summary,
-        event,
-    )
-    .await
+    record_user_input_requested(turn, session, request, "question_asked", summary, event).await
 }
 
 async fn handle_question_resolved(
     turn: &TurnContext<'_>,
     session: &RoleSession,
     question_id: QuestionId,
-    state: &mut TurnEventState,
 ) -> Result<(), CrewRunnerError> {
     let request = UserRequestId::Question(question_id.clone());
     let summary = format!(
@@ -1685,22 +1653,12 @@ async fn handle_question_resolved(
         thread_id: session.thread_id.clone(),
         question_id,
     };
-    record_user_input_resolved(
-        turn,
-        session,
-        state,
-        request,
-        "question_resolved",
-        summary,
-        event,
-    )
-    .await
+    record_user_input_resolved(turn, session, request, "question_resolved", summary, event).await
 }
 
 async fn record_user_input_requested(
     turn: &TurnContext<'_>,
     session: &RoleSession,
-    state: &mut TurnEventState,
     request: UserRequestId,
     kind: &str,
     summary: String,
@@ -1709,10 +1667,9 @@ async fn record_user_input_requested(
     transition(
         turn.ctx,
         turn.run_id,
-        user_input_requested_event(turn.phase, request.clone()),
+        user_input_requested_event(turn.phase, request),
     )
     .await?;
-    state.wait.add_request(request);
     append_feed_entry(
         turn.ctx,
         turn.run_id,
@@ -1734,13 +1691,12 @@ async fn record_user_input_requested(
 async fn record_user_input_resolved(
     turn: &TurnContext<'_>,
     session: &RoleSession,
-    state: &mut TurnEventState,
     request: UserRequestId,
     kind: &str,
     summary: String,
     event: ThreadEventBody,
 ) -> Result<(), CrewRunnerError> {
-    if state.wait.remove_request(&request) {
+    if has_pending_request(&current_agent_wait(turn).await?, &request) {
         transition(
             turn.ctx,
             turn.run_id,
@@ -1788,20 +1744,21 @@ async fn append_feed_entry(
 }
 
 async fn handle_thread_paused(
-    ctx: &CrewRunContext,
-    run_id: &CrewRunId,
-    phase: TurnPhase,
+    turn: &TurnContext<'_>,
     reason: PauseReason,
-    wait: &mut TurnWait,
 ) -> Result<(), CrewRunnerError> {
     let PauseReason::UsageLimit { resets_at, .. } = reason else {
         return Err(CrewRunnerError::TurnFailed(format!(
             "thread paused: {reason:?}"
         )));
     };
-    if matches!(wait, TurnWait::Running) {
-        transition(ctx, run_id, limit_hit_event(phase, resets_at)).await?;
-        *wait = TurnWait::PausedForUsageLimit;
+    if matches!(current_agent_wait(turn).await?, ActiveAgentWait::Running) {
+        transition(
+            turn.ctx,
+            turn.run_id,
+            limit_hit_event(turn.phase, resets_at),
+        )
+        .await?;
     }
     Ok(())
 }
@@ -1815,24 +1772,19 @@ async fn handle_turn_completed(
     turn: &TurnContext<'_>,
     session: &RoleSession,
     outcome: TurnOutcome,
-    state: &mut TurnEventState,
+    actions: &[CrewToolAction],
 ) -> Result<Option<Vec<CrewToolAction>>, CrewRunnerError> {
-    if let TurnWait::WaitingForUser(pending) = std::mem::replace(&mut state.wait, TurnWait::Running)
-    {
-        for request in pending.into_vec() {
-            transition(
-                turn.ctx,
-                turn.run_id,
-                user_input_resolved_event(turn.phase, request),
-            )
-            .await?;
+    match current_agent_wait(turn).await? {
+        ActiveAgentWait::PausedForUsageLimit => return Ok(None),
+        ActiveAgentWait::WaitingForUser(pending) => {
+            if drain_unclosed_user_requests(turn, session, pending).await? {
+                return Ok(None);
+            }
         }
-    }
-    if matches!(state.wait, TurnWait::PausedForUsageLimit) {
-        return Ok(None);
+        ActiveAgentWait::Running => {}
     }
     if matches!(outcome, TurnOutcome::Completed) {
-        return Ok(Some(state.actions.clone()));
+        return Ok(Some(actions.to_vec()));
     }
     if let LimitPause::UsageLimit(resets_at) =
         paused_for_usage_limit(turn.ctx, &session.thread_id).await?
@@ -1843,10 +1795,63 @@ async fn handle_turn_completed(
             limit_hit_event(turn.phase, resets_at),
         )
         .await?;
-        state.wait = TurnWait::PausedForUsageLimit;
         return Ok(None);
     }
     Err(CrewRunnerError::TurnFailed(format!("{outcome:?}")))
+}
+
+async fn drain_unclosed_user_requests(
+    turn: &TurnContext<'_>,
+    session: &RoleSession,
+    pending: NonEmpty<UserRequestId>,
+) -> Result<bool, CrewRunnerError> {
+    let mut still_waiting_on_limit = false;
+    for request in pending.into_vec() {
+        if matches!(request, UserRequestId::UsageLimit(_)) {
+            still_waiting_on_limit = true;
+            continue;
+        }
+        transition(
+            turn.ctx,
+            turn.run_id,
+            user_input_resolved_event(turn.phase, request.clone()),
+        )
+        .await?;
+        emit_resolved_request_on_crew(turn, session, request).await?;
+    }
+    Ok(still_waiting_on_limit)
+}
+
+async fn emit_resolved_request_on_crew(
+    turn: &TurnContext<'_>,
+    session: &RoleSession,
+    request: UserRequestId,
+) -> Result<(), CrewRunnerError> {
+    if session.thread_id == *turn.crew_thread_id {
+        return Ok(());
+    }
+    let event = match request {
+        UserRequestId::Approval(approval_id) => ThreadEventBody::CrewApprovalResolved {
+            run_id: turn.run_id.clone(),
+            role: session.assignment.role,
+            slot_id: session.assignment.slot_id.clone(),
+            thread_id: session.thread_id.clone(),
+            approval_id,
+        },
+        UserRequestId::Question(question_id) => ThreadEventBody::CrewQuestionResolved {
+            run_id: turn.run_id.clone(),
+            role: session.assignment.role,
+            slot_id: session.assignment.slot_id.clone(),
+            thread_id: session.thread_id.clone(),
+            question_id,
+        },
+        UserRequestId::UsageLimit(_) => return Ok(()),
+    };
+    turn.ctx
+        .hub
+        .append(turn.crew_thread_id.clone(), event)
+        .await?;
+    Ok(())
 }
 
 async fn paused_for_usage_limit(
@@ -1867,16 +1872,13 @@ async fn paused_for_usage_limit(
 }
 
 fn drain_tool_events(
-    receiver: &mut broadcast::Receiver<CrewToolEvent>,
+    receiver: &mut RunToolReceiver,
     thread_id: &ThreadId,
     actions: &mut Vec<CrewToolAction>,
 ) {
-    loop {
-        match receiver.try_recv() {
-            Ok(event) if event.thread_id == *thread_id => actions.push(event.action),
-            Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => {}
-            Err(broadcast::error::TryRecvError::Empty)
-            | Err(broadcast::error::TryRecvError::Closed) => break,
+    while let Ok(event) = receiver.try_recv() {
+        if event.thread_id == *thread_id {
+            actions.push(event.action);
         }
     }
 }
@@ -2274,5 +2276,210 @@ mod tests {
 
         let contents: Vec<&str> = versions.iter().map(|v| v.markdown.as_str()).collect();
         assert_eq!(contents, vec!["", "# v2\n"]);
+    }
+
+    fn test_context(dir: &Path) -> (CrewRunContext, std::thread::JoinHandle<()>) {
+        let store = kratos_store::Store::open(dir).unwrap();
+        let (store_thread, jobs) = crate::store_thread::channel();
+        let worker = std::thread::spawn(move || jobs.run(store));
+        let hub = Hub::new(store_thread.clone());
+        let providers = Providers {
+            codex: Err("disabled".to_owned()),
+            claude: Err("disabled".to_owned()),
+        };
+        let worktrees = Arc::new(Worktrees::open(dir, "gh".into()).unwrap());
+        let crew_tools = Arc::new(CrewToolRouter::new());
+        let ctx = CrewRunContext {
+            kratos_home: dir.to_path_buf(),
+            store: store_thread,
+            hub,
+            providers,
+            worktrees,
+            crew_tools,
+        };
+        (ctx, worker)
+    }
+
+    async fn create_test_thread(
+        store: &StoreThread,
+        workspace_id: &WorkspaceId,
+        dir: &Path,
+        title: &str,
+    ) -> ThreadId {
+        let req = CreateThread {
+            workspace_id: workspace_id.clone(),
+            title: RequiredText::new(title).unwrap(),
+            provider: Provider::Claude,
+            settings: None,
+            place: None,
+        };
+        let path = dir.to_string_lossy().into_owned();
+        store
+            .call(move |store| {
+                store.create_thread(
+                    &req,
+                    &NewPlace::Borrowed(kratos_store::Checkout {
+                        path,
+                        branch: None,
+                        repository: String::new(),
+                    }),
+                )
+            })
+            .await
+            .unwrap()
+            .id
+    }
+
+    #[tokio::test]
+    async fn turn_completed_after_paused_for_usage_limit_keeps_waiting_without_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, worker) = test_context(dir.path());
+        let path = dir.path().to_path_buf();
+        let (ws_id, run_id) = ctx
+            .store
+            .call(move |store| seed_run(store, "run-pause-first", &path))
+            .await;
+        let orch_thread = create_test_thread(&ctx.store, &ws_id, dir.path(), "orch").await;
+        let session = RoleSession::new(
+            orch_thread.clone(),
+            sample_role("orch", CrewRole::Orchestrator, Provider::Claude),
+        );
+        let turn = TurnContext {
+            ctx: &ctx,
+            run_id: &run_id,
+            crew_thread_id: &orch_thread,
+            phase: TurnPhase::Spec,
+        };
+        handle_thread_paused(
+            &turn,
+            PauseReason::UsageLimit {
+                turn_id: kratos_protocol::TurnId::new("turn-1".to_owned()),
+                resets_at: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let result = handle_turn_completed(
+            &turn,
+            &session,
+            TurnOutcome::Failed {
+                error: "rate limited".to_owned(),
+            },
+            &[],
+        )
+        .await;
+        assert!(
+            matches!(result, Ok(None)),
+            "TurnCompleted after ThreadPaused(UsageLimit) must keep waiting, got {result:?}"
+        );
+        let lookup_run = run_id.clone();
+        let stored = ctx
+            .store
+            .call(move |store| store.crew_run(&lookup_run))
+            .await
+            .unwrap();
+        assert_eq!(
+            active_agent_wait(&stored.run, TurnPhase::Spec),
+            ActiveAgentWait::PausedForUsageLimit
+        );
+        drop(ctx);
+        worker.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn turn_completed_with_unclosed_approval_resolves_state_and_notifies_crew_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, worker) = test_context(dir.path());
+        let path = dir.path().to_path_buf();
+        let (ws_id, run_id) = ctx
+            .store
+            .call(move |store| seed_run(store, "run-unclosed-approval", &path))
+            .await;
+        let orch_thread = create_test_thread(&ctx.store, &ws_id, dir.path(), "orch").await;
+        let builder_thread = create_test_thread(&ctx.store, &ws_id, dir.path(), "builder").await;
+        let builder_slot = RosterSlotId::new("builder".to_owned());
+        transition(
+            &ctx,
+            &run_id,
+            RunEvent::Phase(PhaseEvent::Spec(SpecEvent::Ready)),
+        )
+        .await
+        .unwrap();
+        transition(
+            &ctx,
+            &run_id,
+            RunEvent::Phase(PhaseEvent::BaseBranch(BaseBranchEvent::Passed {
+                parts: single_part(&builder_slot, PartState::WaitingForFreeBuilder),
+            })),
+        )
+        .await
+        .unwrap();
+        transition(
+            &ctx,
+            &run_id,
+            RunEvent::Phase(PhaseEvent::Part {
+                part_id: PartId::new(SINGLE_PART_ID.to_owned()),
+                event: PartEvent::Started,
+            }),
+        )
+        .await
+        .unwrap();
+        let session = RoleSession::new(
+            builder_thread.clone(),
+            sample_role("builder", CrewRole::Builder, Provider::Claude),
+        );
+        let turn = TurnContext {
+            ctx: &ctx,
+            run_id: &run_id,
+            crew_thread_id: &orch_thread,
+            phase: TurnPhase::Builder,
+        };
+        let approval_id = ApprovalId::new("apr-unclosed".to_owned());
+        let approval = Approval {
+            id: approval_id.clone(),
+            turn_id: kratos_protocol::TurnId::new("turn-1".to_owned()),
+            request: kratos_protocol::ApprovalRequest::FileChanges {
+                changes: Vec::new(),
+                reason: None,
+            },
+            why: kratos_protocol::AskReason::AskEveryAction,
+        };
+        handle_approval_requested(&turn, &session, approval)
+            .await
+            .unwrap();
+
+        let result = handle_turn_completed(&turn, &session, TurnOutcome::Completed, &[])
+            .await
+            .unwrap();
+        assert!(result.is_some());
+
+        let lookup_run = run_id.clone();
+        let stored = ctx
+            .store
+            .call(move |store| store.crew_run(&lookup_run))
+            .await
+            .unwrap();
+        assert_eq!(
+            active_agent_wait(&stored.run, TurnPhase::Builder),
+            ActiveAgentWait::Running
+        );
+
+        let lookup_orch = orch_thread.clone();
+        let crew_events = ctx
+            .store
+            .call(move |store| store.events_after(&lookup_orch, Seq::BEFORE_FIRST, usize::MAX))
+            .await
+            .unwrap();
+        assert!(
+            crew_events.iter().any(|ev| matches!(
+                &ev.event,
+                ThreadEventBody::CrewApprovalResolved { approval_id: id, .. }
+                    if *id == approval_id
+            )),
+            "draining an unclosed approval on TurnCompleted must emit CrewApprovalResolved on crew thread"
+        );
+        drop(ctx);
+        worker.join().unwrap();
     }
 }

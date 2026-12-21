@@ -1,24 +1,24 @@
 use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroU32;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use kratos_crews::findings::{FindingReport, FindingStatus, StoredFinding, parse_stored_finding};
 use kratos_protocol::crews::{
-    CrewRole, CrewRun, CrewToolOutcome, CrewToolRequest, CrewWork, FindingId, LandingStep, Phase,
-    Round, RunState,
+    CrewRole, CrewRun, CrewRunId, CrewToolOutcome, CrewToolRequest, CrewWork, FindingId,
+    LandingStep, Phase, Round, RunState,
 };
 use kratos_protocol::{RequiredText, ThreadId};
 use kratos_store::{CrewMemberRecord, NewCrewFinding, NewFeedEntry, Store, StoreError};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
 
 use crate::store_thread::StoreThread;
 
 const EVENT_BUFFER: usize = 128;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum CrewTool {
     DeclareDone,
     DispatchBuilder,
@@ -156,9 +156,44 @@ pub enum CrewToolAction {
     },
 }
 
+#[derive(Default)]
+struct RunListeners {
+    next_id: u64,
+    by_run: HashMap<CrewRunId, Vec<(u64, mpsc::UnboundedSender<CrewToolEvent>)>>,
+}
+
+pub struct RunToolReceiver {
+    run_id: CrewRunId,
+    listener_id: u64,
+    listeners: Arc<Mutex<RunListeners>>,
+    rx: mpsc::UnboundedReceiver<CrewToolEvent>,
+}
+
+impl RunToolReceiver {
+    pub fn try_recv(&mut self) -> Result<CrewToolEvent, mpsc::error::TryRecvError> {
+        self.rx.try_recv()
+    }
+}
+
+impl Drop for RunToolReceiver {
+    fn drop(&mut self) {
+        let mut listeners = self
+            .listeners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(entries) = listeners.by_run.get_mut(&self.run_id) {
+            entries.retain(|(id, _)| *id != self.listener_id);
+            if entries.is_empty() {
+                listeners.by_run.remove(&self.run_id);
+            }
+        }
+    }
+}
+
 pub struct CrewToolRouter {
-    retries: Mutex<HashMap<(ThreadId, String), MalformedState>>,
+    retries: Mutex<HashMap<(ThreadId, CrewTool), MalformedState>>,
     events: broadcast::Sender<CrewToolEvent>,
+    listeners: Arc<Mutex<RunListeners>>,
 }
 
 impl Default for CrewToolRouter {
@@ -173,11 +208,40 @@ impl CrewToolRouter {
         CrewToolRouter {
             retries: Mutex::new(HashMap::new()),
             events,
+            listeners: Arc::new(Mutex::new(RunListeners::default())),
         }
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<CrewToolEvent> {
         self.events.subscribe()
+    }
+
+    pub fn register_run(&self, run_id: CrewRunId) -> RunToolReceiver {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut listeners = self
+            .listeners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let listener_id = listeners.next_id;
+        listeners.next_id = listeners.next_id.wrapping_add(1);
+        listeners
+            .by_run
+            .entry(run_id.clone())
+            .or_default()
+            .push((listener_id, tx));
+        RunToolReceiver {
+            run_id,
+            listener_id,
+            listeners: Arc::clone(&self.listeners),
+            rx,
+        }
+    }
+
+    pub fn evict_threads(&self, threads: &[ThreadId]) {
+        self.retries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|(thread_id, _), _| !threads.contains(thread_id));
     }
 
     pub async fn call(
@@ -202,10 +266,10 @@ impl CrewToolRouter {
         }
         let parsed = match parse_call(tool, arguments) {
             Ok(parsed) => {
-                self.clear_retry(&member.thread_id, &name);
+                self.clear_retry(&member.thread_id, tool);
                 parsed
             }
-            Err(error) => return self.record_malformed(store, member, name, error).await,
+            Err(error) => return self.record_malformed(store, member, tool, error).await,
         };
         match persist_call(store, member, parsed).await? {
             PersistOutcome::Accepted { result, action } => {
@@ -216,21 +280,21 @@ impl CrewToolRouter {
         }
     }
 
-    fn clear_retry(&self, thread_id: &ThreadId, tool: &str) {
+    fn clear_retry(&self, thread_id: &ThreadId, tool: CrewTool) {
         self.retries
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .remove(&(thread_id.clone(), tool.to_owned()));
+            .remove(&(thread_id.clone(), tool));
     }
 
     async fn record_malformed(
         &self,
         store: &StoreThread,
         member: &CrewMemberRecord,
-        tool: String,
+        tool: CrewTool,
         error: String,
     ) -> Result<CrewToolOutcome, StoreError> {
-        let key = (member.thread_id.clone(), tool.clone());
+        let key = (member.thread_id.clone(), tool);
         let first_attempt = {
             let mut retries = self.retries.lock().unwrap_or_else(PoisonError::into_inner);
             match retries.get(&key) {
@@ -247,12 +311,13 @@ impl CrewToolRouter {
         if first_attempt {
             return Ok(CrewToolOutcome::RetryMalformed { error });
         }
+        let tool_name = tool.name().to_owned();
         let run_id = member.run_id.clone();
         let entry = NewFeedEntry {
             slot_id: member.slot_id.clone(),
             role: member.role,
             kind: "tool_failed".to_owned(),
-            summary: format!("{tool} failed after retry: {error}"),
+            summary: format!("{tool_name} failed after retry: {error}"),
         };
         store
             .call(move |store| store.append_crew_feed(&run_id, &entry).map(drop))
@@ -260,7 +325,7 @@ impl CrewToolRouter {
         self.emit(
             member,
             CrewToolAction::MalformedFailed {
-                tool,
+                tool: tool_name,
                 error: error.clone(),
             },
         );
@@ -268,13 +333,24 @@ impl CrewToolRouter {
     }
 
     fn emit(&self, member: &CrewMemberRecord, action: CrewToolAction) {
-        let _ = self.events.send(CrewToolEvent {
+        let event = CrewToolEvent {
             run_id: member.run_id.clone(),
             slot_id: member.slot_id.clone(),
             role: member.role,
             thread_id: member.thread_id.clone(),
             action,
-        });
+        };
+        let _ = self.events.send(event.clone());
+        let mut listeners = self
+            .listeners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(entries) = listeners.by_run.get_mut(&member.run_id) {
+            entries.retain(|(_, tx)| tx.send(event.clone()).is_ok());
+            if entries.is_empty() {
+                listeners.by_run.remove(&member.run_id);
+            }
+        }
     }
 }
 
@@ -822,5 +898,73 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn fake_member(run_id: &str, thread_id: &str) -> CrewMemberRecord {
+        CrewMemberRecord {
+            run_id: CrewRunId::new(run_id.to_owned()),
+            slot_id: kratos_protocol::crews::RosterSlotId::new("builder".to_owned()),
+            role: CrewRole::Builder,
+            thread_id: ThreadId::new(thread_id.to_owned()),
+            provider: kratos_protocol::Provider::Claude,
+            model: "test-model".to_owned(),
+            effort: kratos_protocol::Effort::Medium,
+            created_at: kratos_protocol::Timestamp::now().unwrap(),
+        }
+    }
+
+    #[test]
+    fn per_run_receiver_does_not_drop_events_when_other_runs_overflow_broadcast_buffer() {
+        let router = CrewToolRouter::new();
+        let run_a = CrewRunId::new("run-a".to_owned());
+        let mut rx_a = router.register_run(run_a.clone());
+        let member_a = fake_member("run-a", "thread-a");
+        let member_b = fake_member("run-b", "thread-b");
+
+        router.emit(
+            &member_a,
+            CrewToolAction::Ready {
+                summary: "ready a".to_owned(),
+            },
+        );
+        for i in 0..(EVENT_BUFFER + 100) {
+            router.emit(
+                &member_b,
+                CrewToolAction::Ready {
+                    summary: format!("noise {i}"),
+                },
+            );
+        }
+
+        let received = rx_a.try_recv().expect("run-a event must not be dropped");
+        assert_eq!(received.run_id, run_a);
+        assert_eq!(
+            received.action,
+            CrewToolAction::Ready {
+                summary: "ready a".to_owned()
+            }
+        );
+        assert!(rx_a.try_recv().is_err());
+        drop(rx_a);
+        assert!(
+            !router.listeners.lock().unwrap().by_run.contains_key(&run_a),
+            "dropping RunToolReceiver must unregister its listener"
+        );
+    }
+
+    #[test]
+    fn evict_threads_clears_retry_state_for_finished_run() {
+        let router = CrewToolRouter::new();
+        let t1 = ThreadId::new("thread-1".to_owned());
+        let t2 = ThreadId::new("thread-2".to_owned());
+        {
+            let mut retries = router.retries.lock().unwrap();
+            retries.insert((t1.clone(), CrewTool::Ready), MalformedState::RetryUsed);
+            retries.insert((t2.clone(), CrewTool::Ready), MalformedState::RetryUsed);
+        }
+        router.evict_threads(std::slice::from_ref(&t1));
+        let retries = router.retries.lock().unwrap();
+        assert!(!retries.contains_key(&(t1, CrewTool::Ready)));
+        assert!(retries.contains_key(&(t2, CrewTool::Ready)));
     }
 }
