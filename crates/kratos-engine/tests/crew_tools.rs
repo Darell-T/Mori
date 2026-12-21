@@ -632,7 +632,7 @@ async fn crew_tools_persist_contracts_findings_and_emit_events() {
         call_in_phase(
             &server,
             &fixture.run_id,
-            sample_reviewing_phase(),
+            sample_reviewing_phase_in(kratos_protocol::crews::Round::new(2).unwrap()),
             &ids.2,
             "submit_review",
             json!({ "summary": "All clear", "findings": [], "resolved_finding_ids": ["F1"] }),
@@ -671,6 +671,7 @@ async fn crew_tools_persist_contracts_findings_and_emit_events() {
 
     assert_eq!(findings.len(), 1);
     assert_eq!(findings[0].finding_id, FindingId::new(1).unwrap());
+    assert_eq!(findings[0].round, kratos_protocol::crews::Round::FIRST);
     assert_eq!(findings[0].payload["status"], "resolved");
 
     let feed_kinds: Vec<&str> = feed.iter().map(|entry| entry.kind.as_str()).collect();
@@ -776,8 +777,14 @@ fn sample_building_phase() -> kratos_protocol::crews::Phase {
 }
 
 fn sample_reviewing_phase() -> kratos_protocol::crews::Phase {
+    sample_reviewing_phase_in(kratos_protocol::crews::Round::FIRST)
+}
+
+fn sample_reviewing_phase_in(
+    round: kratos_protocol::crews::Round,
+) -> kratos_protocol::crews::Phase {
     kratos_protocol::crews::Phase::Reviewing {
-        round: kratos_protocol::crews::Round::FIRST,
+        round,
         reviewer: kratos_protocol::crews::AgentState::Running,
     }
 }
@@ -816,6 +823,80 @@ async fn malformed_retry_resets_after_failure() {
     assert_eq!(second.0["status"], "failed_malformed", "{}", second.0);
     assert_eq!(third.0["status"], "retry_malformed", "{}", third.0);
     assert_eq!(third.0["retriesRemaining"], 1);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn submit_review_refuses_unknown_or_self_resolved_ids_and_corrupt_findings_fail_closed() {
+    let server = TestServer::start().await;
+    let fixture = server.seed_fixture().await;
+    let (home, port) = (server.home_path.clone(), server.port);
+    let rev_id = fixture.reviewer.id.clone();
+    let orch_id = fixture.orchestrator.id.clone();
+
+    let (body, is_error) = call_in_phase(
+        &server,
+        &fixture.run_id,
+        sample_reviewing_phase(),
+        &rev_id,
+        "submit_review",
+        json!({
+            "summary": "Self-resolving typo",
+            "findings": [sample_finding("brand new bug")],
+            "resolved_finding_ids": ["F1"]
+        }),
+    )
+    .await;
+    assert!(
+        is_error,
+        "resolving newly added F1 in same call must fail: {body}"
+    );
+
+    let run_id = fixture.run_id.clone();
+    let findings = server
+        .store
+        .call(move |store| store.crew_findings(&run_id))
+        .await
+        .unwrap();
+    assert!(
+        findings.is_empty(),
+        "refused submit_review must not write partial findings: {findings:?}"
+    );
+
+    let run_id = fixture.run_id.clone();
+    server
+        .store
+        .call(move |store| {
+            store.upsert_crew_finding(
+                &run_id,
+                &kratos_store::NewCrewFinding {
+                    finding_id: FindingId::new(1).unwrap(),
+                    round: kratos_protocol::crews::Round::FIRST,
+                    payload: json!({ "corrupt": true }),
+                },
+            )
+        })
+        .await
+        .unwrap();
+
+    set_run_state(
+        &server.store,
+        &fixture.run_id,
+        phase_state(sample_deciding_phase()),
+    )
+    .await;
+    let (body, is_error) = call_as(
+        &home,
+        port,
+        &orch_id,
+        "declare_done",
+        json!({ "summary": "Should fail closed" }),
+    )
+    .await;
+    assert!(
+        is_error,
+        "corrupt finding JSON must not fail open as 0 blockers: {body}"
+    );
     server.stop().await;
 }
 

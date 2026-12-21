@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use kratos_crews::findings::{FindingStatus, StoredFinding};
+use kratos_crews::findings::FindingStatus;
 use kratos_crews::run::{
     self, AutoCheckEvent, AutoCheckStatus, BaseBranchEvent, BlockerStatus, DecisionEvent, EndEvent,
     LandingEvent, PartEvent, PhaseEvent, Refused, ReviewEvent, RunEvent, SpecEvent,
@@ -30,7 +30,7 @@ use tokio::sync::broadcast;
 
 use crate::crews::folders::{BuilderWorktree, CrewFolderError, CrewFolders, RunFolder};
 use crate::crews::prompts::{self, CheckOutcome, CheckReceipt, RepoRules, RosterMemberSummary};
-use crate::crews::tools::{CrewToolAction, CrewToolEvent, CrewToolRouter};
+use crate::crews::tools::{CrewToolAction, CrewToolEvent, CrewToolRouter, parse_crew_findings};
 use crate::hub::{FollowError, Hub};
 use crate::providers::{ProviderError, Providers};
 use crate::store_thread::StoreThread;
@@ -413,6 +413,11 @@ async fn prepare_copies(
     if builder_worktree.branch != config.crew_branch {
         ctx.worktrees
             .rename_branch(&builder_worktree.path, &config.crew_branch)
+            .await?;
+        let wt_id = builder_worktree.worktree_id.clone();
+        let branch = config.crew_branch.clone();
+        ctx.store
+            .call(move |store| store.update_worktree_branch(&wt_id, &branch))
             .await?;
         builder_worktree.branch = config.crew_branch.clone();
     }
@@ -1950,18 +1955,16 @@ async fn open_findings(
         .store
         .call(move |store| store.crew_findings(&lookup))
         .await?;
+    let parsed = parse_crew_findings(&records)?;
     let mut open = Vec::new();
     let mut blockers = Vec::new();
-    for record in records {
-        let Ok(stored) = serde_json::from_value::<StoredFinding>(record.payload) else {
-            continue;
-        };
+    for (finding_id, _, stored) in parsed {
         if stored.status != FindingStatus::Open {
             continue;
         }
-        open.push(record.finding_id);
+        open.push(finding_id);
         if stored.is_open_blocker() {
-            blockers.push(record.finding_id);
+            blockers.push(finding_id);
         }
     }
     Ok((open, blockers))

@@ -264,6 +264,7 @@ fn members_contracts_board_findings_and_feed_survive_reopening() {
             )
             .unwrap();
         assert_eq!(f1_updated.created_at, f1_initial.created_at);
+        assert_eq!(f1_updated.round, f1_initial.round);
         let f2 = store
             .upsert_crew_finding(
                 &run.id,
@@ -455,4 +456,33 @@ fn crew_commits_survive_reopening() {
     );
     assert_eq!(commits[0].role, CrewRole::Builder);
     assert_eq!(commits[0].thread_id, thread_id);
+}
+
+#[test]
+fn crew_findings_order_numerically_past_f9() {
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let workspace = seed_workspace(&mut store);
+    let run = store
+        .create_crew_run(&sample_new_run(&workspace.id))
+        .unwrap();
+    for number in [10, 2, 1, 11, 3] {
+        store
+            .upsert_crew_finding(
+                &run.id,
+                &NewCrewFinding {
+                    finding_id: FindingId::new(number).unwrap(),
+                    round: Round::FIRST,
+                    payload: json!({ "status": "open" }),
+                },
+            )
+            .unwrap();
+    }
+    let ids: Vec<u32> = store
+        .crew_findings(&run.id)
+        .unwrap()
+        .into_iter()
+        .map(|record| record.finding_id.number())
+        .collect();
+    assert_eq!(ids, vec![1, 2, 3, 10, 11]);
 }

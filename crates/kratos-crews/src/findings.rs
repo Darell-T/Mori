@@ -75,6 +75,10 @@ impl StoredFinding {
     }
 }
 
+pub fn parse_stored_finding(value: &serde_json::Value) -> Result<StoredFinding, serde_json::Error> {
+    serde_json::from_value(value.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

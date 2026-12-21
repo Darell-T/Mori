@@ -130,29 +130,17 @@ fn disabled_user_mcp_servers(codex_home: Option<&std::path::Path>) -> Vec<String
 }
 
 fn codex_config_mcp_servers(text: &str) -> Vec<String> {
-    let mut names = Vec::new();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        let Some(inner) = trimmed
-            .strip_prefix('[')
-            .and_then(|rest| rest.strip_suffix(']'))
-        else {
-            continue;
-        };
-        let Some(rest) = inner.trim().strip_prefix("mcp_servers.") else {
-            continue;
-        };
-        let raw_name = rest.split('.').next().unwrap_or("").trim();
-        let name = raw_name
-            .trim_matches('"')
-            .trim_matches('\'')
-            .trim()
-            .to_owned();
-        if !name.is_empty() && name != "kratos" && !names.contains(&name) {
-            names.push(name);
-        }
-    }
-    names
+    let Ok(value) = toml::from_str::<toml::Value>(text) else {
+        return Vec::new();
+    };
+    let Some(servers) = value.get("mcp_servers").and_then(toml::Value::as_table) else {
+        return Vec::new();
+    };
+    servers
+        .keys()
+        .filter(|name| name.as_str() != "kratos")
+        .cloned()
+        .collect()
 }
 
 pub(super) fn launch(settings: &CodexSettings, crew_access: Option<&CrewSandboxAccess>) -> Launch {
@@ -947,22 +935,42 @@ mod tests {
 
     #[test]
     fn codex_config_mcp_servers_extracts_user_server_names() {
-        let toml = r#"
-[mcp_servers.github]
+        let headers = r#"
+[mcp_servers.github] # work comment
 command = "github-mcp"
 
 [mcp_servers.github.env]
 TOKEN = "abc"
 
-[mcp_servers."my-local"]
+[mcp_servers."my.server"]
 command = "local"
 
 [mcp_servers.kratos]
 command = "kratos-engine"
 "#;
         assert_eq!(
-            codex_config_mcp_servers(toml),
-            vec!["github".to_owned(), "my-local".to_owned()]
+            codex_config_mcp_servers(headers),
+            vec!["github".to_owned(), "my.server".to_owned()]
+        );
+
+        let inline_table = r#"
+[mcp_servers]
+slack = { command = "slack-mcp" }
+kratos = { command = "kratos-engine" }
+"#;
+        assert_eq!(
+            codex_config_mcp_servers(inline_table),
+            vec!["slack".to_owned()]
+        );
+
+        let dotted = r#"
+mcp_servers.linear.command = "linear-mcp"
+mcp_servers."dot.name".command = "dot-mcp"
+mcp_servers.kratos.command = "kratos-engine"
+"#;
+        assert_eq!(
+            codex_config_mcp_servers(dotted),
+            vec!["dot.name".to_owned(), "linear".to_owned()]
         );
     }
 

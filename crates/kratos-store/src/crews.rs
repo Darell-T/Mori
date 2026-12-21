@@ -470,39 +470,53 @@ impl Store {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         ensure_run_exists(&transaction, run_id)?;
-        let created_at = transaction.query_row(
-            "INSERT INTO crew_findings (run_id, finding_id, round, payload, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?5)
-             ON CONFLICT (run_id, finding_id) DO UPDATE SET
-               round = excluded.round,
-               payload = excluded.payload,
-               updated_at = excluded.updated_at
-             RETURNING created_at",
+        let saved = upsert_finding_in_tx(&transaction, run_id, finding, &now)?;
+        transaction.commit()?;
+        Ok(saved)
+    }
+
+    pub fn commit_crew_review(
+        &mut self,
+        run_id: &CrewRunId,
+        findings: &[NewCrewFinding],
+        feed_entry: &NewFeedEntry,
+    ) -> Result<(), StoreError> {
+        let now = timestamp_now()?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure_run_exists(&transaction, run_id)?;
+        for finding in findings {
+            upsert_finding_in_tx(&transaction, run_id, finding, &now)?;
+        }
+        let seq = next_seq(
+            &transaction,
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM crew_feed WHERE run_id = ?1",
+            run_id,
+        )?;
+        transaction.execute(
+            "INSERT INTO crew_feed (run_id, seq, slot_id, role, kind, summary, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 run_id.as_str(),
-                finding.finding_id.to_string(),
-                u32::from(finding.round.get()),
-                to_column(&finding.payload),
+                seq.get(),
+                feed_entry.slot_id.as_str(),
+                feed_entry.role.as_str(),
+                feed_entry.kind,
+                feed_entry.summary,
                 now.as_str(),
             ],
-            |row| timestamp_column(row, 0, "created_at"),
         )?;
         transaction.commit()?;
-        Ok(CrewFindingRecord {
-            run_id: run_id.clone(),
-            finding_id: finding.finding_id,
-            round: finding.round,
-            payload: finding.payload.clone(),
-            created_at,
-            updated_at: now,
-        })
+        Ok(())
     }
 
     pub fn crew_findings(&self, run_id: &CrewRunId) -> Result<Vec<CrewFindingRecord>, StoreError> {
         ensure_run_exists(&self.connection, run_id)?;
         let mut statement = self.connection.prepare(
             "SELECT run_id, finding_id, round, payload, created_at, updated_at
-             FROM crew_findings WHERE run_id = ?1 ORDER BY created_at, finding_id",
+             FROM crew_findings WHERE run_id = ?1
+             ORDER BY CAST(SUBSTR(finding_id, 2) AS INTEGER), finding_id",
         )?;
         let rows = statement.query_map([run_id.as_str()], finding_from_row)?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -616,6 +630,43 @@ impl Store {
 
 fn ensure_exists(connection: &Connection, sql: &str, id: &str) -> rusqlite::Result<bool> {
     connection.query_row(sql, [id], |row| row.get(0))
+}
+
+fn upsert_finding_in_tx(
+    connection: &Connection,
+    run_id: &CrewRunId,
+    finding: &NewCrewFinding,
+    now: &Timestamp,
+) -> Result<CrewFindingRecord, StoreError> {
+    let (round, created_at) = connection.query_row(
+        "INSERT INTO crew_findings (run_id, finding_id, round, payload, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+         ON CONFLICT (run_id, finding_id) DO UPDATE SET
+           payload = excluded.payload,
+           updated_at = excluded.updated_at
+         RETURNING round, created_at",
+        params![
+            run_id.as_str(),
+            finding.finding_id.to_string(),
+            u32::from(finding.round.get()),
+            to_column(&finding.payload),
+            now.as_str(),
+        ],
+        |row| {
+            Ok((
+                round_column(row, 0)?,
+                timestamp_column(row, 1, "created_at")?,
+            ))
+        },
+    )?;
+    Ok(CrewFindingRecord {
+        run_id: run_id.clone(),
+        finding_id: finding.finding_id,
+        round,
+        payload: finding.payload.clone(),
+        created_at,
+        updated_at: now.clone(),
+    })
 }
 
 fn ensure_workspace_exists(

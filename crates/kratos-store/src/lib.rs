@@ -14,7 +14,7 @@ mod write;
 
 use std::path::{Path, PathBuf};
 
-use kratos_protocol::crews::CrewRunId;
+use kratos_protocol::crews::{CrewRunId, FindingId};
 use kratos_protocol::{
     ApprovalId, ContinuationId, MessageId, MessageStatus, QuestionId, Seq, ThreadId, TurnId,
     WorkspaceId, WorktreeId,
@@ -186,6 +186,12 @@ pub enum StoreError {
         #[source]
         source: serde_json::Error,
     },
+    #[error("finding {finding_id} is unreadable: {source}")]
+    UnreadableFinding {
+        finding_id: FindingId,
+        #[source]
+        source: serde_json::Error,
+    },
     #[error(transparent)]
     Sqlite(#[from] rusqlite::Error),
 }
@@ -223,7 +229,9 @@ impl StoreError {
             | StoreError::ArchiveRefused { .. }
             | StoreError::HandoffRefused { .. }
             | StoreError::AlreadyOnProvider(_) => Some(Refusal::Conflict),
-            StoreError::UnreadableEvent { .. } | StoreError::Sqlite(_) => None,
+            StoreError::UnreadableEvent { .. }
+            | StoreError::UnreadableFinding { .. }
+            | StoreError::Sqlite(_) => None,
         }
     }
 }

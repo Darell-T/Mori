@@ -267,6 +267,15 @@ impl Store {
         )?;
         Ok(())
     }
+
+    pub fn update_worktree_branch(&self, id: &WorktreeId, branch: &str) -> Result<(), StoreError> {
+        self.connection.execute(
+            "UPDATE worktrees SET branch = ?1
+             WHERE id = ?2 AND ownership = 'createdByKratos' AND state != ?3",
+            params![branch, id.as_str(), WorktreeState::Removed.as_sql_str()],
+        )?;
+        Ok(())
+    }
 }
 
 pub(crate) fn attach(

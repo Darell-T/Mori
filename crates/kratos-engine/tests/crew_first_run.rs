@@ -950,12 +950,19 @@ async fn the_round_2_reviewer_gets_r1_to_r2_and_the_open_ids() {
         rig.kratos_home.join("crews").join(result.run.id.as_str())
     );
 
-    let commits = rig
+    let (commits, findings) = rig
         .ctx
         .store
-        .call(move |store| store.crew_commits(&run_id))
+        .call(move |store| {
+            Ok::<_, kratos_store::StoreError>((
+                store.crew_commits(&run_id)?,
+                store.crew_findings(&run_id)?,
+            ))
+        })
         .await
         .unwrap();
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].round, Round::FIRST);
     assert_eq!(commits.len(), 2);
     assert_eq!(commits[0].round, Round::FIRST);
     assert_eq!(commits[0].role, CrewRole::Builder);
@@ -3272,6 +3279,69 @@ async fn crew_role_handoff_switches_provider_between_turns_and_informs_orchestra
         .expect("crew should finish after builder handoff")
         .unwrap()
         .unwrap();
+    assert_eq!(result.run.run.state, RunState::NoPrYet(CrewWork::Finished));
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn slash_branch_name_updates_stored_worktree_branch() {
+    let rig = TestRig::start(pass_command()).await;
+    let ctx = rig.ctx.clone();
+    let config = rig.launch_config("Use feat/greeting branch.", "feat/greeting");
+    let mut run_task = tokio::spawn(async move { CrewRunner::start_and_run(&ctx, config).await });
+
+    let orch_launch = rig.wait_launch(0, &mut run_task).await;
+    let mut orch_seen = HashSet::new();
+    let (_, orch_id) =
+        write_spec_and_dispatch(&rig, &orch_launch, &mut orch_seen, pass_command(), true).await;
+
+    let builder_launch = rig.wait_launch(1, &mut run_task).await;
+    let builder_id = builder_launch.thread_id();
+    let wt_path = find_builder_worktree(&rig.ctx.store, &builder_id).await;
+    assert_eq!(
+        git(&wt_path, &["branch", "--show-current"]),
+        "feat/greeting"
+    );
+    let lookup = builder_id.clone();
+    let provider_thread = rig
+        .ctx
+        .store
+        .call(move |store| store.provider_thread(&lookup))
+        .await
+        .unwrap();
+    match provider_thread.place {
+        kratos_protocol::Place::Worktree(worktree) => {
+            assert_eq!(worktree.branch.as_deref(), Some("feat/greeting"));
+        }
+        other => panic!("expected worktree place, got {other:?}"),
+    }
+
+    let mut builder_seen = HashSet::new();
+    let (b1, _) = next_user_message(&builder_launch, &mut builder_seen).await;
+    rig.call_crew_tool(&builder_id, "ready", json!({ "summary": "Done" }))
+        .await;
+    emit_init(&builder_launch).await;
+    emit_accept_and_finish(&builder_launch, &b1).await;
+
+    let rev_launch = rig.wait_launch(2, &mut run_task).await;
+    let rev_id = rev_launch.thread_id();
+    let mut rev_seen = HashSet::new();
+    let (r1, _) = next_user_message(&rev_launch, &mut rev_seen).await;
+    rig.call_crew_tool(
+        &rev_id,
+        "submit_review",
+        json!({ "summary": "Clean", "findings": [] }),
+    )
+    .await;
+    emit_init(&rev_launch).await;
+    emit_accept_and_finish(&rev_launch, &r1).await;
+
+    let (u2, _) = next_user_message(&orch_launch, &mut orch_seen).await;
+    rig.call_crew_tool(&orch_id, "declare_done", json!({ "summary": "Done" }))
+        .await;
+    emit_accept_and_finish(&orch_launch, &u2).await;
+
+    let result = run_task.await.unwrap().unwrap();
     assert_eq!(result.run.run.state, RunState::NoPrYet(CrewWork::Finished));
     rig.stop().await;
 }

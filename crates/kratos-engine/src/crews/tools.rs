@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroU32;
 use std::sync::{Mutex, PoisonError};
 
-use kratos_crews::findings::{FindingReport, FindingStatus, StoredFinding};
+use kratos_crews::findings::{FindingReport, FindingStatus, StoredFinding, parse_stored_finding};
 use kratos_protocol::crews::{
     CrewRole, CrewRun, CrewToolOutcome, CrewToolRequest, CrewWork, FindingId, LandingStep, Phase,
     Round, RunState,
@@ -510,9 +510,7 @@ async fn persist_call(
                 })
                 .map(accepted_outcome)
             }
-            ParsedCall::SubmitReview(input) => {
-                persist_submit_review(store, &member, input).map(accepted_outcome)
-            }
+            ParsedCall::SubmitReview(input) => persist_submit_review(store, &member, input),
         })
         .await
 }
@@ -547,20 +545,34 @@ fn persist_declare_done(
     .map(accepted_outcome)
 }
 
+pub(crate) fn parse_crew_findings(
+    records: &[kratos_store::CrewFindingRecord],
+) -> Result<Vec<(FindingId, Round, StoredFinding)>, StoreError> {
+    records
+        .iter()
+        .map(|record| {
+            let stored = parse_stored_finding(&record.payload).map_err(|source| {
+                StoreError::UnreadableFinding {
+                    finding_id: record.finding_id,
+                    source,
+                }
+            })?;
+            Ok((record.finding_id, record.round, stored))
+        })
+        .collect()
+}
+
 fn open_blocker_ids(
     store: &Store,
     run_id: &kratos_protocol::crews::CrewRunId,
 ) -> Result<Vec<String>, StoreError> {
-    let mut ids = Vec::new();
-    for record in store.crew_findings(run_id)? {
-        let Ok(stored) = serde_json::from_value::<StoredFinding>(record.payload) else {
-            continue;
-        };
-        if stored.is_open_blocker() {
-            ids.push(record.finding_id.to_string());
-        }
-    }
-    Ok(ids)
+    let records = store.crew_findings(run_id)?;
+    let parsed = parse_crew_findings(&records)?;
+    Ok(parsed
+        .into_iter()
+        .filter(|(_, _, stored)| stored.is_open_blocker())
+        .map(|(id, _, _)| id.to_string())
+        .collect())
 }
 
 fn persist_set_contract(
@@ -602,48 +614,32 @@ fn persist_submit_review(
     store: &mut Store,
     member: &CrewMemberRecord,
     input: SubmitReviewInput,
-) -> Result<(Value, CrewToolAction), StoreError> {
+) -> Result<PersistOutcome, StoreError> {
     let stored_run = store.crew_run(&member.run_id)?;
     let round = current_round(&stored_run.run);
-    let mut by_id: BTreeMap<_, _> = store
-        .crew_findings(&member.run_id)?
-        .into_iter()
-        .map(|record| (record.finding_id, record))
-        .collect();
-    let mut next_number = by_id.last_key_value().map_or(0, |(id, _)| id.number());
-
-    let mut finding_ids = Vec::with_capacity(input.findings.len());
-    for report in &input.findings {
-        next_number = next_number.saturating_add(1);
-        let Some(finding_id) = FindingId::new(next_number) else {
-            continue;
-        };
-        let payload = json!(StoredFinding {
-            status: FindingStatus::Open,
-            report: report.clone(),
-        });
-        let saved = store.upsert_crew_finding(
-            &member.run_id,
-            &NewCrewFinding {
-                finding_id,
-                round,
-                payload,
-            },
-        )?;
-        by_id.insert(finding_id, saved);
-        finding_ids.push(finding_id);
-    }
-
-    resolve_existing_findings(
-        store,
-        member,
-        round,
-        &input.resolved_finding_ids,
-        &mut by_id,
-    )?;
-
-    let open_blockers = count_open_blockers(by_id.values().map(|record| &record.payload));
-    append_feed(store, member, "submit_review", input.summary.as_str())?;
+    let existing_records = store.crew_findings(&member.run_id)?;
+    let mut by_id: BTreeMap<FindingId, (Round, StoredFinding)> =
+        parse_crew_findings(&existing_records)?
+            .into_iter()
+            .map(|(id, orig_round, stored)| (id, (orig_round, stored)))
+            .collect();
+    let writes_resolved = match plan_resolutions(&input.resolved_finding_ids, &mut by_id) {
+        Ok(writes) => writes,
+        Err(error) => return Ok(PersistOutcome::Refused { error }),
+    };
+    let (finding_ids, mut writes) = plan_new_findings(round, &input.findings, &mut by_id);
+    writes.extend(writes_resolved);
+    let feed_entry = NewFeedEntry {
+        slot_id: member.slot_id.clone(),
+        role: member.role,
+        kind: "submit_review".to_owned(),
+        summary: input.summary.as_str().to_owned(),
+    };
+    store.commit_crew_review(&member.run_id, &writes, &feed_entry)?;
+    let open_blockers = by_id
+        .values()
+        .filter(|(_, stored)| stored.is_open_blocker())
+        .count();
     let result = json!({
         "status": "accepted",
         "finding_ids": finding_ids,
@@ -655,44 +651,57 @@ fn persist_submit_review(
         findings: input.findings,
         resolved_finding_ids: input.resolved_finding_ids,
     };
-    Ok((result, action))
+    Ok(PersistOutcome::Accepted { result, action })
 }
 
-fn resolve_existing_findings(
-    store: &mut Store,
-    member: &CrewMemberRecord,
-    round: Round,
+fn plan_resolutions(
     resolved_ids: &[FindingId],
-    by_id: &mut BTreeMap<FindingId, kratos_store::CrewFindingRecord>,
-) -> Result<(), StoreError> {
+    by_id: &mut BTreeMap<FindingId, (Round, StoredFinding)>,
+) -> Result<Vec<NewCrewFinding>, String> {
+    let mut writes = Vec::with_capacity(resolved_ids.len());
     for id in resolved_ids {
-        let Some(previous) = by_id.get(id).cloned() else {
-            continue;
+        let Some((orig_round, existing)) = by_id.get_mut(id) else {
+            return Err(format!("Cannot resolve unknown finding {id}."));
         };
-        let Ok(existing) = serde_json::from_value::<StoredFinding>(previous.payload) else {
-            continue;
-        };
-        let saved = store.upsert_crew_finding(
-            &member.run_id,
-            &NewCrewFinding {
-                finding_id: *id,
-                round,
-                payload: json!(StoredFinding {
-                    status: FindingStatus::Resolved,
-                    report: existing.report,
-                }),
-            },
-        )?;
-        by_id.insert(*id, saved);
+        if existing.status != FindingStatus::Open {
+            return Err(format!("Cannot resolve finding {id}: it is not open."));
+        }
+        existing.status = FindingStatus::Resolved;
+        writes.push(NewCrewFinding {
+            finding_id: *id,
+            round: *orig_round,
+            payload: json!(existing),
+        });
     }
-    Ok(())
+    Ok(writes)
 }
 
-fn count_open_blockers<'a>(payloads: impl Iterator<Item = &'a Value>) -> usize {
-    payloads
-        .filter_map(|payload| serde_json::from_value::<StoredFinding>(payload.clone()).ok())
-        .filter(StoredFinding::is_open_blocker)
-        .count()
+fn plan_new_findings(
+    round: Round,
+    reports: &[FindingReport],
+    by_id: &mut BTreeMap<FindingId, (Round, StoredFinding)>,
+) -> (Vec<FindingId>, Vec<NewCrewFinding>) {
+    let mut next_number = by_id.last_key_value().map_or(0, |(id, _)| id.number());
+    let mut ids = Vec::with_capacity(reports.len());
+    let mut writes = Vec::with_capacity(reports.len());
+    for report in reports {
+        next_number = next_number.saturating_add(1);
+        let Some(finding_id) = FindingId::new(next_number) else {
+            continue;
+        };
+        let stored = StoredFinding {
+            status: FindingStatus::Open,
+            report: report.clone(),
+        };
+        writes.push(NewCrewFinding {
+            finding_id,
+            round,
+            payload: json!(&stored),
+        });
+        by_id.insert(finding_id, (round, stored));
+        ids.push(finding_id);
+    }
+    (ids, writes)
 }
 
 fn append_feed(
