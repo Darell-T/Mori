@@ -296,6 +296,29 @@ impl Store {
             .map_err(Into::into)
     }
 
+    pub fn update_crew_member_runtime(
+        &mut self,
+        thread_id: &ThreadId,
+        provider: Provider,
+        model: &str,
+        effort: Effort,
+    ) -> Result<(), StoreError> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute(
+            "UPDATE crew_members SET provider = ?1, model = ?2, effort = ?3 WHERE thread_id = ?4",
+            params![
+                provider.as_str(),
+                model,
+                effort.as_str(),
+                thread_id.as_str()
+            ],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
     pub fn record_contract_version(
         &mut self,
         run_id: &CrewRunId,

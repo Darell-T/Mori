@@ -91,11 +91,8 @@ pub fn opening_instructions(
     out
 }
 
-fn orchestrator_section(spec_path: &Path, roster: &[RosterMemberSummary]) -> String {
-    let mut out = String::from(
-        "You are the Orchestrator.\n\
-         Crew roster:\n",
-    );
+fn format_roster(roster: &[RosterMemberSummary]) -> String {
+    let mut out = String::new();
     for member in roster {
         out.push_str(&format!(
             "- {} ({}): provider={}, model={}, effort={}\n",
@@ -106,6 +103,15 @@ fn orchestrator_section(spec_path: &Path, roster: &[RosterMemberSummary]) -> Str
             member.effort.as_str(),
         ));
     }
+    out
+}
+
+fn orchestrator_section(spec_path: &Path, roster: &[RosterMemberSummary]) -> String {
+    let mut out = String::from(
+        "You are the Orchestrator.\n\
+         Crew roster:\n",
+    );
+    out.push_str(&format_roster(roster));
     out.push_str(&format!(
         "\nWrite the spec to `{}`.\n\
          Call `set_contract` with the Test command, then `dispatch_builder` with clear instructions.\n\
@@ -193,6 +199,7 @@ pub fn orchestrator_after_review_prompt(
     review_summary: &str,
     open_finding_ids: &[FindingId],
     open_blockers: usize,
+    roster: &[RosterMemberSummary],
 ) -> String {
     let open_line = if open_finding_ids.is_empty() {
         "none".to_owned()
@@ -204,8 +211,9 @@ pub fn orchestrator_after_review_prompt(
             .join(", ")
     };
     format!(
-        "## Review Completed (Round {})\n\n### Auto-check Receipt\n{}\n\n### Review Summary\n{}\n\nOpen findings: {}\nOpen blockers: {}\n\nCall `declare_done` if Auto-check passed and open blockers is 0; otherwise call `send_back` with feedback.\n",
+        "## Review Completed (Round {})\n\n### Crew Roster\n{}\n### Auto-check Receipt\n{}\n\n### Review Summary\n{}\n\nOpen findings: {}\nOpen blockers: {}\n\nCall `declare_done` if Auto-check passed and open blockers is 0; otherwise call `send_back` with feedback.\n",
         round.get(),
+        format_roster(roster),
         format_check_receipt(receipt),
         review_summary.trim_end(),
         open_line,

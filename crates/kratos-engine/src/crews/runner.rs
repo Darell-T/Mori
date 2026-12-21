@@ -807,21 +807,18 @@ async fn run_builder_round(
         }),
     )
     .await?;
+    sync_role_session(ctx, &mut setup.members.builder).await?;
     let spec = setup.run_folder.read_spec()?;
     let round_prompt = prompts::builder_round_prompt(state.round, &spec, &state.instructions);
-    let text = match setup.members.builder.mark_active() {
-        RoleStarted::FirstTurn => format!(
-            "{}\n\n{round_prompt}",
-            prompts::opening_instructions(
-                CrewRole::Builder,
-                &config.prompt,
-                &setup.rules,
-                &setup.run_folder.spec_path(),
-                &setup.roster,
-            )
-        ),
-        RoleStarted::Active => round_prompt,
-    };
+    let text = role_turn_text(
+        &mut setup.members.builder,
+        CrewRole::Builder,
+        &config.prompt,
+        &setup.rules,
+        &setup.run_folder.spec_path(),
+        &setup.roster,
+        round_prompt,
+    );
     let crew_thread_id = setup.members.orchestrator.thread_id.clone();
     let turn = TurnContext {
         ctx,
@@ -911,6 +908,49 @@ async fn run_reviewer_round(
     receipt: &CheckReceipt,
     tool_events: &mut broadcast::Receiver<CrewToolEvent>,
 ) -> Result<StepResult<String>, CrewRunnerError> {
+    let text = build_reviewer_prompt(ctx, config, setup, state, commit_sha, receipt).await?;
+    let crew_thread_id = setup.members.orchestrator.thread_id.clone();
+    let turn = TurnContext {
+        ctx,
+        run_id: &setup.run_id,
+        crew_thread_id: &crew_thread_id,
+        phase: TurnPhase::Review,
+    };
+    let nudge = NudgeSpec {
+        prompt: text,
+        nudge: "Call `submit_review` now with your findings and any resolved finding IDs.",
+        missing_reason: "Reviewer finished without calling submit_review.",
+    };
+    let outcome = run_turn_with_nudge(
+        &turn,
+        &mut setup.members.reviewer,
+        nudge,
+        tool_events,
+        extract_review_summary,
+    )
+    .await?;
+    restore_spec_if_modified(setup)?;
+    let summary = match outcome {
+        StepResult::Ok(summary) => summary,
+        StepResult::Stopped(run) => return Ok(StepResult::Stopped(run)),
+    };
+    transition(
+        ctx,
+        &setup.run_id,
+        RunEvent::Phase(PhaseEvent::Review(ReviewEvent::Submitted)),
+    )
+    .await?;
+    Ok(StepResult::Ok(summary))
+}
+
+async fn build_reviewer_prompt(
+    ctx: &CrewRunContext,
+    config: &CrewLaunchConfig,
+    setup: &mut CrewSetup,
+    state: &RoundState,
+    commit_sha: &str,
+    receipt: &CheckReceipt,
+) -> Result<String, CrewRunnerError> {
     setup
         .folders
         .sync_reviewer_copy(&ctx.worktrees, commit_sha)
@@ -934,7 +974,8 @@ async fn run_reviewer_round(
         },
         &open_ids,
     );
-    let text = role_turn_text(
+    sync_role_session(ctx, &mut setup.members.reviewer).await?;
+    Ok(role_turn_text(
         &mut setup.members.reviewer,
         CrewRole::Reviewer,
         &config.prompt,
@@ -942,44 +983,7 @@ async fn run_reviewer_round(
         &setup.run_folder.spec_path(),
         &setup.roster,
         round_prompt,
-    );
-    let crew_thread_id = setup.members.orchestrator.thread_id.clone();
-    let turn = TurnContext {
-        ctx,
-        run_id: &setup.run_id,
-        crew_thread_id: &crew_thread_id,
-        phase: TurnPhase::Review,
-    };
-    let nudge = NudgeSpec {
-        prompt: text,
-        nudge: "Call `submit_review` now with your findings and any resolved finding IDs.",
-        missing_reason: "Reviewer finished without calling submit_review.",
-    };
-    let summary = match run_turn_with_nudge(
-        &turn,
-        &mut setup.members.reviewer,
-        nudge,
-        tool_events,
-        extract_review_summary,
-    )
-    .await?
-    {
-        StepResult::Ok(summary) => {
-            restore_spec_if_modified(setup)?;
-            summary
-        }
-        StepResult::Stopped(run) => {
-            restore_spec_if_modified(setup)?;
-            return Ok(StepResult::Stopped(run));
-        }
-    };
-    transition(
-        ctx,
-        &setup.run_id,
-        RunEvent::Phase(PhaseEvent::Review(ReviewEvent::Submitted)),
-    )
-    .await?;
-    Ok(StepResult::Ok(summary))
+    ))
 }
 
 fn extract_review_summary(actions: &[CrewToolAction]) -> Option<String> {
@@ -1003,13 +1007,25 @@ async fn run_decision_round(
     review_summary: &str,
     tool_events: &mut broadcast::Receiver<CrewToolEvent>,
 ) -> Result<StepResult<DecisionOutcome>, CrewRunnerError> {
+    refresh_roster(ctx, &setup.run_id, &mut setup.roster).await?;
+    sync_role_session(ctx, &mut setup.members.orchestrator).await?;
     let (open_ids, open_blockers) = open_findings(ctx, &setup.run_id).await?;
-    let prompt = prompts::orchestrator_after_review_prompt(
+    let round_prompt = prompts::orchestrator_after_review_prompt(
         round,
         receipt,
         review_summary,
         &open_ids,
         open_blockers.len(),
+        &setup.roster,
+    );
+    let prompt = role_turn_text(
+        &mut setup.members.orchestrator,
+        CrewRole::Orchestrator,
+        &config.prompt,
+        &setup.rules,
+        &setup.run_folder.spec_path(),
+        &setup.roster,
+        round_prompt,
     );
     let nudge_text = if open_blockers.is_empty() {
         "Call `declare_done` or `send_back` now."
@@ -1340,27 +1356,25 @@ async fn handle_lifecycle_event(
 ) -> Result<(), CrewRunnerError> {
     match body {
         ThreadEventBody::ThreadPaused { reason } => {
-            handle_thread_paused(turn.ctx, turn.run_id, turn.phase, reason, &mut state.wait)
-                .await?;
+            handle_thread_paused(turn.ctx, turn.run_id, turn.phase, reason, &mut state.wait).await
         }
         ThreadEventBody::ContinuationChanged { continuation } => {
-            handle_continuation_changed(turn, session, continuation, state).await?;
+            handle_continuation_changed(turn, session, continuation, state).await
         }
-        ThreadEventBody::ThreadResumed => {
-            handle_thread_resumed(turn, session, state).await?;
-        }
-        ThreadEventBody::ThreadArchived => {
-            return Err(CrewRunnerError::TurnFailed(format!(
-                "{} thread was archived",
-                session.assignment.role.as_str()
-            )));
-        }
+        ThreadEventBody::ThreadResumed => handle_thread_resumed(turn, session, state).await,
+        ThreadEventBody::ThreadArchived => Err(CrewRunnerError::TurnFailed(format!(
+            "{} thread was archived",
+            session.assignment.role.as_str()
+        ))),
         ThreadEventBody::TurnStarted { .. } => {
-            resume_after_limit_if_needed(turn, &mut state.wait).await?;
+            resume_after_limit_if_needed(turn, &mut state.wait).await
         }
-        _ => {}
+        ThreadEventBody::HandedOff { to, .. } => {
+            session.assignment.provider = to;
+            sync_role_session(turn.ctx, session).await
+        }
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 async fn resume_after_limit_if_needed(
@@ -1774,7 +1788,7 @@ async fn handle_thread_paused(
     phase: TurnPhase,
     reason: PauseReason,
     wait: &mut TurnWait,
-) -> Result<Option<Vec<CrewToolAction>>, CrewRunnerError> {
+) -> Result<(), CrewRunnerError> {
     let PauseReason::UsageLimit { resets_at, .. } = reason else {
         return Err(CrewRunnerError::TurnFailed(format!(
             "thread paused: {reason:?}"
@@ -1784,7 +1798,7 @@ async fn handle_thread_paused(
         transition(ctx, run_id, limit_hit_event(phase, resets_at)).await?;
         *wait = TurnWait::PausedForUsageLimit;
     }
-    Ok(None)
+    Ok(())
 }
 
 enum LimitPause {
@@ -1969,6 +1983,50 @@ fn roster_summary(assignment: &RoleAssignment) -> RosterMemberSummary {
         model: assignment.model.clone(),
         effort: assignment.effort,
     }
+}
+
+async fn sync_role_session(
+    ctx: &CrewRunContext,
+    session: &mut RoleSession,
+) -> Result<(), CrewRunnerError> {
+    let lookup = session.thread_id.clone();
+    let Some(member) = ctx
+        .store
+        .call(move |store| store.crew_member_by_thread(&lookup))
+        .await?
+    else {
+        return Ok(());
+    };
+    if member.provider != session.assignment.provider {
+        session.started = RoleStarted::FirstTurn;
+    }
+    session.assignment.provider = member.provider;
+    session.assignment.model = member.model;
+    session.assignment.effort = member.effort;
+    Ok(())
+}
+
+async fn refresh_roster(
+    ctx: &CrewRunContext,
+    run_id: &CrewRunId,
+    roster: &mut [RosterMemberSummary],
+) -> Result<(), CrewRunnerError> {
+    let lookup = run_id.clone();
+    let members = ctx
+        .store
+        .call(move |store| store.crew_members(&lookup))
+        .await?;
+    for entry in roster.iter_mut() {
+        if let Some(member) = members
+            .iter()
+            .find(|member| member.slot_id == entry.slot_id)
+        {
+            entry.provider = member.provider;
+            entry.model = member.model.clone();
+            entry.effort = member.effort;
+        }
+    }
+    Ok(())
 }
 
 fn path_text(path: &Path) -> String {

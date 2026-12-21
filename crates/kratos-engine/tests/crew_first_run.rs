@@ -866,21 +866,18 @@ async fn the_round_2_reviewer_gets_r1_to_r2_and_the_open_ids() {
     let (_, builder_role) = rig.role_of(&builder_id).await;
     assert_eq!(builder_role, CrewRole::Builder);
 
-    let put_status = {
-        let client = rig.client.clone();
-        let target = builder_id.clone();
-        tokio::task::spawn_blocking(move || {
-            client
-                .put(
-                    &routes::thread_settings(&target),
-                    &json!({ "permission": "ask_me" }),
-                )
-                .unwrap()
-                .status
-        })
-        .await
-        .unwrap()
-    };
+    let put_status = put_settings_http(
+        &rig,
+        &builder_id,
+        json!({
+            "model": "claude-sonnet-4-6",
+            "permission": "askMe",
+            "planMode": false,
+            "contextLimitTokens": null,
+            "effort": "low"
+        }),
+    )
+    .await;
     assert_eq!(put_status, 409);
 
     let mut builder_seen = HashSet::new();
@@ -3024,6 +3021,257 @@ async fn an_awaiting_user_usage_limit_surfaces_on_crew_thread_and_resumes_when_s
     emit_accept_and_finish(&orch_launch, &u2).await;
 
     let result = run_task.await.unwrap().unwrap();
+    assert_eq!(result.run.run.state, RunState::NoPrYet(CrewWork::Finished));
+    rig.stop().await;
+}
+
+async fn put_settings_http(rig: &TestRig, thread_id: &ThreadId, body: Value) -> u16 {
+    let client = rig.client.clone();
+    let target = thread_id.clone();
+    tokio::task::spawn_blocking(move || {
+        client
+            .put(&routes::thread_settings(&target), &body)
+            .unwrap()
+            .status
+    })
+    .await
+    .unwrap()
+}
+
+async fn handoff_http(rig: &TestRig, thread_id: &ThreadId, body: Value) -> (u16, Value) {
+    let client = rig.client.clone();
+    let target = thread_id.clone();
+    tokio::task::spawn_blocking(move || {
+        let reply = client
+            .post(&routes::thread_handoff(&target), &body)
+            .unwrap();
+        (reply.status, reply.body)
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn crew_role_model_and_effort_change_via_settings_route_applies_next_turn_and_informs_orchestrator()
+ {
+    let rig = TestRig::start(pass_command()).await;
+    let ctx = rig.ctx.clone();
+    let config = rig.launch_config("Change builder model via settings.", "settings-switch");
+    let mut run_task = tokio::spawn(async move { CrewRunner::start_and_run(&ctx, config).await });
+
+    let orch_launch = rig.wait_launch(0, &mut run_task).await;
+    let mut orch_seen = HashSet::new();
+    let (_, orch_id) =
+        write_spec_and_dispatch(&rig, &orch_launch, &mut orch_seen, pass_command(), true).await;
+
+    let builder_launch = rig.wait_launch(1, &mut run_task).await;
+    let builder_id = builder_launch.thread_id();
+    let wt_path = find_builder_worktree(&rig.ctx.store, &builder_id).await;
+    let mut builder_seen = HashSet::new();
+    let (b1, _) = next_user_message(&builder_launch, &mut builder_seen).await;
+    let transcript = kratos_claude_client::transcript_path(
+        &rig._root.path().join("home"),
+        &wt_path,
+        builder_launch
+            .session_id()
+            .parse::<kratos_claude_client::SessionId>()
+            .unwrap(),
+    );
+    fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    fs::write(
+        &transcript,
+        format!("{}\n", json!({ "type": "user", "uuid": b1 })),
+    )
+    .unwrap();
+    fs::write(wt_path.join("app.txt"), "r1-buggy\n").unwrap();
+    rig.call_crew_tool(&builder_id, "ready", json!({ "summary": "R1" }))
+        .await;
+    emit_init(&builder_launch).await;
+    emit_accept_and_finish(&builder_launch, &b1).await;
+
+    let rev_launch = rig.wait_launch(2, &mut run_task).await;
+    let rev_id = rev_launch.thread_id();
+    let mut rev_seen = HashSet::new();
+    let (r1, _) = next_user_message(&rev_launch, &mut rev_seen).await;
+
+    let refused = put_settings_http(
+        &rig,
+        &builder_id,
+        json!({
+            "model": "claude-opus-4-6",
+            "permission": "askMe",
+            "planMode": false,
+            "contextLimitTokens": null,
+            "effort": "high"
+        }),
+    )
+    .await;
+    assert_eq!(refused, 409);
+
+    let updated = put_settings_http(
+        &rig,
+        &builder_id,
+        json!({
+            "model": "claude-opus-4-6",
+            "permission": "fullAccess",
+            "planMode": false,
+            "contextLimitTokens": null,
+            "effort": "high"
+        }),
+    )
+    .await;
+    assert_eq!(updated, 200);
+
+    rig.call_crew_tool(
+        &rev_id,
+        "submit_review",
+        json!({ "summary": "Fix F1", "findings": [sample_finding("bug")] }),
+    )
+    .await;
+    emit_init(&rev_launch).await;
+    emit_accept_and_finish(&rev_launch, &r1).await;
+
+    let (u2, u2_text) = next_user_message(&orch_launch, &mut orch_seen).await;
+    assert!(u2_text.contains("claude-opus-4-6"), "{u2_text}");
+    assert!(u2_text.contains("high"), "{u2_text}");
+    rig.call_crew_tool(&orch_id, "send_back", json!({ "feedback": "Fix F1" }))
+        .await;
+    emit_accept_and_finish(&orch_launch, &u2).await;
+
+    let builder_relaunch = rig.wait_launch(3, &mut run_task).await;
+    assert_eq!(builder_relaunch.thread_id(), builder_id);
+    assert!(
+        builder_relaunch.has("--model=claude-opus-4-6"),
+        "{:?}",
+        builder_relaunch.arguments
+    );
+    assert!(
+        builder_relaunch.has("--effort=high"),
+        "{:?}",
+        builder_relaunch.arguments
+    );
+    let mut builder_r2_seen = HashSet::new();
+    let (b2, _) = next_user_message(&builder_relaunch, &mut builder_r2_seen).await;
+    fs::write(wt_path.join("app.txt"), "r2-fixed\n").unwrap();
+    rig.call_crew_tool(&builder_id, "ready", json!({ "summary": "R2" }))
+        .await;
+    emit_init(&builder_relaunch).await;
+    emit_accept_and_finish(&builder_relaunch, &b2).await;
+
+    let (r2, _) = next_user_message(&rev_launch, &mut rev_seen).await;
+    rig.call_crew_tool(
+        &rev_id,
+        "submit_review",
+        json!({ "summary": "Resolved", "findings": [], "resolved_finding_ids": ["F1"] }),
+    )
+    .await;
+    emit_accept_and_finish(&rev_launch, &r2).await;
+
+    let (u3, _) = next_user_message(&orch_launch, &mut orch_seen).await;
+    rig.call_crew_tool(&orch_id, "declare_done", json!({ "summary": "Done" }))
+        .await;
+    emit_accept_and_finish(&orch_launch, &u3).await;
+
+    let result = run_task.await.unwrap().unwrap();
+    assert_eq!(result.run.run.state, RunState::NoPrYet(CrewWork::Finished));
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn crew_role_handoff_switches_provider_between_turns_and_informs_orchestrator() {
+    let rig = TestRig::start(pass_command()).await;
+    let ctx = rig.ctx.clone();
+    let config = rig.launch_config("Hand builder off to Codex.", "handoff-switch");
+    let mut run_task = tokio::spawn(async move { CrewRunner::start_and_run(&ctx, config).await });
+
+    let orch_launch = rig.wait_launch(0, &mut run_task).await;
+    let mut orch_seen = HashSet::new();
+    let (_, orch_id) =
+        write_spec_and_dispatch(&rig, &orch_launch, &mut orch_seen, pass_command(), true).await;
+
+    let builder_launch = rig.wait_launch(1, &mut run_task).await;
+    let builder_id = builder_launch.thread_id();
+    let wt_path = find_builder_worktree(&rig.ctx.store, &builder_id).await;
+    let mut builder_seen = HashSet::new();
+    let (b1, _) = next_user_message(&builder_launch, &mut builder_seen).await;
+    let transcript = kratos_claude_client::transcript_path(
+        &rig._root.path().join("home"),
+        &wt_path,
+        builder_launch
+            .session_id()
+            .parse::<kratos_claude_client::SessionId>()
+            .unwrap(),
+    );
+    fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    fs::write(
+        &transcript,
+        format!("{}\n", json!({ "type": "user", "uuid": b1 })),
+    )
+    .unwrap();
+    fs::write(wt_path.join("app.txt"), "r1-buggy\n").unwrap();
+    rig.call_crew_tool(&builder_id, "ready", json!({ "summary": "R1" }))
+        .await;
+    emit_init(&builder_launch).await;
+    emit_accept_and_finish(&builder_launch, &b1).await;
+
+    let rev_launch = rig.wait_launch(2, &mut run_task).await;
+    let rev_id = rev_launch.thread_id();
+    let mut rev_seen = HashSet::new();
+    let (r1, _) = next_user_message(&rev_launch, &mut rev_seen).await;
+
+    let (status, body) = handoff_http(
+        &rig,
+        &builder_id,
+        json!({ "provider": "codex", "model": "gpt-5.4" }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+
+    rig.call_crew_tool(
+        &rev_id,
+        "submit_review",
+        json!({ "summary": "Fix F1", "findings": [sample_finding("bug")] }),
+    )
+    .await;
+    emit_init(&rev_launch).await;
+    emit_accept_and_finish(&rev_launch, &r1).await;
+
+    let (u2, u2_text) = next_user_message(&orch_launch, &mut orch_seen).await;
+    assert!(u2_text.contains("codex"), "{u2_text}");
+    assert!(u2_text.contains("gpt-5.4"), "{u2_text}");
+    rig.call_crew_tool(&orch_id, "send_back", json!({ "feedback": "Fix F1" }))
+        .await;
+    emit_accept_and_finish(&orch_launch, &u2).await;
+
+    let codex_builder = rig.wait_codex_role(CrewRole::Builder).await;
+    assert_eq!(codex_builder.thread_id, builder_id);
+    assert_eq!(codex_builder.thread_start["model"], json!("gpt-5.4"));
+    codex_builder.wait_turn_start(0).await;
+    codex_builder.settle_turn("codex-builder-r2").await;
+    fs::write(wt_path.join("app.txt"), "r2-fixed\n").unwrap();
+    rig.call_crew_tool(&builder_id, "ready", json!({ "summary": "R2 via Codex" }))
+        .await;
+    codex_builder.complete_turn("codex-builder-r2").await;
+
+    let (r2, _) = next_user_message(&rev_launch, &mut rev_seen).await;
+    rig.call_crew_tool(
+        &rev_id,
+        "submit_review",
+        json!({ "summary": "Resolved", "findings": [], "resolved_finding_ids": ["F1"] }),
+    )
+    .await;
+    emit_accept_and_finish(&rev_launch, &r2).await;
+
+    let (u3, _) = next_user_message(&orch_launch, &mut orch_seen).await;
+    rig.call_crew_tool(&orch_id, "declare_done", json!({ "summary": "Done" }))
+        .await;
+    emit_accept_and_finish(&orch_launch, &u3).await;
+
+    let result = tokio::time::timeout(Duration::from_secs(10), &mut run_task)
+        .await
+        .expect("crew should finish after builder handoff")
+        .unwrap()
+        .unwrap();
     assert_eq!(result.run.run.state, RunState::NoPrYet(CrewWork::Finished));
     rig.stop().await;
 }
