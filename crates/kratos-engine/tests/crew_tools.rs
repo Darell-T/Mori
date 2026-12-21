@@ -194,6 +194,7 @@ struct McpClient {
     input: ChildStdin,
     output: BufReader<ChildStdout>,
     next_id: u64,
+    instructions: String,
 }
 
 impl McpClient {
@@ -214,6 +215,7 @@ impl McpClient {
             input,
             output,
             next_id: 0,
+            instructions: String::new(),
         };
         let init = client.request(
             "initialize",
@@ -224,6 +226,7 @@ impl McpClient {
             }),
         );
         assert_eq!(init["serverInfo"]["name"], "kratos");
+        client.instructions = init["instructions"].as_str().unwrap_or_default().to_owned();
         client.write(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
         client
     }
@@ -325,15 +328,38 @@ async fn each_role_lists_only_its_own_tools() {
             reviewer.tool_names(),
             normal.tool_names(),
         );
+        let instructions = (
+            orch.instructions.clone(),
+            builder.instructions.clone(),
+            reviewer.instructions.clone(),
+            normal.instructions.clone(),
+        );
         let cross_calls = (
             builder.call_tool("declare_done", json!({ "summary": "done" })),
             reviewer.call_tool("ready", json!({ "summary": "ready" })),
             normal.call_tool("ready", json!({ "summary": "ready" })),
         );
-        (names, cross_calls)
+        (names, cross_calls, instructions)
     })
     .await
     .unwrap();
+
+    for crew_instructions in [&listed.2.0, &listed.2.1, &listed.2.2] {
+        assert!(
+            !crew_instructions.contains("wait_for_turn")
+                && !crew_instructions.contains("read_thread"),
+            "crew initialize instructions must not advertise hidden cross-thread tools: {crew_instructions}"
+        );
+        assert!(
+            crew_instructions.contains("crew run"),
+            "crew initialize instructions should describe crew tools: {crew_instructions}"
+        );
+    }
+    assert!(
+        listed.2.3.contains("wait_for_turn"),
+        "normal thread initialize instructions should describe cross-thread tools: {}",
+        listed.2.3
+    );
 
     assert_eq!(
         listed.0.0,

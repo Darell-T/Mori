@@ -12,7 +12,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{Call, MAX_WAIT_SECONDS, transcript, wait};
+use super::{CREW_INSTRUCTIONS, Call, INSTRUCTIONS, MAX_WAIT_SECONDS, transcript, wait};
 
 type Answer = Result<Value, String>;
 
@@ -60,6 +60,16 @@ pub(super) fn list(call: &Call) -> Result<Vec<Value>, String> {
     match catalog {
         McpToolCatalog::Normal => Ok(normal_tools()),
         McpToolCatalog::Crew { tools, .. } => Ok(tools),
+    }
+}
+
+pub(super) fn instructions(call: &Call) -> &'static str {
+    let catalog = call
+        .get(routes::CREW_MCP_TOOLS)
+        .and_then(parse::<McpToolCatalog>);
+    match catalog {
+        Ok(McpToolCatalog::Crew { .. }) => CREW_INSTRUCTIONS,
+        Ok(McpToolCatalog::Normal) | Err(_) => INSTRUCTIONS,
     }
 }
 

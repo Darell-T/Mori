@@ -35,6 +35,8 @@ threads, start new ones, send them messages, wait for their turns, and answer wh
 receiver of a message answers in its own thread, so read the answer with wait_for_turn or \
 read_thread.";
 
+const CREW_INSTRUCTIONS: &str = "Tools for your role in the current Kratos crew run.";
+
 #[derive(Clone, Debug)]
 pub struct McpServer {
     pub program: PathBuf,
@@ -213,7 +215,7 @@ fn answer(call: &Call, request: RpcRequest) -> Value {
             "protocolVersion": params["protocolVersion"].as_str().unwrap_or(PROTOCOL_VERSION),
             "capabilities": { "tools": {} },
             "serverInfo": { "name": "kratos", "version": env!("CARGO_PKG_VERSION") },
-            "instructions": INSTRUCTIONS,
+            "instructions": tools::instructions(call),
         }),
         "ping" => json!({}),
         "tools/list" => match tools::list(call) {

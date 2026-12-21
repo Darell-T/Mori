@@ -97,6 +97,7 @@ impl Harness {
             program,
             extra_args,
             env_set: vec![("CODEX_HOME".into(), codex_home.as_os_str().into())],
+            codex_home: codex_home.clone(),
             server_folder,
             protected: ProtectedFolders::new(home.clone(), Some(codex_home), None),
             stop_timeout: Duration::from_secs(10),

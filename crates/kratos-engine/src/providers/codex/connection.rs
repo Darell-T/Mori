@@ -285,7 +285,7 @@ impl Actor {
         thread.link = ThreadLink::attaching();
         let profile = Profile::for_settings(&effective).id().to_owned();
         let context_limit = effective.context_limit_tokens;
-        let codex_home = crate::config::codex_home_from_env(self.settings.protected.home());
+        let codex_home = self.settings.codex_home_dir();
         let config = thread_config(
             context_limit,
             self.settings.mcp.as_ref(),
@@ -453,7 +453,7 @@ impl Actor {
         params.approvals_reviewer = Some(policy::APPROVALS_REVIEWER);
         params.permissions = Some(profile.id().to_owned());
         params.model = settings.model.map(RequiredText::into_string);
-        let codex_home = crate::config::codex_home_from_env(self.settings.protected.home());
+        let codex_home = self.settings.codex_home_dir();
         params.config = Some(thread_config(
             context_limit,
             self.settings.mcp.as_ref(),
@@ -896,6 +896,7 @@ mod tests {
             program: "codex".into(),
             extra_args: Vec::new(),
             env_set: Vec::new(),
+            codex_home: std::path::PathBuf::new(),
             server_folder: std::path::PathBuf::from("."),
             protected: crate::providers::ProtectedFolders::new(
                 std::path::PathBuf::from(".kratos"),
@@ -1025,5 +1026,41 @@ mcp_servers.kratos.command = "kratos-engine"
                     .is_none()
             );
         }
+    }
+
+    #[test]
+    fn codex_home_dir_prefers_env_set_over_field_and_ignores_ambient_env() {
+        let mut settings = CodexSettings {
+            program: "codex".into(),
+            extra_args: Vec::new(),
+            env_set: Vec::new(),
+            codex_home: std::path::PathBuf::new(),
+            server_folder: std::path::PathBuf::from("."),
+            protected: crate::providers::ProtectedFolders::new(
+                std::path::PathBuf::from(".kratos"),
+                None,
+                Some(std::path::PathBuf::from("ambient-home")),
+            ),
+            stop_timeout: Duration::from_secs(5),
+            request_timeout: Duration::from_secs(5),
+            platform: kratos_command_safety::DangerousCommandPlatform::Posix,
+            mcp: None,
+        };
+        assert_eq!(settings.codex_home_dir(), None);
+
+        settings.codex_home = std::path::PathBuf::from("configured-codex-home");
+        assert_eq!(
+            settings.codex_home_dir(),
+            Some(std::path::PathBuf::from("configured-codex-home"))
+        );
+
+        settings.env_set.push((
+            std::ffi::OsString::from("CODEX_HOME"),
+            std::ffi::OsString::from("override-codex-home"),
+        ));
+        assert_eq!(
+            settings.codex_home_dir(),
+            Some(std::path::PathBuf::from("override-codex-home"))
+        );
     }
 }

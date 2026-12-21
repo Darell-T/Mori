@@ -482,7 +482,7 @@ fn launch(
         let config_json = mcp.claude_config(thread_id);
         launch.mcp_config = match thread.kind {
             ThreadKind::Normal => McpConfig::Add(config_json),
-            ThreadKind::Crew { .. } => McpConfig::Only(config_json),
+            ThreadKind::Crew(_) => McpConfig::Only(config_json),
         };
     }
     launch.disallowed_tools = DISALLOWED_TOOLS.map(str::to_owned).to_vec();

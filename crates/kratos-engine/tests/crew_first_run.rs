@@ -176,6 +176,7 @@ impl TestRig {
             program: fake_agents::executable("fake-codex"),
             extra_args: vec!["--control-file".into(), codex_control_file.clone().into()],
             env_set: Vec::new(),
+            codex_home: root.path().join("home/.codex"),
             server_folder: codex_server_folder,
             protected: ProtectedFolders::new(
                 kratos_home.clone(),

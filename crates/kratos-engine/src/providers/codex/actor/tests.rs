@@ -58,6 +58,7 @@ impl Harness {
             program: fake_agents::executable("fake-codex"),
             extra_args: Vec::new(),
             env_set: Vec::new(),
+            codex_home: std::path::PathBuf::new(),
             server_folder: root.path().to_owned(),
             protected: ProtectedFolders::new(root.path().join("kratos"), None, None),
             stop_timeout: Duration::from_secs(5),

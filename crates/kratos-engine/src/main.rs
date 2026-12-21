@@ -144,7 +144,8 @@ fn run_server(
         let (limit_stops, stops) = mpsc::unbounded_channel();
         let protected = protected_folders(home, user_home);
         let providers: Providers = Providers::start_all(
-            codex_settings(home, port, protected.clone()).map_err(|error| error.to_string()),
+            codex_settings(home, port, user_home, protected.clone())
+                .map_err(|error| error.to_string()),
             claude_settings(home, port, user_home, protected).map_err(|error| error.to_string()),
             &hub,
             &store,
@@ -226,6 +227,7 @@ fn claude_settings(
 fn codex_settings(
     home: &Path,
     port: u16,
+    user_home: Option<&Path>,
     protected: ProtectedFolders,
 ) -> Result<CodexSettings, CodexMissing> {
     let codex_exe = std::env::var_os("CODEX_EXE");
@@ -237,6 +239,7 @@ fn codex_settings(
         program,
         extra_args: Vec::<OsString>::new(),
         env_set: Vec::new(),
+        codex_home: codex_home_from_env(user_home).unwrap_or_default(),
         server_folder,
         protected,
         stop_timeout: CODEX_INTERRUPT_GRACE,

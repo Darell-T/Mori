@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::num::NonZeroU8;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -41,6 +42,7 @@ use crate::worktrees::{PlaceError, Worktrees};
 const SINGLE_PART_ID: &str = "part-1";
 const MAX_AUTO_CHECK_FAILURES_PER_ROUND: u8 = 3;
 const AUTO_CHECK_TIMEOUT: Duration = Duration::from_secs(600);
+const MAX_CHECK_PIPE_BYTES: usize = 64 * 1024;
 const CODEX_MCP_WARNING: &str = "Kratos turned off the extra tool servers from your Codex config for this role, though tools added in other Codex settings could still load.";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1381,6 +1383,9 @@ async fn run_auto_check_with_timeout(
     let mut combined = String::from_utf8_lossy(&stdout_bytes).into_owned();
     let stderr_text = String::from_utf8_lossy(&stderr_bytes);
     if !stderr_text.is_empty() {
+        if !combined.is_empty() && !combined.ends_with('\n') {
+            combined.push('\n');
+        }
         combined.push_str(&stderr_text);
     }
     let outcome = if status.success() {
@@ -1417,9 +1422,26 @@ async fn read_pipe<R: tokio::io::AsyncRead + Unpin>(pipe: Option<R>) -> Vec<u8> 
     let Some(mut pipe) = pipe else {
         return Vec::new();
     };
-    let mut bytes = Vec::new();
-    let _ = pipe.read_to_end(&mut bytes).await;
-    bytes
+    let mut tail: VecDeque<u8> = VecDeque::new();
+    let mut chunk = vec![0u8; 8192];
+    loop {
+        match pipe.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(read) => append_bounded_tail(&mut tail, &chunk[..read], MAX_CHECK_PIPE_BYTES),
+        }
+    }
+    tail.into_iter().collect()
+}
+
+fn append_bounded_tail(tail: &mut VecDeque<u8>, chunk: &[u8], limit: usize) {
+    if chunk.len() >= limit {
+        tail.clear();
+        tail.extend(&chunk[chunk.len() - limit..]);
+        return;
+    }
+    let overflow = tail.len().saturating_add(chunk.len()).saturating_sub(limit);
+    tail.drain(..overflow);
+    tail.extend(chunk);
 }
 
 async fn run_role_turn(
@@ -2624,5 +2646,41 @@ mod tests {
         );
         drop(ctx);
         worker.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn auto_check_separates_stdout_without_trailing_newline_from_stderr() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = temp_worktree(dir.path());
+        let command = if cfg!(windows) {
+            "<nul set /p=stdout-line& echo stderr-line 1>&2"
+        } else {
+            "printf 'stdout-line'; printf 'stderr-line\n' >&2"
+        };
+        let receipt = run_auto_check_with_timeout(&wt, command, Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert_eq!(receipt.outcome, CheckOutcome::Passed);
+        let lines: Vec<&str> = receipt.output.lines().map(str::trim).collect();
+        assert_eq!(
+            lines,
+            vec!["stdout-line", "stderr-line"],
+            "expected newline between stdout and stderr, got {:?}",
+            receipt.output
+        );
+    }
+
+    #[tokio::test]
+    async fn read_pipe_bounds_output_to_trailing_window() {
+        let total = 100 * 1024;
+        let mut payload = vec![b'a'; total - 8];
+        payload.extend_from_slice(b"TAIL-END");
+        let bytes = read_pipe(Some(std::io::Cursor::new(payload))).await;
+        assert!(
+            bytes.len() <= 64 * 1024,
+            "read_pipe must cap memory to trailing window, got {} bytes",
+            bytes.len()
+        );
+        assert!(bytes.ends_with(b"TAIL-END"));
     }
 }

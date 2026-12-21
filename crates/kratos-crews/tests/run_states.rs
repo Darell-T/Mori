@@ -873,7 +873,7 @@ fn wait_for_other_crew_pr_is_accepted_only_when_finished() {
 }
 
 #[test]
-fn a_one_builder_run_has_exactly_one_part() {
+fn a_one_builder_run_allows_at_most_one_working_part() {
     let base = run_in_phase(
         CrewMembers::OrchestratorBuilderAndReviewer,
         one(),

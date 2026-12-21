@@ -154,6 +154,10 @@ impl RealRig {
                 program: codex_exe,
                 extra_args: Vec::new(),
                 env_set: Vec::new(),
+                codex_home: kratos_engine::config::codex_home_from_env(
+                    std::env::home_dir().as_deref(),
+                )
+                .unwrap_or_default(),
                 server_folder: server_dir,
                 protected,
                 stop_timeout: Duration::from_secs(10),
