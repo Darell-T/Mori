@@ -298,125 +298,51 @@ impl CrewRole {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CrewFeedKind {
-    RunStopped,
-    BreakerTripped,
-    ApprovalRequested,
-    ApprovalResolved,
-    QuestionAsked,
-    QuestionResolved,
-    UsageLimitWaiting,
-    UsageLimitCancelled,
-    McpIsolationWarning,
-    ToolFailed,
-    SetContract,
-    DispatchBuilder,
-    DeclareDone,
-    SendBack,
-    Ready,
-    SubmitReview,
-}
-
-impl CrewFeedKind {
-    pub const ALL: [CrewFeedKind; 16] = [
-        CrewFeedKind::RunStopped,
-        CrewFeedKind::BreakerTripped,
-        CrewFeedKind::ApprovalRequested,
-        CrewFeedKind::ApprovalResolved,
-        CrewFeedKind::QuestionAsked,
-        CrewFeedKind::QuestionResolved,
-        CrewFeedKind::UsageLimitWaiting,
-        CrewFeedKind::UsageLimitCancelled,
-        CrewFeedKind::McpIsolationWarning,
-        CrewFeedKind::ToolFailed,
-        CrewFeedKind::SetContract,
-        CrewFeedKind::DispatchBuilder,
-        CrewFeedKind::DeclareDone,
-        CrewFeedKind::SendBack,
-        CrewFeedKind::Ready,
-        CrewFeedKind::SubmitReview,
-    ];
-
-    pub fn as_str(self) -> &'static str {
-        self.lifecycle_str()
-            .or_else(|| self.tool_str())
-            .expect("every CrewFeedKind variant is named")
-    }
-
-    fn lifecycle_str(self) -> Option<&'static str> {
-        match self {
-            CrewFeedKind::RunStopped => Some("run_stopped"),
-            CrewFeedKind::BreakerTripped => Some("breaker_tripped"),
-            CrewFeedKind::ApprovalRequested => Some("approval_requested"),
-            CrewFeedKind::ApprovalResolved => Some("approval_resolved"),
-            CrewFeedKind::QuestionAsked => Some("question_asked"),
-            CrewFeedKind::QuestionResolved => Some("question_resolved"),
-            CrewFeedKind::UsageLimitWaiting => Some("usage_limit_waiting"),
-            CrewFeedKind::UsageLimitCancelled => Some("usage_limit_cancelled"),
-            CrewFeedKind::McpIsolationWarning
-            | CrewFeedKind::ToolFailed
-            | CrewFeedKind::SetContract
-            | CrewFeedKind::DispatchBuilder
-            | CrewFeedKind::DeclareDone
-            | CrewFeedKind::SendBack
-            | CrewFeedKind::Ready
-            | CrewFeedKind::SubmitReview => None,
+macro_rules! named_kinds {
+    ($name:ident { $($variant:ident = $text:literal,)+ }) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        pub enum $name {
+            $(#[serde(rename = $text)] $variant,)+
         }
-    }
 
-    fn tool_str(self) -> Option<&'static str> {
-        match self {
-            CrewFeedKind::McpIsolationWarning => Some("mcp_isolation_warning"),
-            CrewFeedKind::ToolFailed => Some("tool_failed"),
-            CrewFeedKind::SetContract => Some("set_contract"),
-            CrewFeedKind::DispatchBuilder => Some("dispatch_builder"),
-            CrewFeedKind::DeclareDone => Some("declare_done"),
-            CrewFeedKind::SendBack => Some("send_back"),
-            CrewFeedKind::Ready => Some("ready"),
-            CrewFeedKind::SubmitReview => Some("submit_review"),
-            CrewFeedKind::RunStopped
-            | CrewFeedKind::BreakerTripped
-            | CrewFeedKind::ApprovalRequested
-            | CrewFeedKind::ApprovalResolved
-            | CrewFeedKind::QuestionAsked
-            | CrewFeedKind::QuestionResolved
-            | CrewFeedKind::UsageLimitWaiting
-            | CrewFeedKind::UsageLimitCancelled => None,
+        impl $name {
+            pub const ALL: [$name; [$($text),+].len()] = [$($name::$variant),+];
+
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    $($name::$variant => $text,)+
+                }
+            }
         }
-    }
+    };
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CrewBoardKind {
-    Note,
-    Question,
-    Guidance,
-    Clarification,
-    Escalation,
-}
+named_kinds!(CrewFeedKind {
+    RunStopped = "run_stopped",
+    BreakerTripped = "breaker_tripped",
+    ApprovalRequested = "approval_requested",
+    ApprovalResolved = "approval_resolved",
+    QuestionAsked = "question_asked",
+    QuestionResolved = "question_resolved",
+    UsageLimitWaiting = "usage_limit_waiting",
+    UsageLimitCancelled = "usage_limit_cancelled",
+    McpIsolationWarning = "mcp_isolation_warning",
+    ToolFailed = "tool_failed",
+    SetContract = "set_contract",
+    DispatchBuilder = "dispatch_builder",
+    DeclareDone = "declare_done",
+    SendBack = "send_back",
+    Ready = "ready",
+    SubmitReview = "submit_review",
+});
 
-impl CrewBoardKind {
-    pub const ALL: [CrewBoardKind; 5] = [
-        CrewBoardKind::Note,
-        CrewBoardKind::Question,
-        CrewBoardKind::Guidance,
-        CrewBoardKind::Clarification,
-        CrewBoardKind::Escalation,
-    ];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            CrewBoardKind::Note => "note",
-            CrewBoardKind::Question => "question",
-            CrewBoardKind::Guidance => "guidance",
-            CrewBoardKind::Clarification => "clarification",
-            CrewBoardKind::Escalation => "escalation",
-        }
-    }
-}
+named_kinds!(CrewBoardKind {
+    Note = "note",
+    Question = "question",
+    Guidance = "guidance",
+    Clarification = "clarification",
+    Escalation = "escalation",
+});
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -656,5 +582,45 @@ mod tests {
         for kind in CrewBoardKind::ALL {
             assert_eq!(serde_json::to_value(kind).unwrap(), kind.as_str());
         }
+    }
+
+    #[test]
+    fn crew_feed_and_board_kind_lists_match_expected_names_and_order() {
+        let feed_names: Vec<&str> = CrewFeedKind::ALL.iter().map(|kind| kind.as_str()).collect();
+        assert_eq!(
+            feed_names,
+            vec![
+                "run_stopped",
+                "breaker_tripped",
+                "approval_requested",
+                "approval_resolved",
+                "question_asked",
+                "question_resolved",
+                "usage_limit_waiting",
+                "usage_limit_cancelled",
+                "mcp_isolation_warning",
+                "tool_failed",
+                "set_contract",
+                "dispatch_builder",
+                "declare_done",
+                "send_back",
+                "ready",
+                "submit_review",
+            ]
+        );
+        let board_names: Vec<&str> = CrewBoardKind::ALL
+            .iter()
+            .map(|kind| kind.as_str())
+            .collect();
+        assert_eq!(
+            board_names,
+            vec![
+                "note",
+                "question",
+                "guidance",
+                "clarification",
+                "escalation",
+            ]
+        );
     }
 }
