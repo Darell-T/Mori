@@ -807,7 +807,7 @@ async fn run_spec_phase(
     tool_events: &mut RunToolReceiver,
 ) -> Result<StepResult<(String, String)>, CrewRunnerError> {
     let spec_path = setup.run_folder.spec_path();
-    let round_prompt = "Begin by writing the spec, calling `set_contract` with the Test command, and calling `dispatch_builder` with clear instructions.";
+    let round_prompt = "Begin by writing the spec.";
     let prompt = role_turn_text(
         &mut setup.members.orchestrator,
         CrewRole::Orchestrator,

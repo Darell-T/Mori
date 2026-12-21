@@ -840,6 +840,12 @@ async fn the_round_2_reviewer_gets_r1_to_r2_and_the_open_ids() {
     assert!(orch_text.contains("claude-sonnet-4-6"), "{orch_text}");
     assert!(orch_text.contains("claude-haiku-4-5"), "{orch_text}");
     assert!(orch_text.contains("low"), "{orch_text}");
+    assert_eq!(orch_text.matches("set_contract").count(), 1, "{orch_text}");
+    assert_eq!(
+        orch_text.matches("dispatch_builder").count(),
+        1,
+        "{orch_text}"
+    );
 
     let spec_path = rig
         .kratos_home
