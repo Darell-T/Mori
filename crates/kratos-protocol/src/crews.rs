@@ -337,27 +337,52 @@ impl CrewFeedKind {
         CrewFeedKind::SubmitReview,
     ];
 
-    const NAMES: [&'static str; 16] = [
-        "run_stopped",
-        "breaker_tripped",
-        "approval_requested",
-        "approval_resolved",
-        "question_asked",
-        "question_resolved",
-        "usage_limit_waiting",
-        "usage_limit_cancelled",
-        "mcp_isolation_warning",
-        "tool_failed",
-        "set_contract",
-        "dispatch_builder",
-        "declare_done",
-        "send_back",
-        "ready",
-        "submit_review",
-    ];
-
     pub fn as_str(self) -> &'static str {
-        Self::NAMES[self as usize]
+        self.lifecycle_str()
+            .or_else(|| self.tool_str())
+            .expect("every CrewFeedKind variant is named")
+    }
+
+    fn lifecycle_str(self) -> Option<&'static str> {
+        match self {
+            CrewFeedKind::RunStopped => Some("run_stopped"),
+            CrewFeedKind::BreakerTripped => Some("breaker_tripped"),
+            CrewFeedKind::ApprovalRequested => Some("approval_requested"),
+            CrewFeedKind::ApprovalResolved => Some("approval_resolved"),
+            CrewFeedKind::QuestionAsked => Some("question_asked"),
+            CrewFeedKind::QuestionResolved => Some("question_resolved"),
+            CrewFeedKind::UsageLimitWaiting => Some("usage_limit_waiting"),
+            CrewFeedKind::UsageLimitCancelled => Some("usage_limit_cancelled"),
+            CrewFeedKind::McpIsolationWarning
+            | CrewFeedKind::ToolFailed
+            | CrewFeedKind::SetContract
+            | CrewFeedKind::DispatchBuilder
+            | CrewFeedKind::DeclareDone
+            | CrewFeedKind::SendBack
+            | CrewFeedKind::Ready
+            | CrewFeedKind::SubmitReview => None,
+        }
+    }
+
+    fn tool_str(self) -> Option<&'static str> {
+        match self {
+            CrewFeedKind::McpIsolationWarning => Some("mcp_isolation_warning"),
+            CrewFeedKind::ToolFailed => Some("tool_failed"),
+            CrewFeedKind::SetContract => Some("set_contract"),
+            CrewFeedKind::DispatchBuilder => Some("dispatch_builder"),
+            CrewFeedKind::DeclareDone => Some("declare_done"),
+            CrewFeedKind::SendBack => Some("send_back"),
+            CrewFeedKind::Ready => Some("ready"),
+            CrewFeedKind::SubmitReview => Some("submit_review"),
+            CrewFeedKind::RunStopped
+            | CrewFeedKind::BreakerTripped
+            | CrewFeedKind::ApprovalRequested
+            | CrewFeedKind::ApprovalResolved
+            | CrewFeedKind::QuestionAsked
+            | CrewFeedKind::QuestionResolved
+            | CrewFeedKind::UsageLimitWaiting
+            | CrewFeedKind::UsageLimitCancelled => None,
+        }
     }
 }
 
@@ -489,14 +514,20 @@ pub enum PartState {
 pub enum UserRequestId {
     Approval(ApprovalId),
     Question(QuestionId),
-    UsageLimit(ContinuationId),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+pub enum UsageLimitResume {
+    At(Option<Timestamp>),
+    NeedsYou(ContinuationId),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum AgentState<Q> {
     Running,
-    PausedForUsageLimit { resumes_at: Option<Timestamp> },
+    PausedForUsageLimit { resume: UsageLimitResume },
     WaitingForUser(NonEmpty<UserRequestId>),
     NeedsYou(Q),
 }

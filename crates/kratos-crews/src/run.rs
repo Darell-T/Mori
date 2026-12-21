@@ -1,7 +1,6 @@
 use std::collections::BTreeSet;
 use std::num::NonZeroU8;
 
-use kratos_protocol::Timestamp;
 pub use kratos_protocol::crews::*;
 use thiserror::Error;
 
@@ -26,7 +25,7 @@ pub enum SpecAnswer {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SpecEvent {
-    UsageLimitHit { resumes_at: Option<Timestamp> },
+    UsageLimitHit { resume: UsageLimitResume },
     UsageLimitResumed,
     UserInputRequested { request: UserRequestId },
     UserInputResolved { request: UserRequestId },
@@ -47,7 +46,7 @@ pub enum BaseBranchEvent {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PartEvent {
     Started,
-    UsageLimitHit { resumes_at: Option<Timestamp> },
+    UsageLimitHit { resume: UsageLimitResume },
     UsageLimitResumed,
     UserInputRequested { request: UserRequestId },
     UserInputResolved { request: UserRequestId },
@@ -67,7 +66,7 @@ pub enum AutoCheckEvent {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReviewEvent {
-    UsageLimitHit { resumes_at: Option<Timestamp> },
+    UsageLimitHit { resume: UsageLimitResume },
     UsageLimitResumed,
     UserInputRequested { request: UserRequestId },
     UserInputResolved { request: UserRequestId },
@@ -77,7 +76,7 @@ pub enum ReviewEvent {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DecisionEvent {
     UsageLimitHit {
-        resumes_at: Option<Timestamp>,
+        resume: UsageLimitResume,
     },
     UsageLimitResumed,
     UserInputRequested {
@@ -102,7 +101,7 @@ pub enum LandingEvent {
     MainUpdateConflict,
     MainUpdateNeedsKeepTestAnswer,
     MainUpdateReady,
-    UsageLimitHit { resumes_at: Option<Timestamp> },
+    UsageLimitHit { resume: UsageLimitResume },
     UsageLimitResumed,
     UserInputRequested { request: UserRequestId },
     UserInputResolved { request: UserRequestId },
@@ -465,9 +464,7 @@ fn apply_writing_spec(
     event: SpecEvent,
 ) -> Result<CrewWork, Refused> {
     let phase = match event {
-        SpecEvent::UsageLimitHit { resumes_at } => {
-            Phase::WritingSpec(pause_agent(agent, resumes_at)?)
-        }
+        SpecEvent::UsageLimitHit { resume } => Phase::WritingSpec(pause_agent(agent, resume)?),
         SpecEvent::UsageLimitResumed => Phase::WritingSpec(resume_agent(agent)?),
         SpecEvent::UserInputRequested { request } => {
             Phase::WritingSpec(wait_for_user(agent, request)?)
@@ -638,7 +635,7 @@ fn apply_builder_agent_part(
     event: PartEvent,
 ) -> Result<AgentState<BuilderQuestion>, Refused> {
     match event {
-        PartEvent::UsageLimitHit { resumes_at } => pause_agent(agent, resumes_at),
+        PartEvent::UsageLimitHit { resume } => pause_agent(agent, resume),
         PartEvent::UsageLimitResumed => resume_agent(agent),
         PartEvent::UserInputRequested { request } => wait_for_user(agent, request),
         PartEvent::UserInputResolved { request } => resolve_user_input(agent, &request),
@@ -762,7 +759,7 @@ fn apply_reviewer_wait(
     event: ReviewEvent,
 ) -> Result<AgentState<ReviewerNeverAsks>, Refused> {
     match event {
-        ReviewEvent::UsageLimitHit { resumes_at } => pause_agent(reviewer, resumes_at),
+        ReviewEvent::UsageLimitHit { resume } => pause_agent(reviewer, resume),
         ReviewEvent::UsageLimitResumed => resume_agent(reviewer),
         ReviewEvent::UserInputRequested { request } => wait_for_user(reviewer, request),
         ReviewEvent::UserInputResolved { request } => resolve_user_input(reviewer, &request),
@@ -797,7 +794,7 @@ fn apply_decision_agent(
     event: DecisionEvent,
 ) -> Result<AgentState<DecisionQuestion>, Refused> {
     match event {
-        DecisionEvent::UsageLimitHit { resumes_at } => pause_agent(decider, resumes_at),
+        DecisionEvent::UsageLimitHit { resume } => pause_agent(decider, resume),
         DecisionEvent::UsageLimitResumed => resume_agent(decider),
         DecisionEvent::UserInputRequested { request } => wait_for_user(decider, request),
         DecisionEvent::UserInputResolved { request } => resolve_user_input(decider, &request),
@@ -939,7 +936,7 @@ fn apply_builder_agent_landing(
     event: LandingEvent,
 ) -> Result<AgentState<BuilderQuestion>, Refused> {
     match event {
-        LandingEvent::UsageLimitHit { resumes_at } => pause_agent(agent, resumes_at),
+        LandingEvent::UsageLimitHit { resume } => pause_agent(agent, resume),
         LandingEvent::UsageLimitResumed => resume_agent(agent),
         LandingEvent::UserInputRequested { request } => wait_for_user(agent, request),
         LandingEvent::UserInputResolved { request } => resolve_user_input(agent, &request),
@@ -951,18 +948,11 @@ fn apply_builder_agent_landing(
 
 fn pause_agent<Q: Clone>(
     agent: &AgentState<Q>,
-    resumes_at: Option<Timestamp>,
+    resume: UsageLimitResume,
 ) -> Result<AgentState<Q>, Refused> {
     match agent {
         AgentState::Running | AgentState::PausedForUsageLimit { .. } => {
-            Ok(AgentState::PausedForUsageLimit { resumes_at })
-        }
-        AgentState::WaitingForUser(pending)
-            if pending
-                .iter()
-                .all(|request| matches!(request, UserRequestId::UsageLimit(_))) =>
-        {
-            Ok(AgentState::PausedForUsageLimit { resumes_at })
+            Ok(AgentState::PausedForUsageLimit { resume })
         }
         _ => Err(Refused::InvalidTransition),
     }
@@ -971,13 +961,6 @@ fn pause_agent<Q: Clone>(
 fn resume_agent<Q: Clone>(agent: &AgentState<Q>) -> Result<AgentState<Q>, Refused> {
     match agent {
         AgentState::PausedForUsageLimit { .. } => Ok(AgentState::Running),
-        AgentState::WaitingForUser(pending)
-            if pending
-                .iter()
-                .all(|request| matches!(request, UserRequestId::UsageLimit(_))) =>
-        {
-            Ok(AgentState::Running)
-        }
         _ => Err(Refused::InvalidTransition),
     }
 }
@@ -988,11 +971,6 @@ fn wait_for_user<Q>(
 ) -> Result<AgentState<Q>, Refused> {
     match agent {
         AgentState::Running => Ok(AgentState::WaitingForUser(NonEmpty::singleton(request))),
-        AgentState::PausedForUsageLimit { .. }
-            if matches!(request, UserRequestId::UsageLimit(_)) =>
-        {
-            Ok(AgentState::WaitingForUser(NonEmpty::singleton(request)))
-        }
         AgentState::WaitingForUser(pending) => {
             let mut next = pending.clone();
             if !next.contains(&request) {

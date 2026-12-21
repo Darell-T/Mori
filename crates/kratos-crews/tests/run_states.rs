@@ -389,7 +389,7 @@ fn stop_run_from_any_live_state_ends_and_keeps_the_phase_snapshot() {
                     work: CrewWork::InPhase(Phase::Reviewing {
                         round: r2,
                         reviewer: AgentState::PausedForUsageLimit {
-                            resumes_at: Some(ts()),
+                            resume: kratos_protocol::crews::UsageLimitResume::At(Some(ts())),
                         },
                     }),
                 },
@@ -1087,7 +1087,7 @@ fn serde_round_trip_preserves_every_state_shape() {
             Phase::Reviewing {
                 round: r2,
                 reviewer: AgentState::PausedForUsageLimit {
-                    resumes_at: Some(ts()),
+                    resume: kratos_protocol::crews::UsageLimitResume::At(Some(ts())),
                 },
             },
         ),
@@ -1140,4 +1140,51 @@ fn serde_round_trip_preserves_every_state_shape() {
         "data": {}
     });
     assert!(serde_json::from_value::<AgentState<ReviewerNeverAsks>>(forbidden_reviewer).is_err());
+}
+
+#[test]
+fn paused_for_usage_limit_tracks_resume_mode_and_refuses_user_requests() {
+    use kratos_protocol::ContinuationId;
+    use kratos_protocol::crews::UsageLimitResume;
+
+    let run = CrewRun::start(CrewMembers::OrchestratorBuilderAndReviewer, one());
+    let at_ts = apply(
+        &run,
+        RunEvent::Phase(PhaseEvent::Spec(SpecEvent::UsageLimitHit {
+            resume: UsageLimitResume::At(Some(ts())),
+        })),
+    )
+    .unwrap();
+    let cont = ContinuationId::new("c-1".to_owned());
+    let needs_you = apply(
+        &at_ts,
+        RunEvent::Phase(PhaseEvent::Spec(SpecEvent::UsageLimitHit {
+            resume: UsageLimitResume::NeedsYou(cont.clone()),
+        })),
+    )
+    .unwrap();
+    assert_eq!(
+        needs_you.state,
+        RunState::NoPrYet(CrewWork::InPhase(Phase::WritingSpec(
+            AgentState::PausedForUsageLimit {
+                resume: UsageLimitResume::NeedsYou(cont),
+            }
+        )))
+    );
+    let refused = apply(
+        &needs_you,
+        RunEvent::Phase(PhaseEvent::Spec(SpecEvent::UserInputRequested {
+            request: UserRequestId::Approval(ApprovalId::new("a-1".to_owned())),
+        })),
+    );
+    assert_eq!(refused, Err(Refused::InvalidTransition));
+    let resumed = apply(
+        &needs_you,
+        RunEvent::Phase(PhaseEvent::Spec(SpecEvent::UsageLimitResumed)),
+    )
+    .unwrap();
+    assert_eq!(
+        resumed.state,
+        RunState::NoPrYet(CrewWork::InPhase(Phase::WritingSpec(AgentState::Running)))
+    );
 }

@@ -12,11 +12,9 @@ use kratos_store::{CrewMemberRecord, NewCrewFinding, NewFeedEntry, Store, StoreE
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::mpsc;
 
 use crate::store_thread::StoreThread;
-
-const EVENT_BUFFER: usize = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum CrewTool {
@@ -173,6 +171,10 @@ impl RunToolReceiver {
     pub fn try_recv(&mut self) -> Result<CrewToolEvent, mpsc::error::TryRecvError> {
         self.rx.try_recv()
     }
+
+    pub async fn recv(&mut self) -> Option<CrewToolEvent> {
+        self.rx.recv().await
+    }
 }
 
 impl Drop for RunToolReceiver {
@@ -192,7 +194,6 @@ impl Drop for RunToolReceiver {
 
 pub struct CrewToolRouter {
     retries: Mutex<HashMap<(ThreadId, CrewTool), MalformedState>>,
-    events: broadcast::Sender<CrewToolEvent>,
     listeners: Arc<Mutex<RunListeners>>,
 }
 
@@ -204,16 +205,10 @@ impl Default for CrewToolRouter {
 
 impl CrewToolRouter {
     pub fn new() -> CrewToolRouter {
-        let (events, _) = broadcast::channel(EVENT_BUFFER);
         CrewToolRouter {
             retries: Mutex::new(HashMap::new()),
-            events,
             listeners: Arc::new(Mutex::new(RunListeners::default())),
         }
-    }
-
-    pub fn subscribe(&self) -> broadcast::Receiver<CrewToolEvent> {
-        self.events.subscribe()
     }
 
     pub fn register_run(&self, run_id: CrewRunId) -> RunToolReceiver {
@@ -340,7 +335,6 @@ impl CrewToolRouter {
             thread_id: member.thread_id.clone(),
             action,
         };
-        let _ = self.events.send(event.clone());
         let mut listeners = self
             .listeners
             .lock()
@@ -919,7 +913,7 @@ mod tests {
     }
 
     #[test]
-    fn per_run_receiver_does_not_drop_events_when_other_runs_overflow_broadcast_buffer() {
+    fn per_run_receiver_isolates_runs_and_delivers_all_events() {
         let router = CrewToolRouter::new();
         let run_a = CrewRunId::new("run-a".to_owned());
         let mut rx_a = router.register_run(run_a.clone());
@@ -932,7 +926,7 @@ mod tests {
                 summary: "ready a".to_owned(),
             },
         );
-        for i in 0..(EVENT_BUFFER + 100) {
+        for i in 0..256 {
             router.emit(
                 &member_b,
                 CrewToolAction::Ready {

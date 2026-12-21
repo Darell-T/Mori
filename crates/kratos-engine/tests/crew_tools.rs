@@ -521,7 +521,7 @@ async fn a_malformed_submit_review_gets_one_retry_then_fails() {
         phase_state(sample_reviewing_phase()),
     )
     .await;
-    let mut events = server.crew_tools.subscribe();
+    let mut events = server.crew_tools.register_run(fixture.run_id.clone());
 
     let (home, port) = (server.home_path.clone(), server.port);
     let reviewer_id = fixture.reviewer.id.clone();
@@ -601,7 +601,7 @@ async fn a_malformed_submit_review_gets_one_retry_then_fails() {
 async fn crew_tools_persist_contracts_findings_and_emit_events() {
     let server = TestServer::start().await;
     let fixture = server.seed_fixture().await;
-    let mut events = server.crew_tools.subscribe();
+    let mut events = server.crew_tools.register_run(fixture.run_id.clone());
 
     let (home, port) = (server.home_path.clone(), server.port);
     let ids = (

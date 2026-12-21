@@ -15,7 +15,7 @@ use kratos_process::OwnedChild;
 use kratos_protocol::crews::{
     AgentState, BreakerTrip, CrewFeedKind, CrewMembers, CrewRole, CrewRun, CrewRunId, CrewWork,
     FindingId, NonEmpty, PartId, PartRun, PartState, Phase, RosterSlotId, Round, RunState,
-    UserRequestId,
+    UsageLimitResume, UserRequestId,
 };
 use kratos_protocol::{
     Approval, ApprovalId, Continuation, ContinuationState, CreateThread, Effort, MessageId,
@@ -166,7 +166,7 @@ impl RoleSession {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ActiveAgentWait {
     Running,
-    PausedForUsageLimit,
+    PausedForUsageLimit(UsageLimitResume),
     WaitingForUser(NonEmpty<UserRequestId>),
 }
 
@@ -203,7 +203,9 @@ fn building_part_wait(parts: &NonEmpty<PartRun>) -> ActiveAgentWait {
 fn agent_wait<Q>(state: &AgentState<Q>) -> ActiveAgentWait {
     match state {
         AgentState::Running | AgentState::NeedsYou(_) => ActiveAgentWait::Running,
-        AgentState::PausedForUsageLimit { .. } => ActiveAgentWait::PausedForUsageLimit,
+        AgentState::PausedForUsageLimit { resume } => {
+            ActiveAgentWait::PausedForUsageLimit(resume.clone())
+        }
         AgentState::WaitingForUser(pending) => ActiveAgentWait::WaitingForUser(pending.clone()),
     }
 }
@@ -1584,20 +1586,10 @@ async fn handle_lifecycle_event(
 
 async fn resume_after_limit_if_needed(turn: &TurnContext<'_>) -> Result<(), CrewRunnerError> {
     let wait = current_agent_wait(turn).await?;
-    if is_usage_limit_wait(&wait) {
+    if matches!(wait, ActiveAgentWait::PausedForUsageLimit(_)) {
         transition(turn.ctx, turn.run_id, limit_resumed_event(turn.phase)).await?;
     }
     Ok(())
-}
-
-fn is_usage_limit_wait(wait: &ActiveAgentWait) -> bool {
-    match wait {
-        ActiveAgentWait::PausedForUsageLimit => true,
-        ActiveAgentWait::WaitingForUser(pending) => pending
-            .iter()
-            .all(|request| matches!(request, UserRequestId::UsageLimit(_))),
-        ActiveAgentWait::Running => false,
-    }
 }
 
 async fn handle_continuation_changed(
@@ -1609,14 +1601,12 @@ async fn handle_continuation_changed(
         && !is_paused_at_continuation_stop(turn.ctx, &session.thread_id, &continuation.turn_id)
             .await?
     {
-        let request = UserRequestId::UsageLimit(continuation.id);
-        if has_pending_request(&current_agent_wait(turn).await?, &request) {
-            transition(
-                turn.ctx,
-                turn.run_id,
-                user_input_resolved_event(turn.phase, request),
-            )
-            .await?;
+        if matches!(
+            current_agent_wait(turn).await?,
+            ActiveAgentWait::PausedForUsageLimit(UsageLimitResume::NeedsYou(ref id))
+                if *id == continuation.id
+        ) {
+            transition(turn.ctx, turn.run_id, limit_resumed_event(turn.phase)).await?;
         }
         return Ok(());
     }
@@ -1648,21 +1638,23 @@ async fn apply_continuation_state(
     session: &RoleSession,
     continuation: &Continuation,
 ) -> Result<(), CrewRunnerError> {
-    let request = UserRequestId::UsageLimit(continuation.id.clone());
     match &continuation.state {
         ContinuationState::Scheduled => {
             transition(
                 turn.ctx,
                 turn.run_id,
-                limit_hit_event(turn.phase, continuation.resets_at.clone()),
+                limit_hit_event(
+                    turn.phase,
+                    UsageLimitResume::At(continuation.resets_at.clone()),
+                ),
             )
             .await?;
         }
         ContinuationState::AwaitingUser { why } => {
-            record_continuation_awaiting_user(turn, session, request, why).await?;
+            record_continuation_awaiting_user(turn, session, continuation.id.clone(), why).await?;
         }
         ContinuationState::Cancelled { reason } => {
-            record_continuation_cancelled(turn, session, request, reason).await?;
+            record_continuation_cancelled(turn, session, &continuation.id, reason).await?;
         }
         ContinuationState::Sent { .. } => {}
     }
@@ -1672,13 +1664,13 @@ async fn apply_continuation_state(
 async fn record_continuation_awaiting_user(
     turn: &TurnContext<'_>,
     session: &RoleSession,
-    request: UserRequestId,
+    continuation_id: kratos_protocol::ContinuationId,
     why: &str,
 ) -> Result<(), CrewRunnerError> {
     transition(
         turn.ctx,
         turn.run_id,
-        user_input_requested_event(turn.phase, request),
+        limit_hit_event(turn.phase, UsageLimitResume::NeedsYou(continuation_id)),
     )
     .await?;
     append_feed_entry(
@@ -1698,16 +1690,15 @@ async fn record_continuation_awaiting_user(
 async fn record_continuation_cancelled(
     turn: &TurnContext<'_>,
     session: &RoleSession,
-    request: UserRequestId,
+    continuation_id: &kratos_protocol::ContinuationId,
     reason: &str,
 ) -> Result<(), CrewRunnerError> {
-    if has_pending_request(&current_agent_wait(turn).await?, &request) {
-        transition(
-            turn.ctx,
-            turn.run_id,
-            user_input_resolved_event(turn.phase, request),
-        )
-        .await?;
+    if matches!(
+        current_agent_wait(turn).await?,
+        ActiveAgentWait::PausedForUsageLimit(UsageLimitResume::NeedsYou(ref id))
+            if id == continuation_id
+    ) {
+        transition(turn.ctx, turn.run_id, limit_resumed_event(turn.phase)).await?;
     }
     append_feed_entry(
         turn.ctx,
@@ -1754,13 +1745,13 @@ async fn handle_thread_resumed(
     session: &mut RoleSession,
 ) -> Result<(), CrewRunnerError> {
     let wait = current_agent_wait(turn).await?;
-    if is_non_limit_user_wait(&wait)
+    if matches!(wait, ActiveAgentWait::WaitingForUser(_))
         || !role_needs_resume_kick(turn.ctx, &session.thread_id).await?
     {
         return Ok(());
     }
     sync_role_session(turn.ctx, session).await?;
-    if is_usage_limit_wait(&wait) {
+    if matches!(wait, ActiveAgentWait::PausedForUsageLimit(_)) {
         transition(turn.ctx, turn.run_id, limit_resumed_event(turn.phase)).await?;
     }
     let text = build_resume_text(turn, session).await?;
@@ -1780,14 +1771,6 @@ async fn role_needs_resume_kick(
         })
         .await
         .map_err(Into::into)
-}
-
-fn is_non_limit_user_wait(wait: &ActiveAgentWait) -> bool {
-    matches!(
-        wait,
-        ActiveAgentWait::WaitingForUser(pending)
-            if !pending.iter().all(|request| matches!(request, UserRequestId::UsageLimit(_)))
-    )
 }
 
 async fn build_resume_text(
@@ -2055,7 +2038,7 @@ async fn handle_thread_paused(
         transition(
             turn.ctx,
             turn.run_id,
-            limit_hit_event(turn.phase, resets_at),
+            limit_hit_event(turn.phase, UsageLimitResume::At(resets_at)),
         )
         .await?;
     }
@@ -2074,11 +2057,9 @@ async fn handle_turn_completed(
     actions: &[CrewToolAction],
 ) -> Result<Option<Vec<CrewToolAction>>, CrewRunnerError> {
     match current_agent_wait(turn).await? {
-        ActiveAgentWait::PausedForUsageLimit => return Ok(None),
+        ActiveAgentWait::PausedForUsageLimit(_) => return Ok(None),
         ActiveAgentWait::WaitingForUser(pending) => {
-            if drain_unclosed_user_requests(turn, session, pending).await? {
-                return Ok(None);
-            }
+            drain_unclosed_user_requests(turn, session, pending).await?;
         }
         ActiveAgentWait::Running => {}
     }
@@ -2091,7 +2072,7 @@ async fn handle_turn_completed(
         transition(
             turn.ctx,
             turn.run_id,
-            limit_hit_event(turn.phase, resets_at),
+            limit_hit_event(turn.phase, UsageLimitResume::At(resets_at)),
         )
         .await?;
         return Ok(None);
@@ -2103,13 +2084,8 @@ async fn drain_unclosed_user_requests(
     turn: &TurnContext<'_>,
     session: &RoleSession,
     pending: NonEmpty<UserRequestId>,
-) -> Result<bool, CrewRunnerError> {
-    let mut still_waiting_on_limit = false;
+) -> Result<(), CrewRunnerError> {
     for request in pending.into_vec() {
-        if matches!(request, UserRequestId::UsageLimit(_)) {
-            still_waiting_on_limit = true;
-            continue;
-        }
         transition(
             turn.ctx,
             turn.run_id,
@@ -2118,7 +2094,7 @@ async fn drain_unclosed_user_requests(
         .await?;
         emit_resolved_request_on_crew(turn, session, request).await?;
     }
-    Ok(still_waiting_on_limit)
+    Ok(())
 }
 
 async fn emit_resolved_request_on_crew(
@@ -2144,7 +2120,6 @@ async fn emit_resolved_request_on_crew(
             thread_id: session.thread_id.clone(),
             question_id,
         },
-        UserRequestId::UsageLimit(_) => return Ok(()),
     };
     turn.ctx
         .hub
@@ -2182,15 +2157,15 @@ fn drain_tool_events(
     }
 }
 
-fn limit_hit_event(phase: TurnPhase, resumes_at: Option<Timestamp>) -> RunEvent {
+fn limit_hit_event(phase: TurnPhase, resume: UsageLimitResume) -> RunEvent {
     let phase_event = match phase {
-        TurnPhase::Spec => PhaseEvent::Spec(SpecEvent::UsageLimitHit { resumes_at }),
+        TurnPhase::Spec => PhaseEvent::Spec(SpecEvent::UsageLimitHit { resume }),
         TurnPhase::Builder => PhaseEvent::Part {
             part_id: PartId::new(SINGLE_PART_ID.to_owned()),
-            event: PartEvent::UsageLimitHit { resumes_at },
+            event: PartEvent::UsageLimitHit { resume },
         },
-        TurnPhase::Review => PhaseEvent::Review(ReviewEvent::UsageLimitHit { resumes_at }),
-        TurnPhase::Decision => PhaseEvent::Decision(DecisionEvent::UsageLimitHit { resumes_at }),
+        TurnPhase::Review => PhaseEvent::Review(ReviewEvent::UsageLimitHit { resume }),
+        TurnPhase::Decision => PhaseEvent::Decision(DecisionEvent::UsageLimitHit { resume }),
     };
     RunEvent::Phase(phase_event)
 }
@@ -2715,7 +2690,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             active_agent_wait(&stored.run, TurnPhase::Spec),
-            ActiveAgentWait::PausedForUsageLimit
+            ActiveAgentWait::PausedForUsageLimit(UsageLimitResume::At(None))
         );
         drop(ctx);
         worker.join().unwrap();

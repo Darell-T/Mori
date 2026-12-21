@@ -32,7 +32,8 @@ use kratos_engine::usage::UsageTracker;
 use kratos_engine::worktrees::Worktrees;
 use kratos_protocol::crews::{
     AgentState, BreakerTrip, CrewFeedKind, CrewRole, CrewRunId, CrewToolRequest, CrewWork,
-    EndReason, PartState, Phase, PhaseSnapshot, RosterSlotId, Round, RunState, UserRequestId,
+    EndReason, PartState, Phase, PhaseSnapshot, RosterSlotId, Round, RunState, UsageLimitResume,
+    UserRequestId,
 };
 use kratos_protocol::{
     AnswerQuestion, ApprovalDecision, ContinuationState, CreateWorkspace, DecideApproval, Effort,
@@ -1509,7 +1510,7 @@ async fn wait_for_approval_id(rig: &TestRig, run_id: &CrewRunId) -> kratos_proto
                             .iter()
                             .find_map(|id| match id {
                                 UserRequestId::Approval(approval_id) => Some(approval_id.clone()),
-                                UserRequestId::Question(_) | UserRequestId::UsageLimit(_) => None,
+                                UserRequestId::Question(_) => None,
                             })
                             .ok_or_else(|| format!("expected approval in {pending:?}")),
                         other => Err(format!("expected WaitingForUser, got {other:?}")),
@@ -1541,7 +1542,7 @@ async fn wait_for_question_id(rig: &TestRig, run_id: &CrewRunId) -> QuestionId {
                             .iter()
                             .find_map(|id| match id {
                                 UserRequestId::Question(question_id) => Some(question_id.clone()),
-                                UserRequestId::Approval(_) | UserRequestId::UsageLimit(_) => None,
+                                UserRequestId::Approval(_) => None,
                             })
                             .ok_or_else(|| format!("expected question in {pending:?}")),
                         other => Err(format!("expected WaitingForUser, got {other:?}")),
@@ -2425,7 +2426,7 @@ async fn wait_for_writing_spec_approval_id(
                     .iter()
                     .find_map(|id| match id {
                         UserRequestId::Approval(id) => Some(id.clone()),
-                        UserRequestId::Question(_) | UserRequestId::UsageLimit(_) => None,
+                        UserRequestId::Question(_) => None,
                     })
                     .ok_or_else(|| format!("expected approval in {pending:?}")),
                 other => Err(format!(
@@ -2687,7 +2688,7 @@ async fn wait_for_builder_resumes_at(
                         if matches!(
                             &parts.head().state,
                             PartState::BuilderWorking(AgentState::PausedForUsageLimit {
-                                resumes_at: Some(ts),
+                                resume: UsageLimitResume::At(Some(ts)),
                             }) if *ts == expected_reset
                         ) =>
                     {
@@ -2702,17 +2703,17 @@ async fn wait_for_builder_resumes_at(
     .expect("run state should carry the real reset timestamp");
 }
 
-async fn wait_for_builder_user_request(
+async fn wait_for_builder_usage_limit_needs_you(
     store: &StoreThread,
     run_id: &CrewRunId,
-    expected_req: &UserRequestId,
+    expected_id: &kratos_protocol::ContinuationId,
 ) {
     tokio::time::timeout(
         Duration::from_secs(5),
         poll_until(|| {
             let lookup = run_id.clone();
             let store = store.clone();
-            let expected_req = expected_req.clone();
+            let expected_id = expected_id.clone();
             async move {
                 let stored = store
                     .call(move |store| store.crew_run(&lookup))
@@ -2722,19 +2723,22 @@ async fn wait_for_builder_user_request(
                     RunState::NoPrYet(CrewWork::InPhase(Phase::Building { parts, .. }))
                         if matches!(
                             &parts.head().state,
-                            PartState::BuilderWorking(AgentState::WaitingForUser(pending))
-                                if pending.contains(&expected_req)
+                            PartState::BuilderWorking(AgentState::PausedForUsageLimit {
+                                resume: UsageLimitResume::NeedsYou(id),
+                            }) if *id == expected_id
                         ) =>
                     {
                         Ok(())
                     }
-                    other => Err(format!("expected WaitingForUser UsageLimit, got {other:?}")),
+                    other => Err(format!(
+                        "expected PausedForUsageLimit::NeedsYou, got {other:?}"
+                    )),
                 }
             }
         }),
     )
     .await
-    .expect("run state should record WaitingForUser for awaiting-user usage limit");
+    .expect("run state should record PausedForUsageLimit::NeedsYou for awaiting-user usage limit");
 }
 
 #[tokio::test]
@@ -3012,12 +3016,7 @@ async fn an_awaiting_user_usage_limit_surfaces_on_crew_thread_and_resumes_when_s
     .await
     .expect("awaiting-user continuation must surface on the crew thread");
 
-    wait_for_builder_user_request(
-        &rig.ctx.store,
-        &run_id,
-        &UserRequestId::UsageLimit(continuation_id.clone()),
-    )
-    .await;
+    wait_for_builder_usage_limit_needs_you(&rig.ctx.store, &run_id, &continuation_id).await;
 
     let status = {
         let client = rig.client.clone();
@@ -3811,12 +3810,7 @@ async fn manual_resume_of_usage_limit_does_not_emit_stale_awaiting_user_event() 
     .await
     .expect("initial awaiting-user continuation must surface on crew thread");
 
-    wait_for_builder_user_request(
-        &rig.ctx.store,
-        &run_id,
-        &UserRequestId::UsageLimit(continuation_id),
-    )
-    .await;
+    wait_for_builder_usage_limit_needs_you(&rig.ctx.store, &run_id, &continuation_id).await;
 
     let status = {
         let client = rig.client.clone();
