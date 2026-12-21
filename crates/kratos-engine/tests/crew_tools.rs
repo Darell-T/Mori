@@ -491,6 +491,12 @@ async fn a_builder_calling_send_message_directly_is_refused() {
 async fn a_malformed_submit_review_gets_one_retry_then_fails() {
     let server = TestServer::start().await;
     let fixture = server.seed_fixture().await;
+    set_run_state(
+        &server.store,
+        &fixture.run_id,
+        phase_state(sample_reviewing_phase()),
+    )
+    .await;
     let mut events = server.crew_tools.subscribe();
 
     let (home, port) = (server.home_path.clone(), server.port);
@@ -579,36 +585,69 @@ async fn crew_tools_persist_contracts_findings_and_emit_events() {
         fixture.builder.id.clone(),
         fixture.reviewer.id.clone(),
     );
-    let results = run_mcp(move || {
-        let mut orch = McpClient::start(&home, port, &ids.0);
-        let mut builder = McpClient::start(&home, port, &ids.1);
-        let mut reviewer = McpClient::start(&home, port, &ids.2);
-        let contract = orch.call_tool("set_contract", json!({ "test_command": "cargo test" }));
-        let dispatch = orch.call_tool(
+    let results = [
+        call_as(
+            &home,
+            port,
+            &ids.0,
+            "set_contract",
+            json!({ "test_command": "cargo test" }),
+        )
+        .await,
+        call_as(
+            &home,
+            port,
+            &ids.0,
             "dispatch_builder",
             json!({ "instructions": "Implement add()" }),
-        );
-        let ready = builder.call_tool("ready", json!({ "summary": "Implemented add()" }));
-        let review_one = reviewer.call_tool(
+        )
+        .await,
+        call_in_phase(
+            &server,
+            &fixture.run_id,
+            sample_building_phase(),
+            &ids.1,
+            "ready",
+            json!({ "summary": "Implemented add()" }),
+        )
+        .await,
+        call_in_phase(
+            &server,
+            &fixture.run_id,
+            sample_reviewing_phase(),
+            &ids.2,
             "submit_review",
             json!({ "summary": "One blocker", "findings": [sample_finding("off by one")] }),
-        );
-        let send_back = orch.call_tool("send_back", json!({ "feedback": "Fix F1" }));
-        let review_two = reviewer.call_tool(
+        )
+        .await,
+        call_in_phase(
+            &server,
+            &fixture.run_id,
+            sample_deciding_phase(),
+            &ids.0,
+            "send_back",
+            json!({ "feedback": "Fix F1" }),
+        )
+        .await,
+        call_in_phase(
+            &server,
+            &fixture.run_id,
+            sample_reviewing_phase(),
+            &ids.2,
             "submit_review",
-            json!({
-                "summary": "All clear",
-                "findings": [],
-                "resolved_finding_ids": ["F1"]
-            }),
-        );
-        let done = orch.call_tool("declare_done", json!({ "summary": "Ready for user" }));
-        vec![
-            contract, dispatch, ready, review_one, send_back, review_two, done,
-        ]
-    })
-    .await
-    .unwrap();
+            json!({ "summary": "All clear", "findings": [], "resolved_finding_ids": ["F1"] }),
+        )
+        .await,
+        call_in_phase(
+            &server,
+            &fixture.run_id,
+            sample_deciding_phase(),
+            &ids.0,
+            "declare_done",
+            json!({ "summary": "Ready for user" }),
+        )
+        .await,
+    ];
 
     for (index, (body, is_error)) in results.iter().enumerate() {
         assert!(!is_error, "call {index} failed: {body}");
@@ -666,6 +705,211 @@ async fn crew_tools_persist_contracts_findings_and_emit_events() {
         ]
     );
 
+    server.stop().await;
+}
+
+async fn call_as(
+    home: &Path,
+    port: u16,
+    thread_id: &ThreadId,
+    name: &'static str,
+    arguments: Value,
+) -> (Value, bool) {
+    let home = home.to_path_buf();
+    let thread_id = thread_id.clone();
+    run_mcp(move || {
+        let mut client = McpClient::start(&home, port, &thread_id);
+        client.call_tool(name, arguments)
+    })
+    .await
+    .unwrap()
+}
+
+async fn call_in_phase(
+    server: &TestServer,
+    run_id: &CrewRunId,
+    phase: kratos_protocol::crews::Phase,
+    thread_id: &ThreadId,
+    name: &'static str,
+    arguments: Value,
+) -> (Value, bool) {
+    set_run_state(&server.store, run_id, phase_state(phase)).await;
+    call_as(&server.home_path, server.port, thread_id, name, arguments).await
+}
+
+async fn set_run_state(
+    store: &StoreThread,
+    run_id: &CrewRunId,
+    state: kratos_protocol::crews::RunState,
+) {
+    let run_id = run_id.clone();
+    store
+        .call(move |store| {
+            store
+                .transition_crew_run::<&'static str>(&run_id, |run| {
+                    Ok(CrewRun {
+                        state: state.clone(),
+                        ..run.clone()
+                    })
+                })
+                .map(drop)
+        })
+        .await
+        .unwrap();
+}
+
+fn phase_state(phase: kratos_protocol::crews::Phase) -> kratos_protocol::crews::RunState {
+    kratos_protocol::crews::RunState::NoPrYet(kratos_protocol::crews::CrewWork::InPhase(phase))
+}
+
+fn sample_building_phase() -> kratos_protocol::crews::Phase {
+    kratos_protocol::crews::Phase::Building {
+        round: kratos_protocol::crews::Round::FIRST,
+        parts: kratos_protocol::crews::NonEmpty::singleton(kratos_protocol::crews::PartRun {
+            part_id: kratos_protocol::crews::PartId::new("part-1".to_owned()),
+            builder: RosterSlotId::new("builder".to_owned()),
+            state: kratos_protocol::crews::PartState::BuilderWorking(
+                kratos_protocol::crews::AgentState::Running,
+            ),
+        }),
+    }
+}
+
+fn sample_reviewing_phase() -> kratos_protocol::crews::Phase {
+    kratos_protocol::crews::Phase::Reviewing {
+        round: kratos_protocol::crews::Round::FIRST,
+        reviewer: kratos_protocol::crews::AgentState::Running,
+    }
+}
+
+fn sample_deciding_phase() -> kratos_protocol::crews::Phase {
+    kratos_protocol::crews::Phase::DecidingAfterReview {
+        round: kratos_protocol::crews::Round::FIRST,
+        decider: kratos_protocol::crews::AgentState::Running,
+    }
+}
+
+#[tokio::test]
+async fn malformed_retry_resets_after_failure() {
+    let server = TestServer::start().await;
+    let fixture = server.seed_fixture().await;
+    set_run_state(
+        &server.store,
+        &fixture.run_id,
+        phase_state(sample_reviewing_phase()),
+    )
+    .await;
+
+    let (home, port) = (server.home_path.clone(), server.port);
+    let reviewer_id = fixture.reviewer.id.clone();
+    let (first, second, third) = run_mcp(move || {
+        let mut reviewer = McpClient::start(&home, port, &reviewer_id);
+        let first = reviewer.call_tool("submit_review", json!({ "summary": "missing findings" }));
+        let second = reviewer.call_tool("submit_review", json!({ "summary": "still bad" }));
+        let third = reviewer.call_tool("submit_review", json!({ "summary": "next attempt bad" }));
+        (first, second, third)
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(first.0["status"], "retry_malformed", "{}", first.0);
+    assert_eq!(second.0["status"], "failed_malformed", "{}", second.0);
+    assert_eq!(third.0["status"], "retry_malformed", "{}", third.0);
+    assert_eq!(third.0["retriesRemaining"], 1);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn tools_are_refused_in_the_wrong_step_or_after_run_ended() {
+    let server = TestServer::start().await;
+    let fixture = server.seed_fixture().await;
+
+    let (home, port) = (server.home_path.clone(), server.port);
+    let ids = (
+        fixture.orchestrator.id.clone(),
+        fixture.builder.id.clone(),
+        fixture.reviewer.id.clone(),
+    );
+    let wrong_step = run_mcp({
+        let ids = ids.clone();
+        move || {
+            let mut orch = McpClient::start(&home, port, &ids.0);
+            let mut builder = McpClient::start(&home, port, &ids.1);
+            let mut reviewer = McpClient::start(&home, port, &ids.2);
+            (
+                builder.call_tool("ready", json!({ "summary": "too early" })),
+                reviewer.call_tool("submit_review", json!({ "summary": "ok", "findings": [] })),
+                orch.call_tool("send_back", json!({ "feedback": "no review yet" })),
+                orch.call_tool("declare_done", json!({ "summary": "not reviewed" })),
+            )
+        }
+    })
+    .await
+    .unwrap();
+    for (label, (body, is_error)) in [
+        ("ready in WritingSpec", wrong_step.0),
+        ("submit_review in WritingSpec", wrong_step.1),
+        ("send_back in WritingSpec", wrong_step.2),
+        ("declare_done in WritingSpec", wrong_step.3),
+    ] {
+        assert!(is_error, "{label} should be refused: {body}");
+    }
+
+    set_run_state(
+        &server.store,
+        &fixture.run_id,
+        kratos_protocol::crews::RunState::NoPrYet(kratos_protocol::crews::CrewWork::Finished),
+    )
+    .await;
+    let (home, port) = (server.home_path.clone(), server.port);
+    let ids_finished = ids.clone();
+    let finished_done = run_mcp(move || {
+        let mut orch = McpClient::start(&home, port, &ids_finished.0);
+        orch.call_tool("declare_done", json!({ "summary": "already finished" }))
+    })
+    .await
+    .unwrap();
+    assert!(
+        finished_done.1,
+        "declare_done when Finished should be refused: {}",
+        finished_done.0
+    );
+
+    set_run_state(
+        &server.store,
+        &fixture.run_id,
+        kratos_protocol::crews::RunState::Ended {
+            ended_in: kratos_protocol::crews::PhaseSnapshot::WritingSpec,
+            reason: kratos_protocol::crews::EndReason::StoppedByYou,
+        },
+    )
+    .await;
+    let (home, port) = (server.home_path.clone(), server.port);
+    let after_end = run_mcp(move || {
+        let mut orch = McpClient::start(&home, port, &ids.0);
+        let mut builder = McpClient::start(&home, port, &ids.1);
+        let mut reviewer = McpClient::start(&home, port, &ids.2);
+        (
+            orch.call_tool("set_contract", json!({ "test_command": "cargo test" })),
+            orch.call_tool("dispatch_builder", json!({ "instructions": "go" })),
+            builder.call_tool("ready", json!({ "summary": "done" })),
+            reviewer.call_tool("submit_review", json!({ "summary": "ok", "findings": [] })),
+            orch.call_tool("send_back", json!({ "feedback": "fix" })),
+            orch.call_tool("declare_done", json!({ "summary": "done" })),
+        )
+    })
+    .await
+    .unwrap();
+    for (label, (body, is_error)) in [
+        ("set_contract after end", after_end.0),
+        ("dispatch_builder after end", after_end.1),
+        ("ready after end", after_end.2),
+        ("submit_review after end", after_end.3),
+        ("send_back after end", after_end.4),
+        ("declare_done after end", after_end.5),
+    ] {
+        assert!(is_error, "{label} should be refused: {body}");
+    }
     server.stop().await;
 }
 

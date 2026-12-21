@@ -4,8 +4,8 @@ use std::sync::{Mutex, PoisonError};
 
 use kratos_crews::findings::{FindingReport, FindingStatus, StoredFinding};
 use kratos_protocol::crews::{
-    CrewRole, CrewRun, CrewToolOutcome, CrewToolRequest, CrewWork, FindingId, Phase, Round,
-    RunState,
+    CrewRole, CrewRun, CrewToolOutcome, CrewToolRequest, CrewWork, FindingId, LandingStep, Phase,
+    Round, RunState,
 };
 use kratos_protocol::{RequiredText, ThreadId};
 use kratos_store::{CrewMemberRecord, NewCrewFinding, NewFeedEntry, Store, StoreError};
@@ -18,14 +18,90 @@ use crate::store_thread::StoreThread;
 
 const EVENT_BUFFER: usize = 128;
 
-const ORCHESTRATOR_TOOLS: [&str; 4] = [
-    "declare_done",
-    "dispatch_builder",
-    "send_back",
-    "set_contract",
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CrewTool {
+    DeclareDone,
+    DispatchBuilder,
+    SendBack,
+    SetContract,
+    Ready,
+    SubmitReview,
+}
+
+impl CrewTool {
+    fn name(self) -> &'static str {
+        match self {
+            CrewTool::DeclareDone => "declare_done",
+            CrewTool::DispatchBuilder => "dispatch_builder",
+            CrewTool::SendBack => "send_back",
+            CrewTool::SetContract => "set_contract",
+            CrewTool::Ready => "ready",
+            CrewTool::SubmitReview => "submit_review",
+        }
+    }
+
+    fn from_name(name: &str) -> Option<CrewTool> {
+        match name {
+            "declare_done" => Some(CrewTool::DeclareDone),
+            "dispatch_builder" => Some(CrewTool::DispatchBuilder),
+            "send_back" => Some(CrewTool::SendBack),
+            "set_contract" => Some(CrewTool::SetContract),
+            "ready" => Some(CrewTool::Ready),
+            "submit_review" => Some(CrewTool::SubmitReview),
+            _ => None,
+        }
+    }
+
+    fn owner(self) -> CrewRole {
+        match self {
+            CrewTool::DeclareDone
+            | CrewTool::DispatchBuilder
+            | CrewTool::SendBack
+            | CrewTool::SetContract => CrewRole::Orchestrator,
+            CrewTool::Ready => CrewRole::Builder,
+            CrewTool::SubmitReview => CrewRole::Reviewer,
+        }
+    }
+
+    fn definition(self) -> Value {
+        let (description, schema) = match self {
+            CrewTool::DeclareDone => (
+                "Declare the crew run ready for the user after review passes.",
+                one_string_schema("summary"),
+            ),
+            CrewTool::DispatchBuilder => (
+                "Dispatch the Builder with instructions for the work.",
+                one_string_schema("instructions"),
+            ),
+            CrewTool::SendBack => (
+                "Send the work back to the Builder with review feedback.",
+                one_string_schema("feedback"),
+            ),
+            CrewTool::SetContract => (
+                "Record the Test command contract for the crew run.",
+                one_string_schema("test_command"),
+            ),
+            CrewTool::Ready => (
+                "Report that the Builder's round is ready for checks and review.",
+                one_string_schema("summary"),
+            ),
+            CrewTool::SubmitReview => (
+                "Submit typed review findings for the current round.",
+                submit_review_schema(),
+            ),
+        };
+        json!({ "name": self.name(), "description": description, "inputSchema": schema })
+    }
+}
+
+const ORCHESTRATOR_TOOLS: [CrewTool; 4] = [
+    CrewTool::DeclareDone,
+    CrewTool::DispatchBuilder,
+    CrewTool::SendBack,
+    CrewTool::SetContract,
 ];
-const BUILDER_TOOLS: [&str; 1] = ["ready"];
-const REVIEWER_TOOLS: [&str; 1] = ["submit_review"];
+const BUILDER_TOOLS: [CrewTool; 1] = [CrewTool::Ready];
+const REVIEWER_TOOLS: [CrewTool; 1] = [CrewTool::SubmitReview];
 
 enum PersistOutcome {
     Accepted {
@@ -104,13 +180,6 @@ impl CrewToolRouter {
         self.events.subscribe()
     }
 
-    pub fn reset_thread(&self, thread_id: &ThreadId) {
-        self.retries
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|(id, _), _| id != thread_id);
-    }
-
     pub async fn call(
         &self,
         store: &StoreThread,
@@ -118,12 +187,20 @@ impl CrewToolRouter {
         request: CrewToolRequest,
     ) -> Result<CrewToolOutcome, StoreError> {
         let CrewToolRequest { name, arguments } = request;
-        if !role_owns_tool(member.role, &name) {
+        let Some(tool) = CrewTool::from_name(&name).filter(|tool| tool.owner() == member.role)
+        else {
             return Ok(CrewToolOutcome::Refused {
                 error: format!("Crew role `{}` cannot call `{name}`.", member.role.as_str()),
             });
+        };
+        let lookup_run = member.run_id.clone();
+        let stored_run = store.call(move |store| store.crew_run(&lookup_run)).await?;
+        if !tool_allowed_in_run(tool, &stored_run.run) {
+            return Ok(CrewToolOutcome::Refused {
+                error: format!("Tool `{name}` cannot be called in the run's current step."),
+            });
         }
-        let parsed = match parse_call(&name, arguments) {
+        let parsed = match parse_call(tool, arguments) {
             Ok(parsed) => {
                 self.clear_retry(&member.thread_id, &name);
                 parsed
@@ -161,7 +238,10 @@ impl CrewToolRouter {
                     retries.insert(key, MalformedState::RetryUsed);
                     true
                 }
-                Some(MalformedState::RetryUsed) => false,
+                Some(MalformedState::RetryUsed) => {
+                    retries.remove(&key);
+                    false
+                }
             }
         };
         if first_attempt {
@@ -199,65 +279,44 @@ impl CrewToolRouter {
 }
 
 pub fn is_crew_tool(name: &str) -> bool {
-    ORCHESTRATOR_TOOLS.contains(&name)
-        || BUILDER_TOOLS.contains(&name)
-        || REVIEWER_TOOLS.contains(&name)
+    CrewTool::from_name(name).is_some()
 }
 
 pub fn tools_for_role(role: CrewRole) -> Vec<Value> {
-    let names: &[&str] = match role {
+    let tools: &[CrewTool] = match role {
         CrewRole::Orchestrator => &ORCHESTRATOR_TOOLS,
         CrewRole::Builder => &BUILDER_TOOLS,
         CrewRole::Reviewer => &REVIEWER_TOOLS,
     };
-    names.iter().map(|name| tool_definition(name)).collect()
+    tools.iter().copied().map(CrewTool::definition).collect()
 }
 
-fn role_owns_tool(role: CrewRole, name: &str) -> bool {
-    match role {
-        CrewRole::Orchestrator => ORCHESTRATOR_TOOLS.contains(&name),
-        CrewRole::Builder => BUILDER_TOOLS.contains(&name),
-        CrewRole::Reviewer => REVIEWER_TOOLS.contains(&name),
-    }
-}
-
-fn tool_definition(name: &str) -> Value {
-    let (description, schema) = match name {
-        "declare_done" => (
-            "Declare the crew run ready for the user after review passes.",
-            one_string_schema("summary"),
-        ),
-        "dispatch_builder" => (
-            "Dispatch the Builder with instructions for the work.",
-            one_string_schema("instructions"),
-        ),
-        "send_back" => (
-            "Send the work back to the Builder with review feedback.",
-            one_string_schema("feedback"),
-        ),
-        "set_contract" => (
-            "Record the Test command contract for the crew run.",
-            one_string_schema("test_command"),
-        ),
-        "ready" => (
-            "Report that the Builder's round is ready for checks and review.",
-            one_string_schema("summary"),
-        ),
-        "submit_review" => (
-            "Submit typed review findings for the current round.",
-            submit_review_schema(),
-        ),
-        other => unreachable_tool_schema(other),
+fn tool_allowed_in_run(tool: CrewTool, run: &CrewRun) -> bool {
+    let (RunState::NoPrYet(CrewWork::InPhase(phase))
+    | RunState::PrOpen {
+        work: CrewWork::InPhase(phase),
+        ..
+    }) = &run.state
+    else {
+        return false;
     };
-    json!({ "name": name, "description": description, "inputSchema": schema })
-}
-
-fn unreachable_tool_schema(name: &str) -> (&'static str, Value) {
-    debug_assert!(false, "unknown crew tool schema requested: {name}");
-    (
-        "",
-        json!({ "type": "object", "additionalProperties": false }),
-    )
+    match tool {
+        CrewTool::SetContract | CrewTool::DispatchBuilder => {
+            matches!(phase, Phase::WritingSpec(_))
+        }
+        CrewTool::Ready => matches!(
+            phase,
+            Phase::Building { .. }
+                | Phase::Landing(
+                    LandingStep::FixingConflictWithMain(_)
+                        | LandingStep::FittingFinishLineTestIntoSuite(_)
+                )
+        ),
+        CrewTool::SubmitReview => matches!(phase, Phase::Reviewing { .. }),
+        CrewTool::SendBack | CrewTool::DeclareDone => {
+            matches!(phase, Phase::DecidingAfterReview { .. })
+        }
+    }
 }
 
 fn one_string_schema(field: &str) -> Value {
@@ -371,19 +430,18 @@ fn parse_input<T: DeserializeOwned>(arguments: Value) -> Result<T, String> {
     serde_json::from_value(arguments).map_err(|error| format!("Invalid arguments: {error}"))
 }
 
-fn parse_call(name: &str, arguments: Value) -> Result<ParsedCall, String> {
-    match name {
-        "set_contract" => parse_input(arguments).map(ParsedCall::SetContract),
-        "dispatch_builder" => parse_input(arguments).map(ParsedCall::DispatchBuilder),
-        "declare_done" => parse_input(arguments).map(ParsedCall::DeclareDone),
-        "send_back" => parse_input(arguments).map(ParsedCall::SendBack),
-        "ready" => parse_input(arguments).map(ParsedCall::Ready),
-        "submit_review" => {
+fn parse_call(tool: CrewTool, arguments: Value) -> Result<ParsedCall, String> {
+    match tool {
+        CrewTool::SetContract => parse_input(arguments).map(ParsedCall::SetContract),
+        CrewTool::DispatchBuilder => parse_input(arguments).map(ParsedCall::DispatchBuilder),
+        CrewTool::DeclareDone => parse_input(arguments).map(ParsedCall::DeclareDone),
+        CrewTool::SendBack => parse_input(arguments).map(ParsedCall::SendBack),
+        CrewTool::Ready => parse_input(arguments).map(ParsedCall::Ready),
+        CrewTool::SubmitReview => {
             let input: SubmitReviewInput = parse_input(arguments)?;
             validate_findings(&input.findings)?;
             Ok(ParsedCall::SubmitReview(input))
         }
-        other => Err(format!("Unknown crew tool `{other}`")),
     }
 }
 
@@ -468,6 +526,12 @@ fn persist_declare_done(
     member: &CrewMemberRecord,
     input: DeclareDoneInput,
 ) -> Result<PersistOutcome, StoreError> {
+    let stored_run = store.crew_run(&member.run_id)?;
+    if !tool_allowed_in_run(CrewTool::DeclareDone, &stored_run.run) {
+        return Ok(PersistOutcome::Refused {
+            error: "Tool `declare_done` cannot be called in the run's current step.".to_owned(),
+        });
+    }
     let blockers = open_blocker_ids(store, &member.run_id)?;
     if !blockers.is_empty() {
         return Ok(PersistOutcome::Refused {
@@ -707,13 +771,14 @@ mod tests {
         for role in CrewRole::ALL {
             for tool in tools_for_role(role) {
                 let name = tool["name"].as_str().unwrap();
+                let crew_tool = CrewTool::from_name(name).unwrap();
                 let valid = cases
                     .iter()
                     .find(|(case_name, _)| *case_name == name)
                     .map(|(_, value)| value.clone())
                     .unwrap();
                 assert!(is_crew_tool(name));
-                assert!(parse_call(name, valid).is_ok(), "{name} should parse");
+                assert!(parse_call(crew_tool, valid).is_ok(), "{name} should parse");
 
                 let schema = &tool["inputSchema"];
                 let required = schema["required"].as_array().unwrap();
@@ -727,7 +792,7 @@ mod tests {
                         .clone();
                     missing.as_object_mut().unwrap().remove(field_name);
                     assert!(
-                        parse_call(name, missing).is_err(),
+                        parse_call(crew_tool, missing).is_err(),
                         "{name} missing {field_name} must fail"
                     );
                 }
@@ -742,7 +807,10 @@ mod tests {
                     .as_object_mut()
                     .unwrap()
                     .insert("unexpected".to_owned(), json!(true));
-                assert!(parse_call(name, extra).is_err(), "{name} extra must fail");
+                assert!(
+                    parse_call(crew_tool, extra).is_err(),
+                    "{name} extra must fail"
+                );
             }
         }
     }
