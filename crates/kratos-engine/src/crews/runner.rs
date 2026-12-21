@@ -249,7 +249,14 @@ impl CrewRunner {
         let final_run = match execute_run(ctx, &config, &mut setup, &mut tool_events).await {
             Ok(run) => run,
             Err(error) => {
-                let _ = transition(ctx, &setup.run_id, RunEvent::End(EndEvent::StopOnError)).await;
+                let _ = stop_run_on_error(
+                    ctx,
+                    &setup.run_id,
+                    &config.orchestrator.slot_id,
+                    CrewRole::Orchestrator,
+                    &error.to_string(),
+                )
+                .await;
                 return Err(error);
             }
         };
@@ -330,16 +337,7 @@ async fn stop_run_on_error(
     role: CrewRole,
     reason: &str,
 ) -> Result<StoredCrewRun, CrewRunnerError> {
-    let feed_run_id = run_id.clone();
-    let entry = NewFeedEntry {
-        slot_id: slot_id.clone(),
-        role,
-        kind: "run_stopped".to_owned(),
-        summary: reason.to_owned(),
-    };
-    ctx.store
-        .call(move |store| store.append_crew_feed(&feed_run_id, &entry).map(drop))
-        .await?;
+    append_feed_entry(ctx, run_id, slot_id, role, "run_stopped", reason.to_owned()).await?;
     transition(ctx, run_id, RunEvent::End(EndEvent::StopOnError)).await
 }
 
@@ -1704,7 +1702,7 @@ async fn open_findings(
             continue;
         }
         open.push(record.finding_id);
-        if stored.report.can_block() {
+        if stored.is_open_blocker() {
             blockers.push(record.finding_id);
         }
     }

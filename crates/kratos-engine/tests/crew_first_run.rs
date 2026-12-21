@@ -2269,3 +2269,73 @@ async fn a_codex_role_approval_records_waiting_emits_crew_event_and_resumes_when
     assert_eq!(result.run.run.state, RunState::NoPrYet(CrewWork::Finished));
     rig.stop().await;
 }
+
+#[tokio::test]
+async fn runner_error_records_run_stopped_feed_entry_with_error_reason() {
+    let rig = TestRig::start(pass_command()).await;
+    let ctx = rig.ctx.clone();
+    let config = rig.launch_config("Fail builder turn.", "runner-error-feed");
+    let mut run_task = tokio::spawn(async move { CrewRunner::start_and_run(&ctx, config).await });
+
+    let orch_launch = rig.wait_launch(0, &mut run_task).await;
+    let mut orch_seen = HashSet::new();
+    let (run_id, _) =
+        write_spec_and_dispatch(&rig, &orch_launch, &mut orch_seen, pass_command(), true).await;
+
+    let builder_launch = rig.wait_launch(1, &mut run_task).await;
+    let mut builder_seen = HashSet::new();
+    let (b1, _) = next_user_message(&builder_launch, &mut builder_seen).await;
+    emit_init(&builder_launch).await;
+    emit_accept(&builder_launch, &b1).await;
+    fake_rpc(
+        builder_launch.port,
+        "test/emit",
+        json!({
+            "message": {
+                "type": "result",
+                "subtype": "error_during_execution",
+                "is_error": true,
+                "errors": ["builder crashed"],
+                "user_message_uuids": [b1]
+            }
+        }),
+    )
+    .await
+    .unwrap();
+
+    let err = run_task.await.unwrap().unwrap_err();
+    assert!(
+        matches!(err, CrewRunnerError::TurnFailed(_)),
+        "expected TurnFailed, got {err:?}"
+    );
+
+    let lookup_run = run_id.clone();
+    let (stored, feed) = rig
+        .ctx
+        .store
+        .call(move |store| {
+            Ok::<_, kratos_store::StoreError>((
+                store.crew_run(&lookup_run)?,
+                store.crew_feed(&lookup_run)?,
+            ))
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        stored.run.state,
+        RunState::Ended {
+            ended_in: PhaseSnapshot::Building(Round::FIRST),
+            reason: EndReason::StoppedOnError,
+        }
+    );
+    let stopped = feed
+        .iter()
+        .find(|entry| entry.kind == "run_stopped")
+        .expect("expected run_stopped feed entry with error reason");
+    assert!(
+        stopped.summary.contains("builder crashed"),
+        "expected error text in summary, got {:?}",
+        stopped.summary
+    );
+    rig.stop().await;
+}

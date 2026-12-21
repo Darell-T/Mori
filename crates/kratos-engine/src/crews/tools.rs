@@ -556,7 +556,7 @@ fn open_blocker_ids(
         let Ok(stored) = serde_json::from_value::<StoredFinding>(record.payload) else {
             continue;
         };
-        if stored.status == FindingStatus::Open && stored.report.can_block() {
+        if stored.is_open_blocker() {
             ids.push(record.finding_id.to_string());
         }
     }
@@ -691,7 +691,7 @@ fn resolve_existing_findings(
 fn count_open_blockers<'a>(payloads: impl Iterator<Item = &'a Value>) -> usize {
     payloads
         .filter_map(|payload| serde_json::from_value::<StoredFinding>(payload.clone()).ok())
-        .filter(|stored| stored.status == FindingStatus::Open && stored.report.can_block())
+        .filter(StoredFinding::is_open_blocker)
         .count()
 }
 

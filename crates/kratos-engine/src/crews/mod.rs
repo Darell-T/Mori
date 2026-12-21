@@ -27,13 +27,6 @@ impl ThreadKind {
     pub fn is_crew(&self) -> bool {
         matches!(self, ThreadKind::Crew(_))
     }
-
-    pub fn crew_member(&self) -> Option<&CrewMemberRecord> {
-        match self {
-            ThreadKind::Normal => None,
-            ThreadKind::Crew(member) => Some(member),
-        }
-    }
 }
 
 pub async fn thread_kind(

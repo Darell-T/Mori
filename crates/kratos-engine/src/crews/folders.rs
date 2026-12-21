@@ -107,7 +107,10 @@ pub struct RoleCopy {
     pub role: CrewRole,
     pub path: PathBuf,
     pub commit: String,
-    pub build_dir: PathBuf,
+}
+
+fn copies_root(kratos_home: &Path, run_id: &CrewRunId) -> PathBuf {
+    kratos_home.join("crew-copies").join(run_id.as_str())
 }
 
 pub fn builder_build_dir(
@@ -115,9 +118,7 @@ pub fn builder_build_dir(
     run_id: &CrewRunId,
     slot_id: &RosterSlotId,
 ) -> PathBuf {
-    kratos_home
-        .join("crew-copies")
-        .join(run_id.as_str())
+    copies_root(kratos_home, run_id)
         .join("builds")
         .join("builders")
         .join(slot_id.as_str())
@@ -202,32 +203,11 @@ impl CrewFolders {
         role: CrewRole,
         target_ref: &str,
     ) -> Result<RoleCopy, CrewFolderError> {
-        let name = role.as_str();
-        let path = self.copies_root().join(name);
+        let path = copies_root(&self.kratos_home, &self.run_id).join(role.as_str());
         let commit = worktrees
             .sync_detached_copy(&self.project, &path, target_ref)
             .await?;
-        let build_dir = self.ensure_build_dir("roles", name).await?;
-        Ok(RoleCopy {
-            role,
-            path,
-            commit,
-            build_dir,
-        })
-    }
-
-    async fn ensure_build_dir(&self, group: &str, name: &str) -> Result<PathBuf, CrewFolderError> {
-        let build_dir = self.copies_root().join("builds").join(group).join(name);
-        tokio::fs::create_dir_all(&build_dir)
-            .await
-            .map_err(|source| io_error(&build_dir, source))?;
-        Ok(build_dir)
-    }
-
-    fn copies_root(&self) -> PathBuf {
-        self.kratos_home
-            .join("crew-copies")
-            .join(self.run_id.as_str())
+        Ok(RoleCopy { role, path, commit })
     }
 }
 

@@ -209,15 +209,8 @@ async fn each_crew_worktree_gets_its_own_build_folder() {
     assert_eq!(work_dirs.len(), 4);
     assert!(work_dirs.iter().all(|dir| dir.is_dir()));
 
-    let build_dirs: HashSet<_> = [
-        &b1.build_dir,
-        &b2.build_dir,
-        &orch.build_dir,
-        &rev.build_dir,
-    ]
-    .into_iter()
-    .collect();
-    assert_eq!(build_dirs.len(), 4);
+    let build_dirs: HashSet<_> = [&b1.build_dir, &b2.build_dir].into_iter().collect();
+    assert_eq!(build_dirs.len(), 2);
     let repo_target = repo.path().join("target");
     for dir in &build_dirs {
         assert!(dir.is_dir());

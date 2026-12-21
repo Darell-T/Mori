@@ -69,6 +69,12 @@ pub struct StoredFinding {
     pub report: FindingReport,
 }
 
+impl StoredFinding {
+    pub fn is_open_blocker(&self) -> bool {
+        self.status == FindingStatus::Open && self.report.can_block()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -99,5 +105,30 @@ mod tests {
         }
         let bad = serde_json::json!({ "status": "unknown", "report": report });
         assert!(serde_json::from_value::<StoredFinding>(bad).is_err());
+    }
+
+    #[test]
+    fn is_open_blocker_requires_open_important_non_design() {
+        let make = |status, severity, kind| StoredFinding {
+            status,
+            report: FindingReport {
+                severity,
+                kind,
+                class: "logic".to_owned(),
+                location: Location {
+                    path: "src/lib.rs".to_owned(),
+                    line: 1,
+                },
+                problem: "p".to_owned(),
+                evidence: "e".to_owned(),
+                fixed_when: "f".to_owned(),
+                probes: vec!["cargo test".to_owned()],
+            },
+        };
+        assert!(make(FindingStatus::Open, Severity::Important, Kind::Bug).is_open_blocker());
+        assert!(!make(FindingStatus::Resolved, Severity::Important, Kind::Bug).is_open_blocker());
+        assert!(!make(FindingStatus::Open, Severity::Important, Kind::Design).is_open_blocker());
+        assert!(!make(FindingStatus::Open, Severity::Nit, Kind::Bug).is_open_blocker());
+        assert!(!make(FindingStatus::Resolved, Severity::Nit, Kind::Design).is_open_blocker());
     }
 }
