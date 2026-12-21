@@ -102,6 +102,7 @@ fn apply_event(reply: &mut Option<String>, event: ThreadEventBody) -> Option<Wai
         | ThreadEventBody::CrewApprovalResolved { .. }
         | ThreadEventBody::CrewQuestionAsked { .. }
         | ThreadEventBody::CrewQuestionResolved { .. }
+        | ThreadEventBody::CrewContinuationChanged { .. }
         | ThreadEventBody::QuestionAnswered { .. }
         | ThreadEventBody::QuestionClosed { .. }
         | ThreadEventBody::ThreadResumed

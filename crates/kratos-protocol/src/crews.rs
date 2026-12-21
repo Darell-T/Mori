@@ -4,7 +4,7 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::{ApprovalId, QuestionId, Timestamp};
+use crate::{ApprovalId, ContinuationId, QuestionId, Timestamp};
 
 string_id!(
     #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -394,13 +394,14 @@ pub enum PartState {
 pub enum UserRequestId {
     Approval(ApprovalId),
     Question(QuestionId),
+    UsageLimit(ContinuationId),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum AgentState<Q> {
     Running,
-    PausedForUsageLimit { resumes_at: Timestamp },
+    PausedForUsageLimit { resumes_at: Option<Timestamp> },
     WaitingForUser(NonEmpty<UserRequestId>),
     NeedsYou(Q),
 }

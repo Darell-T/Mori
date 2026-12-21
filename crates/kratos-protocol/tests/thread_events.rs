@@ -356,6 +356,28 @@ fn approval_and_question_events_keep_their_stored_shape() {
         },
         r#"{"kind":"crew.questionResolved","runId":"run-1","role":"builder","slotId":"builder","threadId":"t-1","questionId":"q-9"}"#,
     );
+    assert_wire(
+        ThreadEventBody::CrewContinuationChanged {
+            run_id: kratos_protocol::crews::CrewRunId::new("run-1".into()),
+            role: kratos_protocol::crews::CrewRole::Builder,
+            slot_id: kratos_protocol::crews::RosterSlotId::new("builder".into()),
+            thread_id: kratos_protocol::ThreadId::new("t-1".into()),
+            continuation: Box::new(Continuation {
+                id: ContinuationId::new("c-9".into()),
+                turn_id: turn(),
+                waits_on: UsageWait {
+                    provider: Provider::Codex,
+                    account: Some("acct".into()),
+                    limit_ids: vec!["codex".into()],
+                },
+                resets_at: None,
+                state: ContinuationState::AwaitingUser {
+                    why: "The wait is longer than the five-hour window".into(),
+                },
+            }),
+        },
+        r#"{"kind":"crew.continuationChanged","runId":"run-1","role":"builder","slotId":"builder","threadId":"t-1","continuation":{"id":"c-9","turnId":"turn-1","waitsOn":{"provider":"codex","account":"acct","limitIds":["codex"]},"resetsAt":null,"state":"awaitingUser","why":"The wait is longer than the five-hour window"}}"#,
+    );
     let question = Question {
         id: QuestionId::new("q-1".into()),
         turn_id: turn(),

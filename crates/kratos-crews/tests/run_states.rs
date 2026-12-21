@@ -388,7 +388,9 @@ fn stop_run_from_any_live_state_ends_and_keeps_the_phase_snapshot() {
                     pr,
                     work: CrewWork::InPhase(Phase::Reviewing {
                         round: r2,
-                        reviewer: AgentState::PausedForUsageLimit { resumes_at: ts() },
+                        reviewer: AgentState::PausedForUsageLimit {
+                            resumes_at: Some(ts()),
+                        },
                     }),
                 },
             },
@@ -1084,7 +1086,9 @@ fn serde_round_trip_preserves_every_state_shape() {
             two(),
             Phase::Reviewing {
                 round: r2,
-                reviewer: AgentState::PausedForUsageLimit { resumes_at: ts() },
+                reviewer: AgentState::PausedForUsageLimit {
+                    resumes_at: Some(ts()),
+                },
             },
         ),
         run_in_phase(

@@ -16,9 +16,10 @@ use kratos_protocol::crews::{
     PartRun, PartState, RosterSlotId, Round, RunState, UserRequestId,
 };
 use kratos_protocol::{
-    Approval, ApprovalId, CreateThread, Effort, MessageId, MessageInput, MessageOrigin,
-    PauseReason, Permission, Provider, Question, QuestionId, RequiredText, Seq, ThreadEventBody,
-    ThreadId, ThreadSettings, Timestamp, TurnOutcome, WorkspaceId,
+    Approval, ApprovalId, Continuation, ContinuationState, CreateThread, Effort, MessageId,
+    MessageInput, MessageOrigin, PauseReason, Permission, Provider, Question, QuestionId,
+    RequiredText, Seq, ThreadEventBody, ThreadId, ThreadSettings, Timestamp, TurnOutcome,
+    WorkspaceId,
 };
 use kratos_store::{
     NewCrewCommit, NewCrewMember, NewCrewRun, NewFeedEntry, NewPlace, StoreError, StoredCrewRun,
@@ -1320,22 +1321,209 @@ async fn handle_turn_event(
         return Ok(None);
     }
     match body {
-        ThreadEventBody::ThreadPaused { reason } => {
-            handle_thread_paused(turn.ctx, turn.run_id, turn.phase, reason, &mut state.wait).await
-        }
-        ThreadEventBody::TurnStarted { .. } => {
-            if matches!(state.wait, TurnWait::PausedForUsageLimit) {
-                transition(turn.ctx, turn.run_id, limit_resumed_event(turn.phase)).await?;
-                state.wait = TurnWait::Running;
-            }
-            Ok(None)
-        }
         ThreadEventBody::TurnCompleted { outcome, .. } => {
             drain_tool_events(tool_events, &session.thread_id, &mut state.actions);
             handle_turn_completed(turn, session, outcome, state).await
         }
-        _ => Ok(None),
+        other => {
+            handle_lifecycle_event(turn, session, other, state).await?;
+            Ok(None)
+        }
     }
+}
+
+async fn handle_lifecycle_event(
+    turn: &TurnContext<'_>,
+    session: &mut RoleSession,
+    body: ThreadEventBody,
+    state: &mut TurnEventState,
+) -> Result<(), CrewRunnerError> {
+    match body {
+        ThreadEventBody::ThreadPaused { reason } => {
+            handle_thread_paused(turn.ctx, turn.run_id, turn.phase, reason, &mut state.wait)
+                .await?;
+        }
+        ThreadEventBody::ContinuationChanged { continuation } => {
+            handle_continuation_changed(turn, session, continuation, state).await?;
+        }
+        ThreadEventBody::ThreadResumed => {
+            handle_thread_resumed(turn, session, state).await?;
+        }
+        ThreadEventBody::ThreadArchived => {
+            return Err(CrewRunnerError::TurnFailed(format!(
+                "{} thread was archived",
+                session.assignment.role.as_str()
+            )));
+        }
+        ThreadEventBody::TurnStarted { .. } => {
+            resume_after_limit_if_needed(turn, &mut state.wait).await?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+async fn resume_after_limit_if_needed(
+    turn: &TurnContext<'_>,
+    wait: &mut TurnWait,
+) -> Result<(), CrewRunnerError> {
+    if is_usage_limit_wait(wait) {
+        transition(turn.ctx, turn.run_id, limit_resumed_event(turn.phase)).await?;
+        *wait = TurnWait::Running;
+    }
+    Ok(())
+}
+
+fn is_usage_limit_wait(wait: &TurnWait) -> bool {
+    match wait {
+        TurnWait::PausedForUsageLimit => true,
+        TurnWait::WaitingForUser(pending) => pending
+            .iter()
+            .all(|request| matches!(request, UserRequestId::UsageLimit(_))),
+        TurnWait::Running => false,
+    }
+}
+
+async fn handle_continuation_changed(
+    turn: &TurnContext<'_>,
+    session: &RoleSession,
+    continuation: Continuation,
+    state: &mut TurnEventState,
+) -> Result<(), CrewRunnerError> {
+    apply_continuation_state(turn, session, &continuation, state).await?;
+    surface_continuation_on_crew(turn, session, continuation).await
+}
+
+async fn apply_continuation_state(
+    turn: &TurnContext<'_>,
+    session: &RoleSession,
+    continuation: &Continuation,
+    state: &mut TurnEventState,
+) -> Result<(), CrewRunnerError> {
+    let request = UserRequestId::UsageLimit(continuation.id.clone());
+    match &continuation.state {
+        ContinuationState::Scheduled => {
+            transition(
+                turn.ctx,
+                turn.run_id,
+                limit_hit_event(turn.phase, continuation.resets_at.clone()),
+            )
+            .await?;
+            state.wait = TurnWait::PausedForUsageLimit;
+        }
+        ContinuationState::AwaitingUser { why } => {
+            record_continuation_awaiting_user(turn, session, state, request, why).await?;
+        }
+        ContinuationState::Cancelled { reason } => {
+            record_continuation_cancelled(turn, session, state, request, reason).await?;
+        }
+        ContinuationState::Sent { .. } => {}
+    }
+    Ok(())
+}
+
+async fn record_continuation_awaiting_user(
+    turn: &TurnContext<'_>,
+    session: &RoleSession,
+    state: &mut TurnEventState,
+    request: UserRequestId,
+    why: &str,
+) -> Result<(), CrewRunnerError> {
+    transition(
+        turn.ctx,
+        turn.run_id,
+        user_input_requested_event(turn.phase, request.clone()),
+    )
+    .await?;
+    state.wait = TurnWait::WaitingForUser(NonEmpty::singleton(request));
+    append_feed_entry(
+        turn.ctx,
+        turn.run_id,
+        &session.assignment.slot_id,
+        session.assignment.role,
+        "usage_limit_waiting",
+        format!(
+            "{} usage limit needs user: {why}",
+            session.assignment.role.as_str()
+        ),
+    )
+    .await
+}
+
+async fn record_continuation_cancelled(
+    turn: &TurnContext<'_>,
+    session: &RoleSession,
+    state: &mut TurnEventState,
+    request: UserRequestId,
+    reason: &str,
+) -> Result<(), CrewRunnerError> {
+    if state.wait.remove_request(&request) {
+        transition(
+            turn.ctx,
+            turn.run_id,
+            user_input_resolved_event(turn.phase, request),
+        )
+        .await?;
+    }
+    append_feed_entry(
+        turn.ctx,
+        turn.run_id,
+        &session.assignment.slot_id,
+        session.assignment.role,
+        "usage_limit_cancelled",
+        format!(
+            "{} usage limit continuation cancelled: {reason}",
+            session.assignment.role.as_str()
+        ),
+    )
+    .await
+}
+
+async fn surface_continuation_on_crew(
+    turn: &TurnContext<'_>,
+    session: &RoleSession,
+    continuation: Continuation,
+) -> Result<(), CrewRunnerError> {
+    if session.thread_id == *turn.crew_thread_id {
+        return Ok(());
+    }
+    let event = ThreadEventBody::CrewContinuationChanged {
+        run_id: turn.run_id.clone(),
+        role: session.assignment.role,
+        slot_id: session.assignment.slot_id.clone(),
+        thread_id: session.thread_id.clone(),
+        continuation: Box::new(continuation),
+    };
+    turn.ctx
+        .hub
+        .append(turn.crew_thread_id.clone(), event)
+        .await?;
+    Ok(())
+}
+
+async fn handle_thread_resumed(
+    turn: &TurnContext<'_>,
+    session: &mut RoleSession,
+    state: &mut TurnEventState,
+) -> Result<(), CrewRunnerError> {
+    if !is_usage_limit_wait(&state.wait) {
+        return Ok(());
+    }
+    let lookup = session.thread_id.clone();
+    let needs_kick = turn
+        .ctx
+        .store
+        .call(move |store| {
+            let thread = store.provider_thread(&lookup)?;
+            let pending = store.pending_messages(&lookup)?;
+            Ok::<_, StoreError>(thread.lifecycle.running_turn().is_none() && pending.is_empty())
+        })
+        .await?;
+    if needs_kick {
+        resume_after_limit_if_needed(turn, &mut state.wait).await?;
+        send_role_message(turn.ctx, turn.run_id, session, "Continue the task.").await?;
+    }
+    Ok(())
 }
 
 async fn handle_user_input_event(
@@ -1593,14 +1781,15 @@ async fn handle_thread_paused(
         )));
     };
     if matches!(wait, TurnWait::Running) {
-        let ts = match resets_at {
-            Some(ts) => ts,
-            None => fallback_timestamp()?,
-        };
-        transition(ctx, run_id, limit_hit_event(phase, ts)).await?;
+        transition(ctx, run_id, limit_hit_event(phase, resets_at)).await?;
         *wait = TurnWait::PausedForUsageLimit;
     }
     Ok(None)
+}
+
+enum LimitPause {
+    None,
+    UsageLimit(Option<Timestamp>),
 }
 
 async fn handle_turn_completed(
@@ -1626,7 +1815,9 @@ async fn handle_turn_completed(
     if matches!(outcome, TurnOutcome::Completed) {
         return Ok(Some(state.actions.clone()));
     }
-    if let Some(resets_at) = paused_for_usage_limit(turn.ctx, &session.thread_id).await? {
+    if let LimitPause::UsageLimit(resets_at) =
+        paused_for_usage_limit(turn.ctx, &session.thread_id).await?
+    {
         transition(
             turn.ctx,
             turn.run_id,
@@ -1642,18 +1833,17 @@ async fn handle_turn_completed(
 async fn paused_for_usage_limit(
     ctx: &CrewRunContext,
     thread_id: &ThreadId,
-) -> Result<Option<Timestamp>, CrewRunnerError> {
+) -> Result<LimitPause, CrewRunnerError> {
     let lookup = thread_id.clone();
     let stored = ctx
         .store
         .call(move |store| store.provider_thread(&lookup))
         .await?;
     match stored.lifecycle.pause_reason() {
-        Some(PauseReason::UsageLimit { resets_at, .. }) => match resets_at {
-            Some(ts) => Ok(Some(ts.clone())),
-            None => Ok(Some(fallback_timestamp()?)),
-        },
-        _ => Ok(None),
+        Some(PauseReason::UsageLimit { resets_at, .. }) => {
+            Ok(LimitPause::UsageLimit(resets_at.clone()))
+        }
+        _ => Ok(LimitPause::None),
     }
 }
 
@@ -1672,7 +1862,7 @@ fn drain_tool_events(
     }
 }
 
-fn limit_hit_event(phase: TurnPhase, resumes_at: Timestamp) -> RunEvent {
+fn limit_hit_event(phase: TurnPhase, resumes_at: Option<Timestamp>) -> RunEvent {
     let phase_event = match phase {
         TurnPhase::Spec => PhaseEvent::Spec(SpecEvent::UsageLimitHit { resumes_at }),
         TurnPhase::Builder => PhaseEvent::Part {
@@ -1831,10 +2021,6 @@ async fn send_role_message(
         )
         .await?;
     Ok(())
-}
-
-fn fallback_timestamp() -> Result<Timestamp, CrewRunnerError> {
-    Timestamp::now().map_err(|error| CrewRunnerError::Protocol(error.to_string()))
 }
 
 #[cfg(test)]

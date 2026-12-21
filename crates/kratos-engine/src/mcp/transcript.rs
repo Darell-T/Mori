@@ -41,6 +41,20 @@ fn waiting_line(event: &ThreadEventBody) -> Option<String> {
             role.as_str(),
             question.id
         )),
+        ThreadEventBody::CrewContinuationChanged {
+            role, continuation, ..
+        } => match &continuation.state {
+            kratos_protocol::ContinuationState::AwaitingUser { why } => Some(format!(
+                "crew {} usage limit needs user: {why}",
+                role.as_str()
+            )),
+            kratos_protocol::ContinuationState::Cancelled { reason } => Some(format!(
+                "crew {} usage limit continuation cancelled: {reason}",
+                role.as_str()
+            )),
+            kratos_protocol::ContinuationState::Scheduled
+            | kratos_protocol::ContinuationState::Sent { .. } => None,
+        },
         ThreadEventBody::UserMessage { .. }
         | ThreadEventBody::MessageQueued { .. }
         | ThreadEventBody::MessageStatusChanged { .. }

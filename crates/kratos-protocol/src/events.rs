@@ -136,6 +136,14 @@ pub enum ThreadEventBody {
         thread_id: ThreadId,
         question_id: QuestionId,
     },
+    #[serde(rename = "crew.continuationChanged", rename_all = "camelCase")]
+    CrewContinuationChanged {
+        run_id: CrewRunId,
+        role: CrewRole,
+        slot_id: RosterSlotId,
+        thread_id: ThreadId,
+        continuation: Box<Continuation>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
