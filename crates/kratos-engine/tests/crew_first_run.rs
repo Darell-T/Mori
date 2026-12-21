@@ -2397,6 +2397,8 @@ async fn runner_error_records_run_stopped_feed_entry_with_error_reason() {
         .iter()
         .find(|entry| entry.kind == CrewFeedKind::RunStopped)
         .expect("expected run_stopped feed entry with error reason");
+    assert_eq!(stopped.role, CrewRole::Builder);
+    assert_eq!(stopped.slot_id.as_str(), "builder");
     assert!(
         stopped.summary.contains("builder crashed"),
         "expected error text in summary, got {:?}",
@@ -3702,6 +3704,18 @@ async fn handoff_of_builder_paused_on_usage_limit_switches_to_codex_with_crew_pr
         .unwrap()
         .unwrap();
     assert_eq!(result.run.run.state, RunState::NoPrYet(CrewWork::Finished));
+    let feed = rig
+        .ctx
+        .store
+        .call(move |store| store.crew_feed(&run_id))
+        .await
+        .unwrap();
+    assert!(
+        feed.iter().any(|entry| {
+            entry.role == CrewRole::Builder && entry.kind == CrewFeedKind::McpIsolationWarning
+        }),
+        "expected McpIsolationWarning for handed-off Codex builder, got {feed:?}"
+    );
     rig.stop().await;
 }
 

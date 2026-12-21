@@ -163,7 +163,7 @@ async fn the_orchestrator_copy_follows_the_crew_branch() {
 }
 
 #[tokio::test]
-async fn each_crew_worktree_gets_its_own_build_folder() {
+async fn each_builder_worktree_gets_its_own_build_folder() {
     let home: TempDir = tempfile::tempdir().unwrap();
     let repo: TempDir = tempfile::tempdir().unwrap();
     let c1 = init_repo(repo.path());

@@ -475,3 +475,35 @@ fn crew_findings_order_numerically_past_f9() {
         .collect();
     assert_eq!(ids, vec![1, 2, 3, 10, 11]);
 }
+
+#[test]
+fn board_and_feed_kind_check_constraints_reject_unknown_values() {
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let workspace = seed_workspace(&mut store);
+    let run = store
+        .create_crew_run(&sample_new_run(&workspace.id))
+        .unwrap();
+    drop(store);
+
+    let conn = rusqlite::Connection::open(home.path().join("kratos.db")).unwrap();
+    let bad_board = conn.execute(
+        "INSERT INTO crew_board_items (run_id, seq, post_id, author_slot, author_role, kind, body, created_at)
+         VALUES (?1, 1, 'post-bad', 'orch', 'orchestrator', 'unknown_kind', 'x', '2026-12-21T00:00:00.000Z')",
+        [run.id.as_str()],
+    );
+    assert!(
+        bad_board.is_err(),
+        "expected CHECK constraint failure on board kind"
+    );
+
+    let bad_feed = conn.execute(
+        "INSERT INTO crew_feed (run_id, seq, slot_id, role, kind, summary, created_at)
+         VALUES (?1, 1, 'orch', 'orchestrator', 'unknown_kind', 'x', '2026-12-21T00:00:00.000Z')",
+        [run.id.as_str()],
+    );
+    assert!(
+        bad_feed.is_err(),
+        "expected CHECK constraint failure on feed kind"
+    );
+}

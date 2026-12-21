@@ -25,15 +25,16 @@ pub(super) async fn hand_off(
 ) -> Result<Response, ApiError> {
     let thread_id = path(id)?;
     let HandOffThread { provider, model } = read_json(body).await?;
-    let is_crew = crate::crews::thread_kind(&state.store, &thread_id)
-        .await?
-        .is_crew();
-    if is_crew && model.is_none() {
+    let crew_member = match crate::crews::thread_kind(&state.store, &thread_id).await? {
+        crate::crews::ThreadKind::Crew(member) => Some(member),
+        crate::crews::ThreadKind::Normal => None,
+    };
+    if crew_member.is_some() && model.is_none() {
         return Err(ApiError::conflict("Crew threads must specify a model."));
     }
     let checked = CheckedHandoff::check(&state, &thread_id, provider, model.clone()).await?;
-    if is_crew {
-        return hand_off_crew_role(&state, thread_id, checked, provider, model).await;
+    if let Some(member) = crew_member {
+        return hand_off_crew_role(&state, thread_id, checked, member, provider, model).await;
     }
     hand_off_with_packet(&state, thread_id, checked, provider, model).await
 }
@@ -42,6 +43,7 @@ async fn hand_off_crew_role(
     state: &ServerState,
     thread_id: ThreadId,
     checked: CheckedHandoff<'_>,
+    member: kratos_store::CrewMemberRecord,
     provider: Provider,
     model: Option<RequiredText>,
 ) -> Result<Response, ApiError> {
@@ -52,6 +54,19 @@ async fn hand_off_crew_role(
         })
         .await?;
     close(checked.source.as_ref(), &thread_id).await?;
+    if provider == Provider::Codex {
+        let entry = kratos_store::NewFeedEntry {
+            slot_id: member.slot_id,
+            role: member.role,
+            kind: kratos_protocol::crews::CrewFeedKind::McpIsolationWarning,
+            summary: crate::crews::runner::CODEX_MCP_WARNING.to_owned(),
+        };
+        let run_id = member.run_id;
+        state
+            .store
+            .call(move |store| store.append_crew_feed(&run_id, &entry).map(drop))
+            .await?;
+    }
     details(state, thread_id, None).await
 }
 

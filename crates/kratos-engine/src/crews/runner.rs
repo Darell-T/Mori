@@ -43,7 +43,7 @@ const SINGLE_PART_ID: &str = "part-1";
 const MAX_AUTO_CHECK_FAILURES_PER_ROUND: u8 = 3;
 const AUTO_CHECK_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_CHECK_PIPE_BYTES: usize = 64 * 1024;
-const CODEX_MCP_WARNING: &str = "Kratos turned off the extra tool servers from your Codex config for this role, though tools added in other Codex settings could still load.";
+pub(crate) const CODEX_MCP_WARNING: &str = "Kratos turned off the extra tool servers from your Codex config for this role, though tools added in other Codex settings could still load.";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RoleAssignment {
@@ -284,6 +284,7 @@ struct CrewSetup {
     rules: RepoRules,
     roster: Vec<RosterMemberSummary>,
     members: CrewMembersRuntime,
+    active_member: (RosterSlotId, CrewRole),
 }
 
 pub struct CrewRunner;
@@ -307,8 +308,8 @@ impl CrewRunner {
                 let _ = stop_run_on_error(
                     ctx,
                     &setup.run_id,
-                    &config.orchestrator.slot_id,
-                    CrewRole::Orchestrator,
+                    &setup.active_member.0,
+                    setup.active_member.1,
                     &error.to_string(),
                 )
                 .await;
@@ -520,6 +521,7 @@ async fn prepare_run(
         rules: RepoRules::load(&config.project),
         roster,
         members,
+        active_member: (config.orchestrator.slot_id.clone(), CrewRole::Orchestrator),
     })
 }
 
@@ -1005,6 +1007,7 @@ async fn run_builder_round(
     state: &RoundState,
     tool_events: &mut RunToolReceiver,
 ) -> Result<StepResult<String>, CrewRunnerError> {
+    setup.active_member = (config.builder.slot_id.clone(), CrewRole::Builder);
     transition(
         ctx,
         &setup.run_id,
@@ -1126,6 +1129,7 @@ async fn run_reviewer_round(
     receipt: &CheckReceipt,
     tool_events: &mut RunToolReceiver,
 ) -> Result<StepResult<String>, CrewRunnerError> {
+    setup.active_member = (config.reviewer.slot_id.clone(), CrewRole::Reviewer);
     let spec_path = setup.run_folder.spec_path();
     let (text, round_prompt) =
         build_reviewer_prompt(ctx, config, setup, state, commit_sha, receipt, &spec_path).await?;
@@ -1240,6 +1244,7 @@ async fn run_decision_round(
     review_summary: &str,
     tool_events: &mut RunToolReceiver,
 ) -> Result<StepResult<DecisionOutcome>, CrewRunnerError> {
+    setup.active_member = (config.orchestrator.slot_id.clone(), CrewRole::Orchestrator);
     refresh_roster(ctx, &setup.run_id, &mut setup.roster).await?;
     sync_role_session(ctx, &mut setup.members.orchestrator).await?;
     let (open_ids, open_blockers) = open_findings(ctx, &setup.run_id).await?;

@@ -15,7 +15,7 @@ use super::paths;
 use super::policy::{self, Action, Decision};
 use super::requests::{PendingApproval, PendingQuestion, QuestionAsker};
 use super::shell::{self, Shell};
-use crate::crews::{ThreadKind, role_copy_dir, run_dir};
+use crate::crews::{ThreadKind, builder_build_dir, role_copy_dir, run_dir};
 use crate::providers::writes;
 use kratos_protocol::crews::CrewRole;
 
@@ -216,7 +216,14 @@ fn crew_read_allowed(
             ))?;
             Ok(is_within(&resolved, &own_copy))
         }
-        CrewRole::Builder => Ok(false),
+        CrewRole::Builder => {
+            let own_build = resolve_destination(&builder_build_dir(
+                protected.kratos_home(),
+                &member.run_id,
+                &member.slot_id,
+            ))?;
+            Ok(is_within(&resolved, &own_build))
+        }
     }
 }
 
@@ -463,8 +470,21 @@ mod tests {
             .join("crew-copies")
             .join("run-1")
             .join("reviewer");
+        let builder_build = kratos_home
+            .join("crew-copies")
+            .join("run-1")
+            .join("builds")
+            .join("builders")
+            .join("builder");
         let builder_wt = base.join("builder-wt");
-        for dir in [&run1_dir, &run2_dir, &orch_copy, &rev_copy, &builder_wt] {
+        for dir in [
+            &run1_dir,
+            &run2_dir,
+            &orch_copy,
+            &rev_copy,
+            &builder_build,
+            &builder_wt,
+        ] {
             std::fs::create_dir_all(dir).unwrap();
         }
         std::fs::write(&spec1, "# Spec 1").unwrap();
@@ -472,6 +492,7 @@ mod tests {
         std::fs::write(&token, "secret").unwrap();
         std::fs::write(orch_copy.join("lib.rs"), "fn orch() {}").unwrap();
         std::fs::write(rev_copy.join("lib.rs"), "fn rev() {}").unwrap();
+        std::fs::write(builder_build.join("out.log"), "build ok").unwrap();
         std::fs::write(builder_wt.join("lib.rs"), "fn build() {}").unwrap();
 
         let protected = ProtectedFolders::new(kratos_home.clone(), None, Some(base));
@@ -556,6 +577,58 @@ mod tests {
                 &ThreadKind::Normal,
             );
             assert_eq!(policy::decide(&settings, normal_act), Decision::Deny);
+
+            assert_builder_build_dir_read_isolation(
+                &settings,
+                &allowed_decision,
+                &builder_wt,
+                &builder_build,
+                &protected,
+            );
+        }
+    }
+
+    fn assert_builder_build_dir_read_isolation(
+        settings: &ThreadSettings,
+        allowed_decision: &Decision,
+        builder_wt: &Path,
+        builder_build: &Path,
+        protected: &ProtectedFolders,
+    ) {
+        let builder_kind = crew_kind("run-1", CrewRole::Builder);
+        let build_file = builder_build.join("out.log");
+        for req in [
+            tool("Read", json!({ "file_path": build_file })),
+            tool("Glob", json!({ "pattern": "*.log", "path": builder_build })),
+            tool("Grep", json!({ "pattern": "build", "path": builder_build })),
+        ] {
+            let act = action(
+                &req,
+                &builder_wt.to_string_lossy(),
+                protected,
+                &builder_kind,
+            );
+            assert_eq!(
+                policy::decide(settings, act),
+                *allowed_decision,
+                "{:?} builder should read its own build dir: {req:?}",
+                settings.permission
+            );
+        }
+        for role in [CrewRole::Orchestrator, CrewRole::Reviewer] {
+            let kind = crew_kind("run-1", role);
+            let act = action(
+                &tool("Read", json!({ "file_path": build_file })),
+                &builder_wt.to_string_lossy(),
+                protected,
+                &kind,
+            );
+            assert_eq!(
+                policy::decide(settings, act),
+                Decision::Deny,
+                "{:?} {role:?} must not read builder build dir",
+                settings.permission
+            );
         }
     }
 }
