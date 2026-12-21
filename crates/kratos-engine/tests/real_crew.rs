@@ -73,6 +73,7 @@ fn init_tiny_crate(dir: &Path) {
         "Keep changes minimal and run `cargo test`.\n",
     )
     .unwrap();
+    fs::write(dir.join(".gitignore"), "/target\n").unwrap();
     git(dir, &["init", "-b", "main"]);
     git(dir, &["config", "user.name", "Test"]);
     git(dir, &["config", "user.email", "test@example.com"]);

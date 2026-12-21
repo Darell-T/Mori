@@ -32,16 +32,11 @@ pub(super) async fn refuse_crew_roles(
         Ok(None) => return next.run(request).await,
         Err(error) => return error.into_response(),
     };
-    let lookup = thread_id.clone();
-    match state
-        .store
-        .call(move |store| store.crew_member_by_thread(&lookup))
-        .await
-    {
-        Ok(Some(_)) => {
+    match crate::crews::thread_kind(&state.store, &thread_id).await {
+        Ok(kind) if kind.is_crew() => {
             forbidden("Crew roles cannot call Kratos's cross-thread tools.").into_response()
         }
-        Ok(None) => next.run(request).await,
+        Ok(_) => next.run(request).await,
         Err(error) => ApiError::from(error).into_response(),
     }
 }
@@ -50,12 +45,22 @@ pub(super) async fn acting_thread(
     state: &ServerState,
     headers: &HeaderMap,
 ) -> Result<ThreadId, ApiError> {
-    let thread_id = parse_acting_thread_header(headers)?
+    let thread = load_active_acting_thread(state, headers)
+        .await?
         .ok_or_else(|| ApiError::bad_request("Kratos-Thread header is required"))?;
-    let lookup = thread_id.clone();
+    Ok(thread.thread.id)
+}
+
+async fn load_active_acting_thread(
+    state: &ServerState,
+    headers: &HeaderMap,
+) -> Result<Option<ProviderThread>, ApiError> {
+    let Some(thread_id) = parse_acting_thread_header(headers)? else {
+        return Ok(None);
+    };
     let thread = state
         .store
-        .call(move |store| store.provider_thread(&lookup))
+        .call(move |store| store.provider_thread(&thread_id))
         .await
         .map_err(|error| match error {
             StoreError::UnknownThread(_) => ApiError::bad_request("Kratos-Thread: no such thread"),
@@ -64,7 +69,7 @@ pub(super) async fn acting_thread(
     if thread.lifecycle.is_archived() {
         return Err(StoreError::ThreadArchived(thread.thread.id).into());
     }
-    Ok(thread.thread.id)
+    Ok(Some(thread))
 }
 
 #[derive(Debug)]
@@ -97,22 +102,9 @@ impl RequestActor {
         state: &ServerState,
         headers: &HeaderMap,
     ) -> Result<RequestActor, ApiError> {
-        let Some(thread_id) = parse_acting_thread_header(headers)? else {
+        let Some(thread) = load_active_acting_thread(state, headers).await? else {
             return Ok(RequestActor::User);
         };
-        let thread = state
-            .store
-            .call(move |store| store.provider_thread(&thread_id))
-            .await
-            .map_err(|error| match error {
-                StoreError::UnknownThread(_) => {
-                    ApiError::bad_request("Kratos-Thread: no such thread")
-                }
-                error => error.into(),
-            })?;
-        if thread.lifecycle.is_archived() {
-            return Err(StoreError::ThreadArchived(thread.thread.id).into());
-        }
         let access = state
             .agent_of(thread.thread.provider)?
             .access(thread.thread.id.clone())

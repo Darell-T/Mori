@@ -9,14 +9,9 @@ use super::actor::Reply;
 use super::approvals::WaitingRequests;
 use super::profiles::NpmCache;
 use super::recovery::{EndingTurn, RecordedTurnEnd, SettlingTurn};
+use crate::crews::ThreadKind;
 use crate::providers::changes::ChangesRecorder;
 use crate::providers::stops::{StopRequest, answer_stops};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ThreadKind {
-    Normal,
-    Crew,
-}
 
 pub(super) struct ThreadState {
     pub folder: String,

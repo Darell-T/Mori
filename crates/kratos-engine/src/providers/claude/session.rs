@@ -2,15 +2,18 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use kratos_claude_client::{Launch, McpConfig, SessionId, SessionStart, SettingSource, connect};
+use kratos_protocol::crews::CrewRole;
 use kratos_protocol::{Provider, ThreadId};
 use tokio::sync::{mpsc, oneshot};
 
 use super::actor::{Actor, Connected, Done, ProviderLifecycle, Reply, SessionEvent};
 use super::threads::{
     NativeSession, OpenSession, OpeningSession, Session, SessionConfig, Start, TakenProcess,
-    TakenSession, ThreadKind, ThreadState, Waiter,
+    TakenSession, ThreadState, Waiter,
 };
 use super::{ClaudeSettings, ProviderError, hooks, permissions, release, wire};
+
+use crate::crews::{ThreadKind, builder_build_dir, thread_kind};
 
 use crate::providers::commands::forward_frames;
 use crate::providers::load_stored_thread;
@@ -37,18 +40,7 @@ impl Actor {
             Some(stored) => NativeSession::Recorded(stored),
             None => NativeSession::Unrecorded(wire::new_session(thread_id, stored.ended_sessions)),
         };
-        let lookup = thread_id.clone();
-        let kind = match self
-            .store
-            .call(move |store| store.crew_member_by_thread(&lookup))
-            .await?
-        {
-            Some(member) => ThreadKind::Crew {
-                role: member.role,
-                run_id: member.run_id,
-            },
-            None => ThreadKind::Normal,
-        };
+        let kind = thread_kind(&self.store, thread_id).await?;
         self.threads.insert(
             thread_id.clone(),
             ThreadState::new(stored.folder, stored.settings, kind, session),
@@ -495,7 +487,109 @@ fn launch(
     }
     launch.disallowed_tools = DISALLOWED_TOOLS.map(str::to_owned).to_vec();
     launch.env_set = settings.env_set.clone();
+    if let ThreadKind::Crew(member) = &thread.kind
+        && member.role == CrewRole::Builder
+    {
+        let target = builder_build_dir(
+            settings.protected.kratos_home(),
+            &member.run_id,
+            &member.slot_id,
+        );
+        launch.env_set.push((
+            std::ffi::OsString::from("CARGO_TARGET_DIR"),
+            target.into_os_string(),
+        ));
+    }
     launch.control_timeout = settings.control_timeout;
     launch.max_line_bytes = settings.max_line_bytes;
     Ok(launch)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::providers::ProtectedFolders;
+    use kratos_protocol::crews::{CrewRunId, RosterSlotId};
+    use kratos_protocol::{Effort, ThreadSettings, Timestamp};
+    use kratos_store::CrewMemberRecord;
+
+    fn test_settings(kratos_home: PathBuf, claude_home: PathBuf) -> ClaudeSettings {
+        ClaudeSettings {
+            protected: ProtectedFolders::new(kratos_home, None, None),
+            program: PathBuf::from("claude"),
+            release_feed: String::new(),
+            claude_home,
+            env_set: Vec::new(),
+            stop_timeout: Duration::from_secs(5),
+            idle_close: Duration::from_secs(30),
+            report_turn_wait: Duration::from_secs(5),
+            control_timeout: Duration::from_secs(5),
+            max_line_bytes: kratos_claude_client::MAX_LINE_BYTES,
+            restart_wait: Duration::from_millis(1),
+            max_restarts: 1,
+            mcp: None,
+        }
+    }
+
+    fn member(role: CrewRole) -> ThreadKind {
+        ThreadKind::Crew(CrewMemberRecord {
+            run_id: CrewRunId::new("run-1".to_owned()),
+            slot_id: RosterSlotId::new("slot-1".to_owned()),
+            role,
+            thread_id: ThreadId::new("t-1".to_owned()),
+            provider: Provider::Claude,
+            model: "sonnet".to_owned(),
+            effort: Effort::Low,
+            created_at: Timestamp::try_from("2026-12-20T00:00:00.000Z".to_owned()).unwrap(),
+        })
+    }
+
+    #[test]
+    fn only_builder_claude_threads_get_cargo_target_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("kratos");
+        let claude_home = root.path().join("claude");
+        let work = root.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let settings = test_settings(home.clone(), claude_home);
+        let thread_settings = ThreadSettings::default();
+        let config = SessionConfig::of(&thread_settings);
+        let thread_id = ThreadId::new("t-1".to_owned());
+
+        let mut builder_state = ThreadState::new(
+            work.to_string_lossy().into_owned(),
+            thread_settings.clone(),
+            member(CrewRole::Builder),
+            NativeSession::Unrecorded(wire::new_session(&thread_id, 0)),
+        );
+        let launched = launch(&settings, &thread_id, &mut builder_state, &config).unwrap();
+        let expected = builder_build_dir(
+            &home,
+            &CrewRunId::new("run-1".to_owned()),
+            &RosterSlotId::new("slot-1".to_owned()),
+        );
+        assert!(launched.env_set.iter().any(|(key, value)| {
+            key == "CARGO_TARGET_DIR" && Path::new(value) == expected.as_path()
+        }));
+
+        for kind in [
+            ThreadKind::Normal,
+            member(CrewRole::Orchestrator),
+            member(CrewRole::Reviewer),
+        ] {
+            let mut state = ThreadState::new(
+                work.to_string_lossy().into_owned(),
+                thread_settings.clone(),
+                kind,
+                NativeSession::Unrecorded(wire::new_session(&thread_id, 0)),
+            );
+            let launched = launch(&settings, &thread_id, &mut state, &config).unwrap();
+            assert!(
+                launched
+                    .env_set
+                    .iter()
+                    .all(|(key, _)| key != "CARGO_TARGET_DIR")
+            );
+        }
+    }
 }

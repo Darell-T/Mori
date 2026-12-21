@@ -14,8 +14,9 @@ use super::approvals::WaitingRequests;
 use super::profiles::{NpmCache, Profile, launch_arguments};
 use super::recovery::{self, EndReason, Unfinished};
 use super::servers::{CloseReason, RunningServer, ServerKey, ServerState, Slot};
-use super::threads::{AttachedThread, ThreadKind, ThreadLink, ThreadState};
+use super::threads::{AttachedThread, ThreadLink, ThreadState};
 use super::{CodexSettings, ProviderError, policy, wire};
+use crate::crews::{ThreadKind, builder_build_dir, thread_kind};
 use crate::mcp::{self, McpServer};
 use crate::providers::commands::forward_frames;
 use crate::providers::load_stored_thread;
@@ -75,15 +76,16 @@ fn thread_config(
     mcp: Option<&McpServer>,
     thread_id: &ThreadId,
     npm_cache: NpmCache,
-    kind: ThreadKind,
+    kind: &ThreadKind,
     codex_home: Option<&std::path::Path>,
+    kratos_home: &std::path::Path,
 ) -> serde_json::Map<String, serde_json::Value> {
     let mut config = serde_json::Map::new();
     if let Some(tokens) = context_limit {
         config.insert("model_context_window".to_owned(), json!(tokens.get()));
     }
     let mut servers = serde_json::Map::new();
-    if kind == ThreadKind::Crew {
+    if kind.is_crew() {
         for name in disabled_user_mcp_servers(codex_home) {
             servers.insert(name, json!({ "enabled": false }));
         }
@@ -97,10 +99,19 @@ fn thread_config(
     if !servers.is_empty() {
         config.insert("mcp_servers".to_owned(), serde_json::Value::Object(servers));
     }
-    let env_set = match npm_cache.path() {
-        Some(path) => json!({ "npm_config_cache": path.to_string_lossy() }),
-        None => json!({}),
-    };
+    let mut env_set = serde_json::Map::new();
+    if let Some(path) = npm_cache.path() {
+        env_set.insert("npm_config_cache".to_owned(), json!(path.to_string_lossy()));
+    }
+    if let ThreadKind::Crew(member) = kind
+        && member.role == kratos_protocol::crews::CrewRole::Builder
+    {
+        let target = builder_build_dir(kratos_home, &member.run_id, &member.slot_id);
+        env_set.insert(
+            "CARGO_TARGET_DIR".to_owned(),
+            json!(target.to_string_lossy()),
+        );
+    }
     config.insert(
         "shell_environment_policy".to_owned(),
         json!({ "set": env_set }),
@@ -288,8 +299,9 @@ impl Actor {
             self.settings.mcp.as_ref(),
             thread_id,
             desired_npm_cache,
-            thread.kind,
+            &thread.kind,
             codex_home.as_deref(),
+            self.settings.protected.kratos_home(),
         );
         let folder = thread.folder.clone();
         let model = effective
@@ -455,8 +467,9 @@ impl Actor {
             self.settings.mcp.as_ref(),
             thread_id,
             npm_cache,
-            thread.kind,
+            &thread.kind,
             codex_home.as_deref(),
+            self.settings.protected.kratos_home(),
         ));
         let native_id = attached.native_id.clone();
         thread.link = ThreadLink::attaching();
@@ -649,15 +662,7 @@ impl Actor {
             return Ok(());
         }
         let stored = load_stored_thread(&self.store, thread_id, Provider::Codex, "Codex").await?;
-        let lookup = thread_id.clone();
-        let kind = match self
-            .store
-            .call(move |store| store.crew_member_by_thread(&lookup))
-            .await?
-        {
-            Some(_) => ThreadKind::Crew,
-            None => ThreadKind::Normal,
-        };
+        let kind = thread_kind(&self.store, thread_id).await?;
         self.threads.insert(
             thread_id.clone(),
             ThreadState::new(stored.folder, stored.settings, kind),
@@ -955,5 +960,58 @@ command = "kratos-engine"
             codex_config_mcp_servers(toml),
             vec!["github".to_owned(), "my-local".to_owned()]
         );
+    }
+
+    #[test]
+    fn only_builder_codex_threads_get_cargo_target_dir() {
+        use kratos_protocol::crews::{CrewRole, CrewRunId, RosterSlotId};
+        let home = std::path::Path::new(".kratos");
+        let thread_id = ThreadId::new("t-1".to_owned());
+        let member = |role| {
+            ThreadKind::Crew(kratos_store::CrewMemberRecord {
+                run_id: CrewRunId::new("run-1".to_owned()),
+                slot_id: RosterSlotId::new("slot-1".to_owned()),
+                role,
+                thread_id: thread_id.clone(),
+                provider: Provider::Codex,
+                model: "gpt-5.4-mini".to_owned(),
+                effort: kratos_protocol::Effort::Low,
+                created_at: kratos_protocol::Timestamp::try_from(
+                    "2026-12-20T00:00:00.000Z".to_owned(),
+                )
+                .unwrap(),
+            })
+        };
+        let builder_cfg = thread_config(
+            None,
+            None,
+            &thread_id,
+            NpmCache::Default,
+            &member(CrewRole::Builder),
+            None,
+            home,
+        );
+        let expected = builder_build_dir(
+            home,
+            &CrewRunId::new("run-1".to_owned()),
+            &RosterSlotId::new("slot-1".to_owned()),
+        );
+        assert_eq!(
+            builder_cfg["shell_environment_policy"]["set"]["CARGO_TARGET_DIR"],
+            json!(expected.to_string_lossy())
+        );
+
+        for kind in [
+            ThreadKind::Normal,
+            member(CrewRole::Orchestrator),
+            member(CrewRole::Reviewer),
+        ] {
+            let cfg = thread_config(None, None, &thread_id, NpmCache::Default, &kind, None, home);
+            assert!(
+                cfg["shell_environment_policy"]["set"]
+                    .get("CARGO_TARGET_DIR")
+                    .is_none()
+            );
+        }
     }
 }

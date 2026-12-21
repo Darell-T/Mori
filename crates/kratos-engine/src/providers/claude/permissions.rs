@@ -16,7 +16,7 @@ use super::paths;
 use super::policy::{self, Action, Decision};
 use super::requests::{PendingApproval, PendingQuestion, QuestionAsker};
 use super::shell::{self, Shell};
-use super::threads::ThreadKind;
+use crate::crews::ThreadKind;
 use crate::providers::paths::resolve_destination;
 use crate::providers::writes;
 
@@ -374,17 +374,16 @@ fn file_action(
 }
 
 fn is_orchestrator_spec(target: &Path, protected: &ProtectedFolders, kind: &ThreadKind) -> bool {
-    let ThreadKind::Crew {
-        role: CrewRole::Orchestrator,
-        run_id,
-    } = kind
-    else {
+    let ThreadKind::Crew(member) = kind else {
         return false;
     };
+    if member.role != CrewRole::Orchestrator {
+        return false;
+    }
     let spec_path = protected
         .kratos_home()
         .join("crews")
-        .join(run_id.as_str())
+        .join(member.run_id.as_str())
         .join("spec.md");
     match (resolve_destination(target), resolve_destination(&spec_path)) {
         (Ok(actual), Ok(expected)) => actual == expected,

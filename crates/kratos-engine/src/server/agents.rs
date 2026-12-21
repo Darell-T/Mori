@@ -117,12 +117,9 @@ pub(super) async fn put_settings(
     body: Body,
 ) -> Result<Response, ApiError> {
     let thread_id = path(id)?;
-    let lookup = thread_id.clone();
-    if state
-        .store
-        .call(move |store| store.crew_member_by_thread(&lookup))
+    if crate::crews::thread_kind(&state.store, &thread_id)
         .await?
-        .is_some()
+        .is_crew()
     {
         return Err(ApiError::conflict(
             "Crew thread settings are fixed for the run.",

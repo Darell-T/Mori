@@ -100,10 +100,17 @@ pub struct RoleCopy {
     pub build_dir: PathBuf,
 }
 
-impl RoleCopy {
-    pub fn build_env(&self) -> [(&'static str, &Path); 1] {
-        [("CARGO_TARGET_DIR", self.build_dir.as_path())]
-    }
+pub fn builder_build_dir(
+    kratos_home: &Path,
+    run_id: &CrewRunId,
+    slot_id: &RosterSlotId,
+) -> PathBuf {
+    kratos_home
+        .join("crew-copies")
+        .join(run_id.as_str())
+        .join("builds")
+        .join("builders")
+        .join(slot_id.as_str())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -148,7 +155,10 @@ impl CrewFolders {
             ));
         };
         let (path, branch) = builder_checkout(worktrees, store, &worktree_id).await?;
-        let build_dir = self.ensure_build_dir("builders", slot_id.as_str()).await?;
+        let build_dir = builder_build_dir(&self.kratos_home, &self.run_id, slot_id);
+        tokio::fs::create_dir_all(&build_dir)
+            .await
+            .map_err(|source| io_error(&build_dir, source))?;
         Ok(BuilderWorktree {
             worktree_id,
             slot_id: slot_id.clone(),

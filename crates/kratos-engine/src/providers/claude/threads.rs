@@ -1,13 +1,13 @@
 use std::time::{Duration, Instant};
 
 use kratos_claude_client::{Claude, PermissionMode, SessionId};
-use kratos_protocol::crews::{CrewRole, CrewRunId};
 use kratos_protocol::{MessageId, ReportFormat, SlashCommand, ThreadSettings, Timestamp, TurnId};
 use tokio::sync::oneshot;
 use tokio::task::AbortHandle;
 
 use super::actor::Reply;
 use super::requests::WaitingRequests;
+use crate::crews::ThreadKind;
 use crate::providers::changes::ChangesRecorder;
 use crate::providers::restarts::backoff_wait;
 pub(super) use crate::providers::stops::StopId;
@@ -603,12 +603,6 @@ impl RunningTurn {
 enum TurnKind {
     Messages,
     BackgroundReport,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum ThreadKind {
-    Normal,
-    Crew { role: CrewRole, run_id: CrewRunId },
 }
 
 pub(super) struct ThreadState {

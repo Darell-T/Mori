@@ -233,14 +233,6 @@ async fn each_crew_worktree_gets_its_own_build_folder() {
         b2.build_env(),
         [("CARGO_TARGET_DIR", b2.build_dir.as_path())]
     );
-    assert_eq!(
-        orch.build_env(),
-        [("CARGO_TARGET_DIR", orch.build_dir.as_path())]
-    );
-    assert_eq!(
-        rev.build_env(),
-        [("CARGO_TARGET_DIR", rev.build_dir.as_path())]
-    );
 
     let id1 = b1.worktree_id.clone();
     let id2 = b2.worktree_id.clone();

@@ -7,20 +7,16 @@ use kratos_protocol::crews::{CrewToolOutcome, CrewToolRequest, McpToolCatalog};
 use super::acting;
 use super::json::read_json;
 use super::{ApiError, ServerState, json_reply};
-use crate::crews::tools_for_role;
+use crate::crews::{ThreadKind, thread_kind, tools_for_role};
 
 pub(super) async fn mcp_tools(
     State(state): State<ServerState>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let thread_id = acting::acting_thread(&state, &headers).await?;
-    let member = state
-        .store
-        .call(move |store| store.crew_member_by_thread(&thread_id))
-        .await?;
-    let catalog = match member {
-        None => McpToolCatalog::Normal,
-        Some(member) => McpToolCatalog::Crew {
+    let catalog = match thread_kind(&state.store, &thread_id).await? {
+        ThreadKind::Normal => McpToolCatalog::Normal,
+        ThreadKind::Crew(member) => McpToolCatalog::Crew {
             role: member.role,
             tools: tools_for_role(member.role),
         },
@@ -35,11 +31,12 @@ pub(super) async fn mcp_call(
 ) -> Result<Response, ApiError> {
     let thread_id = acting::acting_thread(&state, &headers).await?;
     let request: CrewToolRequest = read_json(body).await?;
-    let member = state
-        .store
-        .call(move |store| store.crew_member_by_thread(&thread_id))
-        .await?
-        .ok_or_else(|| acting::forbidden("Only crew threads can call crew tools."))?;
+    let member = match thread_kind(&state.store, &thread_id).await? {
+        ThreadKind::Crew(member) => member,
+        ThreadKind::Normal => {
+            return Err(acting::forbidden("Only crew threads can call crew tools."));
+        }
+    };
     let outcome = state
         .crew_tools
         .call(&state.store, &member, request)
