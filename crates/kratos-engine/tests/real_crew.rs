@@ -21,7 +21,7 @@ use kratos_engine::store_thread;
 use kratos_engine::usage::UsageTracker;
 use kratos_engine::worktrees::Worktrees;
 use kratos_protocol::crews::{CrewRole, CrewWork, RosterSlotId, RunState};
-use kratos_protocol::{CreateWorkspace, Effort, Provider, RequiredText};
+use kratos_protocol::{CreateWorkspace, Effort, Permission, Provider, RequiredText};
 use kratos_store::Store;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -279,6 +279,7 @@ async fn real_crew_all_claude_adds_a_function_and_reaches_ready() {
         title: "Add farewell function".to_owned(),
         prompt: "Add `pub fn farewell(name: &str) -> String` returning `bye, {name}` with a unit test, and run `cargo test`.".to_owned(),
         crew_branch: "add-farewell".to_owned(),
+        permission: Permission::FullAccess,
         orchestrator: role("orchestrator", CrewRole::Orchestrator, Provider::Claude, model.clone()),
         builder: role("builder", CrewRole::Builder, Provider::Claude, model.clone()),
         reviewer: role("reviewer", CrewRole::Reviewer, Provider::Claude, model),
@@ -309,6 +310,7 @@ async fn real_crew_mixed_claude_builder_and_codex_reviewer_reaches_ready() {
         prompt: "Add `pub fn add(a: i32, b: i32) -> i32` with a unit test, and run `cargo test`."
             .to_owned(),
         crew_branch: "add-helper".to_owned(),
+        permission: Permission::FullAccess,
         orchestrator: role(
             "orchestrator",
             CrewRole::Orchestrator,

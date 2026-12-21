@@ -31,7 +31,8 @@ use kratos_protocol::crews::{
     Phase, PhaseSnapshot, RosterSlotId, Round, RunState,
 };
 use kratos_protocol::{
-    Allowance, CreateWorkspace, Effort, Provider, RequiredText, ThreadId, Timestamp, routes,
+    Allowance, ApprovalDecision, CreateWorkspace, DecideApproval, Effort, Permission, Provider,
+    RequiredText, Seq, ThreadEventBody, ThreadId, Timestamp, routes,
 };
 use kratos_store::Store;
 use serde_json::{Value, json};
@@ -233,12 +234,22 @@ impl TestRig {
     }
 
     fn launch_config(&self, prompt: &str, branch: &str) -> CrewLaunchConfig {
+        self.launch_config_with_permission(prompt, branch, Permission::FullAccess)
+    }
+
+    fn launch_config_with_permission(
+        &self,
+        prompt: &str,
+        branch: &str,
+        permission: Permission,
+    ) -> CrewLaunchConfig {
         CrewLaunchConfig {
             workspace_id: self.workspace_id.clone(),
             project: self.repo.clone(),
             title: "Add greeting".to_owned(),
             prompt: prompt.to_owned(),
             crew_branch: branch.to_owned(),
+            permission,
             orchestrator: role("orchestrator", CrewRole::Orchestrator, "claude-opus-4-6"),
             builder: role("builder", CrewRole::Builder, "claude-sonnet-4-6"),
             reviewer: role("reviewer", CrewRole::Reviewer, "claude-haiku-4-5"),
@@ -421,7 +432,7 @@ async fn emit_init(launch: &Launch) {
     .unwrap();
 }
 
-async fn emit_accept_and_finish(launch: &Launch, uuid: &str) {
+async fn emit_accept(launch: &Launch, uuid: &str) {
     let session = launch.session_id();
     fake_rpc(
         launch.port,
@@ -439,6 +450,14 @@ async fn emit_accept_and_finish(launch: &Launch, uuid: &str) {
     )
     .await
     .unwrap();
+}
+
+async fn emit_accept_and_finish(launch: &Launch, uuid: &str) {
+    emit_accept(launch, uuid).await;
+    emit_finish(launch, uuid).await;
+}
+
+async fn emit_finish(launch: &Launch, uuid: &str) {
     fake_rpc(
         launch.port,
         "test/emit",
@@ -1139,6 +1158,207 @@ async fn declare_done_with_open_blocker_is_refused_nudges_once_and_stops_if_igno
         .unwrap();
     assert_eq!(stored.run.state, expected);
     rig.stop().await;
+}
+
+#[tokio::test]
+async fn a_role_approval_records_waiting_emits_crew_event_and_resumes_when_answered() {
+    let rig = TestRig::start(pass_command()).await;
+    let ctx = rig.ctx.clone();
+    let config =
+        rig.launch_config_with_permission("Ask before writing.", "ask-approval", Permission::AskMe);
+    let mut run_task = tokio::spawn(async move { CrewRunner::start_and_run(&ctx, config).await });
+
+    let orch_launch = rig.wait_launch(0, &mut run_task).await;
+    let mut orch_seen = HashSet::new();
+    let (run_id, orch_id) =
+        write_spec_and_dispatch(&rig, &orch_launch, &mut orch_seen, pass_command(), true).await;
+    let mut crew_events = rig
+        .ctx
+        .hub
+        .follow(orch_id.clone(), Seq::BEFORE_FIRST)
+        .await
+        .unwrap();
+
+    let builder_launch = rig.wait_launch(1, &mut run_task).await;
+    let builder_id = builder_launch.thread_id();
+    let mut builder_seen = HashSet::new();
+    let (b1, _) = next_user_message(&builder_launch, &mut builder_seen).await;
+    let mut builder_events = rig
+        .ctx
+        .hub
+        .follow(builder_id.clone(), Seq::BEFORE_FIRST)
+        .await
+        .unwrap();
+    emit_init(&builder_launch).await;
+    emit_accept(&builder_launch, &b1).await;
+    wait_for_crew_event(&mut builder_events, |body| {
+        matches!(body, ThreadEventBody::TurnStarted { .. }).then_some(())
+    })
+    .await;
+    fake_rpc(
+        builder_launch.port,
+        "test/ask",
+        json!({
+            "requestId": "write-1",
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_name": "Write",
+                "input": { "file_path": "app.txt", "content": "approved\n" },
+                "tool_use_id": "write-1"
+            }
+        }),
+    )
+    .await
+    .unwrap();
+
+    let approval_id = wait_for_approval_id(&rig, &run_id).await;
+    let requested_event = wait_for_crew_event(&mut crew_events, |body| match body {
+        ThreadEventBody::CrewApprovalRequested {
+            role,
+            thread_id,
+            approval,
+            ..
+        } if *role == CrewRole::Builder
+            && *thread_id == builder_id
+            && approval.id == approval_id =>
+        {
+            Some(approval.id.clone())
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(requested_event, approval_id);
+
+    decide_approval_http(&rig, &approval_id, ApprovalDecision::Accept).await;
+    let answer = wait_for_control_response(builder_launch.port, "write-1").await;
+    assert_eq!(answer["behavior"], "allow");
+
+    let resolved_id = wait_for_crew_event(&mut crew_events, |body| match body {
+        ThreadEventBody::CrewApprovalResolved {
+            approval_id: id, ..
+        } if *id == approval_id => Some(id.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(resolved_id, approval_id);
+
+    rig.call_crew_tool(
+        &builder_id,
+        "ready",
+        json!({ "summary": "Built after approval" }),
+    )
+    .await;
+    emit_finish(&builder_launch, &b1).await;
+
+    let rev_launch = rig.wait_launch(2, &mut run_task).await;
+    let rev_id = rev_launch.thread_id();
+    let mut rev_seen = HashSet::new();
+    let (r1, _) = next_user_message(&rev_launch, &mut rev_seen).await;
+    rig.call_crew_tool(
+        &rev_id,
+        "submit_review",
+        json!({ "summary": "Looks good", "findings": [] }),
+    )
+    .await;
+    emit_init(&rev_launch).await;
+    emit_accept_and_finish(&rev_launch, &r1).await;
+
+    let (u2, _) = next_user_message(&orch_launch, &mut orch_seen).await;
+    rig.call_crew_tool(&orch_id, "declare_done", json!({ "summary": "Done" }))
+        .await;
+    emit_accept_and_finish(&orch_launch, &u2).await;
+
+    let result = run_task.await.unwrap().unwrap();
+    assert_eq!(result.run.run.state, RunState::NoPrYet(CrewWork::Finished));
+    rig.stop().await;
+}
+
+async fn wait_for_approval_id(rig: &TestRig, run_id: &CrewRunId) -> kratos_protocol::ApprovalId {
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        poll_until(|| async {
+            let lookup = run_id.clone();
+            let stored = rig
+                .ctx
+                .store
+                .call(move |store| store.crew_run(&lookup))
+                .await
+                .map_err(|e| e.to_string())?;
+            match stored.run.state {
+                RunState::NoPrYet(CrewWork::InPhase(Phase::Building { parts, .. })) => {
+                    match &parts.head().state {
+                        PartState::BuilderWorking(AgentState::WaitingForApproval {
+                            approval_id,
+                        }) => Ok(approval_id.clone()),
+                        other => Err(format!("expected WaitingForApproval, got {other:?}")),
+                    }
+                }
+                other => Err(format!("expected Building, got {other:?}")),
+            }
+        }),
+    )
+    .await
+    .expect("runner should record WaitingForApproval instead of hanging")
+}
+
+async fn decide_approval_http(
+    rig: &TestRig,
+    approval_id: &kratos_protocol::ApprovalId,
+    decision: ApprovalDecision,
+) {
+    let client = rig.client.clone();
+    let decide_id = approval_id.clone();
+    let status = tokio::task::spawn_blocking(move || {
+        client
+            .post(&routes::approval(&decide_id), &DecideApproval { decision })
+            .unwrap()
+            .status
+    })
+    .await
+    .unwrap();
+    assert_eq!(status, 200);
+}
+
+async fn wait_for_control_response(port: u16, request_id: &str) -> Value {
+    let request_id = request_id.to_owned();
+    poll_until(|| {
+        let request_id = request_id.clone();
+        async move {
+            let frames = fake_rpc(port, "test/received", json!({}))
+                .await
+                .ok_or_else(|| "no received frames".to_owned())?;
+            frames
+                .as_array()
+                .and_then(|rows| {
+                    rows.iter().find(|frame| {
+                        frame["type"] == "control_response"
+                            && frame["response"]["request_id"] == request_id
+                    })
+                })
+                .map(|frame| frame["response"]["response"].clone())
+                .ok_or_else(|| format!("waiting for control_response {request_id}"))
+        }
+    })
+    .await
+}
+
+async fn wait_for_crew_event<T>(
+    stream: &mut kratos_engine::hub::EventPages,
+    mut pick: impl FnMut(&ThreadEventBody) -> Option<T>,
+) -> T {
+    use futures_util::StreamExt;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(page) = stream.next().await {
+            for event in page.unwrap() {
+                if let Some(found) = pick(&event.event) {
+                    return found;
+                }
+            }
+        }
+        panic!("crew event stream closed before matching event");
+    })
+    .await
+    .expect("timed out waiting for crew approval event")
 }
 
 async fn find_builder_worktree(store: &StoreThread, builder_id: &ThreadId) -> PathBuf {

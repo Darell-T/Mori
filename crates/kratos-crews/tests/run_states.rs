@@ -8,7 +8,7 @@ use kratos_crews::run::{
     Refused, ReviewEvent, ReviewerNeverAsks, RosterSlotId, Round, RoundLimit, RunEvent, RunState,
     SpecAnswer, SpecEvent, SpecQuestion, apply,
 };
-use kratos_protocol::Timestamp;
+use kratos_protocol::{ApprovalId, Timestamp};
 
 fn one() -> NonZeroU8 {
     NonZeroU8::MIN
@@ -612,6 +612,125 @@ fn stop_on_error_ends_live_and_breaker_runs_with_phase_snapshot() {
         apply(&stopped_paused, RunEvent::End(EndEvent::StopOnError)),
         Err(Refused::InvalidTransition)
     );
+}
+
+#[test]
+fn waiting_for_approval_transitions_and_resolves_across_phases() {
+    let approval_id = ApprovalId::new("a-1".to_owned());
+    let spec = CrewRun::start(CrewMembers::OrchestratorBuilderAndReviewer, one());
+    let spec_waiting = apply(
+        &spec,
+        RunEvent::Phase(PhaseEvent::Spec(SpecEvent::ApprovalRequested {
+            approval_id: approval_id.clone(),
+        })),
+    )
+    .unwrap();
+    assert_eq!(
+        spec_waiting.state,
+        RunState::NoPrYet(CrewWork::InPhase(Phase::WritingSpec(
+            AgentState::WaitingForApproval {
+                approval_id: approval_id.clone()
+            }
+        )))
+    );
+    assert_eq!(
+        apply(
+            &spec_waiting,
+            RunEvent::Phase(PhaseEvent::Spec(SpecEvent::Ready))
+        ),
+        Err(Refused::InvalidTransition)
+    );
+    let spec_running = apply(
+        &spec_waiting,
+        RunEvent::Phase(PhaseEvent::Spec(SpecEvent::ApprovalResolved)),
+    )
+    .unwrap();
+    assert_eq!(spec_running, spec);
+
+    let r1 = Round::FIRST;
+    let building = run_in_phase(
+        CrewMembers::OrchestratorBuilderAndReviewer,
+        one(),
+        Phase::Building {
+            round: r1,
+            parts: single_working(),
+        },
+    );
+    let builder_waiting = apply(
+        &building,
+        RunEvent::Phase(PhaseEvent::Part {
+            part_id: PartId::new("p1".to_owned()),
+            event: PartEvent::ApprovalRequested {
+                approval_id: approval_id.clone(),
+            },
+        }),
+    )
+    .unwrap();
+    let builder_back = apply(
+        &builder_waiting,
+        RunEvent::Phase(PhaseEvent::Part {
+            part_id: PartId::new("p1".to_owned()),
+            event: PartEvent::ApprovalResolved,
+        }),
+    )
+    .unwrap();
+    assert_eq!(builder_back, building);
+
+    let reviewing = run_in_phase(
+        CrewMembers::OrchestratorBuilderAndReviewer,
+        one(),
+        Phase::Reviewing {
+            round: r1,
+            reviewer: AgentState::Running,
+        },
+    );
+    let reviewer_waiting = apply(
+        &reviewing,
+        RunEvent::Phase(PhaseEvent::Review(ReviewEvent::ApprovalRequested {
+            approval_id: approval_id.clone(),
+        })),
+    )
+    .unwrap();
+    let reviewer_back = apply(
+        &reviewer_waiting,
+        RunEvent::Phase(PhaseEvent::Review(ReviewEvent::ApprovalResolved)),
+    )
+    .unwrap();
+    assert_eq!(reviewer_back, reviewing);
+
+    let deciding = run_deciding_round(1);
+    let deciding_waiting = apply(
+        &deciding,
+        RunEvent::Phase(PhaseEvent::Decision(DecisionEvent::ApprovalRequested {
+            approval_id: approval_id.clone(),
+        })),
+    )
+    .unwrap();
+    let deciding_back = apply(
+        &deciding_waiting,
+        RunEvent::Phase(PhaseEvent::Decision(DecisionEvent::ApprovalResolved)),
+    )
+    .unwrap();
+    assert_eq!(deciding_back, deciding);
+
+    let landing = run_in_phase(
+        CrewMembers::OrchestratorBuilderAndReviewer,
+        one(),
+        Phase::Landing(LandingStep::FixingConflictWithMain(AgentState::Running)),
+    );
+    let landing_waiting = apply(
+        &landing,
+        RunEvent::Phase(PhaseEvent::Landing(LandingEvent::ApprovalRequested {
+            approval_id,
+        })),
+    )
+    .unwrap();
+    let landing_back = apply(
+        &landing_waiting,
+        RunEvent::Phase(PhaseEvent::Landing(LandingEvent::ApprovalResolved)),
+    )
+    .unwrap();
+    assert_eq!(landing_back, landing);
 }
 
 #[test]

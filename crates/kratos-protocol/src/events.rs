@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use crate::crews::{CrewRole, CrewRunId, RosterSlotId};
 use crate::{
     AgentItem, Approval, ApprovalDecision, ApprovalId, ContextUsage, Continuation, MessageId,
     MessageInput, MessageOrigin, MessageStatus, Provider, Question, QuestionId, ThreadId,
@@ -103,6 +104,22 @@ pub enum ThreadEventBody {
     },
     #[serde(rename = "thread.handedOff")]
     HandedOff { from: Provider, to: Provider },
+    #[serde(rename = "crew.approvalRequested", rename_all = "camelCase")]
+    CrewApprovalRequested {
+        run_id: CrewRunId,
+        role: CrewRole,
+        slot_id: RosterSlotId,
+        thread_id: ThreadId,
+        approval: Box<Approval>,
+    },
+    #[serde(rename = "crew.approvalResolved", rename_all = "camelCase")]
+    CrewApprovalResolved {
+        run_id: CrewRunId,
+        role: CrewRole,
+        slot_id: RosterSlotId,
+        thread_id: ThreadId,
+        approval_id: ApprovalId,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

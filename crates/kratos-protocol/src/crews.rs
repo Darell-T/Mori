@@ -4,7 +4,7 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::Timestamp;
+use crate::{ApprovalId, Timestamp};
 
 string_id!(
     #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -383,6 +383,7 @@ pub enum PartState {
 pub enum AgentState<Q> {
     Running,
     PausedForUsageLimit { resumes_at: Timestamp },
+    WaitingForApproval { approval_id: ApprovalId },
     NeedsYou(Q),
 }
 

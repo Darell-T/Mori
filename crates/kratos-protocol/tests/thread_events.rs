@@ -292,6 +292,34 @@ fn approval_and_question_events_keep_their_stored_shape() {
         },
         r#"{"kind":"approval.closed","approvalId":"a-1","reason":"The turn ended"}"#,
     );
+    assert_wire(
+        ThreadEventBody::CrewApprovalRequested {
+            run_id: kratos_protocol::crews::CrewRunId::new("run-1".into()),
+            role: kratos_protocol::crews::CrewRole::Builder,
+            slot_id: kratos_protocol::crews::RosterSlotId::new("builder".into()),
+            thread_id: kratos_protocol::ThreadId::new("t-1".into()),
+            approval: Box::new(Approval {
+                id: ApprovalId::new("a-9".into()),
+                turn_id: turn(),
+                request: ApprovalRequest::Permissions {
+                    reason: Some("Write app.txt".into()),
+                    access: ExtraAccess::default(),
+                },
+                why: AskReason::AskEveryAction,
+            }),
+        },
+        r#"{"kind":"crew.approvalRequested","runId":"run-1","role":"builder","slotId":"builder","threadId":"t-1","approval":{"id":"a-9","turnId":"turn-1","request":{"type":"permissions","reason":"Write app.txt","access":{"paths":[],"network":null}},"why":{"reason":"askEveryAction"}}}"#,
+    );
+    assert_wire(
+        ThreadEventBody::CrewApprovalResolved {
+            run_id: kratos_protocol::crews::CrewRunId::new("run-1".into()),
+            role: kratos_protocol::crews::CrewRole::Builder,
+            slot_id: kratos_protocol::crews::RosterSlotId::new("builder".into()),
+            thread_id: kratos_protocol::ThreadId::new("t-1".into()),
+            approval_id: ApprovalId::new("a-9".into()),
+        },
+        r#"{"kind":"crew.approvalResolved","runId":"run-1","role":"builder","slotId":"builder","threadId":"t-1","approvalId":"a-9"}"#,
+    );
     let question = Question {
         id: QuestionId::new("q-1".into()),
         turn_id: turn(),

@@ -13,9 +13,9 @@ use kratos_protocol::crews::{
     PartState, RosterSlotId, Round,
 };
 use kratos_protocol::{
-    CreateThread, Effort, MessageId, MessageInput, MessageOrigin, PauseReason, Permission,
-    Provider, RequiredText, Seq, ThreadEventBody, ThreadId, ThreadSettings, Timestamp, TurnOutcome,
-    WorkspaceId,
+    Approval, ApprovalId, CreateThread, Effort, MessageId, MessageInput, MessageOrigin,
+    PauseReason, Permission, Provider, RequiredText, Seq, ThreadEventBody, ThreadId,
+    ThreadSettings, Timestamp, TurnOutcome, WorkspaceId,
 };
 use kratos_store::{
     NewCrewCommit, NewCrewMember, NewCrewRun, NewFeedEntry, NewPlace, StoreError, StoredCrewRun,
@@ -51,6 +51,7 @@ pub struct CrewLaunchConfig {
     pub title: String,
     pub prompt: String,
     pub crew_branch: String,
+    pub permission: Permission,
     pub orchestrator: RoleAssignment,
     pub builder: RoleAssignment,
     pub reviewer: RoleAssignment,
@@ -154,6 +155,14 @@ impl RoleSession {
 enum TurnWait {
     Running,
     PausedForUsageLimit,
+    WaitingForApproval,
+}
+
+struct TurnContext<'a> {
+    ctx: &'a CrewRunContext,
+    run_id: &'a CrewRunId,
+    crew_thread_id: &'a ThreadId,
+    phase: LimitPhase,
 }
 
 #[derive(Clone, Copy)]
@@ -244,39 +253,28 @@ enum StepResult<T> {
 struct NudgeSpec<'a> {
     prompt: String,
     nudge: &'static str,
-    phase: LimitPhase,
     missing_reason: &'a str,
 }
 
 async fn run_turn_with_nudge<T>(
-    ctx: &CrewRunContext,
-    run_id: &CrewRunId,
+    turn: &TurnContext<'_>,
     session: &mut RoleSession,
     spec: NudgeSpec<'_>,
     tool_events: &mut broadcast::Receiver<CrewToolEvent>,
     extract: impl Fn(&[CrewToolAction]) -> Option<T>,
 ) -> Result<StepResult<T>, CrewRunnerError> {
-    let mut actions =
-        run_role_turn(ctx, run_id, session, spec.prompt, spec.phase, tool_events).await?;
+    let mut actions = run_role_turn(turn, session, spec.prompt, tool_events).await?;
     if let Some(value) = extract(&actions) {
         return Ok(StepResult::Ok(value));
     }
-    let retry = run_role_turn(
-        ctx,
-        run_id,
-        session,
-        spec.nudge.to_owned(),
-        spec.phase,
-        tool_events,
-    )
-    .await?;
+    let retry = run_role_turn(turn, session, spec.nudge.to_owned(), tool_events).await?;
     actions.extend(retry);
     if let Some(value) = extract(&actions) {
         return Ok(StepResult::Ok(value));
     }
     let stopped = stop_run_on_error(
-        ctx,
-        run_id,
+        turn.ctx,
+        turn.run_id,
         &session.assignment.slot_id,
         session.assignment.role,
         spec.missing_reason,
@@ -469,7 +467,7 @@ async fn create_member_thread(
         provider: assignment.provider,
         settings: Some(ThreadSettings {
             model: Some(model),
-            permission: Permission::FullAccess,
+            permission: config.permission,
             plan_mode: false,
             effort: Some(assignment.effort),
             ..ThreadSettings::default()
@@ -542,15 +540,20 @@ async fn run_spec_phase(
         &setup.roster,
     );
     setup.members.orchestrator.mark_active();
+    let crew_thread_id = setup.members.orchestrator.thread_id.clone();
+    let turn = TurnContext {
+        ctx,
+        run_id: &setup.run_id,
+        crew_thread_id: &crew_thread_id,
+        phase: LimitPhase::Spec,
+    };
     let spec = NudgeSpec {
         prompt,
         nudge: "Call `set_contract` (if not already called) and `dispatch_builder` now.",
-        phase: LimitPhase::Spec,
         missing_reason: "Orchestrator finished without calling set_contract and dispatch_builder.",
     };
     let (test_command, instructions) = match run_turn_with_nudge(
-        ctx,
-        &setup.run_id,
+        &turn,
         &mut setup.members.orchestrator,
         spec,
         tool_events,
@@ -769,15 +772,20 @@ async fn run_builder_round(
         ),
         RoleStarted::Active => round_prompt,
     };
+    let crew_thread_id = setup.members.orchestrator.thread_id.clone();
+    let turn = TurnContext {
+        ctx,
+        run_id: &setup.run_id,
+        crew_thread_id: &crew_thread_id,
+        phase: LimitPhase::Builder,
+    };
     let nudge = NudgeSpec {
         prompt: text,
         nudge: "Call `ready` now with a short summary of your work.",
-        phase: LimitPhase::Builder,
         missing_reason: "Builder finished without calling ready.",
     };
     run_turn_with_nudge(
-        ctx,
-        &setup.run_id,
+        &turn,
         &mut setup.members.builder,
         nudge,
         tool_events,
@@ -880,15 +888,20 @@ async fn run_reviewer_round(
         &setup.roster,
         round_prompt,
     );
+    let crew_thread_id = setup.members.orchestrator.thread_id.clone();
+    let turn = TurnContext {
+        ctx,
+        run_id: &setup.run_id,
+        crew_thread_id: &crew_thread_id,
+        phase: LimitPhase::Review,
+    };
     let nudge = NudgeSpec {
         prompt: text,
         nudge: "Call `submit_review` now with your findings and any resolved finding IDs.",
-        phase: LimitPhase::Review,
         missing_reason: "Reviewer finished without calling submit_review.",
     };
     let summary = match run_turn_with_nudge(
-        ctx,
-        &setup.run_id,
+        &turn,
         &mut setup.members.reviewer,
         nudge,
         tool_events,
@@ -942,15 +955,20 @@ async fn run_decision_round(
     } else {
         "Blockers are still open, so `declare_done` cannot be accepted. Call `send_back` now with feedback."
     };
+    let crew_thread_id = setup.members.orchestrator.thread_id.clone();
+    let turn = TurnContext {
+        ctx,
+        run_id: &setup.run_id,
+        crew_thread_id: &crew_thread_id,
+        phase: LimitPhase::Decision,
+    };
     let nudge = NudgeSpec {
         prompt,
         nudge: nudge_text,
-        phase: LimitPhase::Decision,
         missing_reason: "Orchestrator finished without calling declare_done or send_back.",
     };
     let choice = match run_turn_with_nudge(
-        ctx,
-        &setup.run_id,
+        &turn,
         &mut setup.members.orchestrator,
         nudge,
         tool_events,
@@ -1076,35 +1094,28 @@ async fn run_auto_check(
 }
 
 async fn run_role_turn(
-    ctx: &CrewRunContext,
-    run_id: &CrewRunId,
+    turn: &TurnContext<'_>,
     session: &mut RoleSession,
     text: String,
-    phase: LimitPhase,
     tool_events: &mut broadcast::Receiver<CrewToolEvent>,
 ) -> Result<Vec<CrewToolAction>, CrewRunnerError> {
-    let mut events = ctx
+    let mut events = turn
+        .ctx
         .hub
         .follow(session.thread_id.clone(), session.last_seq)
         .await?;
-    send_role_message(ctx, run_id, session, &text).await?;
-    let mut actions = Vec::new();
-    let mut wait = TurnWait::Running;
+    send_role_message(turn.ctx, turn.run_id, session, &text).await?;
+    let mut state = TurnEventState {
+        wait: TurnWait::Running,
+        pending_approvals: Vec::new(),
+        actions: Vec::new(),
+    };
     while let Some(page) = events.next().await {
         let page = page?;
         for event in page {
             session.last_seq = event.seq;
-            if let Some(done) = handle_turn_event(
-                ctx,
-                run_id,
-                session,
-                phase,
-                event.event,
-                &mut wait,
-                tool_events,
-                &mut actions,
-            )
-            .await?
+            if let Some(done) =
+                handle_turn_event(turn, session, event.event, tool_events, &mut state).await?
             {
                 return Ok(done);
             }
@@ -1116,38 +1127,155 @@ async fn run_role_turn(
     )))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "single-turn event stepper forwards active run, session, limit state, and collectors"
-)]
+struct TurnEventState {
+    wait: TurnWait,
+    pending_approvals: Vec<ApprovalId>,
+    actions: Vec<CrewToolAction>,
+}
+
 async fn handle_turn_event(
-    ctx: &CrewRunContext,
-    run_id: &CrewRunId,
+    turn: &TurnContext<'_>,
     session: &mut RoleSession,
-    phase: LimitPhase,
     body: ThreadEventBody,
-    wait: &mut TurnWait,
     tool_events: &mut broadcast::Receiver<CrewToolEvent>,
-    actions: &mut Vec<CrewToolAction>,
+    state: &mut TurnEventState,
 ) -> Result<Option<Vec<CrewToolAction>>, CrewRunnerError> {
-    drain_tool_events(tool_events, &session.thread_id, actions);
+    drain_tool_events(tool_events, &session.thread_id, &mut state.actions);
     match body {
+        ThreadEventBody::ApprovalRequested { approval } => {
+            handle_approval_requested(turn, session, approval, state).await?;
+            Ok(None)
+        }
+        ThreadEventBody::ApprovalDecided { approval_id, .. }
+        | ThreadEventBody::ApprovalClosed { approval_id, .. } => {
+            handle_approval_resolved(turn, session, approval_id, state).await?;
+            Ok(None)
+        }
         ThreadEventBody::ThreadPaused { reason } => {
-            handle_thread_paused(ctx, run_id, phase, reason, wait).await
+            handle_thread_paused(turn.ctx, turn.run_id, turn.phase, reason, &mut state.wait).await
         }
         ThreadEventBody::TurnStarted { .. } => {
-            if matches!(wait, TurnWait::PausedForUsageLimit) {
-                transition(ctx, run_id, limit_resumed_event(phase)).await?;
-                *wait = TurnWait::Running;
+            if matches!(state.wait, TurnWait::PausedForUsageLimit) {
+                transition(turn.ctx, turn.run_id, limit_resumed_event(turn.phase)).await?;
+                state.wait = TurnWait::Running;
             }
             Ok(None)
         }
         ThreadEventBody::TurnCompleted { outcome, .. } => {
-            drain_tool_events(tool_events, &session.thread_id, actions);
-            handle_turn_completed(ctx, run_id, session, phase, outcome, wait, actions).await
+            drain_tool_events(tool_events, &session.thread_id, &mut state.actions);
+            handle_turn_completed(turn, session, outcome, state).await
         }
         _ => Ok(None),
     }
+}
+
+async fn handle_approval_requested(
+    turn: &TurnContext<'_>,
+    session: &RoleSession,
+    approval: Approval,
+    state: &mut TurnEventState,
+) -> Result<(), CrewRunnerError> {
+    let approval_id = approval.id.clone();
+    state.pending_approvals.push(approval_id.clone());
+    if matches!(state.wait, TurnWait::Running) {
+        transition(
+            turn.ctx,
+            turn.run_id,
+            approval_requested_event(turn.phase, approval_id.clone()),
+        )
+        .await?;
+        state.wait = TurnWait::WaitingForApproval;
+    }
+    let summary = format!(
+        "{} is waiting for approval {}.",
+        session.assignment.role.as_str(),
+        approval_id
+    );
+    append_feed_entry(
+        turn.ctx,
+        turn.run_id,
+        &session.assignment.slot_id,
+        session.assignment.role,
+        "approval_requested",
+        summary,
+    )
+    .await?;
+    turn.ctx
+        .hub
+        .append(
+            turn.crew_thread_id.clone(),
+            ThreadEventBody::CrewApprovalRequested {
+                run_id: turn.run_id.clone(),
+                role: session.assignment.role,
+                slot_id: session.assignment.slot_id.clone(),
+                thread_id: session.thread_id.clone(),
+                approval: Box::new(approval),
+            },
+        )
+        .await?;
+    Ok(())
+}
+
+async fn handle_approval_resolved(
+    turn: &TurnContext<'_>,
+    session: &RoleSession,
+    approval_id: ApprovalId,
+    state: &mut TurnEventState,
+) -> Result<(), CrewRunnerError> {
+    state.pending_approvals.retain(|id| *id != approval_id);
+    let summary = format!(
+        "{} approval {} resolved.",
+        session.assignment.role.as_str(),
+        approval_id
+    );
+    append_feed_entry(
+        turn.ctx,
+        turn.run_id,
+        &session.assignment.slot_id,
+        session.assignment.role,
+        "approval_resolved",
+        summary,
+    )
+    .await?;
+    turn.ctx
+        .hub
+        .append(
+            turn.crew_thread_id.clone(),
+            ThreadEventBody::CrewApprovalResolved {
+                run_id: turn.run_id.clone(),
+                role: session.assignment.role,
+                slot_id: session.assignment.slot_id.clone(),
+                thread_id: session.thread_id.clone(),
+                approval_id,
+            },
+        )
+        .await?;
+    if state.pending_approvals.is_empty() && matches!(state.wait, TurnWait::WaitingForApproval) {
+        transition(turn.ctx, turn.run_id, approval_resolved_event(turn.phase)).await?;
+        state.wait = TurnWait::Running;
+    }
+    Ok(())
+}
+
+async fn append_feed_entry(
+    ctx: &CrewRunContext,
+    run_id: &CrewRunId,
+    slot_id: &RosterSlotId,
+    role: CrewRole,
+    kind: &str,
+    summary: String,
+) -> Result<(), CrewRunnerError> {
+    let run_id = run_id.clone();
+    let entry = NewFeedEntry {
+        slot_id: slot_id.clone(),
+        role,
+        kind: kind.to_owned(),
+        summary,
+    };
+    ctx.store
+        .call(move |store| store.append_crew_feed(&run_id, &entry).map(drop))
+        .await?;
+    Ok(())
 }
 
 async fn handle_thread_paused(
@@ -1174,23 +1302,30 @@ async fn handle_thread_paused(
 }
 
 async fn handle_turn_completed(
-    ctx: &CrewRunContext,
-    run_id: &CrewRunId,
+    turn: &TurnContext<'_>,
     session: &RoleSession,
-    phase: LimitPhase,
     outcome: TurnOutcome,
-    wait: &mut TurnWait,
-    actions: &[CrewToolAction],
+    state: &mut TurnEventState,
 ) -> Result<Option<Vec<CrewToolAction>>, CrewRunnerError> {
-    if matches!(wait, TurnWait::PausedForUsageLimit) {
+    if matches!(state.wait, TurnWait::WaitingForApproval) {
+        state.pending_approvals.clear();
+        transition(turn.ctx, turn.run_id, approval_resolved_event(turn.phase)).await?;
+        state.wait = TurnWait::Running;
+    }
+    if matches!(state.wait, TurnWait::PausedForUsageLimit) {
         return Ok(None);
     }
     if matches!(outcome, TurnOutcome::Completed) {
-        return Ok(Some(actions.to_vec()));
+        return Ok(Some(state.actions.clone()));
     }
-    if let Some(resets_at) = paused_for_usage_limit(ctx, &session.thread_id).await? {
-        transition(ctx, run_id, limit_hit_event(phase, resets_at)).await?;
-        *wait = TurnWait::PausedForUsageLimit;
+    if let Some(resets_at) = paused_for_usage_limit(turn.ctx, &session.thread_id).await? {
+        transition(
+            turn.ctx,
+            turn.run_id,
+            limit_hit_event(turn.phase, resets_at),
+        )
+        .await?;
+        state.wait = TurnWait::PausedForUsageLimit;
         return Ok(None);
     }
     Err(CrewRunnerError::TurnFailed(format!("{outcome:?}")))
@@ -1251,6 +1386,34 @@ fn limit_resumed_event(phase: LimitPhase) -> RunEvent {
         },
         LimitPhase::Review => PhaseEvent::Review(ReviewEvent::UsageLimitResumed),
         LimitPhase::Decision => PhaseEvent::Decision(DecisionEvent::UsageLimitResumed),
+    };
+    RunEvent::Phase(phase_event)
+}
+
+fn approval_requested_event(phase: LimitPhase, approval_id: ApprovalId) -> RunEvent {
+    let phase_event = match phase {
+        LimitPhase::Spec => PhaseEvent::Spec(SpecEvent::ApprovalRequested { approval_id }),
+        LimitPhase::Builder => PhaseEvent::Part {
+            part_id: PartId::new(SINGLE_PART_ID.to_owned()),
+            event: PartEvent::ApprovalRequested { approval_id },
+        },
+        LimitPhase::Review => PhaseEvent::Review(ReviewEvent::ApprovalRequested { approval_id }),
+        LimitPhase::Decision => {
+            PhaseEvent::Decision(DecisionEvent::ApprovalRequested { approval_id })
+        }
+    };
+    RunEvent::Phase(phase_event)
+}
+
+fn approval_resolved_event(phase: LimitPhase) -> RunEvent {
+    let phase_event = match phase {
+        LimitPhase::Spec => PhaseEvent::Spec(SpecEvent::ApprovalResolved),
+        LimitPhase::Builder => PhaseEvent::Part {
+            part_id: PartId::new(SINGLE_PART_ID.to_owned()),
+            event: PartEvent::ApprovalResolved,
+        },
+        LimitPhase::Review => PhaseEvent::Review(ReviewEvent::ApprovalResolved),
+        LimitPhase::Decision => PhaseEvent::Decision(DecisionEvent::ApprovalResolved),
     };
     RunEvent::Phase(phase_event)
 }

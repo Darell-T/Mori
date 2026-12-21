@@ -14,28 +14,29 @@ pub(super) fn line(event: &ThreadEventBody) -> Option<String> {
         ThreadEventBody::TurnCompleted { outcome, .. } => {
             Some(format!("turn ended: {}", outcome_text(outcome)))
         }
-        ThreadEventBody::ApprovalRequested { approval } => {
-            Some(format!("waiting for approval {}", approval.id))
-        }
-        ThreadEventBody::QuestionAsked { question } => {
-            Some(format!("waiting for an answer to question {}", question.id))
-        }
         ThreadEventBody::ThreadPaused { reason } => Some(format!("paused: {}", pause_text(reason))),
         ThreadEventBody::ThreadArchived => Some("archived".to_owned()),
         ThreadEventBody::HandedOff { from, to } => {
             Some(format!("moved from {} to {}", from.as_str(), to.as_str()))
         }
-        ThreadEventBody::MessageStatusChanged { .. }
-        | ThreadEventBody::TurnStarted { .. }
-        | ThreadEventBody::ApprovalDecided { .. }
-        | ThreadEventBody::ApprovalClosed { .. }
-        | ThreadEventBody::QuestionAnswered { .. }
-        | ThreadEventBody::QuestionClosed { .. }
-        | ThreadEventBody::ThreadResumed
-        | ThreadEventBody::SettingsChanged { .. }
-        | ThreadEventBody::ProviderError { .. }
-        | ThreadEventBody::ContinuationChanged { .. }
-        | ThreadEventBody::ProviderSession { .. } => None,
+        other => waiting_line(other),
+    }
+}
+
+fn waiting_line(event: &ThreadEventBody) -> Option<String> {
+    match event {
+        ThreadEventBody::ApprovalRequested { approval } => {
+            Some(format!("waiting for approval {}", approval.id))
+        }
+        ThreadEventBody::CrewApprovalRequested { role, approval, .. } => Some(format!(
+            "crew {} waiting for approval {}",
+            role.as_str(),
+            approval.id
+        )),
+        ThreadEventBody::QuestionAsked { question } => {
+            Some(format!("waiting for an answer to question {}", question.id))
+        }
+        _ => None,
     }
 }
 
