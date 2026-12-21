@@ -475,7 +475,22 @@ fn dispatch_phase(run: &CrewRun, phase: &Phase, event: PhaseEvent) -> Result<Cre
         (Phase::Landing(step), PhaseEvent::Landing(landing_event)) => {
             apply_landing(step, landing_event)
         }
-        _ => Err(Refused::InvalidTransition),
+        (
+            Phase::WritingSpec(_)
+            | Phase::CheckingBaseBranch(_)
+            | Phase::Building { .. }
+            | Phase::AutoCheck { .. }
+            | Phase::Reviewing { .. }
+            | Phase::DecidingAfterReview { .. }
+            | Phase::Landing(_),
+            PhaseEvent::Spec(_)
+            | PhaseEvent::BaseBranch(_)
+            | PhaseEvent::Part { .. }
+            | PhaseEvent::AutoCheck(_)
+            | PhaseEvent::Review(_)
+            | PhaseEvent::Decision(_)
+            | PhaseEvent::Landing(_),
+        ) => Err(Refused::InvalidTransition),
     }
 }
 
@@ -549,7 +564,10 @@ fn apply_spec_answer(
         (SpecQuestion::ApproveSpec, SpecAnswer::Revise) => {
             Ok(Phase::WritingSpec(AgentState::Running))
         }
-        _ => Err(Refused::MismatchedAnswer),
+        (SpecQuestion::ApproveSpec, SpecAnswer::ProceedWithoutTest)
+        | (SpecQuestion::NoTestCoversChangedCode, SpecAnswer::Approve | SpecAnswer::Revise) => {
+            Err(Refused::MismatchedAnswer)
+        }
     }
 }
 
@@ -594,7 +612,14 @@ fn apply_base_branch(
         | (BaseBranchCheck::BaseFailsWhereSpecChanges, BaseBranchEvent::ReturnToSpec) => {
             Phase::WritingSpec(AgentState::Running)
         }
-        _ => return Err(Refused::InvalidTransition),
+        (
+            BaseBranchCheck::TestsRunning | BaseBranchCheck::BaseFailsWhereSpecChanges,
+            BaseBranchEvent::Passed { .. }
+            | BaseBranchEvent::FailedInScope
+            | BaseBranchEvent::FinishLineTestError
+            | BaseBranchEvent::ProceedDespiteFailure { .. }
+            | BaseBranchEvent::ReturnToSpec,
+        ) => return Err(Refused::InvalidTransition),
     };
     Ok(CrewWork::InPhase(phase))
 }
@@ -651,7 +676,23 @@ fn apply_part_state(state: &PartState, event: PartEvent) -> Result<PartState, Re
         (PartState::FixingMergeConflict(agent), other) => {
             apply_builder_agent_part(agent, other).map(PartState::FixingMergeConflict)
         }
-        _ => Err(Refused::InvalidTransition),
+        (
+            PartState::WaitingForParts(_)
+            | PartState::WaitingForFreeBuilder
+            | PartState::CheckingBeforeMerge
+            | PartState::MergedIntoCrewBranch,
+            PartEvent::Started
+            | PartEvent::UsageLimitHit { .. }
+            | PartEvent::UsageLimitResumed
+            | PartEvent::UserInputRequested { .. }
+            | PartEvent::UserInputResolved { .. }
+            | PartEvent::AskQuestion(_)
+            | PartEvent::AnswerQuestion
+            | PartEvent::ReadyForMergeCheck
+            | PartEvent::MergeConflict
+            | PartEvent::CheckFailed
+            | PartEvent::Merged,
+        ) => Err(Refused::InvalidTransition),
     }
 }
 
