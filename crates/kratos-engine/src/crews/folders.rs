@@ -114,6 +114,10 @@ fn copies_root(kratos_home: &Path, run_id: &CrewRunId) -> PathBuf {
     kratos_home.join("crew-copies").join(run_id.as_str())
 }
 
+pub fn role_copy_dir(kratos_home: &Path, run_id: &CrewRunId, role: CrewRole) -> PathBuf {
+    copies_root(kratos_home, run_id).join(role.as_str())
+}
+
 pub fn builder_build_dir(
     kratos_home: &Path,
     run_id: &CrewRunId,
@@ -204,7 +208,7 @@ impl CrewFolders {
         role: CrewRole,
         target_ref: &str,
     ) -> Result<RoleCopy, CrewFolderError> {
-        let path = copies_root(&self.kratos_home, &self.run_id).join(role.as_str());
+        let path = role_copy_dir(&self.kratos_home, &self.run_id, role);
         let commit = worktrees
             .sync_detached_copy(&self.project, &path, target_ref)
             .await?;
