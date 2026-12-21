@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroU32;
 use std::sync::{Mutex, PoisonError};
 
-use kratos_crews::findings::FindingReport;
+use kratos_crews::findings::{FindingReport, FindingStatus, StoredFinding};
 use kratos_protocol::crews::{
     CrewRole, CrewRun, CrewToolOutcome, CrewToolRequest, CrewWork, FindingId, Phase, Round,
     RunState,
@@ -489,15 +489,10 @@ fn open_blocker_ids(
 ) -> Result<Vec<String>, StoreError> {
     let mut ids = Vec::new();
     for record in store.crew_findings(run_id)? {
-        if record.payload.get("status").and_then(Value::as_str) != Some("open") {
+        let Ok(stored) = serde_json::from_value::<StoredFinding>(record.payload) else {
             continue;
-        }
-        let is_blocker = record
-            .payload
-            .get("report")
-            .and_then(|report| serde_json::from_value::<FindingReport>(report.clone()).ok())
-            .is_some_and(|report| report.can_block());
-        if is_blocker {
+        };
+        if stored.status == FindingStatus::Open && stored.report.can_block() {
             ids.push(record.finding_id.to_string());
         }
     }
@@ -559,7 +554,10 @@ fn persist_submit_review(
         let Some(finding_id) = FindingId::new(next_number) else {
             continue;
         };
-        let payload = json!({ "status": "open", "report": report });
+        let payload = json!(StoredFinding {
+            status: FindingStatus::Open,
+            report: report.clone(),
+        });
         let saved = store.upsert_crew_finding(
             &member.run_id,
             &NewCrewFinding {
@@ -607,17 +605,18 @@ fn resolve_existing_findings(
         let Some(previous) = by_id.get(id).cloned() else {
             continue;
         };
-        let report = previous
-            .payload
-            .get("report")
-            .cloned()
-            .unwrap_or(Value::Null);
+        let Ok(existing) = serde_json::from_value::<StoredFinding>(previous.payload) else {
+            continue;
+        };
         let saved = store.upsert_crew_finding(
             &member.run_id,
             &NewCrewFinding {
                 finding_id: *id,
                 round,
-                payload: json!({ "status": "resolved", "report": report }),
+                payload: json!(StoredFinding {
+                    status: FindingStatus::Resolved,
+                    report: existing.report,
+                }),
             },
         )?;
         by_id.insert(*id, saved);
@@ -627,10 +626,8 @@ fn resolve_existing_findings(
 
 fn count_open_blockers<'a>(payloads: impl Iterator<Item = &'a Value>) -> usize {
     payloads
-        .filter(|payload| payload.get("status").and_then(Value::as_str) == Some("open"))
-        .filter_map(|payload| payload.get("report"))
-        .filter_map(|report| serde_json::from_value::<FindingReport>(report.clone()).ok())
-        .filter(FindingReport::can_block)
+        .filter_map(|payload| serde_json::from_value::<StoredFinding>(payload.clone()).ok())
+        .filter(|stored| stored.status == FindingStatus::Open && stored.report.can_block())
         .count()
 }
 

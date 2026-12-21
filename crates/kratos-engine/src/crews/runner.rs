@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use futures_util::StreamExt;
-use kratos_crews::findings::FindingReport;
+use kratos_crews::findings::{FindingStatus, StoredFinding};
 use kratos_crews::run::{
     self, AutoCheckEvent, AutoCheckStatus, BaseBranchEvent, BlockerStatus, DecisionEvent, EndEvent,
     LandingEvent, PartEvent, PhaseEvent, Refused, ReviewEvent, RunEvent, SpecEvent,
@@ -1441,16 +1441,14 @@ async fn open_findings(
     let mut open = Vec::new();
     let mut blockers = Vec::new();
     for record in records {
-        if record.payload.get("status").and_then(|v| v.as_str()) != Some("open") {
+        let Ok(stored) = serde_json::from_value::<StoredFinding>(record.payload) else {
+            continue;
+        };
+        if stored.status != FindingStatus::Open {
             continue;
         }
         open.push(record.finding_id);
-        let is_blocker = record
-            .payload
-            .get("report")
-            .and_then(|report| serde_json::from_value::<FindingReport>(report.clone()).ok())
-            .is_some_and(|report| report.can_block());
-        if is_blocker {
+        if stored.report.can_block() {
             blockers.push(record.finding_id);
         }
     }

@@ -55,3 +55,49 @@ impl FindingReport {
         self.severity == Severity::Important && self.kind != Kind::Design
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingStatus {
+    Open,
+    Resolved,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredFinding {
+    pub status: FindingStatus,
+    pub report: FindingReport,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stored_finding_status_round_trips_through_json() {
+        let report = FindingReport {
+            severity: Severity::Important,
+            kind: Kind::Bug,
+            class: "logic".to_owned(),
+            location: Location {
+                path: "src/lib.rs".to_owned(),
+                line: 4,
+            },
+            problem: "wrong sign".to_owned(),
+            evidence: "expected 1 got -1".to_owned(),
+            fixed_when: "returns 1".to_owned(),
+            probes: vec!["cargo test".to_owned()],
+        };
+        for status in [FindingStatus::Open, FindingStatus::Resolved] {
+            let stored = StoredFinding {
+                status,
+                report: report.clone(),
+            };
+            let value = serde_json::to_value(&stored).unwrap();
+            let back: StoredFinding = serde_json::from_value(value).unwrap();
+            assert_eq!(back, stored);
+        }
+        let bad = serde_json::json!({ "status": "unknown", "report": report });
+        assert!(serde_json::from_value::<StoredFinding>(bad).is_err());
+    }
+}
