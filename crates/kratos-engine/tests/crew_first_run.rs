@@ -2118,3 +2118,154 @@ async fn a_role_question_records_waiting_emits_crew_event_and_resumes_when_answe
     assert_eq!(result.run.run.state, RunState::NoPrYet(CrewWork::Finished));
     rig.stop().await;
 }
+
+#[tokio::test]
+async fn a_codex_role_approval_records_waiting_emits_crew_event_and_resumes_when_answered() {
+    let rig = TestRig::start(pass_command()).await;
+    let ctx = rig.ctx.clone();
+    let config = rig.codex_launch_config(
+        "Ask before running command.",
+        "codex-approval",
+        Permission::AskMe,
+    );
+    let mut run_task = tokio::spawn(async move { CrewRunner::start_and_run(&ctx, config).await });
+
+    let orch = rig.wait_codex_role(CrewRole::Orchestrator).await;
+    let spec_path = rig
+        .kratos_home
+        .join("crews")
+        .join(orch.run_id.as_str())
+        .join("spec.md");
+    let mut crew_events = rig
+        .ctx
+        .hub
+        .follow(orch.thread_id.clone(), Seq::BEFORE_FIRST)
+        .await
+        .unwrap();
+    orch.wait_turn_start(0).await;
+    orch.settle_turn("orch-turn-1").await;
+    fs::write(&spec_path, "# Spec\nRun cargo test.\n").unwrap();
+    rig.call_crew_tool(
+        &orch.thread_id,
+        "set_contract",
+        json!({ "test_command": pass_command() }),
+    )
+    .await;
+    rig.call_crew_tool(
+        &orch.thread_id,
+        "dispatch_builder",
+        json!({ "instructions": "Run cargo test and finish." }),
+    )
+    .await;
+    orch.complete_turn("orch-turn-1").await;
+
+    let builder = rig.wait_codex_role(CrewRole::Builder).await;
+    let mut builder_events = rig
+        .ctx
+        .hub
+        .follow(builder.thread_id.clone(), Seq::BEFORE_FIRST)
+        .await
+        .unwrap();
+    builder.wait_turn_start(0).await;
+    builder.settle_turn("builder-turn-1").await;
+    wait_for_crew_event(&mut builder_events, |body| {
+        matches!(body, ThreadEventBody::TurnStarted { .. }).then_some(())
+    })
+    .await;
+
+    builder
+        .ask(
+            "cmd-1",
+            "item/commandExecution/requestApproval",
+            json!({
+                "threadId": builder.native_id,
+                "turnId": "builder-turn-1",
+                "itemId": "item-cmd-1",
+                "startedAtMs": 0,
+                "command": "cargo test",
+                "cwd": find_builder_worktree(&rig.ctx.store, &builder.thread_id).await
+            }),
+        )
+        .await;
+
+    let approval_id = wait_for_approval_id(&rig, &orch.run_id).await;
+    let requested_id = wait_for_crew_event(&mut crew_events, |body| match body {
+        ThreadEventBody::CrewApprovalRequested {
+            role,
+            thread_id,
+            approval,
+            ..
+        } if *role == CrewRole::Builder
+            && *thread_id == builder.thread_id
+            && approval.id == approval_id =>
+        {
+            Some(approval.id.clone())
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(requested_id, approval_id);
+
+    decide_approval_http(&rig, &approval_id, ApprovalDecision::Accept).await;
+    let answer = builder.wait_answer("cmd-1").await;
+    assert_eq!(answer["result"], json!({ "decision": "accept" }));
+
+    let resolved_id = wait_for_crew_event(&mut crew_events, |body| match body {
+        ThreadEventBody::CrewApprovalResolved {
+            approval_id: id, ..
+        } if *id == approval_id => Some(id.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(resolved_id, approval_id);
+
+    let lookup = orch.run_id.clone();
+    let resumed = rig
+        .ctx
+        .store
+        .call(move |store| store.crew_run(&lookup))
+        .await
+        .unwrap();
+    assert!(matches!(
+        resumed.run.state,
+        RunState::NoPrYet(CrewWork::InPhase(Phase::Building { parts, .. }))
+            if matches!(parts.head().state, PartState::BuilderWorking(AgentState::Running))
+    ));
+
+    rig.call_crew_tool(
+        &builder.thread_id,
+        "ready",
+        json!({ "summary": "Built after codex approval" }),
+    )
+    .await;
+    builder.complete_turn("builder-turn-1").await;
+
+    let reviewer = rig.wait_codex_role(CrewRole::Reviewer).await;
+    reviewer.wait_turn_start(0).await;
+    reviewer.settle_turn("reviewer-turn-1").await;
+    rig.call_crew_tool(
+        &reviewer.thread_id,
+        "submit_review",
+        json!({ "summary": "Clean", "findings": [] }),
+    )
+    .await;
+    reviewer.complete_turn("reviewer-turn-1").await;
+
+    orch.wait_turn_start(0).await;
+    orch.settle_turn("orch-turn-2").await;
+    rig.call_crew_tool(
+        &orch.thread_id,
+        "declare_done",
+        json!({ "summary": "Done" }),
+    )
+    .await;
+    orch.complete_turn("orch-turn-2").await;
+
+    let result = tokio::time::timeout(Duration::from_secs(10), &mut run_task)
+        .await
+        .expect("codex crew should finish after approval")
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.run.run.state, RunState::NoPrYet(CrewWork::Finished));
+    rig.stop().await;
+}
