@@ -448,7 +448,7 @@ pub enum UserRequestId {
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum UsageLimitResume {
     At(Timestamp),
-    WaitingForSchedule,
+    ResetTimeUnknown,
     NeedsYou(ContinuationId),
 }
 
@@ -456,7 +456,7 @@ impl UsageLimitResume {
     pub fn from_reset_time(resets_at: Option<Timestamp>) -> Self {
         match resets_at {
             Some(at) => Self::At(at),
-            None => Self::WaitingForSchedule,
+            None => Self::ResetTimeUnknown,
         }
     }
 }

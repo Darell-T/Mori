@@ -1095,7 +1095,7 @@ fn serde_round_trip_preserves_every_state_shape() {
             CrewMembers::OrchestratorBuilderAndReviewer,
             one(),
             Phase::WritingSpec(AgentState::PausedForUsageLimit {
-                resume: kratos_protocol::crews::UsageLimitResume::WaitingForSchedule,
+                resume: kratos_protocol::crews::UsageLimitResume::ResetTimeUnknown,
             }),
         ),
         run_in_phase(
@@ -1158,7 +1158,7 @@ fn paused_for_usage_limit_tracks_resume_mode_and_refuses_user_requests() {
     let waiting = apply(
         &run,
         RunEvent::Phase(PhaseEvent::Spec(SpecEvent::UsageLimitHit {
-            resume: UsageLimitResume::WaitingForSchedule,
+            resume: UsageLimitResume::ResetTimeUnknown,
         })),
     )
     .unwrap();
@@ -1166,7 +1166,7 @@ fn paused_for_usage_limit_tracks_resume_mode_and_refuses_user_requests() {
         waiting.state,
         RunState::NoPrYet(CrewWork::InPhase(Phase::WritingSpec(
             AgentState::PausedForUsageLimit {
-                resume: UsageLimitResume::WaitingForSchedule,
+                resume: UsageLimitResume::ResetTimeUnknown,
             }
         )))
     );

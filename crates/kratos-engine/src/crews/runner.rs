@@ -2798,7 +2798,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             active_agent_wait(&stored.run, TurnPhase::Spec),
-            ActiveAgentWait::PausedForUsageLimit(UsageLimitResume::WaitingForSchedule)
+            ActiveAgentWait::PausedForUsageLimit(UsageLimitResume::ResetTimeUnknown)
         );
         drop(ctx);
         worker.join().unwrap();
