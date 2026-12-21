@@ -11,7 +11,7 @@ use tokio::sync::mpsc;
 
 use super::actor::{Actor, DeferrableCommand, Done, Frame, Opened, Reply, ServerDone};
 use super::approvals::WaitingRequests;
-use super::profiles::{NpmCache, Profile, launch_arguments};
+use super::profiles::{CrewSandboxAccess, NpmCache, Profile, launch_arguments};
 use super::recovery::{self, EndReason, Unfinished};
 use super::servers::{CloseReason, RunningServer, ServerKey, ServerState, Slot};
 use super::threads::{AttachedThread, ThreadLink, ThreadState};
@@ -155,12 +155,16 @@ fn codex_config_mcp_servers(text: &str) -> Vec<String> {
     names
 }
 
-pub(super) fn launch(settings: &CodexSettings) -> Launch {
+pub(super) fn launch(settings: &CodexSettings, crew_access: Option<&CrewSandboxAccess>) -> Launch {
     let mut args: Vec<OsString> = vec!["app-server".into()];
     args.extend(settings.extra_args.iter().cloned());
     #[cfg(windows)]
     args.extend(super::sandbox::launch_arguments());
-    args.extend(launch_arguments(&settings.protected, &temp_folder()));
+    args.extend(launch_arguments(
+        &settings.protected,
+        &temp_folder(),
+        crew_access,
+    ));
     Launch {
         program: settings.program.clone(),
         args,
@@ -915,7 +919,7 @@ mod tests {
             platform: kratos_command_safety::DangerousCommandPlatform::Posix,
             mcp: None,
         };
-        let launched = launch(&settings);
+        let launched = launch(&settings, None);
         assert!(
             launched
                 .env_set

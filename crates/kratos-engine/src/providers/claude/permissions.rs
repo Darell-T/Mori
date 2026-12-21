@@ -1,7 +1,6 @@
 use std::path::{Path, PathBuf};
 
 use kratos_claude_client::{CanUseTool, ControlRequest, IncomingControl};
-use kratos_protocol::crews::CrewRole;
 use kratos_protocol::{
     ApprovalRequest, CappedText, ExtraAccess, Question, QuestionId, QuestionItem, QuestionOption,
     ThreadId,
@@ -17,7 +16,6 @@ use super::policy::{self, Action, Decision};
 use super::requests::{PendingApproval, PendingQuestion, QuestionAsker};
 use super::shell::{self, Shell};
 use crate::crews::ThreadKind;
-use crate::providers::paths::resolve_destination;
 use crate::providers::writes;
 
 pub(super) fn startup(control: IncomingControl) {
@@ -364,29 +362,11 @@ fn file_action(
     let Some(target) = paths::expand(path, Path::new(folder), protected.home()) else {
         return Action::Invalid;
     };
-    if is_orchestrator_spec(&target, protected, kind) {
+    if writes::is_orchestrator_spec(&target, protected, kind) {
         return Action::Free;
     }
     match writes::destination(&target, Path::new(folder), protected) {
         Ok(destination) => Action::File(destination),
         Err(_) => Action::Invalid,
-    }
-}
-
-fn is_orchestrator_spec(target: &Path, protected: &ProtectedFolders, kind: &ThreadKind) -> bool {
-    let ThreadKind::Crew(member) = kind else {
-        return false;
-    };
-    if member.role != CrewRole::Orchestrator {
-        return false;
-    }
-    let spec_path = protected
-        .kratos_home()
-        .join("crews")
-        .join(member.run_id.as_str())
-        .join("spec.md");
-    match (resolve_destination(target), resolve_destination(&spec_path)) {
-        (Ok(actual), Ok(expected)) => actual == expected,
-        _ => false,
     }
 }

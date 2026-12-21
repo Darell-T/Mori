@@ -9,6 +9,7 @@ use kratos_protocol::{
 };
 
 use super::profiles::Profile;
+use crate::crews::ThreadKind;
 use crate::providers::ProtectedFolders;
 use crate::providers::danger;
 use crate::providers::writes::{self, Destination};
@@ -84,6 +85,34 @@ fn command_verdict(command: Option<&str>, platform: DangerousCommandPlatform) ->
         return Verdict::Ask(AskReason::Unchecked);
     }
     Verdict::Accept
+}
+
+pub(super) fn decide_patch_for_thread(
+    settings: &ThreadSettings,
+    changes: Option<&[FileChange]>,
+    asks_for_root: bool,
+    folder: &Path,
+    protected: &ProtectedFolders,
+    kind: &ThreadKind,
+) -> Verdict {
+    if !asks_for_root
+        && let Some(changes) = changes
+        && !changes.is_empty()
+    {
+        let remaining: Vec<FileChange> = changes
+            .iter()
+            .filter(|change| {
+                !changed_paths(change)
+                    .all(|path| writes::is_orchestrator_spec(&folder.join(path), protected, kind))
+            })
+            .cloned()
+            .collect();
+        if remaining.is_empty() {
+            return Verdict::Accept;
+        }
+        return decide_patch(settings, Some(&remaining), asks_for_root, folder, protected);
+    }
+    decide_patch(settings, changes, asks_for_root, folder, protected)
 }
 
 pub fn decide_patch(
@@ -407,5 +436,108 @@ mod tests {
             decide(Permission::ApproveForMe, false, Some(&inside[..])),
             Verdict::Accept
         );
+    }
+
+    #[test]
+    fn only_an_orchestrator_patching_its_own_spec_is_accepted_without_asking() {
+        use kratos_protocol::crews::{CrewRole, CrewRunId, RosterSlotId};
+        use kratos_protocol::{Effort, Provider, ThreadId, Timestamp};
+        use kratos_store::CrewMemberRecord;
+
+        let root = tempfile::tempdir().unwrap();
+        let kratos_home = std::fs::canonicalize(root.path()).unwrap().join("kratos");
+        let spec = kratos_home.join("crews").join("run-1").join("spec.md");
+        let other_spec = kratos_home.join("crews").join("run-2").join("spec.md");
+        let folder = root.path().join("role-copy");
+        std::fs::create_dir_all(spec.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(other_spec.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(&spec, "").unwrap();
+        std::fs::write(&other_spec, "").unwrap();
+        let protected = ProtectedFolders::new(kratos_home.clone(), None, None);
+
+        let member = |role| {
+            ThreadKind::Crew(CrewMemberRecord {
+                run_id: CrewRunId::new("run-1".to_owned()),
+                slot_id: RosterSlotId::new("slot".to_owned()),
+                role,
+                thread_id: ThreadId::new("t-1".to_owned()),
+                provider: Provider::Codex,
+                model: "gpt-5.4".to_owned(),
+                effort: Effort::Low,
+                created_at: Timestamp::try_from("2026-12-20T00:00:00.000Z".to_owned()).unwrap(),
+            })
+        };
+
+        let spec_patch = [change(&spec.to_string_lossy(), FileChangeKind::Add)];
+        let other_spec_patch = [change(&other_spec.to_string_lossy(), FileChangeKind::Add)];
+        let token_patch = [change(
+            &kratos_home.join("client-token").to_string_lossy(),
+            FileChangeKind::Add,
+        )];
+        let mixed_patch = [
+            change(&spec.to_string_lossy(), FileChangeKind::Add),
+            change("other.txt", FileChangeKind::Add),
+        ];
+
+        for permission in Permission::ALL {
+            assert_eq!(
+                decide_patch_for_thread(
+                    &settings(permission, false),
+                    Some(&spec_patch),
+                    false,
+                    &folder,
+                    &protected,
+                    &member(CrewRole::Orchestrator),
+                ),
+                Verdict::Accept
+            );
+        }
+        assert!(matches!(
+            decide_patch_for_thread(
+                &settings(Permission::AskMe, false),
+                Some(&other_spec_patch),
+                false,
+                &folder,
+                &protected,
+                &member(CrewRole::Orchestrator),
+            ),
+            Verdict::Ask(AskReason::ProtectedFolder { .. })
+        ));
+        assert!(matches!(
+            decide_patch_for_thread(
+                &settings(Permission::AskMe, false),
+                Some(&token_patch),
+                false,
+                &folder,
+                &protected,
+                &member(CrewRole::Orchestrator),
+            ),
+            Verdict::Ask(AskReason::ProtectedFolder { .. })
+        ));
+        assert!(matches!(
+            decide_patch_for_thread(
+                &settings(Permission::AskMe, false),
+                Some(&mixed_patch),
+                false,
+                &folder,
+                &protected,
+                &member(CrewRole::Orchestrator),
+            ),
+            Verdict::Ask(AskReason::AskEveryAction)
+        ));
+        for role in [CrewRole::Builder, CrewRole::Reviewer] {
+            assert!(matches!(
+                decide_patch_for_thread(
+                    &settings(Permission::AskMe, false),
+                    Some(&spec_patch),
+                    false,
+                    &folder,
+                    &protected,
+                    &member(role),
+                ),
+                Verdict::Ask(AskReason::ProtectedFolder { .. })
+            ));
+        }
     }
 }

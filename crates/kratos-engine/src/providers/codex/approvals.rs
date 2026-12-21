@@ -117,12 +117,13 @@ impl Actor {
                     .attached()
                     .and_then(|attached| attached.file_items.get(&params.item_id))
                     .cloned();
-                let verdict = policy::decide_patch(
+                let verdict = policy::decide_patch_for_thread(
                     thread.turn_settings(),
                     changes.as_deref(),
                     params.grant_root.is_some(),
                     std::path::Path::new(&thread.folder),
                     &self.settings.protected,
+                    &thread.kind,
                 );
                 let shown = ApprovalRequest::FileChanges {
                     changes: changes.unwrap_or_default(),

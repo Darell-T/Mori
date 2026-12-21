@@ -1,9 +1,11 @@
 use std::io;
 use std::path::Path;
 
+use kratos_protocol::crews::CrewRole;
 use kratos_protocol::{AskReason, Permission, ThreadSettings};
 
-use super::paths::{ProtectedFolders, sandbox_may_write};
+use super::paths::{ProtectedFolders, resolve_destination, sandbox_may_write};
+use crate::crews::{ThreadKind, run_spec_path};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Destination {
@@ -27,6 +29,24 @@ pub(crate) fn destination(
     } else {
         Destination::Outside
     })
+}
+
+pub(crate) fn is_orchestrator_spec(
+    target: &Path,
+    protected: &ProtectedFolders,
+    kind: &ThreadKind,
+) -> bool {
+    let ThreadKind::Crew(member) = kind else {
+        return false;
+    };
+    if member.role != CrewRole::Orchestrator {
+        return false;
+    }
+    let spec_path = run_spec_path(protected.kratos_home(), &member.run_id);
+    match (resolve_destination(target), resolve_destination(&spec_path)) {
+        (Ok(actual), Ok(expected)) => actual == expected,
+        _ => false,
+    }
 }
 
 pub(crate) fn asks(settings: &ThreadSettings, destination: Destination) -> Option<AskReason> {

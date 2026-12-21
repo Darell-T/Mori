@@ -35,6 +35,13 @@ impl From<PlaceError> for CrewFolderError {
     }
 }
 
+pub fn run_spec_path(kratos_home: &Path, run_id: &CrewRunId) -> PathBuf {
+    kratos_home
+        .join("crews")
+        .join(run_id.as_str())
+        .join("spec.md")
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunFolder {
     dir: PathBuf,
@@ -43,9 +50,12 @@ pub struct RunFolder {
 impl RunFolder {
     pub fn open(kratos_home: &Path, run_id: &CrewRunId) -> Result<RunFolder, CrewFolderError> {
         validate_segment("run id", run_id.as_str())?;
-        let dir = kratos_home.join("crews").join(run_id.as_str());
+        let spec_path = run_spec_path(kratos_home, run_id);
+        let dir = spec_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| kratos_home.join("crews").join(run_id.as_str()));
         fs::create_dir_all(&dir).map_err(|source| io_error(&dir, source))?;
-        let spec_path = dir.join("spec.md");
         match OpenOptions::new()
             .write(true)
             .create_new(true)

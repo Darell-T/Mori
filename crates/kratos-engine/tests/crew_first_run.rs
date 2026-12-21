@@ -12,7 +12,10 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
+use fake_agents::codex_control;
 use kratos_api_client::Client;
+use kratos_command_safety::DangerousCommandPlatform;
+use kratos_engine::crews::builder_build_dir;
 use kratos_engine::crews::runner::{
     CrewLaunchConfig, CrewRunContext, CrewRunResult, CrewRunner, CrewRunnerError, RoleAssignment,
 };
@@ -20,6 +23,7 @@ use kratos_engine::crews::tools::CrewToolRouter;
 use kratos_engine::hub::Hub;
 use kratos_engine::mcp::McpServer;
 use kratos_engine::providers::claude::ClaudeSettings;
+use kratos_engine::providers::codex::CodexSettings;
 use kratos_engine::providers::{ProtectedFolders, Providers};
 use kratos_engine::scheduler;
 use kratos_engine::server::{self, ClientToken, ServerState};
@@ -86,6 +90,7 @@ struct TestRig {
     repo: PathBuf,
     kratos_home: PathBuf,
     log: PathBuf,
+    codex_control_file: PathBuf,
     clock: Arc<ManualClock>,
     ctx: CrewRunContext,
     client: Client,
@@ -163,9 +168,31 @@ impl TestRig {
                 port,
             }),
         };
+        let codex_control_file = root.path().join("fake-codex.control");
+        let codex_server_folder = root.path().join("codex-server");
+        fs::create_dir_all(&codex_server_folder).unwrap();
+        let codex_settings = CodexSettings {
+            program: fake_agents::executable("fake-codex"),
+            extra_args: vec!["--control-file".into(), codex_control_file.clone().into()],
+            env_set: Vec::new(),
+            server_folder: codex_server_folder,
+            protected: ProtectedFolders::new(
+                kratos_home.clone(),
+                Some(root.path().join("home/.codex")),
+                Some(root.path().join("home")),
+            ),
+            stop_timeout: Duration::from_secs(5),
+            request_timeout: Duration::from_secs(10),
+            platform: DangerousCommandPlatform::Posix,
+            mcp: Some(McpServer {
+                program: PathBuf::from(env!("CARGO_BIN_EXE_kratos-engine")),
+                home: kratos_home.clone(),
+                port,
+            }),
+        };
         let (limit_stops, stops) = mpsc::unbounded_channel();
         let providers = Providers::start_all(
-            Err("codex disabled in crew_first_run test".to_owned()),
+            Ok(codex_settings),
             Ok(claude_settings),
             &hub,
             &store,
@@ -224,6 +251,7 @@ impl TestRig {
             repo,
             kratos_home: ctx.kratos_home.clone(),
             log,
+            codex_control_file,
             clock,
             ctx,
             client,
@@ -254,6 +282,77 @@ impl TestRig {
             builder: role("builder", CrewRole::Builder, "claude-sonnet-4-6"),
             reviewer: role("reviewer", CrewRole::Reviewer, "claude-haiku-4-5"),
         }
+    }
+
+    fn codex_launch_config(
+        &self,
+        prompt: &str,
+        branch: &str,
+        permission: Permission,
+    ) -> CrewLaunchConfig {
+        CrewLaunchConfig {
+            workspace_id: self.workspace_id.clone(),
+            project: self.repo.clone(),
+            title: "Codex crew".to_owned(),
+            prompt: prompt.to_owned(),
+            crew_branch: branch.to_owned(),
+            permission,
+            orchestrator: role_with_provider(
+                "orchestrator",
+                CrewRole::Orchestrator,
+                Provider::Codex,
+                "gpt-5.4",
+            ),
+            builder: role_with_provider(
+                "builder",
+                CrewRole::Builder,
+                Provider::Codex,
+                "gpt-5.4-mini",
+            ),
+            reviewer: role_with_provider(
+                "reviewer",
+                CrewRole::Reviewer,
+                Provider::Codex,
+                "gpt-5.4-mini",
+            ),
+        }
+    }
+
+    async fn wait_codex_role(&self, role: CrewRole) -> CodexRoleHandle {
+        poll_until(|| async {
+            for port in codex_control::every_port(&self.codex_control_file) {
+                let Some(requests) = fake_rpc(port, "test/threadRequests", json!({})).await else {
+                    continue;
+                };
+                let Some(rows) = requests.as_array() else {
+                    continue;
+                };
+                for row in rows {
+                    if row["method"] != "thread/start" {
+                        continue;
+                    }
+                    let Some(tid_text) =
+                        row["params"]["config"]["mcp_servers"]["kratos"]["env"]["KRATOS_THREAD_ID"]
+                            .as_str()
+                    else {
+                        continue;
+                    };
+                    let thread_id = ThreadId::new(tid_text.to_owned());
+                    let (run_id, found_role) = self.role_of(&thread_id).await;
+                    if found_role == role {
+                        return Ok(CodexRoleHandle {
+                            port,
+                            run_id,
+                            thread_id,
+                            native_id: "thread-A".to_owned(),
+                            thread_start: row["params"].clone(),
+                        });
+                    }
+                }
+            }
+            Err(format!("waiting for fake-codex thread/start for {role:?}"))
+        })
+        .await
     }
 
     fn launches(&self) -> Vec<Launch> {
@@ -344,13 +443,123 @@ impl TestRig {
 }
 
 fn role(slot: &str, role: CrewRole, model: &str) -> RoleAssignment {
+    role_with_provider(slot, role, Provider::Claude, model)
+}
+
+fn role_with_provider(
+    slot: &str,
+    role: CrewRole,
+    provider: Provider,
+    model: &str,
+) -> RoleAssignment {
     RoleAssignment {
         slot_id: RosterSlotId::new(slot.to_owned()),
         role,
-        provider: Provider::Claude,
+        provider,
         model: model.to_owned(),
         effort: Effort::Low,
     }
+}
+
+#[derive(Clone, Debug)]
+struct CodexRoleHandle {
+    port: u16,
+    run_id: CrewRunId,
+    thread_id: ThreadId,
+    native_id: String,
+    thread_start: Value,
+}
+
+impl CodexRoleHandle {
+    async fn arguments(&self) -> Vec<String> {
+        let env = fake_rpc(self.port, "test/environment", json!({}))
+            .await
+            .unwrap();
+        serde_json::from_value(env["arguments"].clone()).unwrap()
+    }
+
+    async fn filesystem_table(&self, profile_id: &str) -> String {
+        let prefix = format!("permissions.{profile_id}.filesystem=");
+        let args = self.arguments().await;
+        args.into_iter()
+            .find(|arg| arg.starts_with(&prefix))
+            .unwrap_or_else(|| panic!("missing {prefix}"))
+    }
+
+    async fn wait_turn_start(&self, index: usize) {
+        poll_until(|| async {
+            let held = fake_rpc(self.port, "test/heldNow", json!({}))
+                .await
+                .ok_or_else(|| "no heldNow".to_owned())?;
+            let count = held
+                .as_array()
+                .map(|rows| {
+                    rows.iter()
+                        .filter(|row| row["method"] == "turn/start")
+                        .count()
+                })
+                .unwrap_or(0);
+            if count > index {
+                Ok(())
+            } else {
+                Err(format!(
+                    "waiting for codex turn/start #{}, got {count}",
+                    index + 1
+                ))
+            }
+        })
+        .await;
+    }
+
+    async fn settle_turn(&self, turn_id: &str) {
+        let request = codex_control::settle_start(turn_id, "inProgress", Some(&self.native_id));
+        fake_rpc(self.port, request.method, request.params)
+            .await
+            .unwrap();
+    }
+
+    async fn emit(&self, method: &str, params: Value) {
+        let request = codex_control::emit(method, params);
+        fake_rpc(self.port, request.method, request.params)
+            .await
+            .unwrap();
+    }
+
+    async fn ask(&self, request_id: &str, method: &str, params: Value) {
+        let request = codex_control::ask(Some(json!(request_id)), method, params);
+        fake_rpc(self.port, request.method, request.params)
+            .await
+            .unwrap();
+    }
+
+    async fn complete_turn(&self, turn_id: &str) {
+        let request = codex_control::complete(&self.native_id, turn_id, "completed");
+        fake_rpc(self.port, request.method, request.params)
+            .await
+            .unwrap();
+    }
+
+    async fn wait_answer(&self, request_id: &str) -> Value {
+        let request_id = request_id.to_owned();
+        poll_until(|| {
+            let request_id = request_id.clone();
+            async move {
+                let answers = fake_rpc(self.port, "test/answers", json!({}))
+                    .await
+                    .ok_or_else(|| "no answers".to_owned())?;
+                answers
+                    .as_array()
+                    .and_then(|rows| rows.iter().find(|row| row["id"] == request_id))
+                    .cloned()
+                    .ok_or_else(|| format!("waiting for codex answer {request_id}"))
+            }
+        })
+        .await
+    }
+}
+
+fn toml_path(path: &Path) -> String {
+    serde_json::to_string(&path.to_string_lossy().into_owned()).unwrap()
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -1493,5 +1702,196 @@ async fn orchestrator_spec_edits_record_new_spec_versions() {
         .unwrap();
     let contents: Vec<&str> = versions.iter().map(|v| v.markdown.as_str()).collect();
     assert_eq!(contents, vec!["# Spec v1\n", "# Spec v2\n"]);
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn codex_roles_under_ask_me_access_own_folders_and_spec_without_widening_kratos_home() {
+    let rig = TestRig::start(pass_command()).await;
+    let ctx = rig.ctx.clone();
+    let config =
+        rig.codex_launch_config("Codex sandboxed run.", "codex-sandbox", Permission::AskMe);
+    let mut run_task = tokio::spawn(async move { CrewRunner::start_and_run(&ctx, config).await });
+
+    let orch = rig.wait_codex_role(CrewRole::Orchestrator).await;
+    let orch_copy = rig
+        .kratos_home
+        .join("crew-copies")
+        .join(orch.run_id.as_str())
+        .join("orchestrator");
+    let spec_path = rig
+        .kratos_home
+        .join("crews")
+        .join(orch.run_id.as_str())
+        .join("spec.md");
+    let kratos_deny = format!("{}=\"deny\"", toml_path(&rig.kratos_home));
+    for profile in ["kratos-ask", "kratos-approve"] {
+        let table = orch.filesystem_table(profile).await;
+        assert!(table.contains(&kratos_deny), "{profile}: {table}");
+        assert!(
+            table.contains(&format!("{}=\"read\"", toml_path(&orch_copy))),
+            "{profile}: {table}"
+        );
+        assert!(
+            table.contains(&format!("{}=\"write\"", toml_path(&spec_path))),
+            "{profile}: {table}"
+        );
+        assert!(
+            !table.contains(r#"":workspace_roots"="write""#),
+            "{profile}: {table}"
+        );
+    }
+
+    let mut orch_events = rig
+        .ctx
+        .hub
+        .follow(orch.thread_id.clone(), Seq::BEFORE_FIRST)
+        .await
+        .unwrap();
+    orch.wait_turn_start(0).await;
+    orch.settle_turn("orch-turn-1").await;
+    wait_for_crew_event(&mut orch_events, |body| {
+        matches!(body, ThreadEventBody::TurnStarted { .. }).then_some(())
+    })
+    .await;
+    orch.emit(
+        "item/started",
+        json!({
+            "threadId": orch.native_id,
+            "turnId": "orch-turn-1",
+            "startedAtMs": 0,
+            "item": {
+                "type": "fileChange",
+                "id": "fc-spec",
+                "status": "inProgress",
+                "changes": [{ "path": spec_path, "kind": { "type": "update", "move_path": null }, "diff": "# Spec\n" }]
+            }
+        }),
+    )
+    .await;
+    orch.ask(
+        "spec-ask",
+        "item/fileChange/requestApproval",
+        json!({
+            "threadId": orch.native_id,
+            "turnId": "orch-turn-1",
+            "itemId": "fc-spec",
+            "startedAtMs": 0
+        }),
+    )
+    .await;
+    let spec_answer = orch.wait_answer("spec-ask").await;
+    assert_eq!(spec_answer["result"], json!({ "decision": "accept" }));
+
+    let orch_history = {
+        let lookup = orch.thread_id.clone();
+        rig.ctx
+            .store
+            .call(move |store| store.events_after(&lookup, Seq::BEFORE_FIRST, 100))
+            .await
+            .unwrap()
+    };
+    assert!(
+        orch_history
+            .iter()
+            .all(|ev| !matches!(ev.event, ThreadEventBody::ApprovalRequested { .. })),
+        "orchestrator spec edit must not ask: {orch_history:?}"
+    );
+
+    fs::write(&spec_path, "# Spec\nUpdate app.txt.\n").unwrap();
+    rig.call_crew_tool(
+        &orch.thread_id,
+        "set_contract",
+        json!({ "test_command": pass_command() }),
+    )
+    .await;
+    rig.call_crew_tool(
+        &orch.thread_id,
+        "dispatch_builder",
+        json!({ "instructions": "Update app.txt." }),
+    )
+    .await;
+    orch.complete_turn("orch-turn-1").await;
+
+    let builder = rig.wait_codex_role(CrewRole::Builder).await;
+    let build_dir = builder_build_dir(
+        &rig.kratos_home,
+        &builder.run_id,
+        &RosterSlotId::new("builder".to_owned()),
+    );
+    assert_eq!(
+        builder.thread_start["config"]["shell_environment_policy"]["set"]["CARGO_TARGET_DIR"],
+        json!(build_dir.to_string_lossy())
+    );
+    for profile in ["kratos-ask", "kratos-approve"] {
+        let table = builder.filesystem_table(profile).await;
+        assert!(table.contains(&kratos_deny), "{profile}: {table}");
+        assert!(
+            table.contains(r#"":workspace_roots"="write""#),
+            "{profile}: {table}"
+        );
+        assert!(
+            table.contains(&format!("{}=\"write\"", toml_path(&build_dir))),
+            "{profile}: {table}"
+        );
+        assert!(
+            table.contains(&format!("{}=\"read\"", toml_path(&spec_path))),
+            "{profile}: {table}"
+        );
+    }
+    builder.wait_turn_start(0).await;
+    builder.settle_turn("builder-turn-1").await;
+    rig.call_crew_tool(&builder.thread_id, "ready", json!({ "summary": "Built" }))
+        .await;
+    builder.complete_turn("builder-turn-1").await;
+
+    let reviewer = rig.wait_codex_role(CrewRole::Reviewer).await;
+    let rev_copy = rig
+        .kratos_home
+        .join("crew-copies")
+        .join(reviewer.run_id.as_str())
+        .join("reviewer");
+    for profile in ["kratos-ask", "kratos-approve"] {
+        let table = reviewer.filesystem_table(profile).await;
+        assert!(table.contains(&kratos_deny), "{profile}: {table}");
+        assert!(
+            table.contains(&format!("{}=\"read\"", toml_path(&rev_copy))),
+            "{profile}: {table}"
+        );
+        assert!(
+            table.contains(&format!("{}=\"read\"", toml_path(&spec_path))),
+            "{profile}: {table}"
+        );
+        assert!(
+            !table.contains(r#"":workspace_roots"="write""#),
+            "{profile}: {table}"
+        );
+    }
+    reviewer.wait_turn_start(0).await;
+    reviewer.settle_turn("reviewer-turn-1").await;
+    rig.call_crew_tool(
+        &reviewer.thread_id,
+        "submit_review",
+        json!({ "summary": "Clean", "findings": [] }),
+    )
+    .await;
+    reviewer.complete_turn("reviewer-turn-1").await;
+
+    orch.wait_turn_start(0).await;
+    orch.settle_turn("orch-turn-2").await;
+    rig.call_crew_tool(
+        &orch.thread_id,
+        "declare_done",
+        json!({ "summary": "Done" }),
+    )
+    .await;
+    orch.complete_turn("orch-turn-2").await;
+
+    let result = tokio::time::timeout(Duration::from_secs(10), &mut run_task)
+        .await
+        .expect("codex crew should finish")
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.run.run.state, RunState::NoPrYet(CrewWork::Finished));
     rig.stop().await;
 }
