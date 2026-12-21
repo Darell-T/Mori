@@ -17,13 +17,13 @@ $filter = switch ($Lane) {
     'both' { '' }
 }
 
-$args = @('test', '-p', 'kratos-engine', '--test', 'real_crew', '--locked')
+$cargoArgs = @('test', '-p', 'kratos-engine', '--test', 'real_crew', '--locked')
 if ($filter -ne '') {
-    $args += $filter
+    $cargoArgs += $filter
 }
-$args += @('--', '--ignored', '--nocapture')
+$cargoArgs += @('--', '--ignored', '--nocapture')
 
-& cargo @args
+& cargo @cargoArgs
 if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
 }

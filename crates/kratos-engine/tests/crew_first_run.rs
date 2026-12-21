@@ -31,8 +31,8 @@ use kratos_protocol::crews::{
     Phase, PhaseSnapshot, RosterSlotId, Round, RunState,
 };
 use kratos_protocol::{
-    Allowance, ApprovalDecision, CreateWorkspace, DecideApproval, Effort, Permission, Provider,
-    RequiredText, Seq, ThreadEventBody, ThreadId, Timestamp, routes,
+    ApprovalDecision, CreateWorkspace, DecideApproval, Effort, Permission, Provider, RequiredText,
+    Seq, ThreadEventBody, ThreadId, Timestamp, routes,
 };
 use kratos_store::Store;
 use serde_json::{Value, json};
@@ -823,7 +823,6 @@ async fn a_usage_limit_waits_and_resumes_in_the_same_place() {
     )
     .await
     .unwrap();
-    let _ = Allowance::Allowed;
     emit_limit_stop(&builder_launch, &b1).await;
 
     let waiting_run_id = run_id.clone();

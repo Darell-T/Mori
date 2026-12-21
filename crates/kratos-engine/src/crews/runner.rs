@@ -38,7 +38,7 @@ use crate::worktrees::{PlaceError, Worktrees};
 const SINGLE_PART_ID: &str = "part-1";
 const MAX_AUTO_CHECK_FAILURES_PER_ROUND: u8 = 3;
 const AUTO_CHECK_TIMEOUT: Duration = Duration::from_secs(600);
-const CODEX_MCP_WARNING: &str = "Codex may load personal MCP servers if not overridden; Kratos disabled servers found in ~/.codex/config.toml.";
+const CODEX_MCP_WARNING: &str = "Kratos turned off the extra tool servers from your Codex config for this role, though tools added in other Codex settings could still load.";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RoleAssignment {
@@ -338,7 +338,7 @@ async fn prepare_run(
         &rev_path,
     )
     .await?;
-    record_codex_warning_if_needed(ctx, &stored_run.id, config).await?;
+    record_codex_warning_if_needed(&ctx.store, &stored_run.id, config).await?;
 
     let roster = vec![
         roster_summary(&config.orchestrator),
@@ -510,28 +510,31 @@ async fn create_member_thread(
 }
 
 async fn record_codex_warning_if_needed(
-    ctx: &CrewRunContext,
+    store: &StoreThread,
     run_id: &CrewRunId,
     config: &CrewLaunchConfig,
 ) -> Result<(), CrewRunnerError> {
-    let uses_codex = [
-        config.orchestrator.provider,
-        config.builder.provider,
-        config.reviewer.provider,
-    ]
-    .contains(&Provider::Codex);
-    if !uses_codex {
+    let entries: Vec<NewFeedEntry> = [&config.orchestrator, &config.builder, &config.reviewer]
+        .into_iter()
+        .filter(|assignment| assignment.provider == Provider::Codex)
+        .map(|assignment| NewFeedEntry {
+            slot_id: assignment.slot_id.clone(),
+            role: assignment.role,
+            kind: "mcp_isolation_warning".to_owned(),
+            summary: CODEX_MCP_WARNING.to_owned(),
+        })
+        .collect();
+    if entries.is_empty() {
         return Ok(());
     }
     let run_id = run_id.clone();
-    let entry = NewFeedEntry {
-        slot_id: config.orchestrator.slot_id.clone(),
-        role: CrewRole::Orchestrator,
-        kind: "mcp_isolation_warning".to_owned(),
-        summary: CODEX_MCP_WARNING.to_owned(),
-    };
-    ctx.store
-        .call(move |store| store.append_crew_feed(&run_id, &entry).map(drop))
+    store
+        .call(move |store| {
+            for entry in &entries {
+                store.append_crew_feed(&run_id, entry)?;
+            }
+            Ok::<_, StoreError>(())
+        })
         .await?;
     Ok(())
 }
@@ -1660,6 +1663,112 @@ mod tests {
             "hello world"
         };
         assert_eq!(receipt.output.trim(), expected);
+    }
+
+    fn sample_role(slot: &str, role: CrewRole, provider: Provider) -> RoleAssignment {
+        RoleAssignment {
+            slot_id: RosterSlotId::new(slot.to_owned()),
+            role,
+            provider,
+            model: "test-model".to_owned(),
+            effort: Effort::Medium,
+        }
+    }
+
+    fn sample_config(
+        workspace_id: WorkspaceId,
+        project: PathBuf,
+        reviewer_provider: Provider,
+    ) -> CrewLaunchConfig {
+        CrewLaunchConfig {
+            workspace_id,
+            project,
+            title: "Test".to_owned(),
+            prompt: "Do work".to_owned(),
+            crew_branch: "crew/test".to_owned(),
+            permission: Permission::AskMe,
+            orchestrator: sample_role("orch", CrewRole::Orchestrator, Provider::Claude),
+            builder: sample_role("builder", CrewRole::Builder, Provider::Claude),
+            reviewer: sample_role("reviewer", CrewRole::Reviewer, reviewer_provider),
+        }
+    }
+
+    fn seed_run(
+        store: &mut kratos_store::Store,
+        id: &str,
+        path: &Path,
+    ) -> (WorkspaceId, CrewRunId) {
+        let workspace: kratos_protocol::CreateWorkspace =
+            serde_json::from_value(serde_json::json!({
+                "name": "repo",
+                "path": path.to_string_lossy()
+            }))
+            .unwrap();
+        let workspace = store.create_workspace(&workspace).unwrap();
+        let run_id = CrewRunId::new(id.to_owned());
+        store
+            .create_crew_run(&NewCrewRun {
+                id: run_id.clone(),
+                workspace_id: workspace.id.clone(),
+                title: "Test".to_owned(),
+                prompt: "Do work".to_owned(),
+                crew_branch: "crew/test".to_owned(),
+                base_commit: "abc123".to_owned(),
+                run_dir: path.to_string_lossy().into_owned(),
+                run: CrewRun::start(CrewMembers::OrchestratorBuilderAndReviewer, NonZeroU8::MIN),
+            })
+            .unwrap();
+        (workspace.id, run_id)
+    }
+
+    #[tokio::test]
+    async fn codex_warning_is_recorded_only_for_codex_roles_with_plain_wording() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = kratos_store::Store::open(dir.path()).unwrap();
+        let (ws_id, claude_run) = seed_run(&mut store, "run-claude", dir.path());
+        let mixed_run = CrewRunId::new("run-mixed".to_owned());
+        store
+            .create_crew_run(&NewCrewRun {
+                id: mixed_run.clone(),
+                workspace_id: ws_id.clone(),
+                title: "Mixed".to_owned(),
+                prompt: "Do work".to_owned(),
+                crew_branch: "crew/mixed".to_owned(),
+                base_commit: "abc123".to_owned(),
+                run_dir: dir.path().to_string_lossy().into_owned(),
+                run: CrewRun::start(CrewMembers::OrchestratorBuilderAndReviewer, NonZeroU8::MIN),
+            })
+            .unwrap();
+        let (store_thread, jobs) = crate::store_thread::channel();
+        let worker = std::thread::spawn(move || jobs.run(store));
+
+        let claude_cfg = sample_config(ws_id.clone(), dir.path().to_path_buf(), Provider::Claude);
+        record_codex_warning_if_needed(&store_thread, &claude_run, &claude_cfg)
+            .await
+            .unwrap();
+        let mixed_cfg = sample_config(ws_id, dir.path().to_path_buf(), Provider::Codex);
+        record_codex_warning_if_needed(&store_thread, &mixed_run, &mixed_cfg)
+            .await
+            .unwrap();
+
+        let (claude_feed, mixed_feed) = store_thread
+            .call(move |store| {
+                (
+                    store.crew_feed(&claude_run).unwrap(),
+                    store.crew_feed(&mixed_run).unwrap(),
+                )
+            })
+            .await;
+        drop(store_thread);
+        worker.join().unwrap();
+
+        assert!(claude_feed.is_empty());
+        assert_eq!(mixed_feed.len(), 1);
+        assert_eq!(mixed_feed[0].slot_id.as_str(), "reviewer");
+        assert_eq!(mixed_feed[0].role, CrewRole::Reviewer);
+        assert_eq!(mixed_feed[0].kind, "mcp_isolation_warning");
+        assert_eq!(mixed_feed[0].summary, CODEX_MCP_WARNING);
+        assert!(!mixed_feed[0].summary.contains("MCP"));
     }
 
     #[tokio::test]
