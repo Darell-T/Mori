@@ -12,8 +12,9 @@ use kratos_crews::run::{
 };
 use kratos_process::OwnedChild;
 use kratos_protocol::crews::{
-    AgentState, BreakerTrip, CrewMembers, CrewRole, CrewRun, CrewRunId, CrewWork, FindingId,
-    NonEmpty, PartId, PartRun, PartState, Phase, RosterSlotId, Round, RunState, UserRequestId,
+    AgentState, BreakerTrip, CrewFeedKind, CrewMembers, CrewRole, CrewRun, CrewRunId, CrewWork,
+    FindingId, NonEmpty, PartId, PartRun, PartState, Phase, RosterSlotId, Round, RunState,
+    UserRequestId,
 };
 use kratos_protocol::{
     Approval, ApprovalId, Continuation, ContinuationState, CreateThread, Effort, MessageId,
@@ -27,7 +28,9 @@ use kratos_store::{
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
-use crate::crews::folders::{BuilderWorktree, CrewFolderError, CrewFolders, RunFolder};
+use crate::crews::folders::{
+    BuilderWorktree, CrewFolderError, CrewFolders, RunFolder, copies_root, validate_segment,
+};
 use crate::crews::prompts::{self, CheckOutcome, CheckReceipt, RepoRules, RosterMemberSummary};
 use crate::crews::tools::{CrewToolAction, CrewToolRouter, RunToolReceiver, parse_crew_findings};
 use crate::hub::{FollowError, Hub};
@@ -362,18 +365,83 @@ async fn stop_run_on_error(
     role: CrewRole,
     reason: &str,
 ) -> Result<StoredCrewRun, CrewRunnerError> {
-    append_feed_entry(ctx, run_id, slot_id, role, "run_stopped", reason.to_owned()).await?;
+    append_feed_entry(
+        ctx,
+        run_id,
+        slot_id,
+        role,
+        CrewFeedKind::RunStopped,
+        reason.to_owned(),
+    )
+    .await?;
     transition(ctx, run_id, RunEvent::End(EndEvent::StopOnError)).await
+}
+
+fn validate_launch_config(config: &CrewLaunchConfig) -> Result<(), CrewRunnerError> {
+    if RequiredText::new(&config.title).is_none() {
+        return Err(CrewRunnerError::Protocol(
+            "crew title must not be blank".to_owned(),
+        ));
+    }
+    if RequiredText::new(&config.prompt).is_none() {
+        return Err(CrewRunnerError::Protocol(
+            "crew prompt must not be blank".to_owned(),
+        ));
+    }
+    if RequiredText::new(&config.crew_branch).is_none() {
+        return Err(CrewRunnerError::Protocol(
+            "crew branch must not be blank".to_owned(),
+        ));
+    }
+    let roles = [&config.orchestrator, &config.builder, &config.reviewer];
+    for role in roles {
+        validate_segment("slot id", role.slot_id.as_str())?;
+        if RequiredText::new(&role.model).is_none() {
+            return Err(CrewRunnerError::Protocol(
+                "role model must not be blank".to_owned(),
+            ));
+        }
+    }
+    let [orch, builder, reviewer] = roles;
+    if orch.slot_id == builder.slot_id
+        || orch.slot_id == reviewer.slot_id
+        || builder.slot_id == reviewer.slot_id
+    {
+        return Err(CrewRunnerError::Protocol(
+            "crew role slot ids must be distinct".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+async fn cleanup_partial_setup(
+    ctx: &CrewRunContext,
+    run_id: &CrewRunId,
+    run_dir: &Path,
+    worktree_id: Option<kratos_protocol::WorktreeId>,
+) {
+    if let Some(worktree_id) = worktree_id {
+        ctx.worktrees.clean_up_unused(&ctx.store, worktree_id).await;
+    }
+    let delete_id = run_id.clone();
+    let _ = ctx
+        .store
+        .call(move |store| store.delete_crew_run(&delete_id))
+        .await;
+    let _ = std::fs::remove_dir_all(run_dir);
+    let _ = std::fs::remove_dir_all(copies_root(&ctx.kratos_home, run_id));
 }
 
 async fn prepare_run(
     ctx: &CrewRunContext,
     config: &CrewLaunchConfig,
 ) -> Result<CrewSetup, CrewRunnerError> {
+    validate_launch_config(config)?;
     ctx.worktrees
         .ensure_branch_free(&config.project, &config.crew_branch)
         .await?;
     let base_commit = ctx.worktrees.head_commit(&config.project).await?;
+    let repository = ctx.worktrees.shared_dir(&config.project).await?;
     let run_id = CrewRunId::new(uuid::Uuid::new_v4().to_string());
     let folders = CrewFolders::new(
         ctx.kratos_home.clone(),
@@ -381,22 +449,24 @@ async fn prepare_run(
         config.project.clone(),
     )?;
     let run_folder = folders.ensure_run_folder()?;
-    let stored_run = create_run_record(ctx, config, run_id, &base_commit, run_folder.dir()).await?;
-    let (builder_worktree, orch_path, rev_path) =
-        prepare_copies(ctx, config, &folders, &base_commit).await?;
-    let repository = ctx.worktrees.shared_dir(&config.project).await?;
-    let members = create_all_members(
+    let stored_run =
+        match create_run_record(ctx, config, run_id, &base_commit, run_folder.dir()).await {
+            Ok(stored) => stored,
+            Err(error) => {
+                let _ = std::fs::remove_dir_all(run_folder.dir());
+                return Err(error);
+            }
+        };
+    let (builder_worktree, members) = populate_run_resources(
         ctx,
         config,
         &stored_run.id,
+        &folders,
         &repository,
-        &orch_path,
-        &builder_worktree.worktree_id,
-        &rev_path,
+        &base_commit,
+        run_folder.dir(),
     )
     .await?;
-    record_codex_warning_if_needed(&ctx.store, &stored_run.id, config).await?;
-
     let roster = vec![
         roster_summary(&config.orchestrator),
         roster_summary(&config.builder),
@@ -413,6 +483,47 @@ async fn prepare_run(
         roster,
         members,
     })
+}
+
+async fn populate_run_resources(
+    ctx: &CrewRunContext,
+    config: &CrewLaunchConfig,
+    run_id: &CrewRunId,
+    folders: &CrewFolders,
+    repository: &str,
+    base_commit: &str,
+    run_dir: &Path,
+) -> Result<(BuilderWorktree, CrewMembersRuntime), CrewRunnerError> {
+    let (builder_worktree, orch_path, rev_path) =
+        match prepare_copies(ctx, config, folders, base_commit).await {
+            Ok(copies) => copies,
+            Err(error) => {
+                cleanup_partial_setup(ctx, run_id, run_dir, None).await;
+                return Err(error);
+            }
+        };
+    let members = match create_all_members(
+        ctx,
+        config,
+        run_id,
+        repository,
+        &orch_path,
+        &builder_worktree.worktree_id,
+        &rev_path,
+    )
+    .await
+    {
+        Ok(members) => members,
+        Err(error) => {
+            cleanup_partial_setup(ctx, run_id, run_dir, Some(builder_worktree.worktree_id)).await;
+            return Err(error);
+        }
+    };
+    if let Err(error) = record_codex_warning_if_needed(&ctx.store, run_id, config).await {
+        cleanup_partial_setup(ctx, run_id, run_dir, Some(builder_worktree.worktree_id)).await;
+        return Err(error);
+    }
+    Ok((builder_worktree, members))
 }
 
 async fn prepare_copies(
@@ -582,7 +693,7 @@ async fn record_codex_warning_if_needed(
         .map(|assignment| NewFeedEntry {
             slot_id: assignment.slot_id.clone(),
             role: assignment.role,
-            kind: "mcp_isolation_warning".to_owned(),
+            kind: CrewFeedKind::McpIsolationWarning,
             summary: CODEX_MCP_WARNING.to_owned(),
         })
         .collect();
@@ -785,7 +896,7 @@ async fn handle_auto_check_failure(
         let entry = NewFeedEntry {
             slot_id: config.builder.slot_id.clone(),
             role: CrewRole::Builder,
-            kind: "breaker_tripped".to_owned(),
+            kind: CrewFeedKind::BreakerTripped,
             summary: format!(
                 "Stopped at round {} after {} failed auto-checks.",
                 state.round.get(),
@@ -1187,7 +1298,7 @@ async fn apply_decision_choice(
                     &setup.run_id,
                     &config.orchestrator.slot_id,
                     CrewRole::Orchestrator,
-                    "breaker_tripped",
+                    CrewFeedKind::BreakerTripped,
                     format!(
                         "Stopped after reaching the {}-round limit.",
                         stored.run.round_limit.get()
@@ -1458,7 +1569,7 @@ async fn record_continuation_awaiting_user(
         turn.run_id,
         &session.assignment.slot_id,
         session.assignment.role,
-        "usage_limit_waiting",
+        CrewFeedKind::UsageLimitWaiting,
         format!(
             "{} usage limit needs user: {why}",
             session.assignment.role.as_str()
@@ -1486,7 +1597,7 @@ async fn record_continuation_cancelled(
         turn.run_id,
         &session.assignment.slot_id,
         session.assignment.role,
-        "usage_limit_cancelled",
+        CrewFeedKind::UsageLimitCancelled,
         format!(
             "{} usage limit continuation cancelled: {reason}",
             session.assignment.role.as_str()
@@ -1589,7 +1700,15 @@ async fn handle_approval_requested(
         thread_id: session.thread_id.clone(),
         approval: Box::new(approval),
     };
-    record_user_input_requested(turn, session, request, "approval_requested", summary, event).await
+    record_user_input_requested(
+        turn,
+        session,
+        request,
+        CrewFeedKind::ApprovalRequested,
+        summary,
+        event,
+    )
+    .await
 }
 
 async fn handle_approval_resolved(
@@ -1610,7 +1729,15 @@ async fn handle_approval_resolved(
         thread_id: session.thread_id.clone(),
         approval_id,
     };
-    record_user_input_resolved(turn, session, request, "approval_resolved", summary, event).await
+    record_user_input_resolved(
+        turn,
+        session,
+        request,
+        CrewFeedKind::ApprovalResolved,
+        summary,
+        event,
+    )
+    .await
 }
 
 async fn handle_question_asked(
@@ -1632,7 +1759,15 @@ async fn handle_question_asked(
         thread_id: session.thread_id.clone(),
         question: Box::new(question),
     };
-    record_user_input_requested(turn, session, request, "question_asked", summary, event).await
+    record_user_input_requested(
+        turn,
+        session,
+        request,
+        CrewFeedKind::QuestionAsked,
+        summary,
+        event,
+    )
+    .await
 }
 
 async fn handle_question_resolved(
@@ -1653,14 +1788,22 @@ async fn handle_question_resolved(
         thread_id: session.thread_id.clone(),
         question_id,
     };
-    record_user_input_resolved(turn, session, request, "question_resolved", summary, event).await
+    record_user_input_resolved(
+        turn,
+        session,
+        request,
+        CrewFeedKind::QuestionResolved,
+        summary,
+        event,
+    )
+    .await
 }
 
 async fn record_user_input_requested(
     turn: &TurnContext<'_>,
     session: &RoleSession,
     request: UserRequestId,
-    kind: &str,
+    kind: CrewFeedKind,
     summary: String,
     event: ThreadEventBody,
 ) -> Result<(), CrewRunnerError> {
@@ -1692,7 +1835,7 @@ async fn record_user_input_resolved(
     turn: &TurnContext<'_>,
     session: &RoleSession,
     request: UserRequestId,
-    kind: &str,
+    kind: CrewFeedKind,
     summary: String,
     event: ThreadEventBody,
 ) -> Result<(), CrewRunnerError> {
@@ -1727,14 +1870,14 @@ async fn append_feed_entry(
     run_id: &CrewRunId,
     slot_id: &RosterSlotId,
     role: CrewRole,
-    kind: &str,
+    kind: CrewFeedKind,
     summary: String,
 ) -> Result<(), CrewRunnerError> {
     let run_id = run_id.clone();
     let entry = NewFeedEntry {
         slot_id: slot_id.clone(),
         role,
-        kind: kind.to_owned(),
+        kind,
         summary,
     };
     ctx.store
@@ -2226,7 +2369,7 @@ mod tests {
         assert_eq!(mixed_feed.len(), 1);
         assert_eq!(mixed_feed[0].slot_id.as_str(), "reviewer");
         assert_eq!(mixed_feed[0].role, CrewRole::Reviewer);
-        assert_eq!(mixed_feed[0].kind, "mcp_isolation_warning");
+        assert_eq!(mixed_feed[0].kind, CrewFeedKind::McpIsolationWarning);
         assert_eq!(mixed_feed[0].summary, CODEX_MCP_WARNING);
         assert!(!mixed_feed[0].summary.contains("MCP"));
     }

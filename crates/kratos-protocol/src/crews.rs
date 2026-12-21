@@ -296,6 +296,101 @@ impl CrewRole {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CrewFeedKind {
+    RunStopped,
+    BreakerTripped,
+    ApprovalRequested,
+    ApprovalResolved,
+    QuestionAsked,
+    QuestionResolved,
+    UsageLimitWaiting,
+    UsageLimitCancelled,
+    McpIsolationWarning,
+    ToolFailed,
+    SetContract,
+    DispatchBuilder,
+    DeclareDone,
+    SendBack,
+    Ready,
+    SubmitReview,
+}
+
+impl CrewFeedKind {
+    pub const ALL: [CrewFeedKind; 16] = [
+        CrewFeedKind::RunStopped,
+        CrewFeedKind::BreakerTripped,
+        CrewFeedKind::ApprovalRequested,
+        CrewFeedKind::ApprovalResolved,
+        CrewFeedKind::QuestionAsked,
+        CrewFeedKind::QuestionResolved,
+        CrewFeedKind::UsageLimitWaiting,
+        CrewFeedKind::UsageLimitCancelled,
+        CrewFeedKind::McpIsolationWarning,
+        CrewFeedKind::ToolFailed,
+        CrewFeedKind::SetContract,
+        CrewFeedKind::DispatchBuilder,
+        CrewFeedKind::DeclareDone,
+        CrewFeedKind::SendBack,
+        CrewFeedKind::Ready,
+        CrewFeedKind::SubmitReview,
+    ];
+
+    const NAMES: [&'static str; 16] = [
+        "run_stopped",
+        "breaker_tripped",
+        "approval_requested",
+        "approval_resolved",
+        "question_asked",
+        "question_resolved",
+        "usage_limit_waiting",
+        "usage_limit_cancelled",
+        "mcp_isolation_warning",
+        "tool_failed",
+        "set_contract",
+        "dispatch_builder",
+        "declare_done",
+        "send_back",
+        "ready",
+        "submit_review",
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        Self::NAMES[self as usize]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CrewBoardKind {
+    Note,
+    Question,
+    Guidance,
+    Clarification,
+    Escalation,
+}
+
+impl CrewBoardKind {
+    pub const ALL: [CrewBoardKind; 5] = [
+        CrewBoardKind::Note,
+        CrewBoardKind::Question,
+        CrewBoardKind::Guidance,
+        CrewBoardKind::Clarification,
+        CrewBoardKind::Escalation,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CrewBoardKind::Note => "note",
+            CrewBoardKind::Question => "question",
+            CrewBoardKind::Guidance => "guidance",
+            CrewBoardKind::Clarification => "clarification",
+            CrewBoardKind::Escalation => "escalation",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CrewMembers {
@@ -504,4 +599,19 @@ pub enum CrewToolOutcome {
     RetryMalformed { error: String },
     FailedMalformed { error: String },
     Refused { error: String },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crew_feed_and_board_kind_names_match_serde() {
+        for kind in CrewFeedKind::ALL {
+            assert_eq!(serde_json::to_value(kind).unwrap(), kind.as_str());
+        }
+        for kind in CrewBoardKind::ALL {
+            assert_eq!(serde_json::to_value(kind).unwrap(), kind.as_str());
+        }
+    }
 }

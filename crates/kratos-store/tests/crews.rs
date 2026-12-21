@@ -1,9 +1,9 @@
 use std::num::{NonZeroU8, NonZeroU32};
 
 use kratos_protocol::crews::{
-    AgentState, BoardPostId, BreakerTrip, CrewMembers, CrewRole, CrewRun, CrewRunId, CrewWork,
-    FindingId, NonEmpty, PartId, PartRun, PartState, Phase, PhaseSnapshot, PrNumber, RosterSlotId,
-    Round, RoundLimit, RunState,
+    AgentState, BoardPostId, BreakerTrip, CrewBoardKind, CrewFeedKind, CrewMembers, CrewRole,
+    CrewRun, CrewRunId, CrewWork, FindingId, NonEmpty, PartId, PartRun, PartState, Phase,
+    PhaseSnapshot, PrNumber, RosterSlotId, Round, RoundLimit, RunState,
 };
 use kratos_protocol::{
     CreateThread, CreateWorkspace, Effort, Provider, Seq, Thread, Workspace, WorkspaceId,
@@ -225,7 +225,7 @@ fn members_contracts_board_findings_and_feed_survive_reopening() {
                     post_id: BoardPostId::new("post-1".to_owned()),
                     author_slot: RosterSlotId::new("orchestrator".to_owned()),
                     author_role: CrewRole::Orchestrator,
-                    kind: "note".to_owned(),
+                    kind: CrewBoardKind::Note,
                     body: "Keep the API minimal.".to_owned(),
                 },
             )
@@ -237,7 +237,7 @@ fn members_contracts_board_findings_and_feed_survive_reopening() {
                     post_id: BoardPostId::new("post-2".to_owned()),
                     author_slot: RosterSlotId::new("builder-1".to_owned()),
                     author_role: CrewRole::Builder,
-                    kind: "question".to_owned(),
+                    kind: CrewBoardKind::Question,
                     body: "Which error code on missing run?".to_owned(),
                 },
             )
@@ -282,7 +282,7 @@ fn members_contracts_board_findings_and_feed_survive_reopening() {
                 &NewFeedEntry {
                     slot_id: RosterSlotId::new("builder-1".to_owned()),
                     role: CrewRole::Builder,
-                    kind: "edit".to_owned(),
+                    kind: CrewFeedKind::Ready,
                     summary: "Updated crews.rs".to_owned(),
                 },
             )
@@ -293,7 +293,7 @@ fn members_contracts_board_findings_and_feed_survive_reopening() {
                 &NewFeedEntry {
                     slot_id: RosterSlotId::new("reviewer".to_owned()),
                     role: CrewRole::Reviewer,
-                    kind: "review".to_owned(),
+                    kind: CrewFeedKind::SubmitReview,
                     summary: "Reported F2".to_owned(),
                 },
             )

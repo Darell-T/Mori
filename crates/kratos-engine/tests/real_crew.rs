@@ -20,7 +20,7 @@ use kratos_engine::server::{self, ClientToken, ServerState};
 use kratos_engine::store_thread;
 use kratos_engine::usage::UsageTracker;
 use kratos_engine::worktrees::Worktrees;
-use kratos_protocol::crews::{CrewRole, CrewWork, RosterSlotId, RunState};
+use kratos_protocol::crews::{CrewFeedKind, CrewRole, CrewWork, RosterSlotId, RunState};
 use kratos_protocol::{CreateWorkspace, Effort, Permission, Provider, RequiredText};
 use kratos_store::Store;
 use tempfile::TempDir;
@@ -332,7 +332,7 @@ async fn real_crew_mixed_claude_builder_and_codex_reviewer_reaches_ready() {
         .unwrap();
     assert!(
         feed.iter()
-            .any(|entry| entry.kind == "mcp_isolation_warning"),
+            .any(|entry| entry.kind == CrewFeedKind::McpIsolationWarning),
         "mixed lane must record Codex MCP isolation warning"
     );
     rig.stop().await;

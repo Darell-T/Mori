@@ -13,7 +13,8 @@ use kratos_engine::store_thread::{self, StoreThread};
 use kratos_engine::usage::UsageTracker;
 use kratos_engine::worktrees::Worktrees;
 use kratos_protocol::crews::{
-    CrewMembers, CrewRole, CrewRun, CrewRunId, CrewToolRequest, FindingId, RosterSlotId,
+    CrewFeedKind, CrewMembers, CrewRole, CrewRun, CrewRunId, CrewToolRequest, FindingId,
+    RosterSlotId,
 };
 use kratos_protocol::{
     ACTING_THREAD_HEADER, CreateThread, CreateWorkspace, Effort, Provider, RequiredText, Thread,
@@ -535,7 +536,7 @@ async fn a_malformed_submit_review_gets_one_retry_then_fails() {
         .await
         .unwrap();
     assert_eq!(feed.len(), 1);
-    assert_eq!(feed[0].kind, "tool_failed");
+    assert_eq!(feed[0].kind, CrewFeedKind::ToolFailed);
 
     let second_reviewer = server
         .store
@@ -674,17 +675,17 @@ async fn crew_tools_persist_contracts_findings_and_emit_events() {
     assert_eq!(findings[0].round, kratos_protocol::crews::Round::FIRST);
     assert_eq!(findings[0].payload["status"], "resolved");
 
-    let feed_kinds: Vec<&str> = feed.iter().map(|entry| entry.kind.as_str()).collect();
+    let feed_kinds: Vec<CrewFeedKind> = feed.iter().map(|entry| entry.kind).collect();
     assert_eq!(
         feed_kinds,
         [
-            "set_contract",
-            "dispatch_builder",
-            "ready",
-            "submit_review",
-            "send_back",
-            "submit_review",
-            "declare_done",
+            CrewFeedKind::SetContract,
+            CrewFeedKind::DispatchBuilder,
+            CrewFeedKind::Ready,
+            CrewFeedKind::SubmitReview,
+            CrewFeedKind::SendBack,
+            CrewFeedKind::SubmitReview,
+            CrewFeedKind::DeclareDone,
         ]
     );
 

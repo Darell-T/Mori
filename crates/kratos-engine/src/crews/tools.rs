@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use kratos_crews::findings::{FindingReport, FindingStatus, StoredFinding, parse_stored_finding};
 use kratos_protocol::crews::{
-    CrewRole, CrewRun, CrewRunId, CrewToolOutcome, CrewToolRequest, CrewWork, FindingId,
-    LandingStep, Phase, Round, RunState,
+    CrewFeedKind, CrewRole, CrewRun, CrewRunId, CrewToolOutcome, CrewToolRequest, CrewWork,
+    FindingId, LandingStep, Phase, Round, RunState,
 };
 use kratos_protocol::{RequiredText, ThreadId};
 use kratos_store::{CrewMemberRecord, NewCrewFinding, NewFeedEntry, Store, StoreError};
@@ -316,7 +316,7 @@ impl CrewToolRouter {
         let entry = NewFeedEntry {
             slot_id: member.slot_id.clone(),
             role: member.role,
-            kind: "tool_failed".to_owned(),
+            kind: CrewFeedKind::ToolFailed,
             summary: format!("{tool_name} failed after retry: {error}"),
         };
         store
@@ -568,24 +568,28 @@ async fn persist_call(
             ParsedCall::DispatchBuilder(input) => persist_simple_feed(
                 store,
                 &member,
-                "dispatch_builder",
+                CrewFeedKind::DispatchBuilder,
                 input.instructions,
                 |instructions| CrewToolAction::DispatchBuilder { instructions },
             )
             .map(accepted_outcome),
             ParsedCall::DeclareDone(input) => persist_declare_done(store, &member, input),
-            ParsedCall::SendBack(input) => {
-                persist_simple_feed(store, &member, "send_back", input.feedback, |feedback| {
-                    CrewToolAction::SendBack { feedback }
-                })
-                .map(accepted_outcome)
-            }
-            ParsedCall::Ready(input) => {
-                persist_simple_feed(store, &member, "ready", input.summary, |summary| {
-                    CrewToolAction::Ready { summary }
-                })
-                .map(accepted_outcome)
-            }
+            ParsedCall::SendBack(input) => persist_simple_feed(
+                store,
+                &member,
+                CrewFeedKind::SendBack,
+                input.feedback,
+                |feedback| CrewToolAction::SendBack { feedback },
+            )
+            .map(accepted_outcome),
+            ParsedCall::Ready(input) => persist_simple_feed(
+                store,
+                &member,
+                CrewFeedKind::Ready,
+                input.summary,
+                |summary| CrewToolAction::Ready { summary },
+            )
+            .map(accepted_outcome),
             ParsedCall::SubmitReview(input) => persist_submit_review(store, &member, input),
         })
         .await
@@ -615,9 +619,13 @@ fn persist_declare_done(
             ),
         });
     }
-    persist_simple_feed(store, member, "declare_done", input.summary, |summary| {
-        CrewToolAction::DeclareDone { summary }
-    })
+    persist_simple_feed(
+        store,
+        member,
+        CrewFeedKind::DeclareDone,
+        input.summary,
+        |summary| CrewToolAction::DeclareDone { summary },
+    )
     .map(accepted_outcome)
 }
 
@@ -659,7 +667,7 @@ fn persist_set_contract(
     let test_command = input.test_command.into_string();
     let contract = json!({ "test_command": test_command });
     let saved = store.record_contract_version(&member.run_id, &contract)?;
-    append_feed(store, member, "set_contract", &test_command)?;
+    append_feed(store, member, CrewFeedKind::SetContract, &test_command)?;
     let result = json!({
         "status": "accepted",
         "version": saved.version.get(),
@@ -675,7 +683,7 @@ fn persist_set_contract(
 fn persist_simple_feed(
     store: &mut Store,
     member: &CrewMemberRecord,
-    kind: &str,
+    kind: CrewFeedKind,
     text: RequiredText,
     make_action: fn(String) -> CrewToolAction,
 ) -> Result<(Value, CrewToolAction), StoreError> {
@@ -708,7 +716,7 @@ fn persist_submit_review(
     let feed_entry = NewFeedEntry {
         slot_id: member.slot_id.clone(),
         role: member.role,
-        kind: "submit_review".to_owned(),
+        kind: CrewFeedKind::SubmitReview,
         summary: input.summary.as_str().to_owned(),
     };
     store.commit_crew_review(&member.run_id, &writes, &feed_entry)?;
@@ -783,7 +791,7 @@ fn plan_new_findings(
 fn append_feed(
     store: &mut Store,
     member: &CrewMemberRecord,
-    kind: &str,
+    kind: CrewFeedKind,
     summary: &str,
 ) -> Result<(), StoreError> {
     store
@@ -792,7 +800,7 @@ fn append_feed(
             &NewFeedEntry {
                 slot_id: member.slot_id.clone(),
                 role: member.role,
-                kind: kind.to_owned(),
+                kind,
                 summary: summary.to_owned(),
             },
         )

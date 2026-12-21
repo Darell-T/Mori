@@ -110,7 +110,7 @@ pub struct RoleCopy {
     pub commit: String,
 }
 
-fn copies_root(kratos_home: &Path, run_id: &CrewRunId) -> PathBuf {
+pub(crate) fn copies_root(kratos_home: &Path, run_id: &CrewRunId) -> PathBuf {
     kratos_home.join("crew-copies").join(run_id.as_str())
 }
 
@@ -234,7 +234,7 @@ async fn builder_checkout(
     Ok((path, branch))
 }
 
-fn validate_segment(kind: &'static str, value: &str) -> Result<(), CrewFolderError> {
+pub(crate) fn validate_segment(kind: &'static str, value: &str) -> Result<(), CrewFolderError> {
     let invalid = value.is_empty()
         || matches!(value, "." | "..")
         || value

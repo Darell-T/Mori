@@ -31,8 +31,8 @@ use kratos_engine::store_thread::{self, StoreThread};
 use kratos_engine::usage::UsageTracker;
 use kratos_engine::worktrees::Worktrees;
 use kratos_protocol::crews::{
-    AgentState, BreakerTrip, CrewRole, CrewRunId, CrewToolRequest, CrewWork, EndReason, PartState,
-    Phase, PhaseSnapshot, RosterSlotId, Round, RunState, UserRequestId,
+    AgentState, BreakerTrip, CrewFeedKind, CrewRole, CrewRunId, CrewToolRequest, CrewWork,
+    EndReason, PartState, Phase, PhaseSnapshot, RosterSlotId, Round, RunState, UserRequestId,
 };
 use kratos_protocol::{
     AnswerQuestion, ApprovalDecision, ContinuationState, CreateWorkspace, DecideApproval, Effort,
@@ -1672,6 +1672,51 @@ async fn existing_crew_branch_fails_without_leaving_worktree_or_run_record() {
 }
 
 #[tokio::test]
+async fn invalid_launch_config_fails_without_leaving_run_worktree_or_folder() {
+    let rig = TestRig::start(pass_command()).await;
+    let mut bad_model = rig.launch_config("Invalid reviewer model.", "bad-model-branch");
+    bad_model.reviewer.model = "   ".to_owned();
+    let err = CrewRunner::start_and_run(&rig.ctx, bad_model)
+        .await
+        .expect_err("blank reviewer model must fail");
+    assert!(matches!(err, CrewRunnerError::Protocol(_)), "got {err:?}");
+
+    let mut bad_slot = rig.launch_config("Invalid slot id.", "bad-slot-branch");
+    bad_slot.orchestrator.slot_id = RosterSlotId::new("../escape".to_owned());
+    let err = CrewRunner::start_and_run(&rig.ctx, bad_slot)
+        .await
+        .expect_err("path-traversal slot id must fail");
+    assert!(matches!(err, CrewRunnerError::Folder(_)), "got {err:?}");
+
+    let mut duplicate_slot = rig.launch_config("Duplicate slot id.", "dup-slot-branch");
+    duplicate_slot.reviewer.slot_id = duplicate_slot.builder.slot_id.clone();
+    let err = CrewRunner::start_and_run(&rig.ctx, duplicate_slot)
+        .await
+        .expect_err("duplicate slot ids must fail");
+    assert!(matches!(err, CrewRunnerError::Protocol(_)), "got {err:?}");
+
+    let workspace_id = rig.workspace_id.clone();
+    let (runs, worktrees) = rig
+        .ctx
+        .store
+        .call(move |store| {
+            Ok::<_, kratos_store::StoreError>((
+                store.list_crew_runs(&workspace_id)?,
+                store.kratos_worktrees()?,
+            ))
+        })
+        .await
+        .unwrap();
+    assert!(runs.is_empty(), "left stray crew runs: {runs:?}");
+    assert!(worktrees.is_empty(), "left stray worktrees: {worktrees:?}");
+    assert!(
+        !rig.kratos_home.join("crews").exists(),
+        "left stray run folder"
+    );
+    rig.stop().await;
+}
+
+#[tokio::test]
 async fn orchestrator_spec_edits_record_new_spec_versions() {
     let rig = TestRig::start(pass_command()).await;
     let ctx = rig.ctx.clone();
@@ -2348,7 +2393,7 @@ async fn runner_error_records_run_stopped_feed_entry_with_error_reason() {
     );
     let stopped = feed
         .iter()
-        .find(|entry| entry.kind == "run_stopped")
+        .find(|entry| entry.kind == CrewFeedKind::RunStopped)
         .expect("expected run_stopped feed entry with error reason");
     assert!(
         stopped.summary.contains("builder crashed"),
@@ -2522,10 +2567,10 @@ async fn orchestrator_approval_emits_only_one_decision_event_on_crew_thread() {
     assert_eq!(crew_requested_count, 0);
     assert_eq!(crew_resolved_count, 0);
     assert!(feed.iter().any(|entry| {
-        entry.role == CrewRole::Orchestrator && entry.kind == "approval_requested"
+        entry.role == CrewRole::Orchestrator && entry.kind == CrewFeedKind::ApprovalRequested
     }));
     assert!(feed.iter().any(|entry| {
-        entry.role == CrewRole::Orchestrator && entry.kind == "approval_resolved"
+        entry.role == CrewRole::Orchestrator && entry.kind == CrewFeedKind::ApprovalResolved
     }));
     rig.stop().await;
 }
@@ -2612,8 +2657,9 @@ async fn send_back_at_round_limit_pauses_by_breaker_instead_of_stopping_on_error
         .await
         .unwrap();
     assert!(
-        feed.iter()
-            .any(|entry| entry.role == CrewRole::Orchestrator && entry.kind == "breaker_tripped"),
+        feed.iter().any(|entry| {
+            entry.role == CrewRole::Orchestrator && entry.kind == CrewFeedKind::BreakerTripped
+        }),
         "expected breaker_tripped feed entry, got {feed:?}"
     );
     rig.stop().await;

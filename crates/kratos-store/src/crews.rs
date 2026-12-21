@@ -1,7 +1,8 @@
 use std::num::NonZeroU32;
 
 use kratos_protocol::crews::{
-    BoardPostId, CrewRole, CrewRun, CrewRunId, FindingId, RosterSlotId, Round,
+    BoardPostId, CrewBoardKind, CrewFeedKind, CrewRole, CrewRun, CrewRunId, FindingId,
+    RosterSlotId, Round,
 };
 use kratos_protocol::{Effort, Provider, Seq, ThreadId, Timestamp, WorkspaceId};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
@@ -80,7 +81,7 @@ pub struct NewBoardItem {
     pub post_id: BoardPostId,
     pub author_slot: RosterSlotId,
     pub author_role: CrewRole,
-    pub kind: String,
+    pub kind: CrewBoardKind,
     pub body: String,
 }
 
@@ -91,7 +92,7 @@ pub struct CrewBoardItem {
     pub post_id: BoardPostId,
     pub author_slot: RosterSlotId,
     pub author_role: CrewRole,
-    pub kind: String,
+    pub kind: CrewBoardKind,
     pub body: String,
     pub created_at: Timestamp,
 }
@@ -117,7 +118,7 @@ pub struct CrewFindingRecord {
 pub struct NewFeedEntry {
     pub slot_id: RosterSlotId,
     pub role: CrewRole,
-    pub kind: String,
+    pub kind: CrewFeedKind,
     pub summary: String,
 }
 
@@ -127,7 +128,7 @@ pub struct CrewFeedEntry {
     pub seq: Seq,
     pub slot_id: RosterSlotId,
     pub role: CrewRole,
-    pub kind: String,
+    pub kind: CrewFeedKind,
     pub summary: String,
     pub created_at: Timestamp,
 }
@@ -198,6 +199,26 @@ impl Store {
 
     pub fn crew_run(&self, run_id: &CrewRunId) -> Result<StoredCrewRun, StoreError> {
         read_crew_run(&self.connection, run_id)
+    }
+
+    pub fn delete_crew_run(&mut self, run_id: &CrewRunId) -> Result<(), StoreError> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for sql in [
+            "DELETE FROM crew_members WHERE run_id = ?1",
+            "DELETE FROM crew_feed WHERE run_id = ?1",
+            "DELETE FROM crew_spec_versions WHERE run_id = ?1",
+            "DELETE FROM crew_contract_versions WHERE run_id = ?1",
+            "DELETE FROM crew_board_items WHERE run_id = ?1",
+            "DELETE FROM crew_findings WHERE run_id = ?1",
+            "DELETE FROM crew_commits WHERE run_id = ?1",
+            "DELETE FROM crew_runs WHERE id = ?1",
+        ] {
+            transaction.execute(sql, [run_id.as_str()])?;
+        }
+        transaction.commit()?;
+        Ok(())
     }
 
     pub fn list_crew_runs(
@@ -431,7 +452,7 @@ impl Store {
                 item.post_id.as_str(),
                 item.author_slot.as_str(),
                 item.author_role.as_str(),
-                item.kind,
+                item.kind.as_str(),
                 item.body,
                 now.as_str(),
             ],
@@ -443,7 +464,7 @@ impl Store {
             post_id: item.post_id.clone(),
             author_slot: item.author_slot.clone(),
             author_role: item.author_role,
-            kind: item.kind.clone(),
+            kind: item.kind,
             body: item.body.clone(),
             created_at: now,
         })
@@ -502,7 +523,7 @@ impl Store {
                 seq.get(),
                 feed_entry.slot_id.as_str(),
                 feed_entry.role.as_str(),
-                feed_entry.kind,
+                feed_entry.kind.as_str(),
                 feed_entry.summary,
                 now.as_str(),
             ],
@@ -546,7 +567,7 @@ impl Store {
                 seq.get(),
                 entry.slot_id.as_str(),
                 entry.role.as_str(),
-                entry.kind,
+                entry.kind.as_str(),
                 entry.summary,
                 now.as_str(),
             ],
@@ -557,7 +578,7 @@ impl Store {
             seq,
             slot_id: entry.slot_id.clone(),
             role: entry.role,
-            kind: entry.kind.clone(),
+            kind: entry.kind,
             summary: entry.summary.clone(),
             created_at: now,
         })
@@ -852,7 +873,13 @@ fn board_item_from_row(row: &Row<'_>) -> rusqlite::Result<CrewBoardItem> {
         post_id: BoardPostId::new(row.get(2)?),
         author_slot: RosterSlotId::new(row.get(3)?),
         author_role: enum_column(row, 4, CrewRole::ALL, CrewRole::as_str, "crew role")?,
-        kind: row.get(5)?,
+        kind: enum_column(
+            row,
+            5,
+            CrewBoardKind::ALL,
+            CrewBoardKind::as_str,
+            "crew board kind",
+        )?,
         body: row.get(6)?,
         created_at: timestamp_column(row, 7, "created_at")?,
     })
@@ -875,7 +902,13 @@ fn feed_from_row(row: &Row<'_>) -> rusqlite::Result<CrewFeedEntry> {
         seq: seq_column(row, 1)?,
         slot_id: RosterSlotId::new(row.get(2)?),
         role: enum_column(row, 3, CrewRole::ALL, CrewRole::as_str, "crew role")?,
-        kind: row.get(4)?,
+        kind: enum_column(
+            row,
+            4,
+            CrewFeedKind::ALL,
+            CrewFeedKind::as_str,
+            "crew feed kind",
+        )?,
         summary: row.get(5)?,
         created_at: timestamp_column(row, 6, "created_at")?,
     })
