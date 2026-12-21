@@ -498,9 +498,12 @@ async fn cleanup_partial_setup(
     if let Some(worktree_id) = partial.worktree_id {
         ctx.worktrees.clean_up_unused(&ctx.store, worktree_id).await;
     }
+    for role in [CrewRole::Orchestrator, CrewRole::Reviewer] {
+        let copy = crate::crews::role_copy_dir(&ctx.kratos_home, run_id, role);
+        let _ = ctx.worktrees.remove_detached_copy(project, &copy).await;
+    }
     let _ = std::fs::remove_dir_all(run_dir);
     let _ = std::fs::remove_dir_all(copies_root(&ctx.kratos_home, run_id));
-    let _ = ctx.worktrees.prune_worktrees(project).await;
 }
 
 async fn prepare_run(
@@ -3088,9 +3091,22 @@ mod tests {
         assert_eq!(count, 1, "stale git worktree entries left:\n{listed}");
     }
 
-    #[tokio::test]
-    async fn populate_run_resources_cleans_up_worktree_threads_and_copies_on_mid_setup_failure() {
-        for fail_on_member in [false, true] {
+    struct MidSetupFixture {
+        home: tempfile::TempDir,
+        repo: tempfile::TempDir,
+        base_commit: String,
+        ctx: CrewRunContext,
+        worker: std::thread::JoinHandle<()>,
+        workspace_id: WorkspaceId,
+        config: CrewLaunchConfig,
+        run_id: CrewRunId,
+        folders: CrewFolders,
+        run_folder: RunFolder,
+        repository: String,
+    }
+
+    impl MidSetupFixture {
+        async fn new(run_id_text: &str) -> MidSetupFixture {
             let home = tempfile::tempdir().unwrap();
             let repo = tempfile::tempdir().unwrap();
             let base_commit = init_temp_repo(repo.path());
@@ -3109,16 +3125,12 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            let mut config = sample_config(
+            let config = sample_config(
                 workspace.id.clone(),
                 repo.path().to_path_buf(),
                 Provider::Claude,
             );
-            let run_id = CrewRunId::new(if fail_on_member {
-                "run-fail-member".to_owned()
-            } else {
-                "run-fail-copy".to_owned()
-            });
+            let run_id = CrewRunId::new(run_id_text.to_owned());
             let folders = CrewFolders::new(
                 home.path().to_path_buf(),
                 run_id.clone(),
@@ -3136,39 +3148,118 @@ mod tests {
             )
             .await
             .unwrap();
+            MidSetupFixture {
+                home,
+                repo,
+                base_commit,
+                ctx,
+                worker,
+                workspace_id: workspace.id,
+                config,
+                run_id,
+                folders,
+                run_folder,
+                repository,
+            }
+        }
+
+        async fn run_populate(
+            &self,
+        ) -> Result<(BuilderWorktree, CrewMembersRuntime), CrewRunnerError> {
+            populate_run_resources(
+                &self.ctx,
+                &self.config,
+                &self.run_id,
+                &self.folders,
+                &self.repository,
+                &self.base_commit,
+                self.run_folder.dir(),
+            )
+            .await
+        }
+
+        fn finish(self) {
+            drop(self.ctx);
+            self.worker.join().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn populate_run_resources_cleans_up_worktree_threads_and_copies_on_mid_setup_failure() {
+        for fail_on_member in [false, true] {
+            let mut fixture = MidSetupFixture::new(if fail_on_member {
+                "run-fail-member"
+            } else {
+                "run-fail-copy"
+            })
+            .await;
 
             if fail_on_member {
-                config.reviewer.slot_id = config.builder.slot_id.clone();
+                fixture.config.reviewer.slot_id = fixture.config.builder.slot_id.clone();
             } else {
-                let rev_blocker =
-                    crate::crews::role_copy_dir(home.path(), &run_id, CrewRole::Reviewer);
+                let rev_blocker = crate::crews::role_copy_dir(
+                    fixture.home.path(),
+                    &fixture.run_id,
+                    CrewRole::Reviewer,
+                );
                 std::fs::create_dir_all(rev_blocker.parent().unwrap()).unwrap();
                 std::fs::write(&rev_blocker, "block-worktree-add").unwrap();
             }
 
-            let err = populate_run_resources(
-                &ctx,
-                &config,
-                &run_id,
-                &folders,
-                &repository,
-                &base_commit,
-                run_folder.dir(),
-            )
-            .await;
+            let err = fixture.run_populate().await;
             assert!(err.is_err(), "expected mid-setup failure");
             assert_partial_setup_cleaned(
-                &ctx,
-                &workspace.id,
-                &run_id,
-                run_folder.dir(),
-                repo.path(),
+                &fixture.ctx,
+                &fixture.workspace_id,
+                &fixture.run_id,
+                fixture.run_folder.dir(),
+                fixture.repo.path(),
             )
             .await;
 
-            drop(ctx);
-            worker.join().unwrap();
+            fixture.finish();
         }
+    }
+
+    #[tokio::test]
+    async fn mid_setup_failure_preserves_unrelated_missing_worktree_entry() {
+        let mut fixture = MidSetupFixture::new("run-preserve-unrelated").await;
+        let unrelated_parent = tempfile::tempdir().unwrap();
+        let unrelated = unrelated_parent.path().join("unplugged-wt");
+        let unrelated_str = unrelated.to_string_lossy().into_owned();
+        git_in(
+            fixture.repo.path(),
+            &["worktree", "add", "--detach", &unrelated_str],
+        );
+        let before = git_in(fixture.repo.path(), &["worktree", "list", "--porcelain"]);
+        let unrelated_entry = before
+            .lines()
+            .find(|line| line.starts_with("worktree ") && line.ends_with("unplugged-wt"))
+            .expect("expected unrelated worktree entry")
+            .to_owned();
+        std::fs::remove_dir_all(&unrelated).unwrap();
+
+        fixture.config.reviewer.slot_id = fixture.config.builder.slot_id.clone();
+        let err = fixture.run_populate().await;
+        assert!(err.is_err(), "expected duplicate slot id failure");
+
+        let after = git_in(fixture.repo.path(), &["worktree", "list", "--porcelain"]);
+        let entries: Vec<&str> = after
+            .lines()
+            .filter(|line| line.starts_with("worktree "))
+            .collect();
+        assert!(
+            entries.iter().any(|line| *line == unrelated_entry),
+            "unrelated missing worktree entry was dropped:\n{after}"
+        );
+        let copies_marker = fixture.run_id.as_str();
+        assert!(
+            entries.iter().all(|line| !line.contains(copies_marker)),
+            "crew copy worktree entries remained:\n{after}"
+        );
+        assert_eq!(entries.len(), 2, "unexpected worktree entries:\n{after}");
+
+        fixture.finish();
     }
 
     #[tokio::test]
