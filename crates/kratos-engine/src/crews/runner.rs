@@ -1,6 +1,8 @@
 use std::num::NonZeroU8;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures_util::StreamExt;
 use kratos_crews::findings::{FindingStatus, StoredFinding};
@@ -8,6 +10,7 @@ use kratos_crews::run::{
     self, AutoCheckEvent, AutoCheckStatus, BaseBranchEvent, BlockerStatus, DecisionEvent, EndEvent,
     LandingEvent, PartEvent, PhaseEvent, Refused, ReviewEvent, RunEvent, SpecEvent,
 };
+use kratos_process::OwnedChild;
 use kratos_protocol::crews::{
     BreakerTrip, CrewMembers, CrewRole, CrewRun, CrewRunId, FindingId, NonEmpty, PartId, PartRun,
     PartState, RosterSlotId, Round,
@@ -20,6 +23,7 @@ use kratos_protocol::{
 use kratos_store::{
     NewCrewCommit, NewCrewMember, NewCrewRun, NewFeedEntry, NewPlace, StoreError, StoredCrewRun,
 };
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::broadcast;
 
@@ -33,6 +37,7 @@ use crate::worktrees::{PlaceError, Worktrees};
 
 const SINGLE_PART_ID: &str = "part-1";
 const MAX_AUTO_CHECK_FAILURES_PER_ROUND: u8 = 3;
+const AUTO_CHECK_TIMEOUT: Duration = Duration::from_secs(600);
 const CODEX_MCP_WARNING: &str = "Codex may load personal MCP servers if not overridden; Kratos disabled servers found in ~/.codex/config.toml.";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -189,6 +194,7 @@ struct RoundState {
 struct CrewSetup {
     run_id: CrewRunId,
     run_folder: RunFolder,
+    last_saved_spec: String,
     base_commit: String,
     builder_worktree: BuilderWorktree,
     folders: CrewFolders,
@@ -307,6 +313,9 @@ async fn prepare_run(
     ctx: &CrewRunContext,
     config: &CrewLaunchConfig,
 ) -> Result<CrewSetup, CrewRunnerError> {
+    ctx.worktrees
+        .ensure_branch_free(&config.project, &config.crew_branch)
+        .await?;
     let base_commit = ctx.worktrees.head_commit(&config.project).await?;
     let run_id = CrewRunId::new(uuid::Uuid::new_v4().to_string());
     let folders = CrewFolders::new(
@@ -339,6 +348,7 @@ async fn prepare_run(
     Ok(CrewSetup {
         run_id: stored_run.id,
         run_folder,
+        last_saved_spec: String::new(),
         base_commit,
         builder_worktree,
         folders,
@@ -362,10 +372,12 @@ async fn prepare_copies(
             &config.crew_branch,
         )
         .await?;
-    ctx.worktrees
-        .rename_branch(&builder_worktree.path, &config.crew_branch)
-        .await?;
-    builder_worktree.branch = config.crew_branch.clone();
+    if builder_worktree.branch != config.crew_branch {
+        ctx.worktrees
+            .rename_branch(&builder_worktree.path, &config.crew_branch)
+            .await?;
+        builder_worktree.branch = config.crew_branch.clone();
+    }
     let orch_copy = folders
         .sync_orchestrator_copy(&ctx.worktrees, &config.crew_branch)
         .await?;
@@ -562,11 +574,7 @@ async fn run_spec_phase(
         StepResult::Ok(pair) => pair,
         StepResult::Stopped(run) => return Ok(StepResult::Stopped(run)),
     };
-    let spec = setup.run_folder.read_spec()?;
-    let run_id = setup.run_id.clone();
-    ctx.store
-        .call(move |store| store.record_spec_version(&run_id, &spec).map(drop))
-        .await?;
+    save_spec_version(ctx, setup).await?;
     transition(
         ctx,
         &setup.run_id,
@@ -637,7 +645,10 @@ async fn run_single_round(
     };
     let commit_sha = finish_builder_commit(ctx, config, setup, state.round, &ready_summary).await?;
     let receipt = run_auto_check(&setup.builder_worktree, test_command).await?;
-    if matches!(receipt.outcome, CheckOutcome::Failed { .. }) {
+    if matches!(
+        receipt.outcome,
+        CheckOutcome::Failed { .. } | CheckOutcome::TimedOut
+    ) {
         return handle_auto_check_failure(ctx, config, setup, state, &receipt).await;
     }
     transition(
@@ -968,19 +979,51 @@ async fn run_decision_round(
         nudge: nudge_text,
         missing_reason: "Orchestrator finished without calling declare_done or send_back.",
     };
-    let choice = match run_turn_with_nudge(
+    let result = run_turn_with_nudge(
         &turn,
         &mut setup.members.orchestrator,
         nudge,
         tool_events,
         extract_decision_choice,
     )
-    .await?
-    {
+    .await?;
+    save_spec_if_changed(ctx, setup).await?;
+    let choice = match result {
         StepResult::Ok(choice) => choice,
         StepResult::Stopped(run) => return Ok(StepResult::Stopped(run)),
     };
     apply_decision_choice(ctx, config, setup, choice, open_blockers).await
+}
+
+async fn save_spec_version(
+    ctx: &CrewRunContext,
+    setup: &mut CrewSetup,
+) -> Result<(), CrewRunnerError> {
+    let spec = setup.run_folder.read_spec()?;
+    let run_id = setup.run_id.clone();
+    let markdown = spec.clone();
+    ctx.store
+        .call(move |store| store.record_spec_version(&run_id, &markdown).map(drop))
+        .await?;
+    setup.last_saved_spec = spec;
+    Ok(())
+}
+
+async fn save_spec_if_changed(
+    ctx: &CrewRunContext,
+    setup: &mut CrewSetup,
+) -> Result<(), CrewRunnerError> {
+    let spec = setup.run_folder.read_spec()?;
+    if spec == setup.last_saved_spec {
+        return Ok(());
+    }
+    let run_id = setup.run_id.clone();
+    let markdown = spec.clone();
+    ctx.store
+        .call(move |store| store.record_spec_version(&run_id, &markdown).map(drop))
+        .await?;
+    setup.last_saved_spec = spec;
+    Ok(())
 }
 
 fn extract_decision_choice(actions: &[CrewToolAction]) -> Option<DecisionOutcome> {
@@ -1059,32 +1102,55 @@ async fn run_auto_check(
     worktree: &BuilderWorktree,
     command: &str,
 ) -> Result<CheckReceipt, CrewRunnerError> {
-    let mut cmd = if cfg!(windows) {
-        let mut c = Command::new("cmd");
-        c.args(["/C", command]);
-        c
-    } else {
-        let mut c = Command::new("sh");
-        c.args(["-c", command]);
-        c
-    };
-    cmd.current_dir(&worktree.path);
+    run_auto_check_with_timeout(worktree, command, AUTO_CHECK_TIMEOUT).await
+}
+
+async fn run_auto_check_with_timeout(
+    worktree: &BuilderWorktree,
+    command: &str,
+    timeout: Duration,
+) -> Result<CheckReceipt, CrewRunnerError> {
+    let mut cmd = shell_command(command);
+    cmd.current_dir(&worktree.path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     for (key, value) in worktree.build_env() {
         cmd.env(key, value);
     }
-    let output = cmd.output().await.map_err(|error| {
+    let mut child = OwnedChild::spawn(cmd).map_err(|error| {
         CrewRunnerError::Protocol(format!("auto-check failed to start: {error}"))
     })?;
-    let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if !stderr.is_empty() {
-        combined.push_str(&stderr);
+    let stdout = child.take_stdout();
+    let stderr = child.take_stderr();
+    let run = async {
+        let out = read_pipe(stdout);
+        let err = read_pipe(stderr);
+        let status = child.wait();
+        tokio::join!(out, err, status)
+    };
+    let Ok((stdout_bytes, stderr_bytes, status_result)) = tokio::time::timeout(timeout, run).await
+    else {
+        let _ = child.end_tree();
+        return Ok(CheckReceipt {
+            command: command.to_owned(),
+            outcome: CheckOutcome::TimedOut,
+            output: format!("Auto-check timed out after {} seconds.", timeout.as_secs()),
+        });
+    };
+    let status = status_result.map_err(|error| {
+        CrewRunnerError::Protocol(format!("auto-check failed to complete: {error}"))
+    })?;
+    let mut combined = String::from_utf8_lossy(&stdout_bytes).into_owned();
+    let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+    if !stderr_text.is_empty() {
+        combined.push_str(&stderr_text);
     }
-    let outcome = if output.status.success() {
+    let outcome = if status.success() {
         CheckOutcome::Passed
     } else {
         CheckOutcome::Failed {
-            exit_code: output.status.code(),
+            exit_code: status.code(),
         }
     };
     Ok(CheckReceipt {
@@ -1092,6 +1158,31 @@ async fn run_auto_check(
         outcome,
         output: combined,
     })
+}
+
+#[cfg(windows)]
+fn shell_command(command: &str) -> Command {
+    let mut c = Command::new("cmd");
+    c.raw_arg("/S")
+        .raw_arg("/C")
+        .raw_arg(format!("\"{command}\""));
+    c
+}
+
+#[cfg(not(windows))]
+fn shell_command(command: &str) -> Command {
+    let mut c = Command::new("sh");
+    c.args(["-c", command]);
+    c
+}
+
+async fn read_pipe<R: tokio::io::AsyncRead + Unpin>(pipe: Option<R>) -> Vec<u8> {
+    let Some(mut pipe) = pipe else {
+        return Vec::new();
+    };
+    let mut bytes = Vec::new();
+    let _ = pipe.read_to_end(&mut bytes).await;
+    bytes
 }
 
 async fn run_role_turn(
@@ -1530,4 +1621,59 @@ async fn send_role_message(
 
 fn fallback_timestamp() -> Result<Timestamp, CrewRunnerError> {
     Timestamp::now().map_err(|error| CrewRunnerError::Protocol(error.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_worktree(dir: &Path) -> BuilderWorktree {
+        #[cfg(windows)]
+        kratos_process::contain_current_process().unwrap();
+        let build_dir = dir.join("build");
+        std::fs::create_dir_all(&build_dir).unwrap();
+        BuilderWorktree {
+            worktree_id: kratos_protocol::WorktreeId::new("wt-1".to_owned()),
+            slot_id: RosterSlotId::new("builder".to_owned()),
+            path: dir.to_path_buf(),
+            branch: "test-branch".to_owned(),
+            build_dir,
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_check_preserves_quoted_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = temp_worktree(dir.path());
+        let command = if cfg!(windows) {
+            r#"echo "hello world""#
+        } else {
+            r#"printf '%s' "hello world""#
+        };
+        let receipt = run_auto_check_with_timeout(&wt, command, Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert_eq!(receipt.outcome, CheckOutcome::Passed);
+        let expected = if cfg!(windows) {
+            r#""hello world""#
+        } else {
+            "hello world"
+        };
+        assert_eq!(receipt.output.trim(), expected);
+    }
+
+    #[tokio::test]
+    async fn auto_check_times_out_hanging_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = temp_worktree(dir.path());
+        let command = if cfg!(windows) {
+            "ping -n 10 127.0.0.1"
+        } else {
+            "sleep 10"
+        };
+        let receipt = run_auto_check_with_timeout(&wt, command, Duration::from_millis(200))
+            .await
+            .unwrap();
+        assert_eq!(receipt.outcome, CheckOutcome::TimedOut);
+    }
 }

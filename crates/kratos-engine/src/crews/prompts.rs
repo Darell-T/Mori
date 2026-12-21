@@ -57,6 +57,7 @@ pub struct RosterMemberSummary {
 pub enum CheckOutcome {
     Passed,
     Failed { exit_code: Option<i32> },
+    TimedOut,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -217,6 +218,7 @@ pub fn format_check_receipt(receipt: &CheckReceipt) -> String {
         CheckOutcome::Passed => "passed".to_owned(),
         CheckOutcome::Failed { exit_code: Some(c) } => format!("failed (exit code {c})"),
         CheckOutcome::Failed { exit_code: None } => "failed (terminated)".to_owned(),
+        CheckOutcome::TimedOut => "timed out".to_owned(),
     };
     let tail = kratos_crews::evidence::tail_chars(
         receipt.output.trim(),

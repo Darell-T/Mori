@@ -1373,3 +1373,126 @@ async fn find_builder_worktree(store: &StoreThread, builder_id: &ThreadId) -> Pa
         .unwrap();
     PathBuf::from(stored.folder)
 }
+
+#[tokio::test]
+async fn existing_crew_branch_fails_without_leaving_worktree_or_run_record() {
+    let rig = TestRig::start(pass_command()).await;
+    let config = rig.launch_config("Use an existing branch name.", "main");
+    let result = CrewRunner::start_and_run(&rig.ctx, config).await;
+    assert!(
+        matches!(result, Err(CrewRunnerError::Git(_))),
+        "expected Err(Git(_)), got {result:?}"
+    );
+    let workspace_id = rig.workspace_id.clone();
+    let (runs, worktrees) = rig
+        .ctx
+        .store
+        .call(move |store| {
+            Ok::<_, kratos_store::StoreError>((
+                store.list_crew_runs(&workspace_id)?,
+                store.kratos_worktrees()?,
+            ))
+        })
+        .await
+        .unwrap();
+    assert!(runs.is_empty(), "left stray crew runs: {runs:?}");
+    assert!(worktrees.is_empty(), "left stray worktrees: {worktrees:?}");
+    assert!(
+        !rig.kratos_home.join("crews").exists(),
+        "left stray run folder"
+    );
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn orchestrator_spec_edits_record_new_spec_versions() {
+    let rig = TestRig::start(pass_command()).await;
+    let ctx = rig.ctx.clone();
+    let config = rig.launch_config("Update spec across rounds.", "spec-versions");
+    let mut run_task = tokio::spawn(async move { CrewRunner::start_and_run(&ctx, config).await });
+
+    let orch_launch = rig.wait_launch(0, &mut run_task).await;
+    let orch_id = orch_launch.thread_id();
+    let (run_id, _) = rig.role_of(&orch_id).await;
+    let spec_path = rig
+        .kratos_home
+        .join("crews")
+        .join(run_id.as_str())
+        .join("spec.md");
+    let mut orch_seen = HashSet::new();
+    let (u1, _) = next_user_message(&orch_launch, &mut orch_seen).await;
+    fs::write(&spec_path, "# Spec v1\n").unwrap();
+    rig.call_crew_tool(
+        &orch_id,
+        "set_contract",
+        json!({ "test_command": pass_command() }),
+    )
+    .await;
+    rig.call_crew_tool(
+        &orch_id,
+        "dispatch_builder",
+        json!({ "instructions": "Round 1." }),
+    )
+    .await;
+    emit_init(&orch_launch).await;
+    emit_accept_and_finish(&orch_launch, &u1).await;
+
+    let builder_launch = rig.wait_launch(1, &mut run_task).await;
+    let builder_id = builder_launch.thread_id();
+    let mut builder_seen = HashSet::new();
+    let (b1, _) = next_user_message(&builder_launch, &mut builder_seen).await;
+    rig.call_crew_tool(&builder_id, "ready", json!({ "summary": "R1" }))
+        .await;
+    emit_init(&builder_launch).await;
+    emit_accept_and_finish(&builder_launch, &b1).await;
+
+    let rev_launch = rig.wait_launch(2, &mut run_task).await;
+    let rev_id = rev_launch.thread_id();
+    let mut rev_seen = HashSet::new();
+    let (r1, _) = next_user_message(&rev_launch, &mut rev_seen).await;
+    rig.call_crew_tool(
+        &rev_id,
+        "submit_review",
+        json!({ "summary": "Revise spec", "findings": [] }),
+    )
+    .await;
+    emit_init(&rev_launch).await;
+    emit_accept_and_finish(&rev_launch, &r1).await;
+
+    let (u2, _) = next_user_message(&orch_launch, &mut orch_seen).await;
+    fs::write(&spec_path, "# Spec v2\n").unwrap();
+    rig.call_crew_tool(&orch_id, "send_back", json!({ "feedback": "Follow v2." }))
+        .await;
+    emit_accept_and_finish(&orch_launch, &u2).await;
+
+    let (b2, _) = next_user_message(&builder_launch, &mut builder_seen).await;
+    rig.call_crew_tool(&builder_id, "ready", json!({ "summary": "R2" }))
+        .await;
+    emit_accept_and_finish(&builder_launch, &b2).await;
+
+    let (r2, _) = next_user_message(&rev_launch, &mut rev_seen).await;
+    rig.call_crew_tool(
+        &rev_id,
+        "submit_review",
+        json!({ "summary": "Good", "findings": [] }),
+    )
+    .await;
+    emit_accept_and_finish(&rev_launch, &r2).await;
+
+    let (u3, _) = next_user_message(&orch_launch, &mut orch_seen).await;
+    rig.call_crew_tool(&orch_id, "declare_done", json!({ "summary": "Done" }))
+        .await;
+    emit_accept_and_finish(&orch_launch, &u3).await;
+
+    let result = run_task.await.unwrap().unwrap();
+    assert_eq!(result.run.run.state, RunState::NoPrYet(CrewWork::Finished));
+    let versions = rig
+        .ctx
+        .store
+        .call(move |store| store.spec_versions(&run_id))
+        .await
+        .unwrap();
+    let contents: Vec<&str> = versions.iter().map(|v| v.markdown.as_str()).collect();
+    assert_eq!(contents, vec!["# Spec v1\n", "# Spec v2\n"]);
+    rig.stop().await;
+}

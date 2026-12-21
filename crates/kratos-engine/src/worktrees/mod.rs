@@ -70,6 +70,8 @@ pub(crate) enum PlaceError {
     IsProjectFolder(String),
     #[error("Every branch name from {0} to {0}-{MAX_NAME_TRIES} is taken. Rename the thread.")]
     NoFreeName(String),
+    #[error("Branch `{0}` already exists. Choose a different crew branch name.")]
+    BranchExists(String),
     #[error(
         "{0} is a link to another folder, so Kratos will not make worktrees through it. Remove the \
          link, or start the thread in the project folder."
@@ -223,6 +225,28 @@ impl Worktrees {
     pub(crate) async fn shared_dir(&self, project: &Path) -> Result<String, PlaceError> {
         let repository = self.repository_of(project).await?;
         text(&repository.shared)
+    }
+
+    pub(crate) async fn ensure_branch_free(
+        &self,
+        project: &Path,
+        branch: &str,
+    ) -> Result<(), PlaceError> {
+        let repository = self.repository_of(project).await?;
+        let check = ["check-ref-format", "--branch", branch];
+        self.git.run(&repository.top, &check, git::QUICK).await?;
+        let reference = format!("refs/heads/{branch}");
+        let args = [
+            "for-each-ref",
+            "--count=1",
+            "--format=%(refname)",
+            &reference,
+        ];
+        let found = self.git.run(&repository.top, &args, git::QUICK).await?;
+        if !found.trim().is_empty() {
+            return Err(PlaceError::BranchExists(branch.to_owned()));
+        }
+        Ok(())
     }
 
     pub(crate) async fn rename_branch(
