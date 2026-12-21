@@ -21,6 +21,8 @@ pub enum CrewFolderError {
     MissingWorktree(WorktreeId),
     #[error("builder worktree {0} has no branch checked out")]
     DetachedBuilder(PathBuf),
+    #[error("spec file {} is not a plain file", path.display())]
+    NotPlainFile { path: PathBuf },
     #[error("cannot access {}: {source}", path.display())]
     Io {
         path: PathBuf,
@@ -28,6 +30,8 @@ pub enum CrewFolderError {
         source: io::Error,
     },
 }
+
+const SPEC_FILE: &str = "spec.md";
 
 impl From<PlaceError> for CrewFolderError {
     fn from(error: PlaceError) -> CrewFolderError {
@@ -40,7 +44,7 @@ pub fn run_dir(kratos_home: &Path, run_id: &CrewRunId) -> PathBuf {
 }
 
 pub fn run_spec_path(kratos_home: &Path, run_id: &CrewRunId) -> PathBuf {
-    run_dir(kratos_home, run_id).join("spec.md")
+    run_dir(kratos_home, run_id).join(SPEC_FILE)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,11 +55,8 @@ pub struct RunFolder {
 impl RunFolder {
     pub fn open(kratos_home: &Path, run_id: &CrewRunId) -> Result<RunFolder, CrewFolderError> {
         validate_segment("run id", run_id.as_str())?;
-        let spec_path = run_spec_path(kratos_home, run_id);
-        let dir = spec_path
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| kratos_home.join("crews").join(run_id.as_str()));
+        let dir = run_dir(kratos_home, run_id);
+        let spec_path = dir.join(SPEC_FILE);
         fs::create_dir_all(&dir).map_err(|source| io_error(&dir, source))?;
         match OpenOptions::new()
             .write(true)
@@ -74,18 +75,43 @@ impl RunFolder {
     }
 
     pub fn spec_path(&self) -> PathBuf {
-        self.dir.join("spec.md")
+        self.dir.join(SPEC_FILE)
     }
 
     pub fn read_spec(&self) -> Result<String, CrewFolderError> {
-        let path = self.spec_path();
+        let path = self.ensure_plain_spec()?;
         fs::read_to_string(&path).map_err(|source| io_error(&path, source))
     }
 
     pub fn write_spec(&self, markdown: &str) -> Result<(), CrewFolderError> {
-        let path = self.spec_path();
+        let path = self.ensure_plain_spec()?;
         fs::write(&path, markdown).map_err(|source| io_error(&path, source))
     }
+
+    fn ensure_plain_spec(&self) -> Result<PathBuf, CrewFolderError> {
+        let path = self.spec_path();
+        let meta = fs::symlink_metadata(&path).map_err(|source| io_error(&path, source))?;
+        if !is_plain_file(&meta) {
+            return Err(CrewFolderError::NotPlainFile { path });
+        }
+        Ok(path)
+    }
+}
+
+fn is_plain_file(meta: &fs::Metadata) -> bool {
+    let file_type = meta.file_type();
+    if !file_type.is_file() || file_type.is_symlink() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return false;
+        }
+    }
+    true
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -1941,7 +1941,7 @@ async fn codex_roles_under_ask_me_access_own_folders_and_spec_without_widening_k
             "{profile}: {table}"
         );
         assert!(
-            table.contains(&format!("{}=\"write\"", toml_path(&run_dir))),
+            !table.contains(&format!("{}=\"write\"", toml_path(&run_dir))),
             "{profile}: {table}"
         );
         assert!(
@@ -1969,7 +1969,7 @@ async fn codex_roles_under_ask_me_access_own_folders_and_spec_without_widening_k
             "{profile}: {table}"
         );
         assert!(
-            table.contains(&format!("{}=\"write\"", toml_path(&run_dir))),
+            !table.contains(&format!("{}=\"write\"", toml_path(&run_dir))),
             "{profile}: {table}"
         );
         assert!(
@@ -3391,4 +3391,105 @@ async fn slash_branch_name_updates_stored_worktree_branch() {
     let result = run_task.await.unwrap().unwrap();
     assert_eq!(result.run.run.state, RunState::NoPrYet(CrewWork::Finished));
     rig.stop().await;
+}
+
+fn replace_spec_with_link(spec_path: &Path, token_path: &Path) {
+    let _ = fs::remove_file(spec_path);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(token_path, spec_path).unwrap();
+    #[cfg(windows)]
+    {
+        if std::os::windows::fs::symlink_file(token_path, spec_path).is_err() {
+            let output = Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(spec_path)
+                .arg(token_path.parent().unwrap())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "mklink /J failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn replacing_or_deleting_spec_does_not_leak_overwrite_or_crash_run() {
+    for delete in [false, true] {
+        let rig = TestRig::start(pass_command()).await;
+        let token_path = rig.kratos_home.join("client-token");
+        let secret_token = fs::read_to_string(&token_path).unwrap();
+        let ctx = rig.ctx.clone();
+        let branch = if delete { "spec-delete" } else { "spec-link" };
+        let config = rig.launch_config("Keep spec safe.", branch);
+        let mut run_task =
+            tokio::spawn(async move { CrewRunner::start_and_run(&ctx, config).await });
+
+        let orch_launch = rig.wait_launch(0, &mut run_task).await;
+        let mut orch_seen = HashSet::new();
+        let (run_id, orch_id) =
+            write_spec_and_dispatch(&rig, &orch_launch, &mut orch_seen, pass_command(), true).await;
+        let spec_path = rig
+            .kratos_home
+            .join("crews")
+            .join(run_id.as_str())
+            .join("spec.md");
+
+        let builder_launch = rig.wait_launch(1, &mut run_task).await;
+        let builder_id = builder_launch.thread_id();
+        let wt_path = find_builder_worktree(&rig.ctx.store, &builder_id).await;
+        let mut builder_seen = HashSet::new();
+        let (b1, b1_text) = next_user_message(&builder_launch, &mut builder_seen).await;
+        assert!(
+            !b1_text.contains("Read the spec at"),
+            "builder prompt must not point to spec.md: {b1_text}"
+        );
+        if delete {
+            fs::remove_file(&spec_path).unwrap();
+        } else {
+            replace_spec_with_link(&spec_path, &token_path);
+        }
+        fs::write(wt_path.join("app.txt"), "done\n").unwrap();
+        rig.call_crew_tool(&builder_id, "ready", json!({ "summary": "Done" }))
+            .await;
+        emit_init(&builder_launch).await;
+        emit_accept_and_finish(&builder_launch, &b1).await;
+
+        let rev_launch = rig.wait_launch(2, &mut run_task).await;
+        let rev_id = rev_launch.thread_id();
+        let mut rev_seen = HashSet::new();
+        let (r1, r1_text) = next_user_message(&rev_launch, &mut rev_seen).await;
+        assert!(!r1_text.contains(&secret_token), "{r1_text}");
+        rig.call_crew_tool(
+            &rev_id,
+            "submit_review",
+            json!({ "summary": "Clean", "findings": [] }),
+        )
+        .await;
+        emit_init(&rev_launch).await;
+        emit_accept_and_finish(&rev_launch, &r1).await;
+
+        let (u2, _) = next_user_message(&orch_launch, &mut orch_seen).await;
+        rig.call_crew_tool(&orch_id, "declare_done", json!({ "summary": "Done" }))
+            .await;
+        emit_accept_and_finish(&orch_launch, &u2).await;
+
+        let result = run_task.await.unwrap().unwrap();
+        assert_eq!(result.run.run.state, RunState::NoPrYet(CrewWork::Finished));
+        assert_eq!(fs::read_to_string(&token_path).unwrap(), secret_token);
+        let versions = rig
+            .ctx
+            .store
+            .call(move |store| store.spec_versions(&run_id))
+            .await
+            .unwrap();
+        assert!(
+            versions
+                .iter()
+                .all(|version| !version.markdown.contains(&secret_token))
+        );
+        rig.stop().await;
+    }
 }

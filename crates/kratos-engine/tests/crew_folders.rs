@@ -296,3 +296,81 @@ async fn run_folder_rejects_path_traversal_and_preserves_existing_spec() {
     drop(store);
     handle.join().unwrap();
 }
+
+#[test]
+fn run_folder_read_and_write_refuse_non_plain_spec() {
+    let home: TempDir = tempfile::tempdir().unwrap();
+    let run_id = CrewRunId::new("run-link".to_owned());
+    let folder = RunFolder::open(home.path(), &run_id).unwrap();
+    let spec_path = folder.spec_path();
+    let secret = home.path().join("client-token");
+    fs::write(&secret, "SECRET_TOKEN").unwrap();
+
+    fs::remove_file(&spec_path).unwrap();
+    assert!(folder.read_spec().is_err());
+    assert!(folder.write_spec("recreated").is_err());
+    assert!(!spec_path.exists());
+
+    fs::create_dir(&spec_path).unwrap();
+    assert!(matches!(
+        folder.read_spec(),
+        Err(CrewFolderError::NotPlainFile { .. })
+    ));
+    assert!(matches!(
+        folder.write_spec("overwrite"),
+        Err(CrewFolderError::NotPlainFile { .. })
+    ));
+    fs::remove_dir(&spec_path).unwrap();
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&secret, &spec_path).unwrap();
+        assert!(matches!(
+            folder.read_spec(),
+            Err(CrewFolderError::NotPlainFile { .. })
+        ));
+        assert!(matches!(
+            folder.write_spec("overwrite"),
+            Err(CrewFolderError::NotPlainFile { .. })
+        ));
+        assert_eq!(fs::read_to_string(&secret).unwrap(), "SECRET_TOKEN");
+    }
+
+    #[cfg(windows)]
+    {
+        let secret_dir = home.path().join("secret-dir");
+        fs::create_dir(&secret_dir).unwrap();
+        let output = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&spec_path)
+            .arg(&secret_dir)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "mklink /J failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(matches!(
+            folder.read_spec(),
+            Err(CrewFolderError::NotPlainFile { .. })
+        ));
+        assert!(matches!(
+            folder.write_spec("overwrite"),
+            Err(CrewFolderError::NotPlainFile { .. })
+        ));
+        fs::remove_dir(&spec_path).unwrap();
+
+        if std::os::windows::fs::symlink_file(&secret, &spec_path).is_ok() {
+            assert!(matches!(
+                folder.read_spec(),
+                Err(CrewFolderError::NotPlainFile { .. })
+            ));
+            assert!(matches!(
+                folder.write_spec("overwrite"),
+                Err(CrewFolderError::NotPlainFile { .. })
+            ));
+            assert_eq!(fs::read_to_string(&secret).unwrap(), "SECRET_TOKEN");
+        }
+    }
+}

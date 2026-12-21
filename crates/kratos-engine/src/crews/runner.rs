@@ -945,7 +945,7 @@ async fn run_builder_round(
     )
     .await?;
     sync_role_session(ctx, &mut setup.members.builder).await?;
-    let spec = setup.run_folder.read_spec()?;
+    let spec = read_spec_or_last_saved(&setup.run_folder, &setup.last_saved_spec)?;
     let round_prompt = prompts::builder_round_prompt(state.round, &spec, &state.instructions);
     let text = role_turn_text(
         &mut setup.members.builder,
@@ -968,16 +968,14 @@ async fn run_builder_round(
         nudge: "Call `ready` now with a short summary of your work.",
         missing_reason: "Builder finished without calling ready.",
     };
-    let result = run_turn_with_nudge(
+    run_turn_with_nudge(
         &turn,
         &mut setup.members.builder,
         nudge,
         tool_events,
         extract_ready_summary,
     )
-    .await;
-    restore_spec_if_modified(setup)?;
-    result
+    .await
 }
 
 fn extract_ready_summary(actions: &[CrewToolAction]) -> Option<String> {
@@ -1066,7 +1064,6 @@ async fn run_reviewer_round(
         extract_review_summary,
     )
     .await?;
-    restore_spec_if_modified(setup)?;
     let summary = match outcome {
         StepResult::Ok(summary) => summary,
         StepResult::Stopped(run) => return Ok(StepResult::Stopped(run)),
@@ -1098,7 +1095,7 @@ async fn build_reviewer_prompt(
         .await?;
     let diff_label = diff_range_label(state.round);
     let (open_ids, _) = open_findings(ctx, &setup.run_id).await?;
-    let spec = setup.run_folder.read_spec()?;
+    let spec = read_spec_or_last_saved(&setup.run_folder, &setup.last_saved_spec)?;
     let round_prompt = prompts::reviewer_round_prompt(
         state.round,
         &config.prompt,
@@ -1210,14 +1207,27 @@ async fn save_spec_if_changed(
     .await
 }
 
-fn restore_spec_if_modified(setup: &CrewSetup) -> Result<(), CrewRunnerError> {
-    let SavedSpec::Saved(expected) = &setup.last_saved_spec else {
-        return Ok(());
-    };
-    if setup.run_folder.read_spec()? != *expected {
-        setup.run_folder.write_spec(expected)?;
+fn read_spec_or_last_saved(
+    run_folder: &RunFolder,
+    last_saved_spec: &SavedSpec,
+) -> Result<String, CrewRunnerError> {
+    match run_folder.read_spec() {
+        Ok(spec) => Ok(spec),
+        Err(CrewFolderError::NotPlainFile { .. }) => Ok(saved_spec_text(last_saved_spec)),
+        Err(CrewFolderError::Io { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            Ok(saved_spec_text(last_saved_spec))
+        }
+        Err(error) => Err(CrewRunnerError::Folder(error)),
     }
-    Ok(())
+}
+
+fn saved_spec_text(last_saved_spec: &SavedSpec) -> String {
+    match last_saved_spec {
+        SavedSpec::Saved(text) => text.clone(),
+        SavedSpec::Unsaved => String::new(),
+    }
 }
 
 async fn save_spec_file_if_changed(
@@ -1226,7 +1236,16 @@ async fn save_spec_file_if_changed(
     run_folder: &RunFolder,
     last_saved_spec: &mut SavedSpec,
 ) -> Result<(), CrewRunnerError> {
-    let spec = run_folder.read_spec()?;
+    let spec = match run_folder.read_spec() {
+        Ok(spec) => spec,
+        Err(CrewFolderError::NotPlainFile { .. }) => return Ok(()),
+        Err(CrewFolderError::Io { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            return Ok(());
+        }
+        Err(error) => return Err(CrewRunnerError::Folder(error)),
+    };
     if matches!(last_saved_spec, SavedSpec::Saved(previous) if previous == &spec) {
         return Ok(());
     }

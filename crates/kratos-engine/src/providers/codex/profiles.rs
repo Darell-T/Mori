@@ -15,11 +15,9 @@ pub(super) enum CrewSandboxAccess {
     },
     Builder {
         build_dir: PathBuf,
-        run_dir: PathBuf,
     },
     Reviewer {
         role_copy: PathBuf,
-        run_dir: PathBuf,
     },
 }
 
@@ -28,19 +26,16 @@ impl CrewSandboxAccess {
         let ThreadKind::Crew(member) = kind else {
             return None;
         };
-        let run_dir = run_dir(kratos_home, &member.run_id);
         match member.role {
             CrewRole::Orchestrator => Some(Self::Orchestrator {
                 role_copy: folder.to_path_buf(),
-                run_dir,
+                run_dir: run_dir(kratos_home, &member.run_id),
             }),
             CrewRole::Builder => Some(Self::Builder {
                 build_dir: builder_build_dir(kratos_home, &member.run_id, &member.slot_id),
-                run_dir,
             }),
             CrewRole::Reviewer => Some(Self::Reviewer {
                 role_copy: folder.to_path_buf(),
-                run_dir,
             }),
         }
     }
@@ -123,20 +118,18 @@ fn writable_entries(
             fs_entry(role_copy, "write"),
             fs_entry(run_dir, "write"),
         ],
-        Some(CrewSandboxAccess::Builder { build_dir, run_dir }) => vec![
+        Some(CrewSandboxAccess::Builder { build_dir }) => vec![
             r#"":root"="read""#.to_owned(),
             r#"":workspace_roots"="write""#.to_owned(),
             fs_entry(temp, "write"),
             deny.to_owned(),
             fs_entry(build_dir, "write"),
-            fs_entry(run_dir, "write"),
         ],
-        Some(CrewSandboxAccess::Reviewer { role_copy, run_dir }) => vec![
+        Some(CrewSandboxAccess::Reviewer { role_copy }) => vec![
             r#"":root"="read""#.to_owned(),
             fs_entry(temp, "write"),
             deny.to_owned(),
             fs_entry(role_copy, "write"),
-            fs_entry(run_dir, "write"),
         ],
     }
 }
@@ -269,10 +262,10 @@ mod tests {
             (
                 CrewSandboxAccess::Builder {
                     build_dir: build_dir.clone(),
-                    run_dir: run_dir.clone(),
                 },
-                vec![fs_entry(&build_dir, "write"), fs_entry(&run_dir, "write")],
+                vec![fs_entry(&build_dir, "write")],
                 vec![
+                    fs_entry(&run_dir, "write"),
                     fs_entry(&spec, "read"),
                     fs_entry(&orch_copy, "write"),
                     fs_entry(&rev_copy, "write"),
@@ -283,10 +276,10 @@ mod tests {
             (
                 CrewSandboxAccess::Reviewer {
                     role_copy: rev_copy.clone(),
-                    run_dir: run_dir.clone(),
                 },
-                vec![fs_entry(&rev_copy, "write"), fs_entry(&run_dir, "write")],
+                vec![fs_entry(&rev_copy, "write")],
                 vec![
+                    fs_entry(&run_dir, "write"),
                     fs_entry(&spec, "read"),
                     fs_entry(&rev_copy, "read"),
                     fs_entry(&orch_copy, "write"),

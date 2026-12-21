@@ -85,7 +85,7 @@ pub fn opening_instructions(
     out.push_str("## Role Instructions\n");
     match role {
         CrewRole::Orchestrator => out.push_str(&orchestrator_section(spec_path, roster)),
-        CrewRole::Builder => out.push_str(&builder_section(spec_path)),
+        CrewRole::Builder => out.push_str(builder_section()),
         CrewRole::Reviewer => out.push_str(reviewer_section()),
     }
     out
@@ -121,13 +121,10 @@ fn orchestrator_section(spec_path: &Path, roster: &[RosterMemberSummary]) -> Str
     out
 }
 
-fn builder_section(spec_path: &Path) -> String {
-    format!(
-        "You are the Builder.\n\
-         Read the spec at `{}` and make the requested changes inside your worktree.\n\
-         Run the relevant checks if helpful, then call `ready` with a short summary.\n",
-        spec_path.display()
-    )
+fn builder_section() -> &'static str {
+    "You are the Builder.\n\
+     Make the requested changes inside your worktree using the spec given in each round prompt.\n\
+     Run the relevant checks if helpful, then call `ready` with a short summary.\n"
 }
 
 fn reviewer_section() -> &'static str {
