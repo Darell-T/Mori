@@ -1708,40 +1708,8 @@ async fn handle_continuation_changed(
     session: &RoleSession,
     continuation: Continuation,
 ) -> Result<(), CrewRunnerError> {
-    if matches!(continuation.state, ContinuationState::AwaitingUser { .. })
-        && !is_paused_at_continuation_stop(turn.ctx, &session.thread_id, &continuation.turn_id)
-            .await?
-    {
-        if matches!(
-            current_agent_wait(turn).await?,
-            ActiveAgentWait::PausedForUsageLimit(UsageLimitResume::NeedsYou(ref id))
-                if *id == continuation.id
-        ) {
-            transition(turn.ctx, turn.run_id, limit_resumed_event(turn.phase)).await?;
-        }
-        return Ok(());
-    }
     apply_continuation_state(turn, session, &continuation).await?;
     surface_continuation_on_crew(turn, session, continuation).await
-}
-
-async fn is_paused_at_continuation_stop(
-    ctx: &CrewRunContext,
-    thread_id: &ThreadId,
-    turn_id: &kratos_protocol::TurnId,
-) -> Result<bool, CrewRunnerError> {
-    let lookup = thread_id.clone();
-    let target_turn = turn_id.clone();
-    ctx.store
-        .call(move |store| {
-            let thread = store.provider_thread(&lookup)?;
-            Ok::<_, StoreError>(matches!(
-                thread.lifecycle.pause_reason(),
-                Some(PauseReason::UsageLimit { turn_id, .. }) if *turn_id == target_turn
-            ))
-        })
-        .await
-        .map_err(Into::into)
 }
 
 async fn apply_continuation_state(
@@ -3048,118 +3016,6 @@ mod tests {
         assert_eq!(roster[0].provider, Provider::Codex);
         assert_eq!(roster[0].model, "model-b");
         assert_eq!(roster[0].effort, Effort::High);
-
-        drop(ctx);
-        worker.join().unwrap();
-    }
-
-    #[tokio::test]
-    async fn stale_awaiting_user_continuation_after_resume_does_not_surface_or_reenter_wait() {
-        let dir = tempfile::tempdir().unwrap();
-        let (ctx, worker) = test_context(dir.path());
-        let path = dir.path().to_path_buf();
-        let (ws_id, run_id) = ctx
-            .store
-            .call(move |store| seed_run(store, "run-stale-await", &path))
-            .await;
-        let orch_thread = create_test_thread(&ctx.store, &ws_id, dir.path(), "orch").await;
-        let builder_thread = create_test_thread(&ctx.store, &ws_id, dir.path(), "builder").await;
-        let builder_slot = RosterSlotId::new("builder".to_owned());
-        transition(
-            &ctx,
-            &run_id,
-            RunEvent::Phase(PhaseEvent::Spec(SpecEvent::Ready)),
-        )
-        .await
-        .unwrap();
-        transition(
-            &ctx,
-            &run_id,
-            RunEvent::Phase(PhaseEvent::BaseBranch(BaseBranchEvent::Passed {
-                parts: single_part(&builder_slot, PartState::WaitingForFreeBuilder),
-            })),
-        )
-        .await
-        .unwrap();
-        transition(
-            &ctx,
-            &run_id,
-            RunEvent::Phase(PhaseEvent::Part {
-                part_id: PartId::new(SINGLE_PART_ID.to_owned()),
-                event: PartEvent::Started,
-            }),
-        )
-        .await
-        .unwrap();
-        let session = RoleSession::new(
-            builder_thread.clone(),
-            sample_role("builder", CrewRole::Builder, Provider::Claude),
-        );
-        let rules = RepoRules::default();
-        let spec_path = dir.path().join("spec.md");
-        let turn = TurnContext {
-            ctx: &ctx,
-            run_id: &run_id,
-            crew_thread_id: &orch_thread,
-            phase: TurnPhase::Builder,
-            resume: ResumeContext {
-                user_prompt: "test",
-                rules: &rules,
-                spec_path: &spec_path,
-                roster: &[],
-                round_prompt: "Continue.",
-            },
-        };
-        let stale = Continuation {
-            id: kratos_protocol::ContinuationId::new("cont-stale".to_owned()),
-            turn_id: kratos_protocol::TurnId::new("turn-1".to_owned()),
-            waits_on: kratos_protocol::UsageWait {
-                provider: Provider::Claude,
-                account: None,
-                limit_ids: Vec::new(),
-            },
-            resets_at: None,
-            state: ContinuationState::AwaitingUser {
-                why: "The thread is no longer paused at the usage limit".to_owned(),
-            },
-        };
-
-        handle_continuation_changed(&turn, &session, stale)
-            .await
-            .unwrap();
-
-        let lookup_run = run_id.clone();
-        let stored = ctx
-            .store
-            .call(move |store| store.crew_run(&lookup_run))
-            .await
-            .unwrap();
-        assert_eq!(
-            active_agent_wait(&stored.run, TurnPhase::Builder),
-            ActiveAgentWait::Running
-        );
-
-        let lookup_orch = orch_thread.clone();
-        let crew_events = ctx
-            .store
-            .call(move |store| store.events_after(&lookup_orch, Seq::BEFORE_FIRST, usize::MAX))
-            .await
-            .unwrap();
-        assert!(
-            crew_events.iter().all(|event| !matches!(
-                event.event,
-                ThreadEventBody::CrewContinuationChanged { .. }
-            )),
-            "{crew_events:?}"
-        );
-
-        let lookup_run = run_id.clone();
-        let feed = ctx
-            .store
-            .call(move |store| store.crew_feed(&lookup_run))
-            .await
-            .unwrap();
-        assert!(feed.is_empty(), "{feed:?}");
 
         drop(ctx);
         worker.join().unwrap();
