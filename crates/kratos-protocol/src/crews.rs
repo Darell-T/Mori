@@ -1,3 +1,5 @@
+#![deny(clippy::indexing_slicing)]
+
 use std::fmt;
 use std::num::{NonZeroU8, NonZeroU32};
 use std::str::FromStr;

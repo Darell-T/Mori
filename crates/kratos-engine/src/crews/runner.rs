@@ -184,7 +184,16 @@ fn active_agent_wait(run: &CrewRun, phase: TurnPhase) -> ActiveAgentWait {
         (TurnPhase::Builder, Phase::Building { parts, .. }) => building_part_wait(parts),
         (TurnPhase::Review, Phase::Reviewing { reviewer, .. }) => agent_wait(reviewer),
         (TurnPhase::Decision, Phase::DecidingAfterReview { decider, .. }) => agent_wait(decider),
-        _ => ActiveAgentWait::Running,
+        (
+            TurnPhase::Spec | TurnPhase::Builder | TurnPhase::Review | TurnPhase::Decision,
+            Phase::WritingSpec(_)
+            | Phase::CheckingBaseBranch(_)
+            | Phase::Building { .. }
+            | Phase::AutoCheck { .. }
+            | Phase::Reviewing { .. }
+            | Phase::DecidingAfterReview { .. }
+            | Phase::Landing(_),
+        ) => ActiveAgentWait::Running,
     }
 }
 
@@ -196,7 +205,10 @@ fn building_part_wait(parts: &NonEmpty<PartRun>) -> ActiveAgentWait {
             PartState::BuilderWorking(agent) | PartState::FixingMergeConflict(agent) => {
                 agent_wait(agent)
             }
-            _ => ActiveAgentWait::Running,
+            PartState::WaitingForParts(_)
+            | PartState::WaitingForFreeBuilder
+            | PartState::CheckingBeforeMerge
+            | PartState::MergedIntoCrewBranch => ActiveAgentWait::Running,
         })
 }
 
@@ -821,11 +833,21 @@ async fn run_spec_phase(
 fn extract_spec_actions(actions: &[CrewToolAction]) -> Option<(String, String)> {
     let test_command = actions.iter().rev().find_map(|action| match action {
         CrewToolAction::SetContract { test_command, .. } => Some(test_command.clone()),
-        _ => None,
+        CrewToolAction::DispatchBuilder { .. }
+        | CrewToolAction::DeclareDone { .. }
+        | CrewToolAction::SendBack { .. }
+        | CrewToolAction::Ready { .. }
+        | CrewToolAction::SubmitReview { .. }
+        | CrewToolAction::MalformedFailed { .. } => None,
     })?;
     let instructions = actions.iter().rev().find_map(|action| match action {
         CrewToolAction::DispatchBuilder { instructions } => Some(instructions.clone()),
-        _ => None,
+        CrewToolAction::SetContract { .. }
+        | CrewToolAction::DeclareDone { .. }
+        | CrewToolAction::SendBack { .. }
+        | CrewToolAction::Ready { .. }
+        | CrewToolAction::SubmitReview { .. }
+        | CrewToolAction::MalformedFailed { .. } => None,
     })?;
     Some((test_command, instructions))
 }
@@ -1037,7 +1059,12 @@ async fn run_builder_round(
 fn extract_ready_summary(actions: &[CrewToolAction]) -> Option<String> {
     actions.iter().rev().find_map(|action| match action {
         CrewToolAction::Ready { summary } => Some(summary.clone()),
-        _ => None,
+        CrewToolAction::SetContract { .. }
+        | CrewToolAction::DispatchBuilder { .. }
+        | CrewToolAction::DeclareDone { .. }
+        | CrewToolAction::SendBack { .. }
+        | CrewToolAction::SubmitReview { .. }
+        | CrewToolAction::MalformedFailed { .. } => None,
     })
 }
 
@@ -1190,7 +1217,12 @@ async fn build_reviewer_prompt(
 fn extract_review_summary(actions: &[CrewToolAction]) -> Option<String> {
     actions.iter().rev().find_map(|action| match action {
         CrewToolAction::SubmitReview { summary, .. } => Some(summary.clone()),
-        _ => None,
+        CrewToolAction::SetContract { .. }
+        | CrewToolAction::DispatchBuilder { .. }
+        | CrewToolAction::DeclareDone { .. }
+        | CrewToolAction::SendBack { .. }
+        | CrewToolAction::Ready { .. }
+        | CrewToolAction::MalformedFailed { .. } => None,
     })
 }
 
@@ -1337,7 +1369,11 @@ fn extract_decision_choice(actions: &[CrewToolAction]) -> Option<DecisionOutcome
     actions.iter().rev().find_map(|action| match action {
         CrewToolAction::DeclareDone { .. } => Some(DecisionOutcome::Done),
         CrewToolAction::SendBack { feedback } => Some(DecisionOutcome::SendBack(feedback.clone())),
-        _ => None,
+        CrewToolAction::SetContract { .. }
+        | CrewToolAction::DispatchBuilder { .. }
+        | CrewToolAction::Ready { .. }
+        | CrewToolAction::SubmitReview { .. }
+        | CrewToolAction::MalformedFailed { .. } => None,
     })
 }
 
@@ -1579,16 +1615,12 @@ async fn handle_turn_event(
     if handle_user_input_event(turn, session, &body).await? {
         return Ok(None);
     }
-    match body {
-        ThreadEventBody::TurnCompleted { outcome, .. } => {
-            drain_tool_events(tool_events, &session.thread_id, actions);
-            handle_turn_completed(turn, session, outcome, actions).await
-        }
-        other => {
-            handle_lifecycle_event(turn, session, other).await?;
-            Ok(None)
-        }
+    if let ThreadEventBody::TurnCompleted { outcome, .. } = body {
+        drain_tool_events(tool_events, &session.thread_id, actions);
+        return handle_turn_completed(turn, session, outcome, actions).await;
     }
+    handle_lifecycle_event(turn, session, body).await?;
+    Ok(None)
 }
 
 async fn handle_lifecycle_event(
@@ -1608,7 +1640,25 @@ async fn handle_lifecycle_event(
         ))),
         ThreadEventBody::TurnStarted { .. } => resume_after_limit_if_needed(turn).await,
         ThreadEventBody::HandedOff { .. } => sync_role_session(turn.ctx, session).await,
-        _ => Ok(()),
+        ThreadEventBody::UserMessage { .. }
+        | ThreadEventBody::MessageQueued { .. }
+        | ThreadEventBody::MessageStatusChanged { .. }
+        | ThreadEventBody::ItemCompleted { .. }
+        | ThreadEventBody::TurnCompleted { .. }
+        | ThreadEventBody::ApprovalRequested { .. }
+        | ThreadEventBody::ApprovalDecided { .. }
+        | ThreadEventBody::ApprovalClosed { .. }
+        | ThreadEventBody::QuestionAsked { .. }
+        | ThreadEventBody::QuestionAnswered { .. }
+        | ThreadEventBody::QuestionClosed { .. }
+        | ThreadEventBody::SettingsChanged { .. }
+        | ThreadEventBody::ProviderError { .. }
+        | ThreadEventBody::ProviderSession { .. }
+        | ThreadEventBody::CrewApprovalRequested { .. }
+        | ThreadEventBody::CrewApprovalResolved { .. }
+        | ThreadEventBody::CrewQuestionAsked { .. }
+        | ThreadEventBody::CrewQuestionResolved { .. }
+        | ThreadEventBody::CrewContinuationChanged { .. } => Ok(()),
     }
 }
 
@@ -1843,7 +1893,25 @@ async fn handle_user_input_event(
         | ThreadEventBody::QuestionClosed { question_id, .. } => {
             handle_question_resolved(turn, session, question_id.clone()).await?;
         }
-        _ => return Ok(false),
+        ThreadEventBody::UserMessage { .. }
+        | ThreadEventBody::MessageQueued { .. }
+        | ThreadEventBody::MessageStatusChanged { .. }
+        | ThreadEventBody::TurnStarted { .. }
+        | ThreadEventBody::ItemCompleted { .. }
+        | ThreadEventBody::TurnCompleted { .. }
+        | ThreadEventBody::ThreadPaused { .. }
+        | ThreadEventBody::ThreadResumed
+        | ThreadEventBody::ThreadArchived
+        | ThreadEventBody::SettingsChanged { .. }
+        | ThreadEventBody::ProviderError { .. }
+        | ThreadEventBody::ContinuationChanged { .. }
+        | ThreadEventBody::ProviderSession { .. }
+        | ThreadEventBody::HandedOff { .. }
+        | ThreadEventBody::CrewApprovalRequested { .. }
+        | ThreadEventBody::CrewApprovalResolved { .. }
+        | ThreadEventBody::CrewQuestionAsked { .. }
+        | ThreadEventBody::CrewQuestionResolved { .. }
+        | ThreadEventBody::CrewContinuationChanged { .. } => return Ok(false),
     }
     Ok(true)
 }
@@ -2169,7 +2237,15 @@ async fn paused_for_usage_limit(
         Some(PauseReason::UsageLimit { resets_at, .. }) => {
             Ok(LimitPause::UsageLimit(resets_at.clone()))
         }
-        _ => Ok(LimitPause::None),
+        Some(
+            PauseReason::TurnFailed { .. }
+            | PauseReason::TimedOut { .. }
+            | PauseReason::Interrupted
+            | PauseReason::Refused { .. }
+            | PauseReason::DeliveryUncertain { .. }
+            | PauseReason::Unavailable { .. },
+        )
+        | None => Ok(LimitPause::None),
     }
 }
 

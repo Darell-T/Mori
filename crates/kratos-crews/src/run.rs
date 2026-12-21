@@ -266,7 +266,11 @@ fn apply_keep_work(run: &CrewRun) -> Result<CrewRun, Refused> {
             work: CrewWork::PausedByBreaker { paused_in, .. },
             ..
         } => Ok(end_run(run, *paused_in, EndReason::KeptWorkAfterBreaker)),
-        _ => Err(Refused::InvalidTransition),
+        RunState::NoPrYet(_)
+        | RunState::WaitingForOtherCrewPr { .. }
+        | RunState::PrOpen { .. }
+        | RunState::PrMerged { .. }
+        | RunState::Ended { .. } => Err(Refused::InvalidTransition),
     }
 }
 
@@ -300,7 +304,11 @@ fn apply_open_pr(run: &CrewRun, pr: PrNumber) -> Result<CrewRun, Refused> {
                 work: CrewWork::Finished,
             },
         }),
-        _ => Err(Refused::InvalidTransition),
+        RunState::NoPrYet(_)
+        | RunState::WaitingForOtherCrewPr { .. }
+        | RunState::PrOpen { .. }
+        | RunState::PrMerged { .. }
+        | RunState::Ended { .. } => Err(Refused::InvalidTransition),
     }
 }
 
@@ -315,7 +323,11 @@ fn apply_pr_merged(run: &CrewRun) -> Result<CrewRun, Refused> {
             max_parallel_builders: run.max_parallel_builders,
             state: RunState::PrMerged { pr: *pr },
         }),
-        _ => Err(Refused::InvalidTransition),
+        RunState::NoPrYet(_)
+        | RunState::WaitingForOtherCrewPr { .. }
+        | RunState::PrOpen { .. }
+        | RunState::PrMerged { .. }
+        | RunState::Ended { .. } => Err(Refused::InvalidTransition),
     }
 }
 
@@ -327,7 +339,11 @@ fn apply_wait_for_other_pr(run: &CrewRun, other_crew_pr: PrNumber) -> Result<Cre
             max_parallel_builders: run.max_parallel_builders,
             state: RunState::WaitingForOtherCrewPr { other_crew_pr },
         }),
-        _ => Err(Refused::InvalidTransition),
+        RunState::NoPrYet(_)
+        | RunState::WaitingForOtherCrewPr { .. }
+        | RunState::PrOpen { .. }
+        | RunState::PrMerged { .. }
+        | RunState::Ended { .. } => Err(Refused::InvalidTransition),
     }
 }
 
@@ -341,7 +357,10 @@ fn apply_other_pr_merged(run: &CrewRun) -> Result<CrewRun, Refused> {
                 LandingStep::UpdatingFromMain,
             ))),
         }),
-        _ => Err(Refused::InvalidTransition),
+        RunState::NoPrYet(_)
+        | RunState::PrOpen { .. }
+        | RunState::PrMerged { .. }
+        | RunState::Ended { .. } => Err(Refused::InvalidTransition),
     }
 }
 
@@ -351,7 +370,7 @@ fn apply_start_follow_up(run: &CrewRun) -> Result<CrewRun, Refused> {
             RoundLimit::DEFAULT,
             CrewWork::InPhase(Phase::WritingSpec(AgentState::Running)),
         )),
-        _ => Err(Refused::InvalidTransition),
+        CrewWork::InPhase(_) | CrewWork::PausedByBreaker { .. } => Err(Refused::InvalidTransition),
     })
 }
 
@@ -374,7 +393,9 @@ fn apply_breaker_tripped(run: &CrewRun, trip: BreakerTrip) -> Result<CrewRun, Re
                 },
             ))
         }
-        _ => Err(Refused::InvalidTransition),
+        CrewWork::InPhase(_) | CrewWork::Finished | CrewWork::PausedByBreaker { .. } => {
+            Err(Refused::InvalidTransition)
+        }
     })
 }
 
@@ -409,7 +430,7 @@ fn apply_one_more_round(run: &CrewRun, parts: NonEmpty<PartRun>) -> Result<CrewR
                 CrewWork::InPhase(Phase::Building { round, parts }),
             ))
         }
-        _ => Err(Refused::InvalidTransition),
+        CrewWork::InPhase(_) | CrewWork::Finished => Err(Refused::InvalidTransition),
     })
 }
 
@@ -424,7 +445,7 @@ fn apply_phase(run: &CrewRun, event: PhaseEvent) -> Result<CrewRun, Refused> {
             let next_work = dispatch_phase(run, phase, event)?;
             Ok((run.round_limit, next_work))
         }
-        _ => Err(wrong_state),
+        CrewWork::Finished | CrewWork::PausedByBreaker { .. } => Err(wrong_state),
     })
 }
 
@@ -472,7 +493,9 @@ fn apply_writing_spec(
         SpecEvent::UserInputResolved { request } => {
             Phase::WritingSpec(resolve_user_input(agent, &request)?)
         }
-        other => apply_spec_step(members, agent, other)?,
+        other @ (SpecEvent::AskQuestion(_) | SpecEvent::AnswerQuestion(_) | SpecEvent::Ready) => {
+            apply_spec_step(members, agent, other)?
+        }
     };
     Ok(CrewWork::InPhase(phase))
 }
@@ -505,7 +528,9 @@ fn apply_spec_question(
     }
     match agent {
         AgentState::Running => Ok(Phase::WritingSpec(AgentState::NeedsYou(question))),
-        _ => Err(Refused::InvalidTransition),
+        AgentState::PausedForUsageLimit { .. }
+        | AgentState::WaitingForUser(_)
+        | AgentState::NeedsYou(_) => Err(Refused::InvalidTransition),
     }
 }
 
@@ -641,7 +666,11 @@ fn apply_builder_agent_part(
         PartEvent::UserInputResolved { request } => resolve_user_input(agent, &request),
         PartEvent::AskQuestion(question) => ask_agent(agent, question),
         PartEvent::AnswerQuestion => answer_agent(agent),
-        _ => Err(Refused::InvalidTransition),
+        PartEvent::Started
+        | PartEvent::ReadyForMergeCheck
+        | PartEvent::MergeConflict
+        | PartEvent::CheckFailed
+        | PartEvent::Merged => Err(Refused::InvalidTransition),
     }
 }
 
@@ -684,7 +713,9 @@ fn validate_parts(
                 checking += 1;
                 unmerged.insert(&part.part_id);
             }
-            _ => {
+            PartState::WaitingForParts(_)
+            | PartState::WaitingForFreeBuilder
+            | PartState::FixingMergeConflict(_) => {
                 unmerged.insert(&part.part_id);
             }
         }
@@ -746,7 +777,10 @@ fn apply_reviewing(
             }
         }
         ReviewEvent::Submitted => return Err(Refused::InvalidTransition),
-        other => Phase::Reviewing {
+        other @ (ReviewEvent::UsageLimitHit { .. }
+        | ReviewEvent::UsageLimitResumed
+        | ReviewEvent::UserInputRequested { .. }
+        | ReviewEvent::UserInputResolved { .. }) => Phase::Reviewing {
             round,
             reviewer: apply_reviewer_wait(reviewer, other)?,
         },
@@ -782,7 +816,11 @@ fn apply_deciding(
         DecisionEvent::AskQuestion(question) => {
             apply_decision_question(run.members, round, decider, question)
         }
-        other => Ok(CrewWork::InPhase(Phase::DecidingAfterReview {
+        other @ (DecisionEvent::UsageLimitHit { .. }
+        | DecisionEvent::UsageLimitResumed
+        | DecisionEvent::UserInputRequested { .. }
+        | DecisionEvent::UserInputResolved { .. }
+        | DecisionEvent::AnswerQuestion) => Ok(CrewWork::InPhase(Phase::DecidingAfterReview {
             round,
             decider: apply_decision_agent(decider, other)?,
         })),
@@ -890,7 +928,16 @@ fn apply_updating_from_main(event: LandingEvent) -> Result<CrewWork, Refused> {
             LandingStep::AskingWhetherToKeepFinishLineTest,
         ))),
         LandingEvent::MainUpdateReady => Ok(CrewWork::Finished),
-        _ => Err(Refused::InvalidTransition),
+        LandingEvent::UsageLimitHit { .. }
+        | LandingEvent::UsageLimitResumed
+        | LandingEvent::UserInputRequested { .. }
+        | LandingEvent::UserInputResolved { .. }
+        | LandingEvent::AskQuestion(_)
+        | LandingEvent::AnswerQuestion
+        | LandingEvent::ConflictResolved
+        | LandingEvent::KeepFinishLineTest
+        | LandingEvent::DropFinishLineTest
+        | LandingEvent::FinishLineTestFitted => Err(Refused::InvalidTransition),
     }
 }
 
@@ -902,7 +949,21 @@ fn apply_fixing_conflict(
         LandingEvent::ConflictResolved if matches!(agent, AgentState::Running) => {
             LandingStep::UpdatingFromMain
         }
-        other => LandingStep::FixingConflictWithMain(apply_builder_agent_landing(agent, other)?),
+        other @ (LandingEvent::MainUpdateConflict
+        | LandingEvent::MainUpdateNeedsKeepTestAnswer
+        | LandingEvent::MainUpdateReady
+        | LandingEvent::UsageLimitHit { .. }
+        | LandingEvent::UsageLimitResumed
+        | LandingEvent::UserInputRequested { .. }
+        | LandingEvent::UserInputResolved { .. }
+        | LandingEvent::AskQuestion(_)
+        | LandingEvent::AnswerQuestion
+        | LandingEvent::ConflictResolved
+        | LandingEvent::KeepFinishLineTest
+        | LandingEvent::DropFinishLineTest
+        | LandingEvent::FinishLineTestFitted) => {
+            LandingStep::FixingConflictWithMain(apply_builder_agent_landing(agent, other)?)
+        }
     };
     Ok(CrewWork::InPhase(Phase::Landing(step)))
 }
@@ -913,7 +974,17 @@ fn apply_keep_test_answer(event: LandingEvent) -> Result<CrewWork, Refused> {
             LandingStep::FittingFinishLineTestIntoSuite(AgentState::Running),
         ))),
         LandingEvent::DropFinishLineTest => Ok(CrewWork::Finished),
-        _ => Err(Refused::InvalidTransition),
+        LandingEvent::MainUpdateConflict
+        | LandingEvent::MainUpdateNeedsKeepTestAnswer
+        | LandingEvent::MainUpdateReady
+        | LandingEvent::UsageLimitHit { .. }
+        | LandingEvent::UsageLimitResumed
+        | LandingEvent::UserInputRequested { .. }
+        | LandingEvent::UserInputResolved { .. }
+        | LandingEvent::AskQuestion(_)
+        | LandingEvent::AnswerQuestion
+        | LandingEvent::ConflictResolved
+        | LandingEvent::FinishLineTestFitted => Err(Refused::InvalidTransition),
     }
 }
 
@@ -925,7 +996,19 @@ fn apply_fitting_test(
         LandingEvent::FinishLineTestFitted if matches!(agent, AgentState::Running) => {
             Ok(CrewWork::Finished)
         }
-        other => Ok(CrewWork::InPhase(Phase::Landing(
+        other @ (LandingEvent::MainUpdateConflict
+        | LandingEvent::MainUpdateNeedsKeepTestAnswer
+        | LandingEvent::MainUpdateReady
+        | LandingEvent::UsageLimitHit { .. }
+        | LandingEvent::UsageLimitResumed
+        | LandingEvent::UserInputRequested { .. }
+        | LandingEvent::UserInputResolved { .. }
+        | LandingEvent::AskQuestion(_)
+        | LandingEvent::AnswerQuestion
+        | LandingEvent::ConflictResolved
+        | LandingEvent::KeepFinishLineTest
+        | LandingEvent::DropFinishLineTest
+        | LandingEvent::FinishLineTestFitted) => Ok(CrewWork::InPhase(Phase::Landing(
             LandingStep::FittingFinishLineTestIntoSuite(apply_builder_agent_landing(agent, other)?),
         ))),
     }
@@ -942,7 +1025,13 @@ fn apply_builder_agent_landing(
         LandingEvent::UserInputResolved { request } => resolve_user_input(agent, &request),
         LandingEvent::AskQuestion(question) => ask_agent(agent, question),
         LandingEvent::AnswerQuestion => answer_agent(agent),
-        _ => Err(Refused::InvalidTransition),
+        LandingEvent::MainUpdateConflict
+        | LandingEvent::MainUpdateNeedsKeepTestAnswer
+        | LandingEvent::MainUpdateReady
+        | LandingEvent::ConflictResolved
+        | LandingEvent::KeepFinishLineTest
+        | LandingEvent::DropFinishLineTest
+        | LandingEvent::FinishLineTestFitted => Err(Refused::InvalidTransition),
     }
 }
 
@@ -954,14 +1043,16 @@ fn pause_agent<Q: Clone>(
         AgentState::Running | AgentState::PausedForUsageLimit { .. } => {
             Ok(AgentState::PausedForUsageLimit { resume })
         }
-        _ => Err(Refused::InvalidTransition),
+        AgentState::WaitingForUser(_) | AgentState::NeedsYou(_) => Err(Refused::InvalidTransition),
     }
 }
 
 fn resume_agent<Q: Clone>(agent: &AgentState<Q>) -> Result<AgentState<Q>, Refused> {
     match agent {
         AgentState::PausedForUsageLimit { .. } => Ok(AgentState::Running),
-        _ => Err(Refused::InvalidTransition),
+        AgentState::Running | AgentState::WaitingForUser(_) | AgentState::NeedsYou(_) => {
+            Err(Refused::InvalidTransition)
+        }
     }
 }
 
@@ -1008,13 +1099,17 @@ fn resolve_user_input<Q>(
 fn ask_agent<Q>(agent: &AgentState<Q>, question: Q) -> Result<AgentState<Q>, Refused> {
     match agent {
         AgentState::Running => Ok(AgentState::NeedsYou(question)),
-        _ => Err(Refused::InvalidTransition),
+        AgentState::PausedForUsageLimit { .. }
+        | AgentState::WaitingForUser(_)
+        | AgentState::NeedsYou(_) => Err(Refused::InvalidTransition),
     }
 }
 
 fn answer_agent<Q>(agent: &AgentState<Q>) -> Result<AgentState<Q>, Refused> {
     match agent {
         AgentState::NeedsYou(_) => Ok(AgentState::Running),
-        _ => Err(Refused::InvalidTransition),
+        AgentState::Running
+        | AgentState::PausedForUsageLimit { .. }
+        | AgentState::WaitingForUser(_) => Err(Refused::InvalidTransition),
     }
 }

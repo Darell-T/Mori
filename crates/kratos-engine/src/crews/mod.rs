@@ -1,3 +1,5 @@
+#![deny(clippy::wildcard_enum_match_arm)]
+
 pub mod folders;
 pub mod prompts;
 pub mod runner;
