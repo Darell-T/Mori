@@ -35,11 +35,12 @@ impl From<PlaceError> for CrewFolderError {
     }
 }
 
+pub fn run_dir(kratos_home: &Path, run_id: &CrewRunId) -> PathBuf {
+    kratos_home.join("crews").join(run_id.as_str())
+}
+
 pub fn run_spec_path(kratos_home: &Path, run_id: &CrewRunId) -> PathBuf {
-    kratos_home
-        .join("crews")
-        .join(run_id.as_str())
-        .join("spec.md")
+    run_dir(kratos_home, run_id).join("spec.md")
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

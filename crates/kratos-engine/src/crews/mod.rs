@@ -9,7 +9,7 @@ use kratos_store::{CrewMemberRecord, StoreError};
 use crate::store_thread::StoreThread;
 
 pub use folders::{
-    BuilderWorktree, CrewFolderError, CrewFolders, RoleCopy, RunFolder, builder_build_dir,
+    BuilderWorktree, CrewFolderError, CrewFolders, RoleCopy, RunFolder, builder_build_dir, run_dir,
     run_spec_path,
 };
 pub use runner::{

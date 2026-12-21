@@ -1773,21 +1773,22 @@ async fn codex_roles_under_ask_me_access_own_folders_and_spec_without_widening_k
         .join("crew-copies")
         .join(orch.run_id.as_str())
         .join("orchestrator");
-    let spec_path = rig
-        .kratos_home
-        .join("crews")
-        .join(orch.run_id.as_str())
-        .join("spec.md");
+    let run_dir = rig.kratos_home.join("crews").join(orch.run_id.as_str());
+    let spec_path = run_dir.join("spec.md");
     let kratos_deny = format!("{}=\"deny\"", toml_path(&rig.kratos_home));
     for profile in ["kratos-ask", "kratos-approve"] {
         let table = orch.filesystem_table(profile).await;
         assert!(table.contains(&kratos_deny), "{profile}: {table}");
         assert!(
-            table.contains(&format!("{}=\"read\"", toml_path(&orch_copy))),
+            table.contains(&format!("{}=\"write\"", toml_path(&orch_copy))),
             "{profile}: {table}"
         );
         assert!(
-            table.contains(&format!("{}=\"write\"", toml_path(&spec_path))),
+            table.contains(&format!("{}=\"write\"", toml_path(&run_dir))),
+            "{profile}: {table}"
+        );
+        assert!(
+            !table.contains(&format!("{}=\"write\"", toml_path(&spec_path))),
             "{profile}: {table}"
         );
         assert!(
@@ -1889,7 +1890,11 @@ async fn codex_roles_under_ask_me_access_own_folders_and_spec_without_widening_k
             "{profile}: {table}"
         );
         assert!(
-            table.contains(&format!("{}=\"read\"", toml_path(&spec_path))),
+            table.contains(&format!("{}=\"write\"", toml_path(&run_dir))),
+            "{profile}: {table}"
+        );
+        assert!(
+            !table.contains(&format!("{}=\"read\"", toml_path(&spec_path))),
             "{profile}: {table}"
         );
     }
@@ -1909,11 +1914,19 @@ async fn codex_roles_under_ask_me_access_own_folders_and_spec_without_widening_k
         let table = reviewer.filesystem_table(profile).await;
         assert!(table.contains(&kratos_deny), "{profile}: {table}");
         assert!(
-            table.contains(&format!("{}=\"read\"", toml_path(&rev_copy))),
+            table.contains(&format!("{}=\"write\"", toml_path(&rev_copy))),
             "{profile}: {table}"
         );
         assert!(
-            table.contains(&format!("{}=\"read\"", toml_path(&spec_path))),
+            table.contains(&format!("{}=\"write\"", toml_path(&run_dir))),
+            "{profile}: {table}"
+        );
+        assert!(
+            !table.contains(&format!("{}=\"read\"", toml_path(&rev_copy))),
+            "{profile}: {table}"
+        );
+        assert!(
+            !table.contains(&format!("{}=\"read\"", toml_path(&spec_path))),
             "{profile}: {table}"
         );
         assert!(

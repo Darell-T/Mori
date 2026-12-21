@@ -833,14 +833,16 @@ async fn run_builder_round(
         nudge: "Call `ready` now with a short summary of your work.",
         missing_reason: "Builder finished without calling ready.",
     };
-    run_turn_with_nudge(
+    let result = run_turn_with_nudge(
         &turn,
         &mut setup.members.builder,
         nudge,
         tool_events,
         extract_ready_summary,
     )
-    .await
+    .await;
+    restore_spec_if_modified(setup)?;
+    result
 }
 
 fn extract_ready_summary(actions: &[CrewToolAction]) -> Option<String> {
@@ -961,8 +963,14 @@ async fn run_reviewer_round(
     )
     .await?
     {
-        StepResult::Ok(summary) => summary,
-        StepResult::Stopped(run) => return Ok(StepResult::Stopped(run)),
+        StepResult::Ok(summary) => {
+            restore_spec_if_modified(setup)?;
+            summary
+        }
+        StepResult::Stopped(run) => {
+            restore_spec_if_modified(setup)?;
+            return Ok(StepResult::Stopped(run));
+        }
     };
     transition(
         ctx,
@@ -1046,6 +1054,16 @@ async fn save_spec_if_changed(
         &mut setup.last_saved_spec,
     )
     .await
+}
+
+fn restore_spec_if_modified(setup: &CrewSetup) -> Result<(), CrewRunnerError> {
+    let SavedSpec::Saved(expected) = &setup.last_saved_spec else {
+        return Ok(());
+    };
+    if setup.run_folder.read_spec()? != *expected {
+        setup.run_folder.write_spec(expected)?;
+    }
+    Ok(())
 }
 
 async fn save_spec_file_if_changed(

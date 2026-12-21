@@ -4,22 +4,22 @@ use std::path::{Path, PathBuf};
 use kratos_protocol::crews::CrewRole;
 use kratos_protocol::{Permission, ThreadSettings};
 
-use crate::crews::{ThreadKind, builder_build_dir, run_spec_path};
+use crate::crews::{ThreadKind, builder_build_dir, run_dir};
 use crate::providers::paths::{ProtectedFolders, temp_folder, toml_key};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum CrewSandboxAccess {
     Orchestrator {
         role_copy: PathBuf,
-        spec_path: PathBuf,
+        run_dir: PathBuf,
     },
     Builder {
         build_dir: PathBuf,
-        spec_path: PathBuf,
+        run_dir: PathBuf,
     },
     Reviewer {
         role_copy: PathBuf,
-        spec_path: PathBuf,
+        run_dir: PathBuf,
     },
 }
 
@@ -28,19 +28,19 @@ impl CrewSandboxAccess {
         let ThreadKind::Crew(member) = kind else {
             return None;
         };
-        let spec_path = run_spec_path(kratos_home, &member.run_id);
+        let run_dir = run_dir(kratos_home, &member.run_id);
         match member.role {
             CrewRole::Orchestrator => Some(Self::Orchestrator {
                 role_copy: folder.to_path_buf(),
-                spec_path,
+                run_dir,
             }),
             CrewRole::Builder => Some(Self::Builder {
                 build_dir: builder_build_dir(kratos_home, &member.run_id, &member.slot_id),
-                spec_path,
+                run_dir,
             }),
             CrewRole::Reviewer => Some(Self::Reviewer {
                 role_copy: folder.to_path_buf(),
-                spec_path,
+                run_dir,
             }),
         }
     }
@@ -100,26 +100,8 @@ fn fs_entry(path: &Path, mode: &str) -> String {
     format!("{}=\"{mode}\"", toml_key(path))
 }
 
-fn plan_entries(deny: &str, crew_access: Option<&CrewSandboxAccess>) -> Vec<String> {
-    let mut entries = vec![r#"":root"="read""#.to_owned(), deny.to_owned()];
-    match crew_access {
-        None => {}
-        Some(CrewSandboxAccess::Orchestrator {
-            role_copy,
-            spec_path,
-        })
-        | Some(CrewSandboxAccess::Reviewer {
-            role_copy,
-            spec_path,
-        }) => {
-            entries.push(fs_entry(role_copy, "read"));
-            entries.push(fs_entry(spec_path, "read"));
-        }
-        Some(CrewSandboxAccess::Builder { spec_path, .. }) => {
-            entries.push(fs_entry(spec_path, "read"));
-        }
-    }
-    entries
+fn plan_entries(deny: &str) -> Vec<String> {
+    vec![r#"":root"="read""#.to_owned(), deny.to_owned()]
 }
 
 fn writable_entries(
@@ -134,36 +116,27 @@ fn writable_entries(
             fs_entry(temp, "write"),
             deny.to_owned(),
         ],
-        Some(CrewSandboxAccess::Orchestrator {
-            role_copy,
-            spec_path,
-        }) => vec![
+        Some(CrewSandboxAccess::Orchestrator { role_copy, run_dir }) => vec![
             r#"":root"="read""#.to_owned(),
             fs_entry(temp, "write"),
             deny.to_owned(),
-            fs_entry(role_copy, "read"),
-            fs_entry(spec_path, "write"),
+            fs_entry(role_copy, "write"),
+            fs_entry(run_dir, "write"),
         ],
-        Some(CrewSandboxAccess::Builder {
-            build_dir,
-            spec_path,
-        }) => vec![
+        Some(CrewSandboxAccess::Builder { build_dir, run_dir }) => vec![
             r#"":root"="read""#.to_owned(),
             r#"":workspace_roots"="write""#.to_owned(),
             fs_entry(temp, "write"),
             deny.to_owned(),
             fs_entry(build_dir, "write"),
-            fs_entry(spec_path, "read"),
+            fs_entry(run_dir, "write"),
         ],
-        Some(CrewSandboxAccess::Reviewer {
-            role_copy,
-            spec_path,
-        }) => vec![
+        Some(CrewSandboxAccess::Reviewer { role_copy, run_dir }) => vec![
             r#"":root"="read""#.to_owned(),
             fs_entry(temp, "write"),
             deny.to_owned(),
-            fs_entry(role_copy, "read"),
-            fs_entry(spec_path, "read"),
+            fs_entry(role_copy, "write"),
+            fs_entry(run_dir, "write"),
         ],
     }
 }
@@ -176,7 +149,7 @@ pub(super) fn launch_arguments(
     let deny = fs_entry(protected.kratos_home(), "deny");
     let workspaces = writable_entries(&deny, temp, crew_access);
     let tables = [
-        (Profile::Plan, plan_entries(&deny, crew_access)),
+        (Profile::Plan, plan_entries(&deny)),
         (Profile::AskMe, workspaces.clone()),
         (Profile::ApproveForMe, workspaces),
     ];
@@ -262,7 +235,9 @@ mod tests {
         let folders = folders();
         let deny = fs_entry(folders.kratos_home(), "deny");
         let kratos = folders.kratos_home();
-        let spec = kratos.join("crews").join("run-1").join("spec.md");
+        let run_dir = kratos.join("crews").join("run-1");
+        let spec = run_dir.join("spec.md");
+        let other_run = kratos.join("crews").join("run-2");
         let orch_copy = kratos
             .join("crew-copies")
             .join("run-1")
@@ -279,30 +254,50 @@ mod tests {
             (
                 CrewSandboxAccess::Orchestrator {
                     role_copy: orch_copy.clone(),
-                    spec_path: spec.clone(),
+                    run_dir: run_dir.clone(),
                 },
-                vec![fs_entry(&orch_copy, "read"), fs_entry(&spec, "write")],
+                vec![fs_entry(&orch_copy, "write"), fs_entry(&run_dir, "write")],
+                vec![
+                    fs_entry(&spec, "write"),
+                    fs_entry(&orch_copy, "read"),
+                    fs_entry(&rev_copy, "write"),
+                    fs_entry(&build_dir, "write"),
+                    fs_entry(&other_run, "write"),
+                ],
                 false,
             ),
             (
                 CrewSandboxAccess::Builder {
                     build_dir: build_dir.clone(),
-                    spec_path: spec.clone(),
+                    run_dir: run_dir.clone(),
                 },
-                vec![fs_entry(&build_dir, "write"), fs_entry(&spec, "read")],
+                vec![fs_entry(&build_dir, "write"), fs_entry(&run_dir, "write")],
+                vec![
+                    fs_entry(&spec, "read"),
+                    fs_entry(&orch_copy, "write"),
+                    fs_entry(&rev_copy, "write"),
+                    fs_entry(&other_run, "write"),
+                ],
                 true,
             ),
             (
                 CrewSandboxAccess::Reviewer {
                     role_copy: rev_copy.clone(),
-                    spec_path: spec.clone(),
+                    run_dir: run_dir.clone(),
                 },
-                vec![fs_entry(&rev_copy, "read"), fs_entry(&spec, "read")],
+                vec![fs_entry(&rev_copy, "write"), fs_entry(&run_dir, "write")],
+                vec![
+                    fs_entry(&spec, "read"),
+                    fs_entry(&rev_copy, "read"),
+                    fs_entry(&orch_copy, "write"),
+                    fs_entry(&build_dir, "write"),
+                    fs_entry(&other_run, "write"),
+                ],
                 false,
             ),
         ];
 
-        for (access, expected_entries, allows_workspace_write) in cases {
+        for (access, expected_entries, forbidden_entries, allows_workspace_write) in cases {
             let arguments: Vec<String> =
                 launch_arguments(&folders, Path::new("/tmp"), Some(&access))
                     .into_iter()
@@ -319,11 +314,18 @@ mod tests {
                 for entry in &expected_entries {
                     assert!(table.contains(entry), "{id}: missing {entry} in {table}");
                 }
+                for entry in &forbidden_entries {
+                    assert!(
+                        !table.contains(entry),
+                        "{id}: unexpected {entry} in {table}"
+                    );
+                }
             }
             let plan = fs_table(&arguments, "kratos-plan");
-            assert!(plan.contains(&deny), "plan: {plan}");
-            assert!(plan.contains(&fs_entry(&spec, "read")), "plan: {plan}");
-            assert!(!plan.contains(&fs_entry(&spec, "write")), "plan: {plan}");
+            assert_eq!(
+                plan,
+                format!(r#"permissions.kratos-plan.filesystem={{":root"="read", {deny}}}"#)
+            );
         }
     }
 }
