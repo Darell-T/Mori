@@ -320,7 +320,7 @@ fn apply_pr_merged(run: &CrewRun) -> Result<CrewRun, Refused> {
 
 fn apply_wait_for_other_pr(run: &CrewRun, other_crew_pr: PrNumber) -> Result<CrewRun, Refused> {
     match &run.state {
-        RunState::NoPrYet(CrewWork::InPhase(_) | CrewWork::Finished) => Ok(CrewRun {
+        RunState::NoPrYet(CrewWork::Finished) => Ok(CrewRun {
             members: run.members,
             round_limit: run.round_limit,
             max_parallel_builders: run.max_parallel_builders,

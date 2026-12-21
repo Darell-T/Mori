@@ -734,6 +734,98 @@ fn waiting_for_approval_transitions_and_resolves_across_phases() {
 }
 
 #[test]
+fn wait_for_other_crew_pr_is_accepted_only_when_finished() {
+    let r1 = Round::FIRST;
+    let other_crew_pr = PrNumber::new(77).unwrap();
+    let refused_states = vec![
+        run_in_phase(
+            CrewMembers::OrchestratorBuilderAndReviewer,
+            one(),
+            Phase::WritingSpec(AgentState::Running),
+        ),
+        run_in_phase(
+            CrewMembers::OrchestratorBuilderAndReviewer,
+            one(),
+            Phase::CheckingBaseBranch(BaseBranchCheck::TestsRunning),
+        ),
+        run_in_phase(
+            CrewMembers::OrchestratorBuilderAndReviewer,
+            one(),
+            Phase::Building {
+                round: r1,
+                parts: single_working(),
+            },
+        ),
+        run_in_phase(
+            CrewMembers::OrchestratorBuilderAndReviewer,
+            one(),
+            Phase::AutoCheck { round: r1 },
+        ),
+        run_in_phase(
+            CrewMembers::OrchestratorBuilderAndReviewer,
+            one(),
+            Phase::Reviewing {
+                round: r1,
+                reviewer: AgentState::Running,
+            },
+        ),
+        run_deciding_round(1),
+        run_in_phase(
+            CrewMembers::OrchestratorBuilderAndReviewer,
+            one(),
+            Phase::Landing(LandingStep::UpdatingFromMain),
+        ),
+        CrewRun {
+            members: CrewMembers::OrchestratorBuilderAndReviewer,
+            round_limit: RoundLimit::DEFAULT,
+            max_parallel_builders: one(),
+            state: RunState::NoPrYet(CrewWork::PausedByBreaker {
+                paused_in: PhaseSnapshot::AutoCheck(r1),
+                trip: BreakerTrip::TooManyCheckFailures,
+            }),
+        },
+        CrewRun {
+            members: CrewMembers::OrchestratorBuilderAndReviewer,
+            round_limit: RoundLimit::DEFAULT,
+            max_parallel_builders: one(),
+            state: RunState::PrOpen {
+                pr: PrNumber::new(12).unwrap(),
+                work: CrewWork::Finished,
+            },
+        },
+        CrewRun {
+            members: CrewMembers::OrchestratorBuilderAndReviewer,
+            round_limit: RoundLimit::DEFAULT,
+            max_parallel_builders: one(),
+            state: RunState::Ended {
+                ended_in: PhaseSnapshot::Building(r1),
+                reason: EndReason::StoppedByYou,
+            },
+        },
+    ];
+    for state in refused_states {
+        assert_eq!(
+            apply(&state, RunEvent::WaitForOtherCrewPr { other_crew_pr }),
+            Err(Refused::InvalidTransition),
+            "expected refusal for {:?}",
+            state.state
+        );
+    }
+
+    let finished = CrewRun {
+        members: CrewMembers::OrchestratorBuilderAndReviewer,
+        round_limit: RoundLimit::DEFAULT,
+        max_parallel_builders: one(),
+        state: RunState::NoPrYet(CrewWork::Finished),
+    };
+    let waiting = apply(&finished, RunEvent::WaitForOtherCrewPr { other_crew_pr }).unwrap();
+    assert_eq!(
+        waiting.state,
+        RunState::WaitingForOtherCrewPr { other_crew_pr }
+    );
+}
+
+#[test]
 fn a_one_builder_run_has_exactly_one_part() {
     let base = run_in_phase(
         CrewMembers::OrchestratorBuilderAndReviewer,
