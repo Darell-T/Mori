@@ -2524,3 +2524,92 @@ async fn orchestrator_approval_emits_only_one_decision_event_on_crew_thread() {
     }));
     rig.stop().await;
 }
+
+#[tokio::test]
+async fn send_back_at_round_limit_pauses_by_breaker_instead_of_stopping_on_error() {
+    let rig = TestRig::start(pass_command()).await;
+    let ctx = rig.ctx.clone();
+    let config = rig.launch_config("Reach the 3-round limit.", "round-limit");
+    let mut run_task = tokio::spawn(async move { CrewRunner::start_and_run(&ctx, config).await });
+
+    let orch_launch = rig.wait_launch(0, &mut run_task).await;
+    let mut orch_seen = HashSet::new();
+    let (run_id, orch_id) =
+        write_spec_and_dispatch(&rig, &orch_launch, &mut orch_seen, pass_command(), true).await;
+
+    let builder_launch = rig.wait_launch(1, &mut run_task).await;
+    let builder_id = builder_launch.thread_id();
+    let wt_path = find_builder_worktree(&rig.ctx.store, &builder_id).await;
+    let mut builder_seen = HashSet::new();
+    let mut rev_launch: Option<Launch> = None;
+    let mut rev_seen = HashSet::new();
+
+    for round in 1..=3 {
+        let (b_msg, _) = next_user_message(&builder_launch, &mut builder_seen).await;
+        fs::write(wt_path.join("app.txt"), format!("attempt-{round}\n")).unwrap();
+        rig.call_crew_tool(
+            &builder_id,
+            "ready",
+            json!({ "summary": format!("Round {round} work") }),
+        )
+        .await;
+        if round == 1 {
+            emit_init(&builder_launch).await;
+        }
+        emit_accept_and_finish(&builder_launch, &b_msg).await;
+
+        let reviewer = match &rev_launch {
+            Some(launch) => launch.clone(),
+            None => {
+                let launch = rig.wait_launch(2, &mut run_task).await;
+                rev_launch = Some(launch.clone());
+                launch
+            }
+        };
+        let rev_id = reviewer.thread_id();
+        let (r_msg, _) = next_user_message(&reviewer, &mut rev_seen).await;
+        rig.call_crew_tool(
+            &rev_id,
+            "submit_review",
+            json!({
+                "summary": format!("Round {round} still has blocker"),
+                "findings": [sample_finding(&format!("issue {round}"))]
+            }),
+        )
+        .await;
+        if round == 1 {
+            emit_init(&reviewer).await;
+        }
+        emit_accept_and_finish(&reviewer, &r_msg).await;
+
+        let (o_msg, _) = next_user_message(&orch_launch, &mut orch_seen).await;
+        rig.call_crew_tool(
+            &orch_id,
+            "send_back",
+            json!({ "feedback": format!("Fix round {round}") }),
+        )
+        .await;
+        emit_accept_and_finish(&orch_launch, &o_msg).await;
+    }
+
+    let result = run_task.await.unwrap().unwrap();
+    assert_eq!(
+        result.run.run.state,
+        RunState::NoPrYet(CrewWork::PausedByBreaker {
+            paused_in: PhaseSnapshot::DecidingAfterReview(Round::new(3).unwrap()),
+            trip: BreakerTrip::RoundLimitReached,
+        })
+    );
+    let feed = rig
+        .ctx
+        .store
+        .call(move |store| store.crew_feed(&run_id))
+        .await
+        .unwrap();
+    assert!(
+        feed.iter()
+            .any(|entry| entry.role == CrewRole::Orchestrator && entry.kind == "breaker_tripped"),
+        "expected breaker_tripped feed entry, got {feed:?}"
+    );
+    rig.stop().await;
+}

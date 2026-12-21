@@ -12,8 +12,8 @@ use kratos_crews::run::{
 };
 use kratos_process::OwnedChild;
 use kratos_protocol::crews::{
-    BreakerTrip, CrewMembers, CrewRole, CrewRun, CrewRunId, FindingId, NonEmpty, PartId, PartRun,
-    PartState, RosterSlotId, Round, UserRequestId,
+    BreakerTrip, CrewMembers, CrewRole, CrewRun, CrewRunId, CrewWork, FindingId, NonEmpty, PartId,
+    PartRun, PartState, RosterSlotId, Round, RunState, UserRequestId,
 };
 use kratos_protocol::{
     Approval, ApprovalId, CreateThread, Effort, MessageId, MessageInput, MessageOrigin,
@@ -1132,7 +1132,7 @@ async fn apply_decision_choice(
             }
         }
         DecisionOutcome::SendBack(feedback) => {
-            transition(
+            let stored = transition(
                 ctx,
                 &setup.run_id,
                 RunEvent::Phase(PhaseEvent::Decision(DecisionEvent::SendBack {
@@ -1140,9 +1140,35 @@ async fn apply_decision_choice(
                 })),
             )
             .await?;
+            if is_paused_by_breaker(&stored.run) {
+                append_feed_entry(
+                    ctx,
+                    &setup.run_id,
+                    &config.orchestrator.slot_id,
+                    CrewRole::Orchestrator,
+                    "breaker_tripped",
+                    format!(
+                        "Stopped after reaching the {}-round limit.",
+                        stored.run.round_limit.get()
+                    ),
+                )
+                .await?;
+                return Ok(StepResult::Stopped(Box::new(stored)));
+            }
             Ok(StepResult::Ok(DecisionOutcome::SendBack(feedback)))
         }
     }
+}
+
+fn is_paused_by_breaker(run: &CrewRun) -> bool {
+    matches!(
+        run.state,
+        RunState::NoPrYet(CrewWork::PausedByBreaker { .. })
+            | RunState::PrOpen {
+                work: CrewWork::PausedByBreaker { .. },
+                ..
+            }
+    )
 }
 
 async fn finish_run(
