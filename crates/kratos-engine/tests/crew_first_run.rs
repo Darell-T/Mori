@@ -3705,3 +3705,196 @@ async fn handoff_of_builder_paused_on_usage_limit_switches_to_codex_with_crew_pr
     assert_eq!(result.run.run.state, RunState::NoPrYet(CrewWork::Finished));
     rig.stop().await;
 }
+
+#[tokio::test]
+async fn manual_resume_of_usage_limit_does_not_emit_stale_awaiting_user_event() {
+    let rig = TestRig::start(pass_command()).await;
+    let ctx = rig.ctx.clone();
+    let config = rig.launch_config("Manual resume after weekly limit.", "manual-resume");
+    let mut run_task = tokio::spawn(async move { CrewRunner::start_and_run(&ctx, config).await });
+
+    let orch_launch = rig.wait_launch(0, &mut run_task).await;
+    let mut orch_seen = HashSet::new();
+    let (run_id, orch_id) =
+        write_spec_and_dispatch(&rig, &orch_launch, &mut orch_seen, pass_command(), true).await;
+    let mut crew_events = rig
+        .ctx
+        .hub
+        .follow(orch_id.clone(), Seq::BEFORE_FIRST)
+        .await
+        .unwrap();
+
+    let builder_launch = rig.wait_launch(1, &mut run_task).await;
+    let builder_id = builder_launch.thread_id();
+    let wt_path = find_builder_worktree(&rig.ctx.store, &builder_id).await;
+    let mut builder_seen = HashSet::new();
+    let (b1, _) = next_user_message(&builder_launch, &mut builder_seen).await;
+    emit_init(&builder_launch).await;
+    let session = builder_launch.session_id();
+    let weekly_reset = RESET + 24 * HOUR;
+    fake_rpc(
+        builder_launch.port,
+        "test/usage",
+        json!({
+            "fiveHour": { "utilization": 10, "resetsAt": measured(RESET) },
+            "sevenDay": { "utilization": 100, "resetsAt": measured(weekly_reset) }
+        }),
+    )
+    .await
+    .unwrap();
+    fake_rpc(
+        builder_launch.port,
+        "test/emit",
+        json!({
+            "message": {
+                "type": "user",
+                "isReplay": true,
+                "uuid": b1,
+                "session_id": session,
+                "message": { "role": "user", "content": "" }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    fake_rpc(
+        builder_launch.port,
+        "test/emit",
+        json!({
+            "message": {
+                "type": "rate_limit_event",
+                "uuid": "00000000-0000-4000-8000-0000000000e9",
+                "session_id": session,
+                "rate_limit_info": {
+                    "status": "rejected",
+                    "rateLimitType": "seven_day",
+                    "resetsAt": weekly_reset
+                }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    fake_rpc(
+        builder_launch.port,
+        "test/emit",
+        json!({
+            "message": {
+                "type": "result",
+                "subtype": "error_during_execution",
+                "is_error": true,
+                "errors": ["Weekly limit reached"],
+                "user_message_uuids": [b1]
+            }
+        }),
+    )
+    .await
+    .unwrap();
+
+    let continuation_id = tokio::time::timeout(
+        Duration::from_secs(5),
+        wait_for_crew_event(&mut crew_events, |body| match body {
+            ThreadEventBody::CrewContinuationChanged {
+                role,
+                thread_id,
+                continuation,
+                ..
+            } if *role == CrewRole::Builder
+                && *thread_id == builder_id
+                && matches!(continuation.state, ContinuationState::AwaitingUser { .. }) =>
+            {
+                Some(continuation.id.clone())
+            }
+            _ => None,
+        }),
+    )
+    .await
+    .expect("initial awaiting-user continuation must surface on crew thread");
+
+    wait_for_builder_user_request(
+        &rig.ctx.store,
+        &run_id,
+        &UserRequestId::UsageLimit(continuation_id),
+    )
+    .await;
+
+    let status = {
+        let client = rig.client.clone();
+        let target = builder_id.clone();
+        tokio::task::spawn_blocking(move || {
+            client
+                .post(&routes::thread_resume(&target), &json!({}))
+                .unwrap()
+                .status
+        })
+        .await
+        .unwrap()
+    };
+    assert_eq!(status, 200);
+
+    let (b2, _) = next_user_message(&builder_launch, &mut builder_seen).await;
+    fs::write(wt_path.join("app.txt"), "manual-resumed\n").unwrap();
+    rig.call_crew_tool(
+        &builder_id,
+        "ready",
+        json!({ "summary": "Done after manual resume" }),
+    )
+    .await;
+    emit_accept_and_finish(&builder_launch, &b2).await;
+
+    let rev_launch = rig.wait_launch(2, &mut run_task).await;
+    let rev_id = rev_launch.thread_id();
+    let mut rev_seen = HashSet::new();
+    let (r1, _) = next_user_message(&rev_launch, &mut rev_seen).await;
+    rig.call_crew_tool(
+        &rev_id,
+        "submit_review",
+        json!({ "summary": "Clean", "findings": [] }),
+    )
+    .await;
+    emit_init(&rev_launch).await;
+    emit_accept_and_finish(&rev_launch, &r1).await;
+
+    let (u2, _) = next_user_message(&orch_launch, &mut orch_seen).await;
+    rig.call_crew_tool(&orch_id, "declare_done", json!({ "summary": "Done" }))
+        .await;
+    emit_accept_and_finish(&orch_launch, &u2).await;
+
+    let result = run_task.await.unwrap().unwrap();
+    assert_eq!(result.run.run.state, RunState::NoPrYet(CrewWork::Finished));
+
+    let lookup_orch = orch_id.clone();
+    let events = rig
+        .ctx
+        .store
+        .call(move |store| store.events_after(&lookup_orch, Seq::BEFORE_FIRST, usize::MAX))
+        .await
+        .unwrap();
+    let awaiting_count = events
+        .iter()
+        .filter(|event| {
+            matches!(
+                &event.event,
+                ThreadEventBody::CrewContinuationChanged {
+                    continuation,
+                    ..
+                } if matches!(continuation.state, ContinuationState::AwaitingUser { .. })
+            )
+        })
+        .count();
+    assert_eq!(awaiting_count, 1, "{events:?}");
+
+    let lookup_run = run_id.clone();
+    let feed = rig
+        .ctx
+        .store
+        .call(move |store| store.crew_feed(&lookup_run))
+        .await
+        .unwrap();
+    let waiting_feed_count = feed
+        .iter()
+        .filter(|entry| entry.kind == CrewFeedKind::UsageLimitWaiting)
+        .count();
+    assert_eq!(waiting_feed_count, 1, "{feed:?}");
+    rig.stop().await;
+}
