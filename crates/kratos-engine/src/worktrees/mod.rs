@@ -289,6 +289,15 @@ impl Worktrees {
         Ok(self.git.run(folder, &["diff", &range], git::QUICK).await?)
     }
 
+    pub(crate) async fn prune_worktrees(&self, project: &Path) -> Result<(), PlaceError> {
+        let repository = self.repository_of(project).await?;
+        let _one_at_a_time = self.lock_repo(&repository.shared).await;
+        self.git
+            .run(&repository.top, &["worktree", "prune"], git::QUICK)
+            .await?;
+        Ok(())
+    }
+
     pub(crate) async fn sync_detached_copy(
         &self,
         project: &Path,

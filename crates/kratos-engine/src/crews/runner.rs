@@ -429,22 +429,33 @@ fn validate_launch_config(config: &CrewLaunchConfig) -> Result<(), CrewRunnerErr
     Ok(())
 }
 
+#[derive(Default)]
+struct PartialSetup {
+    worktree_id: Option<kratos_protocol::WorktreeId>,
+    member_threads: Vec<ThreadId>,
+}
+
 async fn cleanup_partial_setup(
     ctx: &CrewRunContext,
     run_id: &CrewRunId,
     run_dir: &Path,
-    worktree_id: Option<kratos_protocol::WorktreeId>,
+    project: &Path,
+    partial: PartialSetup,
 ) {
-    if let Some(worktree_id) = worktree_id {
-        ctx.worktrees.clean_up_unused(&ctx.store, worktree_id).await;
-    }
     let delete_id = run_id.clone();
     let _ = ctx
         .store
         .call(move |store| store.delete_crew_run(&delete_id))
         .await;
+    for thread_id in partial.member_threads {
+        let _ = ctx.hub.write(thread_id, |write| write.archive()).await;
+    }
+    if let Some(worktree_id) = partial.worktree_id {
+        ctx.worktrees.clean_up_unused(&ctx.store, worktree_id).await;
+    }
     let _ = std::fs::remove_dir_all(run_dir);
     let _ = std::fs::remove_dir_all(copies_root(&ctx.kratos_home, run_id));
+    let _ = ctx.worktrees.prune_worktrees(project).await;
 }
 
 async fn prepare_run(
@@ -509,15 +520,35 @@ async fn populate_run_resources(
     base_commit: &str,
     run_dir: &Path,
 ) -> Result<(BuilderWorktree, CrewMembersRuntime), CrewRunnerError> {
+    let mut partial = PartialSetup::default();
+    let result = populate_run_resources_inner(
+        ctx,
+        config,
+        run_id,
+        folders,
+        repository,
+        base_commit,
+        &mut partial,
+    )
+    .await;
+    if result.is_err() {
+        cleanup_partial_setup(ctx, run_id, run_dir, &config.project, partial).await;
+    }
+    result
+}
+
+async fn populate_run_resources_inner(
+    ctx: &CrewRunContext,
+    config: &CrewLaunchConfig,
+    run_id: &CrewRunId,
+    folders: &CrewFolders,
+    repository: &str,
+    base_commit: &str,
+    partial: &mut PartialSetup,
+) -> Result<(BuilderWorktree, CrewMembersRuntime), CrewRunnerError> {
     let (builder_worktree, orch_path, rev_path) =
-        match prepare_copies(ctx, config, folders, base_commit).await {
-            Ok(copies) => copies,
-            Err(error) => {
-                cleanup_partial_setup(ctx, run_id, run_dir, None).await;
-                return Err(error);
-            }
-        };
-    let members = match create_all_members(
+        prepare_copies(ctx, config, folders, base_commit, partial).await?;
+    let members = create_all_members(
         ctx,
         config,
         run_id,
@@ -525,19 +556,10 @@ async fn populate_run_resources(
         &orch_path,
         &builder_worktree.worktree_id,
         &rev_path,
+        partial,
     )
-    .await
-    {
-        Ok(members) => members,
-        Err(error) => {
-            cleanup_partial_setup(ctx, run_id, run_dir, Some(builder_worktree.worktree_id)).await;
-            return Err(error);
-        }
-    };
-    if let Err(error) = record_codex_warning_if_needed(&ctx.store, run_id, config).await {
-        cleanup_partial_setup(ctx, run_id, run_dir, Some(builder_worktree.worktree_id)).await;
-        return Err(error);
-    }
+    .await?;
+    record_codex_warning_if_needed(&ctx.store, run_id, config).await?;
     Ok((builder_worktree, members))
 }
 
@@ -546,6 +568,7 @@ async fn prepare_copies(
     config: &CrewLaunchConfig,
     folders: &CrewFolders,
     base_commit: &str,
+    partial: &mut PartialSetup,
 ) -> Result<(BuilderWorktree, PathBuf, PathBuf), CrewRunnerError> {
     let mut builder_worktree = folders
         .prepare_builder(
@@ -555,6 +578,7 @@ async fn prepare_copies(
             &config.crew_branch,
         )
         .await?;
+    partial.worktree_id = Some(builder_worktree.worktree_id.clone());
     if builder_worktree.branch != config.crew_branch {
         ctx.worktrees
             .rename_branch(&builder_worktree.path, &config.crew_branch)
@@ -575,6 +599,10 @@ async fn prepare_copies(
     Ok((builder_worktree, orch_copy.path, rev_copy.path))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "member setup threads run context, copy paths, and partial cleanup tracker"
+)]
 async fn create_all_members(
     ctx: &CrewRunContext,
     config: &CrewLaunchConfig,
@@ -583,6 +611,7 @@ async fn create_all_members(
     orch_path: &Path,
     builder_worktree_id: &kratos_protocol::WorktreeId,
     rev_path: &Path,
+    partial: &mut PartialSetup,
 ) -> Result<CrewMembersRuntime, CrewRunnerError> {
     let orch_thread = create_member_thread(
         ctx,
@@ -594,6 +623,7 @@ async fn create_all_members(
             branch: None,
             repository: repository.to_owned(),
         }),
+        partial,
     )
     .await?;
     let builder_thread = create_member_thread(
@@ -602,6 +632,7 @@ async fn create_all_members(
         run_id,
         &config.builder,
         NewPlace::Created(builder_worktree_id.clone()),
+        partial,
     )
     .await?;
     let rev_thread = create_member_thread(
@@ -614,6 +645,7 @@ async fn create_all_members(
             branch: None,
             repository: repository.to_owned(),
         }),
+        partial,
     )
     .await?;
     Ok(CrewMembersRuntime {
@@ -652,6 +684,7 @@ async fn create_member_thread(
     run_id: &CrewRunId,
     assignment: &RoleAssignment,
     place: NewPlace,
+    partial: &mut PartialSetup,
 ) -> Result<ThreadId, CrewRunnerError> {
     let title = RequiredText::new(&format!("{} ({})", config.title, assignment.role.as_str()))
         .ok_or_else(|| {
@@ -672,26 +705,21 @@ async fn create_member_thread(
         }),
         place: None,
     };
+    let thread = ctx
+        .store
+        .call(move |store| store.create_thread(&request, &place))
+        .await?;
+    partial.member_threads.push(thread.id.clone());
     let member = NewCrewMember {
         slot_id: assignment.slot_id.clone(),
         role: assignment.role,
-        thread_id: ThreadId::new(String::new()),
+        thread_id: thread.id.clone(),
     };
     let run_id = run_id.clone();
     ctx.store
-        .call(move |store| {
-            let thread = store.create_thread(&request, &place)?;
-            store.add_crew_member(
-                &run_id,
-                &NewCrewMember {
-                    thread_id: thread.id.clone(),
-                    ..member
-                },
-            )?;
-            Ok::<_, StoreError>(thread.id)
-        })
-        .await
-        .map_err(Into::into)
+        .call(move |store| store.add_crew_member(&run_id, &member).map(drop))
+        .await?;
+    Ok(thread.id)
 }
 
 async fn record_codex_warning_if_needed(
@@ -3023,6 +3051,213 @@ mod tests {
             .await
             .unwrap();
         assert!(feed.is_empty(), "{feed:?}");
+
+        drop(ctx);
+        worker.join().unwrap();
+    }
+
+    fn git_in(dir: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    fn init_temp_repo(dir: &Path) -> String {
+        git_in(dir, &["init", "-b", "main"]);
+        git_in(dir, &["config", "user.name", "Test"]);
+        git_in(dir, &["config", "user.email", "test@example.com"]);
+        std::fs::write(dir.join("app.txt"), "base\n").unwrap();
+        git_in(dir, &["add", "app.txt"]);
+        git_in(dir, &["commit", "-m", "initial"]);
+        git_in(dir, &["rev-parse", "HEAD"])
+    }
+
+    async fn assert_partial_setup_cleaned(
+        ctx: &CrewRunContext,
+        workspace_id: &WorkspaceId,
+        run_id: &CrewRunId,
+        run_dir: &Path,
+        project: &Path,
+    ) {
+        let check_run = run_id.clone();
+        let ws = workspace_id.clone();
+        let (run_res, worktrees, threads) = ctx
+            .store
+            .call(move |store| {
+                let threads = store
+                    .list_threads(&ws)?
+                    .into_iter()
+                    .map(|thread| store.provider_thread(&thread.id))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok::<_, StoreError>((
+                    store.crew_run(&check_run),
+                    store.kratos_worktrees()?,
+                    threads,
+                ))
+            })
+            .await
+            .unwrap();
+        assert!(matches!(run_res, Err(StoreError::UnknownCrewRun(_))));
+        assert!(worktrees.is_empty(), "leaked worktrees: {worktrees:?}");
+        assert!(
+            threads.iter().all(|thread| thread.lifecycle.is_archived()),
+            "leaked active threads: {threads:?}"
+        );
+        assert!(!run_dir.exists(), "leaked run_dir: {}", run_dir.display());
+        let copies = copies_root(&ctx.kratos_home, run_id);
+        assert!(!copies.exists(), "leaked copies_root: {}", copies.display());
+        let listed = git_in(project, &["worktree", "list", "--porcelain"]);
+        let count = listed
+            .lines()
+            .filter(|l| l.starts_with("worktree "))
+            .count();
+        assert_eq!(count, 1, "stale git worktree entries left:\n{listed}");
+    }
+
+    #[tokio::test]
+    async fn populate_run_resources_cleans_up_worktree_threads_and_copies_on_mid_setup_failure() {
+        for fail_on_member in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let repo = tempfile::tempdir().unwrap();
+            let base_commit = init_temp_repo(repo.path());
+            let (ctx, worker) = test_context(home.path());
+            let repo_path = repo.path().to_path_buf();
+            let workspace = ctx
+                .store
+                .call(move |store| {
+                    let req: kratos_protocol::CreateWorkspace =
+                        serde_json::from_value(serde_json::json!({
+                            "name": "repo",
+                            "path": repo_path.to_string_lossy()
+                        }))
+                        .unwrap();
+                    store.create_workspace(&req)
+                })
+                .await
+                .unwrap();
+            let mut config = sample_config(
+                workspace.id.clone(),
+                repo.path().to_path_buf(),
+                Provider::Claude,
+            );
+            let run_id = CrewRunId::new(if fail_on_member {
+                "run-fail-member".to_owned()
+            } else {
+                "run-fail-copy".to_owned()
+            });
+            let folders = CrewFolders::new(
+                home.path().to_path_buf(),
+                run_id.clone(),
+                repo.path().to_path_buf(),
+            )
+            .unwrap();
+            let run_folder = folders.ensure_run_folder().unwrap();
+            let repository = ctx.worktrees.shared_dir(repo.path()).await.unwrap();
+            create_run_record(
+                &ctx,
+                &config,
+                run_id.clone(),
+                &base_commit,
+                run_folder.dir(),
+            )
+            .await
+            .unwrap();
+
+            if fail_on_member {
+                config.reviewer.slot_id = config.builder.slot_id.clone();
+            } else {
+                let rev_blocker =
+                    crate::crews::role_copy_dir(home.path(), &run_id, CrewRole::Reviewer);
+                std::fs::create_dir_all(rev_blocker.parent().unwrap()).unwrap();
+                std::fs::write(&rev_blocker, "block-worktree-add").unwrap();
+            }
+
+            let err = populate_run_resources(
+                &ctx,
+                &config,
+                &run_id,
+                &folders,
+                &repository,
+                &base_commit,
+                run_folder.dir(),
+            )
+            .await;
+            assert!(err.is_err(), "expected mid-setup failure");
+            assert_partial_setup_cleaned(
+                &ctx,
+                &workspace.id,
+                &run_id,
+                run_folder.dir(),
+                repo.path(),
+            )
+            .await;
+
+            drop(ctx);
+            worker.join().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn round_trip_handoff_resets_role_to_first_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, worker) = test_context(dir.path());
+        let path = dir.path().to_path_buf();
+        let (ws_id, _) = ctx
+            .store
+            .call(move |store| seed_run(store, "run-round-trip", &path))
+            .await;
+        let builder_thread = create_test_thread(&ctx.store, &ws_id, dir.path(), "builder").await;
+        let model_a = RequiredText::new("model-a").unwrap();
+        ctx.hub
+            .write(builder_thread.clone(), move |write| {
+                write.set_settings(ThreadSettings {
+                    model: Some(model_a),
+                    effort: Some(Effort::Low),
+                    ..ThreadSettings::default()
+                })?;
+                write.begin_provider_session(Provider::Claude, "native-1", None)
+            })
+            .await
+            .unwrap();
+        let mut session = RoleSession::new(
+            builder_thread.clone(),
+            sample_role("builder", CrewRole::Builder, Provider::Claude),
+        );
+        sync_role_session(&ctx, &mut session).await.unwrap();
+        session.mark_active();
+
+        let model_b = RequiredText::new("model-b").unwrap();
+        ctx.hub
+            .write(builder_thread.clone(), move |write| {
+                write.hand_off_between_turns(Provider::Codex, Some(model_b))
+            })
+            .await
+            .unwrap();
+        let model_c = RequiredText::new("model-c").unwrap();
+        ctx.hub
+            .write(builder_thread.clone(), move |write| {
+                write.hand_off_between_turns(Provider::Claude, Some(model_c))
+            })
+            .await
+            .unwrap();
+
+        sync_role_session(&ctx, &mut session).await.unwrap();
+        assert!(matches!(session.started, RoleStarted::FirstTurn));
+        assert_eq!(session.assignment.provider, Provider::Claude);
+        assert_eq!(session.assignment.model, "model-c");
+
+        session.mark_active();
+        sync_role_session(&ctx, &mut session).await.unwrap();
+        assert!(matches!(session.started, RoleStarted::Active));
 
         drop(ctx);
         worker.join().unwrap();
