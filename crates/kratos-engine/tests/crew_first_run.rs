@@ -3570,3 +3570,138 @@ async fn crew_handoff_without_model_and_settings_without_effort_return_conflict(
     assert_eq!(result.run.run.state, RunState::NoPrYet(CrewWork::Finished));
     rig.stop().await;
 }
+
+async fn wait_codex_turn_text(role: &CodexRoleHandle, index: usize) -> String {
+    role.wait_turn_start(index).await;
+    let held = fake_rpc(role.port, "test/heldNow", json!({}))
+        .await
+        .unwrap();
+    let start = held
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["method"] == "turn/start")
+        .nth(index)
+        .unwrap();
+    start["params"]["input"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[tokio::test]
+async fn handoff_of_builder_paused_on_usage_limit_switches_to_codex_with_crew_prompt() {
+    let rig = TestRig::start(pass_command()).await;
+    let ctx = rig.ctx.clone();
+    let config = rig.launch_config("Hand off paused builder to Codex.", "paused-handoff");
+    let mut run_task = tokio::spawn(async move { CrewRunner::start_and_run(&ctx, config).await });
+
+    let orch_launch = rig.wait_launch(0, &mut run_task).await;
+    let mut orch_seen = HashSet::new();
+    let (run_id, orch_id) =
+        write_spec_and_dispatch(&rig, &orch_launch, &mut orch_seen, pass_command(), true).await;
+
+    let builder_launch = rig.wait_launch(1, &mut run_task).await;
+    let builder_id = builder_launch.thread_id();
+    let wt_path = find_builder_worktree(&rig.ctx.store, &builder_id).await;
+    let mut builder_seen = HashSet::new();
+    let (b1, _) = next_user_message(&builder_launch, &mut builder_seen).await;
+    emit_init(&builder_launch).await;
+    fake_rpc(
+        builder_launch.port,
+        "test/usage",
+        json!({
+            "fiveHour": { "utilization": 100, "resetsAt": measured(RESET + 5 * HOUR) },
+            "sevenDay": { "utilization": 7, "resetsAt": measured(RESET + 100 * HOUR) }
+        }),
+    )
+    .await
+    .unwrap();
+    emit_limit_stop(&builder_launch, &b1).await;
+
+    let waiting_run_id = run_id.clone();
+    poll_until(|| async {
+        let lookup = waiting_run_id.clone();
+        let stored = rig
+            .ctx
+            .store
+            .call(move |store| store.crew_run(&lookup))
+            .await
+            .map_err(|e| e.to_string())?;
+        if matches!(
+            stored.run.state,
+            RunState::NoPrYet(CrewWork::InPhase(Phase::Building { ref parts, .. }))
+                if matches!(
+                    parts.head().state,
+                    PartState::BuilderWorking(AgentState::PausedForUsageLimit { .. })
+                )
+        ) {
+            Ok(())
+        } else {
+            Err(format!(
+                "expected paused builder, got {:?}",
+                stored.run.state
+            ))
+        }
+    })
+    .await;
+
+    let (status, body) = handoff_http(
+        &rig,
+        &builder_id,
+        json!({ "provider": "codex", "model": "gpt-5.4" }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+
+    let codex_builder = rig.wait_codex_role(CrewRole::Builder).await;
+    assert_eq!(codex_builder.thread_id, builder_id);
+    assert_eq!(codex_builder.thread_start["model"], json!("gpt-5.4"));
+    let codex_prompt = wait_codex_turn_text(&codex_builder, 0).await;
+    assert!(
+        codex_prompt.contains("You are the Builder."),
+        "{codex_prompt}"
+    );
+    assert!(
+        codex_prompt.contains("## Builder Round 1"),
+        "{codex_prompt}"
+    );
+    assert!(!codex_prompt.contains("read_thread"), "{codex_prompt}");
+    assert!(!codex_prompt.contains("whoami"), "{codex_prompt}");
+    assert!(
+        !codex_prompt.contains("reply in two lines"),
+        "{codex_prompt}"
+    );
+
+    codex_builder.settle_turn("codex-builder-r1").await;
+    fs::write(wt_path.join("app.txt"), "handoff-done\n").unwrap();
+    rig.call_crew_tool(&builder_id, "ready", json!({ "summary": "Built on Codex" }))
+        .await;
+    codex_builder.complete_turn("codex-builder-r1").await;
+
+    let rev_launch = rig.wait_launch(2, &mut run_task).await;
+    let rev_id = rev_launch.thread_id();
+    let mut rev_seen = HashSet::new();
+    let (r1, _) = next_user_message(&rev_launch, &mut rev_seen).await;
+    rig.call_crew_tool(
+        &rev_id,
+        "submit_review",
+        json!({ "summary": "Clean", "findings": [] }),
+    )
+    .await;
+    emit_init(&rev_launch).await;
+    emit_accept_and_finish(&rev_launch, &r1).await;
+
+    let (u2, _) = next_user_message(&orch_launch, &mut orch_seen).await;
+    rig.call_crew_tool(&orch_id, "declare_done", json!({ "summary": "Done" }))
+        .await;
+    emit_accept_and_finish(&orch_launch, &u2).await;
+
+    let result = tokio::time::timeout(Duration::from_secs(10), &mut run_task)
+        .await
+        .expect("crew should finish after paused builder handoff")
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.run.run.state, RunState::NoPrYet(CrewWork::Finished));
+    rig.stop().await;
+}

@@ -126,6 +126,7 @@ struct RoleSession {
     last_seq: Seq,
     turn_seq: u64,
     started: RoleStarted,
+    seen_ended_sessions: u32,
 }
 
 impl RoleSession {
@@ -136,6 +137,7 @@ impl RoleSession {
             last_seq: Seq::BEFORE_FIRST,
             turn_seq: 0,
             started: RoleStarted::FirstTurn,
+            seen_ended_sessions: 0,
         }
     }
 
@@ -216,11 +218,20 @@ async fn current_agent_wait(turn: &TurnContext<'_>) -> Result<ActiveAgentWait, C
     Ok(active_agent_wait(&stored.run, turn.phase))
 }
 
+struct ResumeContext<'a> {
+    user_prompt: &'a str,
+    rules: &'a RepoRules,
+    spec_path: &'a Path,
+    roster: &'a [RosterMemberSummary],
+    round_prompt: &'a str,
+}
+
 struct TurnContext<'a> {
     ctx: &'a CrewRunContext,
     run_id: &'a CrewRunId,
     crew_thread_id: &'a ThreadId,
     phase: TurnPhase,
+    resume: ResumeContext<'a>,
 }
 
 #[derive(Clone, Copy)]
@@ -717,20 +728,30 @@ async fn run_spec_phase(
     setup: &mut CrewSetup,
     tool_events: &mut RunToolReceiver,
 ) -> Result<StepResult<(String, String)>, CrewRunnerError> {
-    let prompt = prompts::opening_instructions(
+    let spec_path = setup.run_folder.spec_path();
+    let round_prompt = "Begin by writing the spec, calling `set_contract` with the Test command, and calling `dispatch_builder` with clear instructions.";
+    let prompt = role_turn_text(
+        &mut setup.members.orchestrator,
         CrewRole::Orchestrator,
         &config.prompt,
         &setup.rules,
-        &setup.run_folder.spec_path(),
+        &spec_path,
         &setup.roster,
+        round_prompt.to_owned(),
     );
-    setup.members.orchestrator.mark_active();
     let crew_thread_id = setup.members.orchestrator.thread_id.clone();
     let turn = TurnContext {
         ctx,
         run_id: &setup.run_id,
         crew_thread_id: &crew_thread_id,
         phase: TurnPhase::Spec,
+        resume: ResumeContext {
+            user_prompt: &config.prompt,
+            rules: &setup.rules,
+            spec_path: &spec_path,
+            roster: &setup.roster,
+            round_prompt,
+        },
     };
     let spec = NudgeSpec {
         prompt,
@@ -943,15 +964,16 @@ async fn run_builder_round(
     .await?;
     sync_role_session(ctx, &mut setup.members.builder).await?;
     let spec = read_spec_or_last_saved(&setup.run_folder, &setup.last_saved_spec)?;
+    let spec_path = setup.run_folder.spec_path();
     let round_prompt = prompts::builder_round_prompt(state.round, &spec, &state.instructions);
     let text = role_turn_text(
         &mut setup.members.builder,
         CrewRole::Builder,
         &config.prompt,
         &setup.rules,
-        &setup.run_folder.spec_path(),
+        &spec_path,
         &setup.roster,
-        round_prompt,
+        round_prompt.clone(),
     );
     let crew_thread_id = setup.members.orchestrator.thread_id.clone();
     let turn = TurnContext {
@@ -959,6 +981,13 @@ async fn run_builder_round(
         run_id: &setup.run_id,
         crew_thread_id: &crew_thread_id,
         phase: TurnPhase::Builder,
+        resume: ResumeContext {
+            user_prompt: &config.prompt,
+            rules: &setup.rules,
+            spec_path: &spec_path,
+            roster: &setup.roster,
+            round_prompt: &round_prompt,
+        },
     };
     let nudge = NudgeSpec {
         prompt: text,
@@ -1040,13 +1069,22 @@ async fn run_reviewer_round(
     receipt: &CheckReceipt,
     tool_events: &mut RunToolReceiver,
 ) -> Result<StepResult<String>, CrewRunnerError> {
-    let text = build_reviewer_prompt(ctx, config, setup, state, commit_sha, receipt).await?;
+    let spec_path = setup.run_folder.spec_path();
+    let (text, round_prompt) =
+        build_reviewer_prompt(ctx, config, setup, state, commit_sha, receipt, &spec_path).await?;
     let crew_thread_id = setup.members.orchestrator.thread_id.clone();
     let turn = TurnContext {
         ctx,
         run_id: &setup.run_id,
         crew_thread_id: &crew_thread_id,
         phase: TurnPhase::Review,
+        resume: ResumeContext {
+            user_prompt: &config.prompt,
+            rules: &setup.rules,
+            spec_path: &spec_path,
+            roster: &setup.roster,
+            round_prompt: &round_prompt,
+        },
     };
     let nudge = NudgeSpec {
         prompt: text,
@@ -1081,7 +1119,8 @@ async fn build_reviewer_prompt(
     state: &RoundState,
     commit_sha: &str,
     receipt: &CheckReceipt,
-) -> Result<String, CrewRunnerError> {
+    spec_path: &Path,
+) -> Result<(String, String), CrewRunnerError> {
     setup
         .folders
         .sync_reviewer_copy(&ctx.worktrees, commit_sha)
@@ -1106,15 +1145,16 @@ async fn build_reviewer_prompt(
         &open_ids,
     );
     sync_role_session(ctx, &mut setup.members.reviewer).await?;
-    Ok(role_turn_text(
+    let full = role_turn_text(
         &mut setup.members.reviewer,
         CrewRole::Reviewer,
         &config.prompt,
         &setup.rules,
-        &setup.run_folder.spec_path(),
+        spec_path,
         &setup.roster,
-        round_prompt,
-    ))
+        round_prompt.clone(),
+    );
+    Ok((full, round_prompt))
 }
 
 fn extract_review_summary(actions: &[CrewToolAction]) -> Option<String> {
@@ -1149,14 +1189,15 @@ async fn run_decision_round(
         open_blockers.len(),
         &setup.roster,
     );
+    let spec_path = setup.run_folder.spec_path();
     let prompt = role_turn_text(
         &mut setup.members.orchestrator,
         CrewRole::Orchestrator,
         &config.prompt,
         &setup.rules,
-        &setup.run_folder.spec_path(),
+        &spec_path,
         &setup.roster,
-        round_prompt,
+        round_prompt.clone(),
     );
     let nudge_text = if open_blockers.is_empty() {
         "Call `declare_done` or `send_back` now."
@@ -1169,6 +1210,13 @@ async fn run_decision_round(
         run_id: &setup.run_id,
         crew_thread_id: &crew_thread_id,
         phase: TurnPhase::Decision,
+        resume: ResumeContext {
+            user_prompt: &config.prompt,
+            rules: &setup.rules,
+            spec_path: &spec_path,
+            roster: &setup.roster,
+            round_prompt: &round_prompt,
+        },
     };
     let nudge = NudgeSpec {
         prompt,
@@ -1529,10 +1577,7 @@ async fn handle_lifecycle_event(
             session.assignment.role.as_str()
         ))),
         ThreadEventBody::TurnStarted { .. } => resume_after_limit_if_needed(turn).await,
-        ThreadEventBody::HandedOff { to, .. } => {
-            session.assignment.provider = to;
-            sync_role_session(turn.ctx, session).await
-        }
+        ThreadEventBody::HandedOff { .. } => sync_role_session(turn.ctx, session).await,
         _ => Ok(()),
     }
 }
@@ -1674,24 +1719,63 @@ async fn handle_thread_resumed(
     turn: &TurnContext<'_>,
     session: &mut RoleSession,
 ) -> Result<(), CrewRunnerError> {
-    if !is_usage_limit_wait(&current_agent_wait(turn).await?) {
+    let wait = current_agent_wait(turn).await?;
+    if is_non_limit_user_wait(&wait)
+        || !role_needs_resume_kick(turn.ctx, &session.thread_id).await?
+    {
         return Ok(());
     }
-    let lookup = session.thread_id.clone();
-    let needs_kick = turn
-        .ctx
-        .store
+    sync_role_session(turn.ctx, session).await?;
+    if is_usage_limit_wait(&wait) {
+        transition(turn.ctx, turn.run_id, limit_resumed_event(turn.phase)).await?;
+    }
+    let text = build_resume_text(turn, session).await?;
+    send_role_message(turn.ctx, turn.run_id, session, &text).await
+}
+
+async fn role_needs_resume_kick(
+    ctx: &CrewRunContext,
+    thread_id: &ThreadId,
+) -> Result<bool, CrewRunnerError> {
+    let lookup = thread_id.clone();
+    ctx.store
         .call(move |store| {
             let thread = store.provider_thread(&lookup)?;
             let pending = store.pending_messages(&lookup)?;
             Ok::<_, StoreError>(thread.lifecycle.running_turn().is_none() && pending.is_empty())
         })
-        .await?;
-    if needs_kick {
-        resume_after_limit_if_needed(turn).await?;
-        send_role_message(turn.ctx, turn.run_id, session, "Continue the task.").await?;
+        .await
+        .map_err(Into::into)
+}
+
+fn is_non_limit_user_wait(wait: &ActiveAgentWait) -> bool {
+    matches!(
+        wait,
+        ActiveAgentWait::WaitingForUser(pending)
+            if !pending.iter().all(|request| matches!(request, UserRequestId::UsageLimit(_)))
+    )
+}
+
+async fn build_resume_text(
+    turn: &TurnContext<'_>,
+    session: &mut RoleSession,
+) -> Result<String, CrewRunnerError> {
+    if !matches!(session.started, RoleStarted::FirstTurn) {
+        return Ok("Continue the task.".to_owned());
     }
-    Ok(())
+    let mut roster = turn.resume.roster.to_vec();
+    if session.assignment.role == CrewRole::Orchestrator {
+        refresh_roster(turn.ctx, turn.run_id, &mut roster).await?;
+    }
+    Ok(role_turn_text(
+        session,
+        session.assignment.role,
+        turn.resume.user_prompt,
+        turn.resume.rules,
+        turn.resume.spec_path,
+        &roster,
+        turn.resume.round_prompt.to_owned(),
+    ))
 }
 
 async fn handle_user_input_event(
@@ -2199,8 +2283,9 @@ async fn sync_role_session(
         .call(move |store| store.provider_thread(&lookup))
         .await?;
     let (provider, model, effort) = role_runtime_from_thread(&thread, session.assignment.role)?;
-    if provider != session.assignment.provider {
+    if thread.ended_sessions != session.seen_ended_sessions {
         session.started = RoleStarted::FirstTurn;
+        session.seen_ended_sessions = thread.ended_sessions;
     }
     session.assignment.provider = provider;
     session.assignment.model = model;
@@ -2550,11 +2635,20 @@ mod tests {
             orch_thread.clone(),
             sample_role("orch", CrewRole::Orchestrator, Provider::Claude),
         );
+        let rules = RepoRules::default();
+        let spec_path = dir.path().join("spec.md");
         let turn = TurnContext {
             ctx: &ctx,
             run_id: &run_id,
             crew_thread_id: &orch_thread,
             phase: TurnPhase::Spec,
+            resume: ResumeContext {
+                user_prompt: "test",
+                rules: &rules,
+                spec_path: &spec_path,
+                roster: &[],
+                round_prompt: "Continue.",
+            },
         };
         handle_thread_paused(
             &turn,
@@ -2635,11 +2729,20 @@ mod tests {
             builder_thread.clone(),
             sample_role("builder", CrewRole::Builder, Provider::Claude),
         );
+        let rules = RepoRules::default();
+        let spec_path = dir.path().join("spec.md");
         let turn = TurnContext {
             ctx: &ctx,
             run_id: &run_id,
             crew_thread_id: &orch_thread,
             phase: TurnPhase::Builder,
+            resume: ResumeContext {
+                user_prompt: "test",
+                rules: &rules,
+                spec_path: &spec_path,
+                roster: &[],
+                round_prompt: "Continue.",
+            },
         };
         let approval_id = ApprovalId::new("apr-unclosed".to_owned());
         let approval = Approval {

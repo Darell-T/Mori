@@ -32,13 +32,13 @@ pub(super) async fn hand_off(
         return Err(ApiError::conflict("Crew threads must specify a model."));
     }
     let checked = CheckedHandoff::check(&state, &thread_id, provider, model.clone()).await?;
-    if is_crew && checked.stored.lifecycle.pause_reason().is_none() {
-        return hand_off_idle_crew_role(&state, thread_id, checked, provider, model).await;
+    if is_crew {
+        return hand_off_crew_role(&state, thread_id, checked, provider, model).await;
     }
     hand_off_with_packet(&state, thread_id, checked, provider, model).await
 }
 
-async fn hand_off_idle_crew_role(
+async fn hand_off_crew_role(
     state: &ServerState,
     thread_id: ThreadId,
     checked: CheckedHandoff<'_>,
