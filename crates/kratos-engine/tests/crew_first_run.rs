@@ -27,8 +27,8 @@ use kratos_engine::store_thread::{self, StoreThread};
 use kratos_engine::usage::UsageTracker;
 use kratos_engine::worktrees::Worktrees;
 use kratos_protocol::crews::{
-    AgentState, CrewRole, CrewRunId, CrewToolRequest, CrewWork, PartState, Phase, RosterSlotId,
-    Round, RunState,
+    AgentState, BreakerTrip, CrewRole, CrewRunId, CrewToolRequest, CrewWork, PartState, Phase,
+    PhaseSnapshot, RosterSlotId, Round, RunState,
 };
 use kratos_protocol::{
     Allowance, CreateWorkspace, Effort, Provider, RequiredText, ThreadId, Timestamp, routes,
@@ -525,6 +525,14 @@ fn pass_command() -> &'static str {
     }
 }
 
+fn fail_command() -> &'static str {
+    if cfg!(windows) {
+        "cmd /C exit 1"
+    } else {
+        "false"
+    }
+}
+
 fn require_fixed_command() -> &'static str {
     if cfg!(windows) {
         "findstr /C:fixed app.txt"
@@ -915,6 +923,58 @@ async fn reviewer_sees_full_diff_from_base_after_auto_check_failure() {
 
     let result = run_task.await.unwrap().unwrap();
     assert_eq!(result.run.run.state, RunState::NoPrYet(CrewWork::Finished));
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn auto_check_trips_breaker_after_three_failures_in_one_round() {
+    let command = fail_command();
+    let rig = TestRig::start(command).await;
+    let ctx = rig.ctx.clone();
+    let config = rig.launch_config("Try a broken test command.", "broken-check");
+    let mut run_task = tokio::spawn(async move { CrewRunner::start_and_run(&ctx, config).await });
+
+    let orch_launch = rig.wait_launch(0, &mut run_task).await;
+    let mut orch_seen = HashSet::new();
+    let (run_id, _) =
+        write_spec_and_dispatch(&rig, &orch_launch, &mut orch_seen, command, true).await;
+
+    let builder_launch = rig.wait_launch(1, &mut run_task).await;
+    let builder_id = builder_launch.thread_id();
+    let mut builder_seen = HashSet::new();
+    for attempt in 1..=3 {
+        let (msg_id, _) = next_user_message(&builder_launch, &mut builder_seen).await;
+        rig.call_crew_tool(
+            &builder_id,
+            "ready",
+            json!({ "summary": format!("Attempt {attempt}") }),
+        )
+        .await;
+        if attempt == 1 {
+            emit_init(&builder_launch).await;
+        }
+        emit_accept_and_finish(&builder_launch, &msg_id).await;
+    }
+
+    let result = tokio::time::timeout(Duration::from_secs(10), run_task)
+        .await
+        .expect("runner should trip breaker instead of starting a 4th Builder turn")
+        .unwrap()
+        .unwrap();
+    let expected = RunState::NoPrYet(CrewWork::PausedByBreaker {
+        paused_in: PhaseSnapshot::AutoCheck(Round::FIRST),
+        trip: BreakerTrip::TooManyCheckFailures,
+    });
+    assert_eq!(result.run.run.state, expected);
+
+    let stored = rig
+        .ctx
+        .store
+        .call(move |store| store.crew_run(&run_id))
+        .await
+        .unwrap();
+    assert_eq!(stored.run.state, expected);
+    assert_eq!(builder_seen.len(), 3);
     rig.stop().await;
 }
 

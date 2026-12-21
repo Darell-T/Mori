@@ -9,8 +9,8 @@ use kratos_crews::run::{
     LandingEvent, PartEvent, PhaseEvent, Refused, ReviewEvent, RunEvent, SpecEvent,
 };
 use kratos_protocol::crews::{
-    CrewMembers, CrewRole, CrewRun, CrewRunId, FindingId, NonEmpty, PartId, PartRun, PartState,
-    RosterSlotId, Round,
+    BreakerTrip, CrewMembers, CrewRole, CrewRun, CrewRunId, FindingId, NonEmpty, PartId, PartRun,
+    PartState, RosterSlotId, Round,
 };
 use kratos_protocol::{
     CreateThread, Effort, MessageId, MessageInput, MessageOrigin, PauseReason, Permission,
@@ -32,6 +32,7 @@ use crate::store_thread::StoreThread;
 use crate::worktrees::{PlaceError, Worktrees};
 
 const SINGLE_PART_ID: &str = "part-1";
+const MAX_AUTO_CHECK_FAILURES_PER_ROUND: u8 = 3;
 const CODEX_MCP_WARNING: &str = "Codex may load personal MCP servers if not overridden; Kratos disabled servers found in ~/.codex/config.toml.";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -173,6 +174,7 @@ struct RoundState {
     round: Round,
     prev_commit: String,
     instructions: String,
+    check_failures: u8,
 }
 
 struct CrewSetup {
@@ -525,6 +527,7 @@ async fn run_rounds(
         round: Round::FIRST,
         prev_commit: setup.base_commit.clone(),
         instructions: first_instructions,
+        check_failures: 0,
     };
     loop {
         match run_single_round(ctx, config, setup, &mut state, test_command, tool_events).await? {
@@ -551,16 +554,7 @@ async fn run_single_round(
     let commit_sha = finish_builder_commit(ctx, config, setup, state.round, &ready_summary).await?;
     let receipt = run_auto_check(&setup.builder_worktree, test_command).await?;
     if matches!(receipt.outcome, CheckOutcome::Failed { .. }) {
-        transition(
-            ctx,
-            &setup.run_id,
-            RunEvent::Phase(PhaseEvent::AutoCheck(AutoCheckEvent::Failed {
-                parts: single_part(&config.builder.slot_id, PartState::WaitingForFreeBuilder),
-            })),
-        )
-        .await?;
-        state.instructions = prompts::format_check_receipt(&receipt);
-        return Ok(RoundOutcome::Continue);
+        return handle_auto_check_failure(ctx, config, setup, state, &receipt).await;
     }
     transition(
         ctx,
@@ -603,9 +597,53 @@ async fn advance_after_check_passed(
                 .ok_or_else(|| CrewRunnerError::Protocol("round counter overflow".to_owned()))?;
             state.prev_commit = commit_sha;
             state.instructions = feedback;
+            state.check_failures = 0;
             Ok(RoundOutcome::Continue)
         }
     }
+}
+
+async fn handle_auto_check_failure(
+    ctx: &CrewRunContext,
+    config: &CrewLaunchConfig,
+    setup: &CrewSetup,
+    state: &mut RoundState,
+    receipt: &CheckReceipt,
+) -> Result<RoundOutcome, CrewRunnerError> {
+    state.check_failures = state.check_failures.saturating_add(1);
+    if state.check_failures >= MAX_AUTO_CHECK_FAILURES_PER_ROUND {
+        let run_id = setup.run_id.clone();
+        let entry = NewFeedEntry {
+            slot_id: config.builder.slot_id.clone(),
+            role: CrewRole::Builder,
+            kind: "breaker_tripped".to_owned(),
+            summary: format!(
+                "Stopped at round {} after {} failed auto-checks.",
+                state.round.get(),
+                state.check_failures
+            ),
+        };
+        ctx.store
+            .call(move |store| store.append_crew_feed(&run_id, &entry).map(drop))
+            .await?;
+        let paused = transition(
+            ctx,
+            &setup.run_id,
+            RunEvent::BreakerTripped(BreakerTrip::TooManyCheckFailures),
+        )
+        .await?;
+        return Ok(RoundOutcome::Done(Box::new(paused)));
+    }
+    transition(
+        ctx,
+        &setup.run_id,
+        RunEvent::Phase(PhaseEvent::AutoCheck(AutoCheckEvent::Failed {
+            parts: single_part(&config.builder.slot_id, PartState::WaitingForFreeBuilder),
+        })),
+    )
+    .await?;
+    state.instructions = prompts::format_check_receipt(receipt);
+    Ok(RoundOutcome::Continue)
 }
 
 async fn run_builder_round(

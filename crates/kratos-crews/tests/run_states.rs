@@ -798,6 +798,15 @@ fn serde_round_trip_preserves_every_state_shape() {
             members: CrewMembers::OrchestratorBuilderAndReviewer,
             round_limit: RoundLimit::DEFAULT,
             max_parallel_builders: one(),
+            state: RunState::NoPrYet(CrewWork::PausedByBreaker {
+                paused_in: PhaseSnapshot::AutoCheck(r2),
+                trip: BreakerTrip::TooManyCheckFailures,
+            }),
+        },
+        CrewRun {
+            members: CrewMembers::OrchestratorBuilderAndReviewer,
+            round_limit: RoundLimit::DEFAULT,
+            max_parallel_builders: one(),
             state: RunState::Ended {
                 ended_in: PhaseSnapshot::AutoCheck(r2),
                 reason: EndReason::KeptWorkAfterBreaker,

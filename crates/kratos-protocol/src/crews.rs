@@ -436,6 +436,7 @@ pub enum BreakerTrip {
     BlockerSurvivedTwoRounds,
     RoundLimitReached,
     TooManyWatchTriggers,
+    TooManyCheckFailures,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
