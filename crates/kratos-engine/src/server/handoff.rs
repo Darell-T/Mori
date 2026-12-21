@@ -47,26 +47,24 @@ async fn hand_off_crew_role(
     provider: Provider,
     model: Option<RequiredText>,
 ) -> Result<Response, ApiError> {
+    let codex_warning = (provider == Provider::Codex).then(|| kratos_store::NewFeedEntry {
+        slot_id: member.slot_id,
+        role: member.role,
+        kind: kratos_protocol::crews::CrewFeedKind::McpIsolationWarning,
+        summary: crate::crews::runner::CODEX_MCP_WARNING.to_owned(),
+    });
+    let run_id = member.run_id;
     state
         .hub
         .write(thread_id.clone(), move |write| {
-            write.hand_off_between_turns(provider, model)
+            write.hand_off_between_turns(provider, model)?;
+            if let Some(entry) = &codex_warning {
+                write.append_crew_feed(&run_id, entry)?;
+            }
+            Ok(())
         })
         .await?;
     close(checked.source.as_ref(), &thread_id).await?;
-    if provider == Provider::Codex {
-        let entry = kratos_store::NewFeedEntry {
-            slot_id: member.slot_id,
-            role: member.role,
-            kind: kratos_protocol::crews::CrewFeedKind::McpIsolationWarning,
-            summary: crate::crews::runner::CODEX_MCP_WARNING.to_owned(),
-        };
-        let run_id = member.run_id;
-        state
-            .store
-            .call(move |store| store.append_crew_feed(&run_id, &entry).map(drop))
-            .await?;
-    }
     details(state, thread_id, None).await
 }
 

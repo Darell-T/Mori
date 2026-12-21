@@ -5,12 +5,12 @@ use kratos_protocol::crews::{
     RosterSlotId, Round,
 };
 use kratos_protocol::{Seq, ThreadId, Timestamp, WorkspaceId};
-use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
 use crate::columns::{
     enum_column, required_column, timestamp_column, timestamp_now, to_column, unreadable,
 };
-use crate::{Store, StoreError};
+use crate::{Store, StoreError, ThreadWrite};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewCrewRun {
@@ -474,24 +474,7 @@ impl Store {
         for finding in findings {
             upsert_finding_in_tx(&transaction, run_id, finding, &now)?;
         }
-        let seq = next_seq(
-            &transaction,
-            "SELECT COALESCE(MAX(seq), 0) + 1 FROM crew_feed WHERE run_id = ?1",
-            run_id,
-        )?;
-        transaction.execute(
-            "INSERT INTO crew_feed (run_id, seq, slot_id, role, kind, summary, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                run_id.as_str(),
-                seq.get(),
-                feed_entry.slot_id.as_str(),
-                feed_entry.role.as_str(),
-                feed_entry.kind.as_str(),
-                feed_entry.summary,
-                now.as_str(),
-            ],
-        )?;
+        insert_feed_entry(&transaction, run_id, feed_entry, &now)?;
         transaction.commit()?;
         Ok(())
     }
@@ -518,34 +501,9 @@ impl Store {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         ensure_run_exists(&transaction, run_id)?;
-        let seq = next_seq(
-            &transaction,
-            "SELECT COALESCE(MAX(seq), 0) + 1 FROM crew_feed WHERE run_id = ?1",
-            run_id,
-        )?;
-        transaction.execute(
-            "INSERT INTO crew_feed (run_id, seq, slot_id, role, kind, summary, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                run_id.as_str(),
-                seq.get(),
-                entry.slot_id.as_str(),
-                entry.role.as_str(),
-                entry.kind.as_str(),
-                entry.summary,
-                now.as_str(),
-            ],
-        )?;
+        let saved = insert_feed_entry(&transaction, run_id, entry, &now)?;
         transaction.commit()?;
-        Ok(CrewFeedEntry {
-            run_id: run_id.clone(),
-            seq,
-            slot_id: entry.slot_id.clone(),
-            role: entry.role,
-            kind: entry.kind,
-            summary: entry.summary.clone(),
-            created_at: now,
-        })
+        Ok(saved)
     }
 
     pub fn crew_feed(&self, run_id: &CrewRunId) -> Result<Vec<CrewFeedEntry>, StoreError> {
@@ -615,6 +573,52 @@ impl Store {
 
 fn ensure_exists(connection: &Connection, sql: &str, id: &str) -> rusqlite::Result<bool> {
     connection.query_row(sql, [id], |row| row.get(0))
+}
+
+impl ThreadWrite<'_> {
+    pub fn append_crew_feed(
+        &mut self,
+        run_id: &CrewRunId,
+        entry: &NewFeedEntry,
+    ) -> Result<CrewFeedEntry, StoreError> {
+        ensure_run_exists(&self.transaction, run_id)?;
+        insert_feed_entry(&self.transaction, run_id, entry, self.at())
+    }
+}
+
+fn insert_feed_entry(
+    transaction: &Transaction<'_>,
+    run_id: &CrewRunId,
+    entry: &NewFeedEntry,
+    now: &Timestamp,
+) -> Result<CrewFeedEntry, StoreError> {
+    let seq = next_seq(
+        transaction,
+        "SELECT COALESCE(MAX(seq), 0) + 1 FROM crew_feed WHERE run_id = ?1",
+        run_id,
+    )?;
+    transaction.execute(
+        "INSERT INTO crew_feed (run_id, seq, slot_id, role, kind, summary, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            run_id.as_str(),
+            seq.get(),
+            entry.slot_id.as_str(),
+            entry.role.as_str(),
+            entry.kind.as_str(),
+            entry.summary,
+            now.as_str(),
+        ],
+    )?;
+    Ok(CrewFeedEntry {
+        run_id: run_id.clone(),
+        seq,
+        slot_id: entry.slot_id.clone(),
+        role: entry.role,
+        kind: entry.kind,
+        summary: entry.summary.clone(),
+        created_at: now.clone(),
+    })
 }
 
 fn upsert_finding_in_tx(

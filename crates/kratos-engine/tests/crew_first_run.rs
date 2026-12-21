@@ -3338,6 +3338,59 @@ async fn crew_role_handoff_switches_provider_between_turns_and_informs_orchestra
 }
 
 #[tokio::test]
+async fn crew_handoff_to_codex_is_undone_when_its_warning_cannot_be_saved() {
+    let rig = TestRig::start(pass_command()).await;
+    let ctx = rig.ctx.clone();
+    let config = rig.launch_config("Hand builder off to Codex.", "handoff-warning-fails");
+    let mut run_task = tokio::spawn(async move { CrewRunner::start_and_run(&ctx, config).await });
+
+    let orch_launch = rig.wait_launch(0, &mut run_task).await;
+    let mut orch_seen = HashSet::new();
+    write_spec_and_dispatch(&rig, &orch_launch, &mut orch_seen, pass_command(), true).await;
+
+    let builder_launch = rig.wait_launch(1, &mut run_task).await;
+    let builder_id = builder_launch.thread_id();
+    let wt_path = find_builder_worktree(&rig.ctx.store, &builder_id).await;
+    let mut builder_seen = HashSet::new();
+    let (b1, _) = next_user_message(&builder_launch, &mut builder_seen).await;
+    fs::write(wt_path.join("app.txt"), "r1\n").unwrap();
+    rig.call_crew_tool(&builder_id, "ready", json!({ "summary": "R1" }))
+        .await;
+    emit_init(&builder_launch).await;
+    emit_accept_and_finish(&builder_launch, &b1).await;
+    rig.wait_launch(2, &mut run_task).await;
+
+    rusqlite::Connection::open(rig.kratos_home.join("kratos.db"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER fail_codex_warning BEFORE INSERT ON crew_feed
+             WHEN NEW.kind = 'mcp_isolation_warning'
+             BEGIN SELECT RAISE(ABORT, 'warning refused by test'); END",
+        )
+        .unwrap();
+    let (status, body) = handoff_http(
+        &rig,
+        &builder_id,
+        json!({ "provider": "codex", "model": "gpt-5.4" }),
+    )
+    .await;
+    assert_ne!(status, 200, "{body}");
+
+    let stored = rig
+        .ctx
+        .store
+        .call(move |store| store.provider_thread(&builder_id))
+        .await
+        .unwrap();
+    assert_eq!(stored.thread.provider, Provider::Claude);
+    assert_eq!(stored.ended_sessions, 0);
+
+    run_task.abort();
+    let _ = run_task.await;
+    rig.stop().await;
+}
+
+#[tokio::test]
 async fn slash_branch_name_updates_stored_worktree_branch() {
     let rig = TestRig::start(pass_command()).await;
     let ctx = rig.ctx.clone();
