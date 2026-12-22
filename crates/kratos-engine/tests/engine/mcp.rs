@@ -537,7 +537,7 @@ fn only_a_full_access_agent_decides_another_thread_s_approval() {
     for below_full_access in [&asker, &worker] {
         let (answer, refused) = decide(&mut Mcp::start(&engine, below_full_access));
         assert!(
-            refused && answer.to_string().contains("Only a Full access"),
+            refused && answer.to_string().contains("Only a Yolo"),
             "{answer}"
         );
     }
@@ -782,7 +782,7 @@ fn mcp_permissions_follow_idle_settings_until_the_first_turn_then_keep_the_turns
     let (created, refused) = mcp.tool("create_thread", child);
     assert!(
         !refused,
-        "the running Full access turn keeps its permission: {created}"
+        "the running Yolo turn keeps its permission: {created}"
     );
     assert_eq!(
         engine.client().get(&path).unwrap().body["settings"]["permission"],

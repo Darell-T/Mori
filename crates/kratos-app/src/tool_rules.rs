@@ -154,7 +154,7 @@ pub(crate) fn tool_rules_section(
     }
     section(
         "Tool rules",
-        "Your rules hold in every permission, even Full access. Default follows the thread's permission.",
+        "Your rules hold in every permission, even Yolo. Default follows the thread's permission.",
         content,
     )
 }
