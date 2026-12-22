@@ -38,6 +38,12 @@ pub struct StoredCrewRun {
     pub updated_at: Timestamp,
 }
 
+#[derive(Debug)]
+pub struct UnreadableCrewRun {
+    pub id: CrewRunId,
+    pub error: StoreError,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredCrewStep {
     pub step: serde_json::Value,
@@ -233,13 +239,21 @@ impl Store {
             .map_err(Into::into)
     }
 
-    pub fn unfinished_crew_runs(&self) -> Result<Vec<StoredCrewRun>, StoreError> {
+    pub fn unfinished_crew_runs(
+        &self,
+    ) -> Result<Vec<Result<StoredCrewRun, UnreadableCrewRun>>, StoreError> {
         let mut statement = self.connection.prepare(&format!(
             "SELECT {RUN_COLUMNS} FROM crew_runs ORDER BY created_at, id"
         ))?;
-        let rows = statement.query_map([], run_from_row)?;
+        let rows = statement.query_map([], |row| {
+            let id = CrewRunId::new(row.get(0)?);
+            Ok(run_from_row(row).map_err(|error| UnreadableCrewRun {
+                id,
+                error: error.into(),
+            }))
+        })?;
         let mut runs = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-        runs.retain(|stored| is_in_phase(&stored.run));
+        runs.retain(|run| run.as_ref().map_or(true, |stored| is_in_phase(&stored.run)));
         Ok(runs)
     }
 

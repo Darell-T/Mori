@@ -771,3 +771,58 @@ async fn resume_is_refused_while_a_crew_agent_answers_the_user() {
     rig.paused_phase(&run_id).await;
     rig.stop().await;
 }
+
+#[tokio::test]
+async fn an_unreadable_crew_is_left_alone_and_the_others_are_still_paused() {
+    let rig = TestRig::start(pass_command()).await;
+    let new_run = |id: &str| kratos_store::NewCrewRun {
+        id: CrewRunId::new(id.to_owned()),
+        workspace_id: rig.workspace_id.clone(),
+        title: "Add greeting".to_owned(),
+        prompt: "Add a greeting.".to_owned(),
+        crew_branch: id.to_owned(),
+        base_commit: "abc123".to_owned(),
+        run_dir: rig.root.path().join(id).to_string_lossy().into_owned(),
+        run: CrewRun::start(
+            CrewMembers::OrchestratorBuilderAndReviewer,
+            std::num::NonZeroU8::MIN,
+        ),
+    };
+    let (unreadable, readable) = (new_run("unreadable"), new_run("readable"));
+    let (unreadable_id, readable_id) = (unreadable.id.clone(), readable.id.clone());
+    rig.ctx
+        .store
+        .call(move |store| {
+            store.create_crew_run(&unreadable)?;
+            store.create_crew_run(&readable)
+        })
+        .await
+        .unwrap();
+    let database = rig.kratos_home.join("kratos.db");
+    let stored_row = || {
+        rusqlite::Connection::open(&database)
+            .unwrap()
+            .query_row(
+                "SELECT run_state, updated_at FROM crew_runs WHERE id = 'unreadable'",
+                [],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .unwrap()
+    };
+    rusqlite::Connection::open(&database)
+        .unwrap()
+        .execute(
+            "UPDATE crew_runs SET run_state = '{\"from\":\"a later version\"}' \
+             WHERE id = 'unreadable'",
+            [],
+        )
+        .unwrap();
+    let before = stored_row();
+
+    let rig = rig.quit_and_reopen().await;
+
+    rig.paused_phase(&readable_id).await;
+    assert_eq!(stored_row(), before);
+    assert!(rig.feed(&unreadable_id).await.is_empty());
+    rig.stop().await;
+}

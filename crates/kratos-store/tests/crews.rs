@@ -570,5 +570,41 @@ fn only_runs_with_work_in_progress_are_unfinished() {
         .unwrap();
     let unfinished = store.unfinished_crew_runs().unwrap();
     assert_eq!(unfinished.len(), 1);
-    assert_eq!(unfinished[0].id, working.id);
+    assert_eq!(unfinished[0].as_ref().unwrap().id, working.id);
+}
+
+#[test]
+fn an_unreadable_run_is_named_and_the_others_are_still_returned() {
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let workspace = seed_workspace(&mut store);
+    let working = store
+        .create_crew_run(&sample_new_run(&workspace.id))
+        .unwrap();
+    let unknown = store
+        .create_crew_run(&sample_new_run(&workspace.id))
+        .unwrap();
+    rusqlite::Connection::open(home.path().join("kratos.db"))
+        .unwrap()
+        .execute(
+            "UPDATE crew_runs SET run_state = '{\"from\":\"a later version\"}' WHERE id = ?1",
+            [unknown.id.as_str()],
+        )
+        .unwrap();
+
+    let unfinished = store.unfinished_crew_runs().unwrap();
+
+    assert_eq!(unfinished.len(), 2);
+    let readable: Vec<_> = unfinished
+        .iter()
+        .filter_map(|run| run.as_ref().ok())
+        .map(|stored| &stored.id)
+        .collect();
+    let unreadable: Vec<_> = unfinished
+        .iter()
+        .filter_map(|run| run.as_ref().err())
+        .map(|run| &run.id)
+        .collect();
+    assert_eq!(readable, [&working.id]);
+    assert_eq!(unreadable, [&unknown.id]);
 }

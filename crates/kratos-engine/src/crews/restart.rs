@@ -49,9 +49,14 @@ impl CrewRuns {
             .store
             .call(|store| store.unfinished_crew_runs())
             .await?;
-        for stored in interrupted {
-            if let Err(error) = pause_run(&self.ctx, &stored).await {
-                eprintln!("crew run {} could not be paused: {error}", stored.id);
+        for run in interrupted {
+            match run {
+                Ok(stored) => {
+                    if let Err(error) = pause_run(&self.ctx, &stored).await {
+                        report_not_paused(&stored.id, &error);
+                    }
+                }
+                Err(unreadable) => report_not_paused(&unreadable.id, &unreadable.error),
             }
         }
         Ok(())
@@ -85,6 +90,10 @@ impl CrewRuns {
             std::mem::take(&mut *self.tasks.lock().unwrap_or_else(PoisonError::into_inner));
         tasks.shutdown().await;
     }
+}
+
+fn report_not_paused(run_id: &CrewRunId, error: &dyn std::fmt::Display) {
+    eprintln!("crew run {run_id} could not be paused: {error}");
 }
 
 async fn pause_run(ctx: &CrewRunContext, stored: &StoredCrewRun) -> Result<(), CrewRunnerError> {
