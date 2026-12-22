@@ -1,7 +1,9 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use kratos_claude_client::{Launch, McpConfig, SessionId, SessionStart, SettingSource, connect};
+use kratos_claude_client::{
+    BuiltInTools, Launch, McpConfig, SessionId, SessionStart, SettingSource, connect,
+};
 use kratos_protocol::crews::CrewRole;
 use kratos_protocol::{Provider, ThreadId};
 use tokio::sync::{mpsc, oneshot};
@@ -21,6 +23,15 @@ use crate::providers::queue::QueueHost;
 use crate::providers::stops::answer_stops;
 
 const DISALLOWED_TOOLS: [&str; 2] = ["Monitor", "ReportFindings"];
+const CREW_TOOLS: [&str; 7] = [
+    "Bash",
+    "Read",
+    "Edit",
+    "Write",
+    "Glob",
+    "Grep",
+    "AskUserQuestion",
+];
 
 impl Actor {
     pub(super) async fn load(&mut self, thread_id: &ThreadId) -> Result<(), ProviderError> {
@@ -484,6 +495,10 @@ fn launch(
             ThreadKind::Crew(_) => McpConfig::Only(mcp.claude_crew_config(thread_id)),
         };
     }
+    launch.built_in_tools = match thread.kind {
+        ThreadKind::Normal => BuiltInTools::All,
+        ThreadKind::Crew(_) => BuiltInTools::Only(CREW_TOOLS.map(str::to_owned).to_vec()),
+    };
     launch.disallowed_tools = DISALLOWED_TOOLS.map(str::to_owned).to_vec();
     launch.env_set = settings.env_set.clone();
     if let ThreadKind::Crew(member) = &thread.kind
@@ -538,6 +553,34 @@ mod tests {
             thread_id: ThreadId::new("t-1".to_owned()),
             created_at: Timestamp::try_from("2026-12-20T00:00:00.000Z".to_owned()).unwrap(),
         })
+    }
+
+    #[test]
+    fn crew_threads_load_only_the_tools_a_crew_uses() {
+        let root = tempfile::tempdir().unwrap();
+        let settings = test_settings(root.path().join("kratos"), root.path().join("claude"));
+        let thread_settings = ThreadSettings::default();
+        let config = SessionConfig::of(&thread_settings);
+        let thread_id = ThreadId::new("t-1".to_owned());
+        let tools_for = |kind| {
+            let mut state = ThreadState::new(
+                root.path().to_string_lossy().into_owned(),
+                thread_settings.clone(),
+                kind,
+                NativeSession::Unrecorded(wire::new_session(&thread_id, 0)),
+            );
+            launch(&settings, &thread_id, &mut state, &config)
+                .unwrap()
+                .built_in_tools
+        };
+
+        assert_eq!(tools_for(ThreadKind::Normal), BuiltInTools::All);
+        for role in CrewRole::ALL {
+            assert_eq!(
+                tools_for(member(role)),
+                BuiltInTools::Only(CREW_TOOLS.map(str::to_owned).to_vec())
+            );
+        }
     }
 
     #[test]

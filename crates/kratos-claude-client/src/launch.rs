@@ -53,6 +53,13 @@ pub enum McpConfig {
     Only(String),
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum BuiltInTools {
+    #[default]
+    All,
+    Only(Vec<String>),
+}
+
 #[derive(Clone, Debug)]
 pub struct Launch {
     pub program: PathBuf,
@@ -63,6 +70,7 @@ pub struct Launch {
     pub setting_sources: Vec<SettingSource>,
     pub session: SessionStart,
     pub mcp_config: McpConfig,
+    pub built_in_tools: BuiltInTools,
     pub disallowed_tools: Vec<String>,
     pub env_set: Vec<(OsString, OsString)>,
     pub control_timeout: Duration,
@@ -82,6 +90,7 @@ impl Launch {
             permission_mode: PermissionMode::Default,
             setting_sources: Vec::new(),
             mcp_config: McpConfig::None,
+            built_in_tools: BuiltInTools::All,
             disallowed_tools: Vec::new(),
             env_set: Vec::new(),
             control_timeout: Duration::from_secs(30),
@@ -122,6 +131,13 @@ pub(crate) fn command_args(launch: &Launch) -> Vec<OsString> {
     }
     if launch.permission_mode == PermissionMode::BypassPermissions {
         args.push("--allow-dangerously-skip-permissions".into());
+    }
+    match &launch.built_in_tools {
+        BuiltInTools::All => {}
+        BuiltInTools::Only(tools) => {
+            args.push("--tools".into());
+            args.push(tools.join(",").into());
+        }
     }
     if !launch.disallowed_tools.is_empty() {
         args.push("--disallowedTools".into());
@@ -178,15 +194,23 @@ mod tests {
     use super::*;
     use crate::SessionId;
 
-    fn args_for(mcp_config: McpConfig) -> Vec<String> {
+    fn new_launch() -> Launch {
         let id: SessionId = "00000000-0000-4000-8000-000000000001".parse().unwrap();
-        let mut launch = Launch::new(
+        Launch::new(
             PathBuf::from("claude"),
             PathBuf::from("."),
             SessionStart::New(id),
-        );
+        )
+    }
+
+    fn args_for(mcp_config: McpConfig) -> Vec<String> {
+        let mut launch = new_launch();
         launch.mcp_config = mcp_config;
-        command_args(&launch)
+        text_args(&launch)
+    }
+
+    fn text_args(launch: &Launch) -> Vec<String> {
+        command_args(launch)
             .into_iter()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect()
@@ -196,6 +220,15 @@ mod tests {
         args.windows(2)
             .find(|pair| pair[0] == flag)
             .map(|pair| pair[1].as_str())
+    }
+
+    #[test]
+    fn built_in_tools_are_listed_only_when_limited() {
+        let mut launch = new_launch();
+        assert_eq!(flag_arg(&text_args(&launch), "--tools"), None);
+
+        launch.built_in_tools = BuiltInTools::Only(vec!["Bash".to_owned(), "Read".to_owned()]);
+        assert_eq!(flag_arg(&text_args(&launch), "--tools"), Some("Bash,Read"));
     }
 
     #[test]
