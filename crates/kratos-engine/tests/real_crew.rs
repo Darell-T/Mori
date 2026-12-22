@@ -30,6 +30,8 @@ use tokio::sync::{mpsc, oneshot};
 
 #[path = "real_crew/harder.rs"]
 mod harder;
+#[path = "real_crew/task.rs"]
+mod task;
 
 fn claude_model() -> String {
     std::env::var("KRATOS_REAL_CLAUDE_MODEL")
@@ -385,13 +387,22 @@ async fn until<Fut: Future<Output = bool>>(what: &str, mut check: impl FnMut() -
     }
 }
 
+fn crew_effort() -> Effort {
+    std::env::var("KRATOS_REAL_CREW_EFFORT").map_or(Effort::Low, |name| {
+        Effort::ALL
+            .into_iter()
+            .find(|effort| effort.as_str() == name)
+            .unwrap()
+    })
+}
+
 fn role(slot: &str, role: CrewRole, provider: Provider, model: String) -> RoleAssignment {
     RoleAssignment {
         slot_id: RosterSlotId::new(slot.to_owned()),
         role,
         provider,
         model,
-        effort: Effort::Low,
+        effort: crew_effort(),
     }
 }
 

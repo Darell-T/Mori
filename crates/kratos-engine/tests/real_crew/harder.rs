@@ -106,16 +106,16 @@ fn write_ledger_project(repo: &Path) {
     git(repo, &["commit", "-m", "a small ledger"]);
 }
 
-struct Lane {
-    name: &'static str,
-    prompt: &'static str,
-    permission: Permission,
-    makers: Provider,
-    reviewer: Provider,
+pub(super) struct Lane<'a> {
+    pub(super) name: &'static str,
+    pub(super) prompt: &'a str,
+    pub(super) permission: Permission,
+    pub(super) makers: Provider,
+    pub(super) reviewer: Provider,
 }
 
-struct LaneResult {
-    rig: RealRig,
+pub(super) struct LaneResult {
+    pub(super) rig: RealRig,
     crew: CrewRunResult,
     approvals: usize,
 }
@@ -127,9 +127,13 @@ fn model_of(provider: Provider) -> String {
     }
 }
 
-async fn run_lane(lane: Lane) -> LaneResult {
+async fn run_lane(lane: Lane<'_>) -> LaneResult {
     let rig = RealRig::start(true).await;
     write_ledger_project(&rig.repo);
+    run_lane_in(rig, lane, Duration::from_secs(900)).await
+}
+
+pub(super) async fn run_lane_in(rig: RealRig, lane: Lane<'_>, time_limit: Duration) -> LaneResult {
     let of = |slot: &str, crew_role, provider| role(slot, crew_role, provider, model_of(provider));
     let config = CrewLaunchConfig {
         workspace_id: rig.workspace_id.clone(),
@@ -145,7 +149,7 @@ async fn run_lane(lane: Lane) -> LaneResult {
     let approvals = AtomicUsize::new(0);
     let outcome = tokio::select! {
         outcome = tokio::time::timeout(
-            Duration::from_secs(900),
+            time_limit,
             CrewRunner::start_and_run(&rig.ctx, config),
         ) => outcome,
         () = accept_every_approval(&rig, &approvals) => unreachable!(),

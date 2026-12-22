@@ -1,5 +1,5 @@
 param(
-    [ValidateSet('all-claude', 'mixed', 'both', 'restart', 'harder', 'all')]
+    [ValidateSet('all-claude', 'mixed', 'both', 'restart', 'harder', 'task', 'all')]
     [string]$Lane = 'both',
     [string]$ClaudeModel = 'haiku',
     [string]$CodexModel = 'gpt-6-luna'
@@ -17,6 +17,7 @@ $filter = switch ($Lane) {
     'both' { 'reaches_ready' }
     'restart' { 'real_crew_restarted_during_the_build_and_the_review_finishes_after_resume' }
     'harder' { 'harder_crew' }
+    'task' { 'real_crew_does_a_task_in_a_clone' }
     'all' { '' }
 }
 
