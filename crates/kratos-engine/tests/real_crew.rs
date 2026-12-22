@@ -39,7 +39,7 @@ fn codex_model() -> String {
     std::env::var("KRATOS_REAL_CODEX_MODEL")
         .ok()
         .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| "gpt-5.4-mini".to_owned())
+        .unwrap_or_else(|| "gpt-6-luna".to_owned())
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -140,7 +140,7 @@ impl RealRig {
             protected: protected.clone(),
             program: claude_exe,
             release_feed: "https://downloads.claude.ai/claude-code-releases".to_owned(),
-            claude_home: user_home.expect("user home required").join(".claude"),
+            claude_home: user_home.expect("user home required"),
             env_set: Vec::new(),
             stop_timeout: Duration::from_secs(10),
             idle_close: Duration::from_secs(30 * 60),

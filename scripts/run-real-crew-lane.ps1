@@ -2,7 +2,7 @@ param(
     [ValidateSet('all-claude', 'mixed', 'both', 'restart', 'all')]
     [string]$Lane = 'both',
     [string]$ClaudeModel = 'haiku',
-    [string]$CodexModel = 'gpt-5.4-mini'
+    [string]$CodexModel = 'gpt-6-luna'
 )
 
 $ErrorActionPreference = 'Stop'
