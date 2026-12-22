@@ -3,7 +3,9 @@ use axum::extract::rejection::PathRejection;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
-use kratos_protocol::crews::{CrewRunId, CrewToolOutcome, CrewToolRequest, McpToolCatalog};
+use kratos_protocol::crews::{
+    ContractAnswerRequest, CrewRunId, CrewToolOutcome, CrewToolRequest, McpToolCatalog,
+};
 
 use super::acting;
 use super::json::read_json;
@@ -16,6 +18,17 @@ pub(super) async fn resume(
 ) -> Result<Response, ApiError> {
     let resumed = state.crew_runs.resume(path(id)?).await?;
     Ok(json_reply(StatusCode::OK, &resumed.run))
+}
+
+pub(super) async fn answer_contract(
+    State(state): State<ServerState>,
+    id: Result<Path<CrewRunId>, PathRejection>,
+    body: Body,
+) -> Result<Response, ApiError> {
+    let run_id = path(id)?;
+    let request: ContractAnswerRequest = read_json(body).await?;
+    let answered = state.crew_runs.answer_contract(run_id, request).await?;
+    Ok(json_reply(StatusCode::OK, &answered.run))
 }
 
 pub(super) async fn mcp_tools(

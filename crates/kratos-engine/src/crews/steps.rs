@@ -4,6 +4,7 @@ use kratos_protocol::crews::{CrewFeedKind, CrewRunId, Round};
 use kratos_store::{CrewFeedEntry, StoredCrewRun};
 use serde::{Deserialize, Serialize};
 
+use crate::crews::contract_change::{ContractChange, ContractProposal, ContractQuestion};
 use crate::crews::prompts::CheckReceipt;
 use crate::crews::runner::{CrewRunContext, CrewRunnerError};
 use crate::crews::tools::{CrewToolAction, current_round};
@@ -19,6 +20,7 @@ pub(super) enum CrewStep {
     Check(CheckStep),
     Review(ReviewStep),
     Decide(DecideStep),
+    AskAboutContract(ContractQuestion),
     Land,
 }
 
@@ -53,6 +55,8 @@ pub(super) struct DecideStep {
     pub test_command: String,
     pub receipt: CheckReceipt,
     pub review_summary: String,
+    #[serde(default)]
+    pub contract_change: ContractChange,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,6 +133,7 @@ pub(super) enum RoleReport {
     Ready(String),
     Review(String),
     SendBack(String),
+    ContractChangeAsked(Box<ContractProposal>),
     Done,
 }
 
@@ -144,6 +149,9 @@ impl RoleReport {
             CrewToolAction::Ready { summary } => Some(RoleReport::Ready(summary)),
             CrewToolAction::SubmitReview { summary, .. } => Some(RoleReport::Review(summary)),
             CrewToolAction::SendBack { feedback } => Some(RoleReport::SendBack(feedback)),
+            CrewToolAction::AskContractChange(proposal) => {
+                Some(RoleReport::ContractChangeAsked(proposal))
+            }
             CrewToolAction::DeclareDone { .. } => Some(RoleReport::Done),
             CrewToolAction::MalformedFailed { .. } => None,
         }

@@ -2,10 +2,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use kratos_crews::contract::{ChangeContext, Contract, TaskKind, TestReportFormat, weakenings};
 use kratos_crews::findings::{FindingReport, FindingStatus, StoredFinding, parse_stored_finding};
 use kratos_protocol::crews::{
     CrewFeedKind, CrewRole, CrewRun, CrewRunId, CrewToolOutcome, CrewToolRequest, CrewWork,
-    FindingId, LandingStep, Phase, Round, RunState,
+    FindingId, LandingStep, Phase, ProposalId, Round, RunState,
 };
 use kratos_protocol::{RequiredText, ThreadId};
 use kratos_store::{CrewMemberRecord, NewCrewFinding, NewFeedEntry, Store, StoreError};
@@ -14,6 +15,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
+use crate::crews::contract_change::ContractProposal;
 use crate::crews::prompts::END_YOUR_TURN;
 use crate::store_thread::StoreThread;
 
@@ -21,6 +23,7 @@ use crate::store_thread::StoreThread;
 enum CrewTool {
     DeclareDone,
     DispatchBuilder,
+    ProposeContractChange,
     SendBack,
     SetContract,
     Ready,
@@ -32,6 +35,7 @@ impl CrewTool {
         match self {
             CrewTool::DeclareDone => "declare_done",
             CrewTool::DispatchBuilder => "dispatch_builder",
+            CrewTool::ProposeContractChange => "propose_contract_change",
             CrewTool::SendBack => "send_back",
             CrewTool::SetContract => "set_contract",
             CrewTool::Ready => "ready",
@@ -43,6 +47,7 @@ impl CrewTool {
         match name {
             "declare_done" => Some(CrewTool::DeclareDone),
             "dispatch_builder" => Some(CrewTool::DispatchBuilder),
+            "propose_contract_change" => Some(CrewTool::ProposeContractChange),
             "send_back" => Some(CrewTool::SendBack),
             "set_contract" => Some(CrewTool::SetContract),
             "ready" => Some(CrewTool::Ready),
@@ -55,6 +60,7 @@ impl CrewTool {
         match self {
             CrewTool::DeclareDone
             | CrewTool::DispatchBuilder
+            | CrewTool::ProposeContractChange
             | CrewTool::SendBack
             | CrewTool::SetContract => CrewRole::Orchestrator,
             CrewTool::Ready => CrewRole::Builder,
@@ -72,13 +78,25 @@ impl CrewTool {
                 "Dispatch the Builder with instructions for the work.",
                 one_string_schema("instructions"),
             ),
+            CrewTool::ProposeContractChange => (
+                "Change what must pass. Give the whole new contract. Loosening a check waits for the user.",
+                json!({
+                    "type": "object",
+                    "required": ["reason", "contract"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "reason": { "type": "string", "minLength": 1 },
+                        "contract": set_contract_schema()
+                    }
+                }),
+            ),
             CrewTool::SendBack => (
                 "Send the work back to the Builder with review feedback.",
                 one_string_schema("feedback"),
             ),
             CrewTool::SetContract => (
-                "Record the Test command contract for the crew run.",
-                one_string_schema("test_command"),
+                "Record what must pass before this crew run counts as done.",
+                set_contract_schema(),
             ),
             CrewTool::Ready => (
                 "Report that the Builder's round is ready for checks and review.",
@@ -93,9 +111,10 @@ impl CrewTool {
     }
 }
 
-const ORCHESTRATOR_TOOLS: [CrewTool; 4] = [
+const ORCHESTRATOR_TOOLS: [CrewTool; 5] = [
     CrewTool::DeclareDone,
     CrewTool::DispatchBuilder,
+    CrewTool::ProposeContractChange,
     CrewTool::SendBack,
     CrewTool::SetContract,
 ];
@@ -131,6 +150,7 @@ pub enum CrewToolAction {
         version: NonZeroU32,
         test_command: String,
     },
+    AskContractChange(Box<ContractProposal>),
     DispatchBuilder {
         instructions: String,
     },
@@ -384,7 +404,7 @@ fn tool_allowed_in_run(tool: CrewTool, run: &CrewRun) -> bool {
                 )
         ),
         CrewTool::SubmitReview => matches!(phase, Phase::Reviewing { .. }),
-        CrewTool::SendBack | CrewTool::DeclareDone => {
+        CrewTool::SendBack | CrewTool::DeclareDone | CrewTool::ProposeContractChange => {
             matches!(phase, Phase::DecidingAfterReview { .. })
         }
     }
@@ -397,6 +417,31 @@ fn one_string_schema(field: &str) -> Value {
         "additionalProperties": false,
         "properties": {
             field: { "type": "string", "minLength": 1 }
+        }
+    })
+}
+
+fn set_contract_schema() -> Value {
+    let texts = json!({ "type": "array", "items": { "type": "string", "minLength": 1 } });
+    json!({
+        "type": "object",
+        "required": ["test_command"],
+        "additionalProperties": false,
+        "properties": {
+            "test_command": { "type": "string", "minLength": 1 },
+            "task_kind": {
+                "type": "string",
+                "enum": ["change", "refactor", "no_test"],
+                "description": "Defaults to change."
+            },
+            "pre_checks": texts,
+            "test_report": {
+                "type": "string",
+                "enum": ["cargo_output", "pytest_junit", "jest_json", "go_test_json", "dotnet_trx"],
+                "description": "How to read each test's name and result. Defaults to cargo_output."
+            },
+            "min_tests": { "type": "integer", "minimum": 0 },
+            "tests_allowed_to_change": texts
         }
     })
 }
@@ -453,6 +498,38 @@ fn finding_schema() -> Value {
 #[serde(deny_unknown_fields)]
 struct SetContractInput {
     test_command: RequiredText,
+    #[serde(default)]
+    task_kind: TaskKind,
+    #[serde(default)]
+    pre_checks: Vec<RequiredText>,
+    #[serde(default)]
+    test_report: TestReportFormat,
+    #[serde(default)]
+    min_tests: u32,
+    #[serde(default)]
+    tests_allowed_to_change: Vec<RequiredText>,
+}
+
+impl SetContractInput {
+    fn into_contract(self) -> Contract {
+        let texts = |items: Vec<RequiredText>| items.into_iter().map(RequiredText::into_string);
+        Contract {
+            test_command: self.test_command.into_string(),
+            task_kind: self.task_kind,
+            pre_checks: texts(self.pre_checks).collect(),
+            test_report: self.test_report,
+            min_tests: self.min_tests,
+            tests_allowed_to_change: texts(self.tests_allowed_to_change).collect(),
+            finish_line_functions: Vec::new(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProposeContractChangeInput {
+    reason: RequiredText,
+    contract: SetContractInput,
 }
 
 #[derive(Deserialize)]
@@ -490,6 +567,7 @@ struct SubmitReviewInput {
 
 enum ParsedCall {
     SetContract(SetContractInput),
+    ProposeContractChange(ProposeContractChangeInput),
     DispatchBuilder(DispatchBuilderInput),
     DeclareDone(DeclareDoneInput),
     SendBack(SendBackInput),
@@ -504,6 +582,9 @@ fn parse_input<T: DeserializeOwned>(arguments: Value) -> Result<T, String> {
 fn parse_call(tool: CrewTool, arguments: Value) -> Result<ParsedCall, String> {
     match tool {
         CrewTool::SetContract => parse_input(arguments).map(ParsedCall::SetContract),
+        CrewTool::ProposeContractChange => {
+            parse_input(arguments).map(ParsedCall::ProposeContractChange)
+        }
         CrewTool::DispatchBuilder => parse_input(arguments).map(ParsedCall::DispatchBuilder),
         CrewTool::DeclareDone => parse_input(arguments).map(ParsedCall::DeclareDone),
         CrewTool::SendBack => parse_input(arguments).map(ParsedCall::SendBack),
@@ -558,7 +639,10 @@ async fn persist_call(
     store
         .call(move |store| match parsed {
             ParsedCall::SetContract(input) => {
-                persist_set_contract(store, &member, input).map(accepted_outcome)
+                save_contract(store, &member, input.into_contract()).map(accepted_outcome)
+            }
+            ParsedCall::ProposeContractChange(input) => {
+                persist_contract_change(store, &member, input)
             }
             ParsedCall::DispatchBuilder(input) => persist_simple_feed(
                 store,
@@ -654,14 +738,56 @@ fn open_blocker_ids(
         .collect())
 }
 
-fn persist_set_contract(
+fn persist_contract_change(
     store: &mut Store,
     member: &CrewMemberRecord,
-    input: SetContractInput,
+    input: ProposeContractChangeInput,
+) -> Result<PersistOutcome, StoreError> {
+    let versions = store.contract_versions(&member.run_id)?;
+    let Some(current) = versions
+        .last()
+        .and_then(|saved| serde_json::from_value::<Contract>(saved.contract.clone()).ok())
+    else {
+        return Ok(PersistOutcome::Refused {
+            error: "This crew has no contract that can be changed.".to_owned(),
+        });
+    };
+    let mut contract = input.contract.into_contract();
+    contract
+        .finish_line_functions
+        .clone_from(&current.finish_line_functions);
+    let weakenings = weakenings(&current, &contract, ChangeContext::BuildingWithoutUserNote);
+    if weakenings.is_empty() {
+        return save_contract(store, member, contract).map(accepted_outcome);
+    }
+    let proposal = ContractProposal {
+        id: ProposalId::new(uuid::Uuid::new_v4().to_string()),
+        contract,
+        reason: input.reason.into_string(),
+        weakenings,
+    };
+    append_feed(
+        store,
+        member,
+        CrewFeedKind::QuestionAsked,
+        &proposal.question(),
+    )?;
+    Ok(PersistOutcome::Accepted {
+        result: json!({
+            "status": "waiting_for_user",
+            "message": format!("This loosens a check, so the user decides. {END_YOUR_TURN}"),
+        }),
+        action: CrewToolAction::AskContractChange(Box::new(proposal)),
+    })
+}
+
+fn save_contract(
+    store: &mut Store,
+    member: &CrewMemberRecord,
+    contract: Contract,
 ) -> Result<(Value, CrewToolAction), StoreError> {
-    let test_command = input.test_command.into_string();
-    let contract = json!({ "test_command": test_command });
-    let saved = store.record_contract_version(&member.run_id, &contract)?;
+    let saved = store.record_contract_version(&member.run_id, &json!(contract))?;
+    let test_command = contract.test_command;
     append_feed(store, member, CrewFeedKind::SetContract, &test_command)?;
     let result = json!({
         "status": "accepted",
@@ -845,6 +971,10 @@ mod tests {
         let cases = [
             ("declare_done", json!({ "summary": "done" })),
             ("dispatch_builder", json!({ "instructions": "do it" })),
+            (
+                "propose_contract_change",
+                json!({ "reason": "why", "contract": { "test_command": "cargo test" } }),
+            ),
             ("send_back", json!({ "feedback": "fix it" })),
             ("set_contract", json!({ "test_command": "cargo test" })),
             ("ready", json!({ "summary": "ready" })),

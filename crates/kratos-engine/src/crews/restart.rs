@@ -2,7 +2,9 @@ use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
 
 use kratos_crews::run::{self, RestartEvent, RunEvent};
-use kratos_protocol::crews::{CrewFeedKind, CrewRole, CrewRunId, RosterSlotId};
+use kratos_protocol::crews::{
+    ContractAnswerRequest, CrewFeedKind, CrewRole, CrewRunId, RosterSlotId,
+};
 use kratos_protocol::{
     Continuation, ContinuationState, Message, MessageStatus, Place, ThreadEventBody, ThreadId,
 };
@@ -12,6 +14,7 @@ use kratos_store::{
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 
+use crate::crews::contract_change::save_answer;
 use crate::crews::folders::{BuilderWorktree, CrewFolders, RunFolder, run_plan_path};
 use crate::crews::prompts::RepoRules;
 use crate::crews::runner::{
@@ -64,15 +67,41 @@ impl CrewRuns {
 
     pub async fn resume(&self, run_id: CrewRunId) -> Result<StoredCrewRun, CrewRunnerError> {
         let ctx = self.ctx.clone();
+        self.continue_after(
+            async move { begin_resume(&ctx, &run_id).await },
+            StepStart::AfterRestart,
+        )
+        .await
+    }
+
+    pub async fn answer_contract(
+        &self,
+        run_id: CrewRunId,
+        request: ContractAnswerRequest,
+    ) -> Result<StoredCrewRun, CrewRunnerError> {
+        let ctx = self.ctx.clone();
+        self.continue_after(
+            async move { save_answer(&ctx, &run_id, request).await },
+            StepStart::Fresh,
+        )
+        .await
+    }
+
+    async fn continue_after(
+        &self,
+        begin: impl Future<Output = Result<StoredCrewRun, CrewRunnerError>> + Send + 'static,
+        start: StepStart,
+    ) -> Result<StoredCrewRun, CrewRunnerError> {
+        let ctx = self.ctx.clone();
         let (reply, resumed) = oneshot::channel();
         {
             let mut tasks = self.tasks.lock().unwrap_or_else(PoisonError::into_inner);
             while tasks.try_join_next().is_some() {}
             tasks.spawn(async move {
-                match begin_resume(&ctx, &run_id).await {
+                match begin.await {
                     Ok(stored) => {
                         let _ = reply.send(Ok(stored.clone()));
-                        continue_run(&ctx, &stored).await;
+                        continue_run(&ctx, &stored, start).await;
                     }
                     Err(error) => {
                         let _ = reply.send(Err(error));
@@ -216,13 +245,10 @@ fn cancel_limit_wait(write: &mut ThreadWrite<'_>) -> Result<CancelledWait, Store
     Ok(cancelled.map_or(CancelledWait::NothingToCancel, CancelledWait::Cancelled))
 }
 
-async fn begin_resume(
+pub(super) async fn members_ready_to_continue(
     ctx: &CrewRunContext,
     run_id: &CrewRunId,
-) -> Result<StoredCrewRun, CrewRunnerError> {
-    let lookup = run_id.clone();
-    let stored = ctx.store.call(move |store| store.crew_run(&lookup)).await?;
-    run::apply(&stored.run, RunEvent::Restart(RestartEvent::UserResumed))?;
+) -> Result<Vec<(CrewMemberRecord, ProviderThread)>, CrewRunnerError> {
     let members = members_with_threads(ctx, run_id).await?;
     for (member, thread) in &members {
         ctx.providers
@@ -232,6 +258,17 @@ async fn begin_resume(
             return Err(CrewRunnerError::AgentBusy(member.role));
         }
     }
+    Ok(members)
+}
+
+async fn begin_resume(
+    ctx: &CrewRunContext,
+    run_id: &CrewRunId,
+) -> Result<StoredCrewRun, CrewRunnerError> {
+    let lookup = run_id.clone();
+    let stored = ctx.store.call(move |store| store.crew_run(&lookup)).await?;
+    run::apply(&stored.run, RunEvent::Restart(RestartEvent::UserResumed))?;
+    let members = members_ready_to_continue(ctx, run_id).await?;
     let entry = feed_entry(
         &members,
         role_for_error(&stored.run),
@@ -247,11 +284,9 @@ async fn begin_resume(
     .await
 }
 
-async fn continue_run(ctx: &CrewRunContext, stored: &StoredCrewRun) {
+async fn continue_run(ctx: &CrewRunContext, stored: &StoredCrewRun, start: StepStart) {
     let outcome = match restore_run(ctx, stored).await {
-        Ok((config, setup)) => drive(ctx, &config, setup, StepStart::AfterRestart)
-            .await
-            .map(drop),
+        Ok((config, setup)) => drive(ctx, &config, setup, start).await.map(drop),
         Err(error) => pause_again(ctx, stored, &error).await,
     };
     if let Err(error) = outcome {
@@ -450,7 +485,7 @@ fn required_member(
         })
 }
 
-fn feed_entry(
+pub(super) fn feed_entry(
     members: &[(CrewMemberRecord, ProviderThread)],
     role: CrewRole,
     kind: CrewFeedKind,

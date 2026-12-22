@@ -25,11 +25,11 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use kratos_protocol::routes::{
-    APPROVAL, CLAUDE_CLI, CLAUDE_CLI_UPDATE, CONTINUATION_SCHEDULE, CREW_MCP_CALL, CREW_MCP_TOOLS,
-    CREW_RESUME, EVENTS, HEALTH, MESSAGE, MESSAGE_DISCARD, MESSAGE_RETRY, MESSAGE_STEER, QUESTION,
-    THREAD, THREAD_ARCHIVE, THREAD_COMMIT, THREAD_DIFF, THREAD_EVENTS, THREAD_HANDOFF,
-    THREAD_MESSAGES, THREAD_PULL_REQUEST, THREAD_RESUME, THREAD_SETTINGS, THREAD_SKILLS,
-    THREAD_STOP, THREADS, USAGE, WORKSPACE_WORKTREES, WORKSPACES,
+    APPROVAL, CLAUDE_CLI, CLAUDE_CLI_UPDATE, CONTINUATION_SCHEDULE, CREW_CONTRACT_ANSWER,
+    CREW_MCP_CALL, CREW_MCP_TOOLS, CREW_RESUME, EVENTS, HEALTH, MESSAGE, MESSAGE_DISCARD,
+    MESSAGE_RETRY, MESSAGE_STEER, QUESTION, THREAD, THREAD_ARCHIVE, THREAD_COMMIT, THREAD_DIFF,
+    THREAD_EVENTS, THREAD_HANDOFF, THREAD_MESSAGES, THREAD_PULL_REQUEST, THREAD_RESUME,
+    THREAD_SETTINGS, THREAD_SKILLS, THREAD_STOP, THREADS, USAGE, WORKSPACE_WORKTREES, WORKSPACES,
 };
 use kratos_protocol::{ErrorBody, Health, MessageId, Provider, ThreadId};
 use kratos_store::{ProviderThread, Refusal, StoreError};
@@ -242,6 +242,7 @@ fn user_routes() -> Router<ServerState> {
         )
         .route(THREAD_RESUME, post(agents::resume))
         .route(CREW_RESUME, post(crews::resume))
+        .route(CREW_CONTRACT_ANSWER, post(crews::answer_contract))
         .route(THREAD_ARCHIVE, post(threads::archive_thread))
         .route(THREAD_HANDOFF, post(handoff::hand_off))
         .route(THREAD_DIFF, get(work::diff))
@@ -407,7 +408,9 @@ impl From<CrewRunnerError> for ApiError {
             CrewRunnerError::Refused(_) => {
                 ApiError::conflict("This crew is not waiting to be resumed after a restart.")
             }
-            busy @ CrewRunnerError::AgentBusy(_) => ApiError::conflict(busy.to_string()),
+            conflict @ (CrewRunnerError::AgentBusy(_) | CrewRunnerError::QuestionClosed) => {
+                ApiError::conflict(conflict.to_string())
+            }
             failed @ (CrewRunnerError::Folder(_)
             | CrewRunnerError::Follow(_)
             | CrewRunnerError::Git(_)

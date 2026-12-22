@@ -4,6 +4,8 @@
 )]
 #[path = "common/mod.rs"]
 mod common;
+#[path = "crew_first_run/contract_change.rs"]
+mod contract_change;
 #[path = "crew_first_run/restart.rs"]
 mod restart;
 

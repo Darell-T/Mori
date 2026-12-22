@@ -67,6 +67,12 @@ pub struct CrewMemberRecord {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SavedContractAnswer {
+    NewContract(serde_json::Value),
+    Unchanged,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContractVersion {
     pub run_id: CrewRunId,
     pub version: NonZeroU32,
@@ -273,6 +279,27 @@ impl Store {
             .ok_or_else(|| StoreError::UnknownCrewRun(run_id.clone()))
     }
 
+    pub fn answer_crew_contract<E>(
+        &mut self,
+        run_id: &CrewRunId,
+        step: &serde_json::Value,
+        answer: &SavedContractAnswer,
+        entry: &NewFeedEntry,
+        transition: impl FnOnce(&CrewRun) -> Result<CrewRun, E>,
+    ) -> Result<Result<StoredCrewRun, E>, StoreError> {
+        let now = timestamp_now()?;
+        self.change_crew_run(run_id, transition, |transaction| {
+            match answer {
+                SavedContractAnswer::NewContract(contract) => {
+                    insert_contract_version(transaction, run_id, contract, &now)?;
+                }
+                SavedContractAnswer::Unchanged => {}
+            }
+            insert_feed_entry(transaction, run_id, entry, &now)?;
+            save_step(transaction, run_id, step)
+        })
+    }
+
     pub fn advance_crew_run<E>(
         &mut self,
         run_id: &CrewRunId,
@@ -280,13 +307,7 @@ impl Store {
         transition: impl FnOnce(&CrewRun) -> Result<CrewRun, E>,
     ) -> Result<Result<StoredCrewRun, E>, StoreError> {
         self.change_crew_run(run_id, transition, |transaction| {
-            transaction.execute(
-                "UPDATE crew_runs SET step = ?1, step_starts_after =
-                   (SELECT COALESCE(MAX(seq), 0) FROM crew_feed WHERE run_id = ?2)
-                 WHERE id = ?2",
-                params![to_column(step), run_id.as_str()],
-            )?;
-            Ok(())
+            save_step(transaction, run_id, step)
         })
     }
 
@@ -399,21 +420,7 @@ impl Store {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         ensure_run_exists(&transaction, run_id)?;
-        let version = next_version(
-            &transaction,
-            "SELECT COALESCE(MAX(version), 0) + 1 FROM crew_contract_versions WHERE run_id = ?1",
-            run_id,
-        )?;
-        transaction.execute(
-            "INSERT INTO crew_contract_versions (run_id, version, contract, created_at)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![
-                run_id.as_str(),
-                version.get(),
-                to_column(contract),
-                now.as_str()
-            ],
-        )?;
+        let version = insert_contract_version(&transaction, run_id, contract, &now)?;
         transaction.commit()?;
         Ok(ContractVersion {
             run_id: run_id.clone(),
@@ -907,6 +914,44 @@ fn member_from_row(row: &Row<'_>) -> rusqlite::Result<CrewMemberRecord> {
         thread_id: ThreadId::new(row.get(3)?),
         created_at: timestamp_column(row, 4, "created_at")?,
     })
+}
+
+fn insert_contract_version(
+    transaction: &Transaction<'_>,
+    run_id: &CrewRunId,
+    contract: &serde_json::Value,
+    now: &Timestamp,
+) -> Result<NonZeroU32, StoreError> {
+    let version = next_version(
+        transaction,
+        "SELECT COALESCE(MAX(version), 0) + 1 FROM crew_contract_versions WHERE run_id = ?1",
+        run_id,
+    )?;
+    transaction.execute(
+        "INSERT INTO crew_contract_versions (run_id, version, contract, created_at)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![
+            run_id.as_str(),
+            version.get(),
+            to_column(contract),
+            now.as_str()
+        ],
+    )?;
+    Ok(version)
+}
+
+fn save_step(
+    transaction: &Transaction<'_>,
+    run_id: &CrewRunId,
+    step: &serde_json::Value,
+) -> Result<(), StoreError> {
+    transaction.execute(
+        "UPDATE crew_runs SET step = ?1, step_starts_after =
+           (SELECT COALESCE(MAX(seq), 0) FROM crew_feed WHERE run_id = ?2)
+         WHERE id = ?2",
+        params![to_column(step), run_id.as_str()],
+    )?;
+    Ok(())
 }
 
 fn contract_from_row(row: &Row<'_>) -> rusqlite::Result<ContractVersion> {

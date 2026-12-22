@@ -338,6 +338,20 @@ named_kinds!(CrewFeedKind {
     ResumedByUser = "resumed_by_user",
 });
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContractAnswer {
+    Approve,
+    KeepAsItIs,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContractAnswerRequest {
+    pub proposal_id: ProposalId,
+    pub answer: ContractAnswer,
+}
+
 named_kinds!(CrewBoardKind {
     Note = "note",
     Question = "question",

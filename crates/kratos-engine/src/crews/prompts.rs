@@ -237,7 +237,7 @@ pub fn orchestrator_after_review_prompt(
     roster: &[RosterMemberSummary],
 ) -> String {
     format!(
-        "## Review Completed (Round {})\n\n### Crew Roster\n{}\n### Auto-check Receipt\n{}\n\n### Builder Report\n{}\n\n### Review Summary\n{}\n\n### Open Findings\n{}\n\nOpen blockers: {}\n\nCall `declare_done` if Auto-check passed and open blockers is 0; otherwise call `send_back` with feedback.\n",
+        "## Review Completed (Round {})\n\n### Crew Roster\n{}\n### Auto-check Receipt\n{}\n\n### Builder Report\n{}\n\n### Review Summary\n{}\n\n### Open Findings\n{}\n\nOpen blockers: {}\n\nCall `declare_done` if Auto-check passed and open blockers is 0; otherwise call `send_back` with feedback. If a check in the contract is itself wrong, call `propose_contract_change`.\n",
         round.get(),
         format_roster(roster),
         format_check_receipt(receipt),

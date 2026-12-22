@@ -51,7 +51,7 @@ impl TestRig {
         TestRig::open(root, clock).await
     }
 
-    async fn quit_and_reopen(self) -> TestRig {
+    pub(super) async fn quit_and_reopen(self) -> TestRig {
         self.crew_runs.stop().await;
         let (root, clock) = self.close().await;
         TestRig::open(root, clock).await
@@ -103,7 +103,7 @@ impl TestRig {
         (root, clock)
     }
 
-    async fn stored_run(&self, run_id: &CrewRunId) -> kratos_store::StoredCrewRun {
+    pub(super) async fn stored_run(&self, run_id: &CrewRunId) -> kratos_store::StoredCrewRun {
         let lookup = run_id.clone();
         self.ctx
             .store
@@ -128,7 +128,7 @@ impl TestRig {
         }
     }
 
-    async fn resume_status(&self, run_id: &CrewRunId) -> u16 {
+    pub(super) async fn resume_status(&self, run_id: &CrewRunId) -> u16 {
         self.resume_as(self.client.clone(), run_id).await
     }
 
@@ -149,7 +149,7 @@ impl TestRig {
         .await
     }
 
-    async fn assert_nothing_launches(&self, launched: usize) {
+    pub(super) async fn assert_nothing_launches(&self, launched: usize) {
         tokio::time::sleep(Duration::from_millis(400)).await;
         assert_eq!(
             self.launches().len(),
@@ -158,7 +158,11 @@ impl TestRig {
         );
     }
 
-    async fn wait_for_state(&self, run_id: &CrewRunId, wanted: impl Fn(&RunState) -> bool) {
+    pub(super) async fn wait_for_state(
+        &self,
+        run_id: &CrewRunId,
+        wanted: impl Fn(&RunState) -> bool,
+    ) {
         poll_until(|| async {
             let state = self.stored_run(run_id).await.run.state;
             if wanted(&state) {
@@ -171,15 +175,15 @@ impl TestRig {
     }
 }
 
-struct Agent {
+pub(super) struct Agent {
     launch: Launch,
     seen: HashSet<String>,
     message: String,
-    text: String,
+    pub(super) text: String,
 }
 
 impl Agent {
-    async fn started(rig: &TestRig, index: usize, role: CrewRole) -> Agent {
+    pub(super) async fn started(rig: &TestRig, index: usize, role: CrewRole) -> Agent {
         let launch = rig.launch_at(index).await;
         assert_eq!(rig.role_of(&launch.thread_id()).await.1, role);
         let mut seen = HashSet::new();
@@ -193,18 +197,18 @@ impl Agent {
         }
     }
 
-    async fn next_message(&mut self) {
+    pub(super) async fn next_message(&mut self) {
         let (message, text) = next_user_message(&self.launch, &mut self.seen).await;
         self.message = message;
         self.text = text;
     }
 
-    async fn call(&self, rig: &TestRig, tool: &str, arguments: Value) {
+    pub(super) async fn call(&self, rig: &TestRig, tool: &str, arguments: Value) {
         rig.call_crew_tool(&self.launch.thread_id(), tool, arguments)
             .await;
     }
 
-    async fn finish(&self) {
+    pub(super) async fn finish(&self) {
         emit_accept_and_finish(&self.launch, &self.message).await;
     }
 
@@ -213,7 +217,7 @@ impl Agent {
         fs::write(folder.join("app.txt"), text).unwrap();
     }
 
-    async fn ready(&self, rig: &TestRig) {
+    pub(super) async fn ready(&self, rig: &TestRig) {
         self.call(rig, "ready", json!({ "summary": "Built it" }))
             .await;
         self.finish().await;
@@ -237,7 +241,7 @@ async fn launch_crew(rig: &TestRig, permission: Permission) -> (RunTask, CrewRun
     (run_task, run_id, orchestrator)
 }
 
-async fn crew_with_builder(
+pub(super) async fn crew_with_builder(
     rig: &TestRig,
     test_command: &str,
     permission: Permission,
@@ -257,7 +261,7 @@ async fn review_and_finish(rig: &TestRig, run_id: &CrewRunId, reviewer_launch: u
     declare_done(rig, run_id, &orchestrator).await;
 }
 
-async fn declare_done(rig: &TestRig, run_id: &CrewRunId, orchestrator: &Agent) {
+pub(super) async fn declare_done(rig: &TestRig, run_id: &CrewRunId, orchestrator: &Agent) {
     orchestrator
         .call(rig, "declare_done", json!({ "summary": "Done" }))
         .await;

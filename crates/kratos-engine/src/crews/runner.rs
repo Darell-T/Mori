@@ -14,8 +14,8 @@ use kratos_crews::run::{
 use kratos_process::OwnedChild;
 use kratos_protocol::crews::{
     AgentState, BreakerTrip, CrewFeedKind, CrewMembers, CrewRole, CrewRun, CrewRunId, CrewWork,
-    FindingId, NonEmpty, PartId, PartRun, PartState, Phase, PhaseSnapshot, RosterSlotId, Round,
-    RunState, UsageLimitResume, UserRequestId,
+    DecisionQuestion, FindingId, NonEmpty, PartId, PartRun, PartState, Phase, PhaseSnapshot,
+    RosterSlotId, Round, RunState, UsageLimitResume, UserRequestId,
 };
 use kratos_protocol::{
     Approval, ApprovalId, ApprovalRequest, Continuation, ContinuationState, CreateThread, Effort,
@@ -29,6 +29,7 @@ use kratos_store::{
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
+use crate::crews::contract_change::{ContractChange, ContractProposal, ContractQuestion};
 use crate::crews::folders::{
     BuilderWorktree, CrewFolderError, CrewFolders, RunFolder, copies_root, validate_segment,
 };
@@ -110,6 +111,8 @@ pub enum CrewRunnerError {
     Protocol(String),
     #[error("turn failed: {0}")]
     TurnFailed(String),
+    #[error("this question is no longer open")]
+    QuestionClosed,
     #[error("the crew's {} is still working; stop it first", .0.as_str())]
     AgentBusy(CrewRole),
 }
@@ -351,10 +354,7 @@ async fn run_step(
     match step {
         CrewStep::WritePlan => run_plan_step(ctx, config, setup, place, tool_events).await,
         CrewStep::Build(step) => run_build_step(ctx, config, setup, place, step, tool_events).await,
-        CrewStep::Commit(step) => {
-            run_commit_step(ctx, config, setup, place.round, step).await?;
-            Ok(StepResult::Ok(()))
-        }
+        CrewStep::Commit(step) => run_commit_step(ctx, config, setup, place.round, step).await,
         CrewStep::Check(step) => run_check_step(ctx, config, setup, place, step).await,
         CrewStep::Review(step) => {
             run_review_step(ctx, config, setup, place, step, tool_events).await
@@ -362,10 +362,12 @@ async fn run_step(
         CrewStep::Decide(step) => {
             run_decide_step(ctx, config, setup, place, step, tool_events).await
         }
-        CrewStep::Land => {
-            let finished = finish_run(ctx, &setup.run_id).await?;
-            Ok(StepResult::Stopped(Box::new(finished)))
+        CrewStep::AskAboutContract(_) => {
+            let run_id = setup.run_id.clone();
+            let waiting = ctx.store.call(move |store| store.crew_run(&run_id)).await?;
+            Ok(StepResult::Stopped(Box::new(waiting)))
         }
+        CrewStep::Land => finish_run(ctx, &setup.run_id).await,
     }
 }
 
@@ -933,11 +935,13 @@ fn extract_plan_reports(reports: &[RoleReport]) -> Option<(String, String)> {
         | RoleReport::Ready(_)
         | RoleReport::Review(_)
         | RoleReport::SendBack(_)
-        | RoleReport::Done => None,
+        | RoleReport::Done
+        | RoleReport::ContractChangeAsked(_) => None,
     })?;
     let instructions = reports.iter().rev().find_map(|report| match report {
         RoleReport::BuilderInstructions(instructions) => Some(instructions.clone()),
         RoleReport::TestCommand(_)
+        | RoleReport::ContractChangeAsked(_)
         | RoleReport::Ready(_)
         | RoleReport::Review(_)
         | RoleReport::SendBack(_)
@@ -1148,6 +1152,7 @@ fn extract_ready_summary(reports: &[RoleReport]) -> Option<String> {
     reports.iter().rev().find_map(|report| match report {
         RoleReport::Ready(summary) => Some(summary.clone()),
         RoleReport::TestCommand(_)
+        | RoleReport::ContractChangeAsked(_)
         | RoleReport::BuilderInstructions(_)
         | RoleReport::Review(_)
         | RoleReport::SendBack(_)
@@ -1161,7 +1166,7 @@ async fn run_commit_step(
     setup: &CrewSetup,
     round: Round,
     step: CommitStep,
-) -> Result<(), CrewRunnerError> {
+) -> Result<StepResult<()>, CrewRunnerError> {
     let message = format!("round {}: {}", round.get(), step.summary);
     commit_round(ctx, config, setup, round, &message).await?;
     advance(
@@ -1177,7 +1182,7 @@ async fn run_commit_step(
         }),
     )
     .await?;
-    Ok(())
+    Ok(StepResult::Ok(()))
 }
 
 async fn commit_round(
@@ -1260,6 +1265,7 @@ async fn run_review_step(
             test_command: step.test_command,
             receipt: step.receipt,
             review_summary: summary,
+            contract_change: ContractChange::NotAsked,
         }),
     )
     .await?;
@@ -1351,6 +1357,7 @@ fn extract_review_summary(reports: &[RoleReport]) -> Option<String> {
     reports.iter().rev().find_map(|report| match report {
         RoleReport::Review(summary) => Some(summary.clone()),
         RoleReport::TestCommand(_)
+        | RoleReport::ContractChangeAsked(_)
         | RoleReport::BuilderInstructions(_)
         | RoleReport::Ready(_)
         | RoleReport::SendBack(_)
@@ -1360,6 +1367,7 @@ fn extract_review_summary(reports: &[RoleReport]) -> Option<String> {
 
 enum DecisionOutcome {
     Done,
+    AskContractChange(Box<ContractProposal>),
     SendBack(String),
 }
 
@@ -1386,6 +1394,7 @@ async fn run_decide_step(
             findings.blockers.len(),
             &setup.roster,
         ));
+    let round_prompt = step.contract_change.round_prompt(round_prompt);
     let plan_path = setup.run_folder.plan_path();
     let prompt = role_turn_text(
         &mut setup.members.orchestrator,
@@ -1434,15 +1443,7 @@ async fn run_decide_step(
         StepResult::Ok(choice) => choice,
         StepResult::Stopped(run) => return Ok(StepResult::Stopped(run)),
     };
-    apply_decision_choice(
-        ctx,
-        config,
-        setup,
-        step.test_command,
-        choice,
-        findings.blockers,
-    )
-    .await
+    apply_decision_choice(ctx, config, setup, step, choice, findings.blockers).await
 }
 
 async fn save_plan_if_changed(
@@ -1510,13 +1511,23 @@ async fn save_plan_file_if_changed(
 }
 
 fn extract_decision_choice(reports: &[RoleReport]) -> Option<DecisionOutcome> {
-    reports.iter().rev().find_map(|report| match report {
-        RoleReport::Done => Some(DecisionOutcome::Done),
-        RoleReport::SendBack(feedback) => Some(DecisionOutcome::SendBack(feedback.clone())),
-        RoleReport::TestCommand(_)
-        | RoleReport::BuilderInstructions(_)
-        | RoleReport::Ready(_)
-        | RoleReport::Review(_) => None,
+    let asked = reports.iter().rev().find_map(|report| {
+        if let RoleReport::ContractChangeAsked(proposal) = report {
+            Some(DecisionOutcome::AskContractChange(proposal.clone()))
+        } else {
+            None
+        }
+    });
+    asked.or_else(|| {
+        reports.iter().rev().find_map(|report| match report {
+            RoleReport::Done => Some(DecisionOutcome::Done),
+            RoleReport::SendBack(feedback) => Some(DecisionOutcome::SendBack(feedback.clone())),
+            RoleReport::TestCommand(_)
+            | RoleReport::BuilderInstructions(_)
+            | RoleReport::ContractChangeAsked(_)
+            | RoleReport::Ready(_)
+            | RoleReport::Review(_) => None,
+        })
     })
 }
 
@@ -1524,81 +1535,68 @@ async fn apply_decision_choice(
     ctx: &CrewRunContext,
     config: &CrewLaunchConfig,
     setup: &CrewSetup,
-    test_command: String,
+    step: DecideStep,
     choice: DecisionOutcome,
     open_blockers: Vec<FindingId>,
 ) -> Result<StepResult<()>, CrewRunnerError> {
-    match choice {
-        DecisionOutcome::Done => {
-            let blockers = match NonEmpty::from_vec(open_blockers) {
-                Some(ids) => BlockerStatus::Open(ids),
-                None => BlockerStatus::NoneOpen,
-            };
-            match advance(
+    let (decision, next) = match choice {
+        DecisionOutcome::Done => (
+            DecisionEvent::DeclareDone {
+                auto_check: AutoCheckStatus::Passed,
+                blockers: NonEmpty::from_vec(open_blockers)
+                    .map_or(BlockerStatus::NoneOpen, BlockerStatus::Open),
+            },
+            CrewStep::Land,
+        ),
+        DecisionOutcome::AskContractChange(proposal) => (
+            DecisionEvent::AskQuestion(DecisionQuestion::WeakenContract(proposal.id.clone())),
+            CrewStep::AskAboutContract(ContractQuestion {
+                proposal: *proposal,
+                decision: step,
+            }),
+        ),
+        DecisionOutcome::SendBack(feedback) => (
+            DecisionEvent::SendBack {
+                parts: single_part(&config.builder.slot_id, PartState::WaitingForFreeBuilder),
+            },
+            CrewStep::Build(BuildStep {
+                test_command: step.test_command,
+                instructions: feedback,
+                failed_checks: 0,
+            }),
+        ),
+    };
+    let decided = RunEvent::Phase(PhaseEvent::Decision(decision));
+    let stored = match advance(ctx, &setup.run_id, [decided], next).await {
+        Err(CrewRunnerError::Refused(Refused::OpenBlockers)) => {
+            let stopped = stop_run_on_error(
                 ctx,
                 &setup.run_id,
-                [RunEvent::Phase(PhaseEvent::Decision(
-                    DecisionEvent::DeclareDone {
-                        auto_check: AutoCheckStatus::Passed,
-                        blockers,
-                    },
-                ))],
-                CrewStep::Land,
-            )
-            .await
-            {
-                Ok(_) => Ok(StepResult::Ok(())),
-                Err(CrewRunnerError::Refused(Refused::OpenBlockers)) => {
-                    let stopped = stop_run_on_error(
-                        ctx,
-                        &setup.run_id,
-                        &config.orchestrator.slot_id,
-                        CrewRole::Orchestrator,
-                        "Orchestrator tried to declare done while a blocker remained open.",
-                    )
-                    .await?;
-                    Ok(StepResult::Stopped(Box::new(stopped)))
-                }
-                Err(error) => Err(error),
-            }
-        }
-        DecisionOutcome::SendBack(feedback) => {
-            let stored = advance(
-                ctx,
-                &setup.run_id,
-                [RunEvent::Phase(PhaseEvent::Decision(
-                    DecisionEvent::SendBack {
-                        parts: single_part(
-                            &config.builder.slot_id,
-                            PartState::WaitingForFreeBuilder,
-                        ),
-                    },
-                ))],
-                CrewStep::Build(BuildStep {
-                    test_command,
-                    instructions: feedback,
-                    failed_checks: 0,
-                }),
+                &config.orchestrator.slot_id,
+                CrewRole::Orchestrator,
+                "Orchestrator tried to declare done while a blocker remained open.",
             )
             .await?;
-            if is_paused_by_breaker(&stored.run) {
-                append_feed_entry(
-                    ctx,
-                    &setup.run_id,
-                    &config.orchestrator.slot_id,
-                    CrewRole::Orchestrator,
-                    CrewFeedKind::BreakerTripped,
-                    format!(
-                        "Stopped after reaching the {}-round limit.",
-                        stored.run.round_limit.get()
-                    ),
-                )
-                .await?;
-                return Ok(StepResult::Stopped(Box::new(stored)));
-            }
-            Ok(StepResult::Ok(()))
+            return Ok(StepResult::Stopped(Box::new(stopped)));
         }
+        advanced => advanced?,
+    };
+    if !is_paused_by_breaker(&stored.run) {
+        return Ok(StepResult::Ok(()));
     }
+    append_feed_entry(
+        ctx,
+        &setup.run_id,
+        &config.orchestrator.slot_id,
+        CrewRole::Orchestrator,
+        CrewFeedKind::BreakerTripped,
+        format!(
+            "Stopped after reaching the {}-round limit.",
+            stored.run.round_limit.get()
+        ),
+    )
+    .await?;
+    Ok(StepResult::Stopped(Box::new(stored)))
 }
 
 fn is_paused_by_breaker(run: &CrewRun) -> bool {
@@ -1615,13 +1613,14 @@ fn is_paused_by_breaker(run: &CrewRun) -> bool {
 async fn finish_run(
     ctx: &CrewRunContext,
     run_id: &CrewRunId,
-) -> Result<StoredCrewRun, CrewRunnerError> {
-    transition(
+) -> Result<StepResult<()>, CrewRunnerError> {
+    let finished = transition(
         ctx,
         run_id,
         RunEvent::Phase(PhaseEvent::Landing(LandingEvent::MainUpdateReady)),
     )
-    .await
+    .await?;
+    Ok(StepResult::Stopped(Box::new(finished)))
 }
 
 async fn run_auto_check(
