@@ -33,9 +33,9 @@ use kratos_engine::store_thread::{self, StoreThread};
 use kratos_engine::usage::UsageTracker;
 use kratos_engine::worktrees::Worktrees;
 use kratos_protocol::crews::{
-    AgentState, BreakerTrip, CrewFeedKind, CrewRole, CrewRunId, CrewToolRequest, CrewWork,
-    EndReason, PartState, Phase, PhaseSnapshot, RosterSlotId, Round, RunState, UsageLimitResume,
-    UserRequestId,
+    AgentState, BreakerTrip, CrewFeedKind, CrewMembers, CrewRole, CrewRun, CrewRunId,
+    CrewToolRequest, CrewWork, EndReason, PartState, Phase, PhaseSnapshot, RosterSlotId, Round,
+    RunState, UsageLimitResume, UserRequestId,
 };
 use kratos_protocol::{
     AnswerQuestion, ApprovalDecision, ContinuationState, CreateWorkspace, DecideApproval, Effort,
@@ -851,6 +851,10 @@ async fn the_round_2_reviewer_gets_r1_to_r2_and_the_open_ids() {
 
     let orch_launch = rig.wait_launch(0, &mut run_task).await;
     assert!(orch_launch.has("--strict-mcp-config"));
+    assert_eq!(
+        orch_launch.flag_arg("--tools"),
+        Some("Bash,Read,Edit,Write,Glob,Grep,AskUserQuestion")
+    );
     let mcp_config: Value =
         serde_json::from_str(orch_launch.flag_arg("--mcp-config").unwrap()).unwrap();
     assert_eq!(mcp_config["mcpServers"]["kratos"]["alwaysLoad"], true);
@@ -943,7 +947,11 @@ async fn the_round_2_reviewer_gets_r1_to_r2_and_the_open_ids() {
     emit_init(&rev_launch).await;
     emit_accept_and_finish(&rev_launch, &r1).await;
 
-    let (u2, _) = next_user_message(&orch_launch, &mut orch_seen).await;
+    let (u2, decide_text) = next_user_message(&orch_launch, &mut orch_seen).await;
+    assert!(
+        decide_text.contains("### Builder Report\nRound 1 done"),
+        "{decide_text}"
+    );
     rig.call_crew_tool(&orch_id, "send_back", json!({ "feedback": "Fix F1" }))
         .await;
     emit_accept_and_finish(&orch_launch, &u2).await;
@@ -958,7 +966,9 @@ async fn the_round_2_reviewer_gets_r1_to_r2_and_the_open_ids() {
     assert!(rev2_text.contains("r1-buggy"), "{rev2_text}");
     assert!(rev2_text.contains("r2-fixed"), "{rev2_text}");
     assert!(!rev2_text.contains("-v1\n"), "{rev2_text}");
-    assert!(rev2_text.contains("F1"), "{rev2_text}");
+    let open_finding = "- F1 (app.txt:1): buggy greeting Fixed when: app.txt contains r2-fixed";
+    assert!(decide_text.contains(open_finding), "{decide_text}");
+    assert!(rev2_text.contains(open_finding), "{rev2_text}");
     rig.call_crew_tool(
         &rev_id,
         "submit_review",
@@ -967,7 +977,11 @@ async fn the_round_2_reviewer_gets_r1_to_r2_and_the_open_ids() {
     .await;
     emit_accept_and_finish(&rev_launch, &r2).await;
 
-    let (u3, _) = next_user_message(&orch_launch, &mut orch_seen).await;
+    let (u3, decide_text) = next_user_message(&orch_launch, &mut orch_seen).await;
+    assert!(
+        decide_text.contains("### Builder Report\nFixed F1"),
+        "{decide_text}"
+    );
     rig.call_crew_tool(
         &orch_id,
         "declare_done",

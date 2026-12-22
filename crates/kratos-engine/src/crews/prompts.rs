@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::Path;
 
+use kratos_crews::findings::FindingReport;
 use kratos_protocol::crews::{CrewRole, FindingId, RosterSlotId, Round};
 use kratos_protocol::{Effort, Provider};
 use serde::{Deserialize, Serialize};
@@ -176,23 +177,33 @@ pub struct DiffContext<'a> {
     pub text: &'a str,
 }
 
+fn format_open_findings(findings: &[(FindingId, FindingReport)]) -> String {
+    if findings.is_empty() {
+        return "none".to_owned();
+    }
+    findings
+        .iter()
+        .map(|(id, report)| {
+            format!(
+                "- {id} ({}:{}): {} Fixed when: {}",
+                report.location.path,
+                report.location.line,
+                report.problem.trim_end(),
+                report.fixed_when.trim_end(),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 pub fn reviewer_round_prompt(
     round: Round,
     prompt: &str,
     plan: &str,
     receipt: &CheckReceipt,
     diff: DiffContext<'_>,
-    open_finding_ids: &[FindingId],
+    open_findings: &[(FindingId, FindingReport)],
 ) -> String {
-    let open_line = if open_finding_ids.is_empty() {
-        "none".to_owned()
-    } else {
-        open_finding_ids
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
     let note = if round.get() > 1 {
         format!(
             "\nBase commit: `{}` (for the full `base..r{}` diff, run `git diff {}..HEAD`).\n",
@@ -204,12 +215,12 @@ pub fn reviewer_round_prompt(
         String::new()
     };
     format!(
-        "## Review Round {}\n\n### User Request (Verbatim)\n{}\n\n### Plan\n{}\n\n### Auto-check Receipt\n{}\n\n### Open Finding IDs\n{}\n\n### Diff ({})\n```diff\n{}\n```\n{}\nCall `submit_review` with typed findings and any resolved finding IDs.\n",
+        "## Review Round {}\n\n### User Request (Verbatim)\n{}\n\n### Plan\n{}\n\n### Auto-check Receipt\n{}\n\n### Open Findings\n{}\n\n### Diff ({})\n```diff\n{}\n```\n{}\nCall `submit_review` with typed findings and any resolved finding IDs.\n",
         round.get(),
         prompt,
         plan.trim_end(),
         format_check_receipt(receipt),
-        open_line,
+        format_open_findings(open_findings),
         diff.label,
         diff.text.trim_end(),
         note,
@@ -219,27 +230,20 @@ pub fn reviewer_round_prompt(
 pub fn orchestrator_after_review_prompt(
     round: Round,
     receipt: &CheckReceipt,
+    builder_report: &str,
     review_summary: &str,
-    open_finding_ids: &[FindingId],
+    open_findings: &[(FindingId, FindingReport)],
     open_blockers: usize,
     roster: &[RosterMemberSummary],
 ) -> String {
-    let open_line = if open_finding_ids.is_empty() {
-        "none".to_owned()
-    } else {
-        open_finding_ids
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
     format!(
-        "## Review Completed (Round {})\n\n### Crew Roster\n{}\n### Auto-check Receipt\n{}\n\n### Review Summary\n{}\n\nOpen findings: {}\nOpen blockers: {}\n\nCall `declare_done` if Auto-check passed and open blockers is 0; otherwise call `send_back` with feedback.\n",
+        "## Review Completed (Round {})\n\n### Crew Roster\n{}\n### Auto-check Receipt\n{}\n\n### Builder Report\n{}\n\n### Review Summary\n{}\n\n### Open Findings\n{}\n\nOpen blockers: {}\n\nCall `declare_done` if Auto-check passed and open blockers is 0; otherwise call `send_back` with feedback.\n",
         round.get(),
         format_roster(roster),
         format_check_receipt(receipt),
+        builder_report.trim_end(),
         review_summary.trim_end(),
-        open_line,
+        format_open_findings(open_findings),
         open_blockers,
     )
 }
@@ -277,6 +281,7 @@ pub fn format_check_receipt(receipt: &CheckReceipt) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kratos_crews::findings::{Kind, Location, Severity};
 
     #[test]
     fn opening_instructions_pin_prompt_include_rules_and_orchestrator_roster() {
@@ -323,13 +328,29 @@ mod tests {
     }
 
     #[test]
-    fn round_2_reviewer_prompt_includes_range_and_open_finding_ids() {
+    fn round_2_reviewer_prompt_includes_range_and_open_findings() {
         let receipt = CheckReceipt {
             command: "cargo test".to_owned(),
             outcome: CheckOutcome::Passed,
             output: "ok".to_owned(),
         };
-        let open = [FindingId::new(1).unwrap(), FindingId::new(3).unwrap()];
+        let report = |problem: &str, line| FindingReport {
+            severity: Severity::Important,
+            kind: Kind::Bug,
+            class: "logic".to_owned(),
+            location: Location {
+                path: "src/add.rs".to_owned(),
+                line,
+            },
+            problem: problem.to_owned(),
+            evidence: "add(1, 1) is 3".to_owned(),
+            fixed_when: "add(1, 1) is 2".to_owned(),
+            probes: Vec::new(),
+        };
+        let open = [
+            (FindingId::new(1).unwrap(), report("Adds one too many.", 4)),
+            (FindingId::new(3).unwrap(), report("Overflows.", 9)),
+        ];
         let text = reviewer_round_prompt(
             Round::new(2).unwrap(),
             "Add add()",
@@ -343,7 +364,9 @@ mod tests {
             &open,
         );
         assert!(text.contains("r1..r2"));
-        assert!(text.contains("F1, F3"));
+        assert!(text.contains(
+            "- F1 (src/add.rs:4): Adds one too many. Fixed when: add(1, 1) is 2\n- F3 (src/add.rs:9): Overflows."
+        ));
         assert!(text.contains("-old\n+new"));
         assert!(text.contains("base..r2"));
         assert!(text.contains("abc1234"));

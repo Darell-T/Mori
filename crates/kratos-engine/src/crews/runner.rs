@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use kratos_crews::findings::FindingStatus;
+use kratos_crews::findings::{FindingReport, FindingStatus};
 use kratos_crews::run::{
     self, AutoCheckEvent, AutoCheckStatus, BaseBranchEvent, BlockerStatus, DecisionEvent, EndEvent,
     LandingEvent, PartEvent, PhaseEvent, PlanEvent, Refused, ReviewEvent, RunEvent,
@@ -631,6 +631,10 @@ async fn populate_run_resources(
     .await;
     if result.is_err() {
         cleanup_partial_setup(ctx, run_id, run_dir, &config.project, partial).await;
+        let _ = ctx
+            .worktrees
+            .delete_unmoved_branch(&config.project, &config.crew_branch, base_commit)
+            .await;
     }
     result
 }
@@ -1316,7 +1320,7 @@ async fn build_reviewer_prompt(
         )
         .await?;
     let diff_label = diff_range_label(place.round);
-    let (open_ids, _) = open_findings(ctx, &setup.run_id).await?;
+    let findings = open_findings(ctx, &setup.run_id).await?;
     let plan = read_plan_or_last_saved(&setup.run_folder, &setup.last_saved_plan)?;
     let round_prompt = place.start.round_prompt(prompts::reviewer_round_prompt(
         place.round,
@@ -1328,7 +1332,7 @@ async fn build_reviewer_prompt(
             label: &diff_label,
             text: &diff,
         },
-        &open_ids,
+        &findings.open,
     ));
     sync_role_session(ctx, &mut setup.members.reviewer).await?;
     let full = role_turn_text(
@@ -1369,15 +1373,17 @@ async fn run_decide_step(
 ) -> Result<StepResult<()>, CrewRunnerError> {
     refresh_roster(ctx, &setup.run_id, &mut setup.roster).await?;
     sync_role_session(ctx, &mut setup.members.orchestrator).await?;
-    let (open_ids, open_blockers) = open_findings(ctx, &setup.run_id).await?;
+    let findings = open_findings(ctx, &setup.run_id).await?;
+    let builder_report = last_ready_summary(ctx, &setup.run_id).await?;
     let round_prompt = place
         .start
         .round_prompt(prompts::orchestrator_after_review_prompt(
             place.round,
             &step.receipt,
+            &builder_report,
             &step.review_summary,
-            &open_ids,
-            open_blockers.len(),
+            &findings.open,
+            findings.blockers.len(),
             &setup.roster,
         ));
     let plan_path = setup.run_folder.plan_path();
@@ -1390,7 +1396,7 @@ async fn run_decide_step(
         &setup.roster,
         round_prompt.clone(),
     );
-    let nudge_text = if open_blockers.is_empty() {
+    let nudge_text = if findings.blockers.is_empty() {
         "Call `declare_done` or `send_back` now."
     } else {
         "Blockers are still open, so `declare_done` cannot be accepted. Call `send_back` now with feedback."
@@ -1428,7 +1434,15 @@ async fn run_decide_step(
         StepResult::Ok(choice) => choice,
         StepResult::Stopped(run) => return Ok(StepResult::Stopped(run)),
     };
-    apply_decision_choice(ctx, config, setup, step.test_command, choice, open_blockers).await
+    apply_decision_choice(
+        ctx,
+        config,
+        setup,
+        step.test_command,
+        choice,
+        findings.blockers,
+    )
+    .await
 }
 
 async fn save_plan_if_changed(
@@ -2515,28 +2529,32 @@ pub(super) async fn transition_with_feed(
         .map_err(CrewRunnerError::Refused)
 }
 
+struct OpenFindings {
+    open: Vec<(FindingId, FindingReport)>,
+    blockers: Vec<FindingId>,
+}
+
 async fn open_findings(
     ctx: &CrewRunContext,
     run_id: &CrewRunId,
-) -> Result<(Vec<FindingId>, Vec<FindingId>), StoreError> {
+) -> Result<OpenFindings, StoreError> {
     let lookup = run_id.clone();
     let records = ctx
         .store
         .call(move |store| store.crew_findings(&lookup))
         .await?;
     let parsed = parse_crew_findings(&records)?;
-    let mut open = Vec::new();
-    let mut blockers = Vec::new();
-    for (finding_id, _, stored) in parsed {
-        if stored.status != FindingStatus::Open {
-            continue;
-        }
-        open.push(finding_id);
-        if stored.is_open_blocker() {
-            blockers.push(finding_id);
-        }
-    }
-    Ok((open, blockers))
+    let blockers = parsed
+        .iter()
+        .filter(|(_, _, stored)| stored.is_open_blocker())
+        .map(|(finding_id, _, _)| *finding_id)
+        .collect();
+    let open = parsed
+        .into_iter()
+        .filter(|(_, _, stored)| stored.status == FindingStatus::Open)
+        .map(|(finding_id, _, stored)| (finding_id, stored.report))
+        .collect();
+    Ok(OpenFindings { open, blockers })
 }
 
 fn single_part(builder_slot: &RosterSlotId, state: PartState) -> NonEmpty<PartRun> {
@@ -3465,6 +3483,23 @@ mod tests {
             "crew copy worktree entries remained:\n{after}"
         );
         assert_eq!(entries.len(), 2, "unexpected worktree entries:\n{after}");
+
+        fixture.finish();
+    }
+
+    #[tokio::test]
+    async fn a_crew_can_be_started_again_under_the_same_branch_after_its_setup_failed() {
+        let mut fixture = MidSetupFixture::new("run-branch-free").await;
+        fixture.config.reviewer.slot_id = fixture.config.builder.slot_id.clone();
+        let failed = fixture.run_populate().await;
+        assert!(failed.is_err(), "two members share a slot");
+
+        fixture
+            .ctx
+            .worktrees
+            .ensure_branch_free(fixture.repo.path(), &fixture.config.crew_branch)
+            .await
+            .unwrap();
 
         fixture.finish();
     }

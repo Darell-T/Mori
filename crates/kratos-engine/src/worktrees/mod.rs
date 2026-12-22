@@ -289,6 +289,24 @@ impl Worktrees {
         Ok(self.git.run(folder, &["diff", &range], git::QUICK).await?)
     }
 
+    pub(crate) async fn delete_unmoved_branch(
+        &self,
+        project: &Path,
+        branch: &str,
+        still_at: &str,
+    ) -> Result<(), PlaceError> {
+        let repository = self.repository_of(project).await?;
+        let reference = format!("refs/heads/{branch}");
+        self.git
+            .run(
+                &repository.top,
+                &["update-ref", "-d", &reference, still_at],
+                git::QUICK,
+            )
+            .await?;
+        Ok(())
+    }
+
     pub(crate) async fn remove_detached_copy(
         &self,
         project: &Path,
