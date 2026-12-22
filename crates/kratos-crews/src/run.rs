@@ -136,6 +136,7 @@ pub enum EndEvent {
 pub enum RestartEvent {
     EngineRestarted,
     UserResumed,
+    ResumeFailed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -412,12 +413,12 @@ fn apply_breaker_tripped(run: &CrewRun, trip: BreakerTrip) -> Result<CrewRun, Re
 
 fn apply_restart(run: &CrewRun, event: RestartEvent) -> Result<CrewRun, Refused> {
     match event {
-        RestartEvent::EngineRestarted => apply_engine_restarted(run),
+        RestartEvent::EngineRestarted | RestartEvent::ResumeFailed => pause_for_restart(run),
         RestartEvent::UserResumed => apply_user_resumed(run),
     }
 }
 
-fn apply_engine_restarted(run: &CrewRun) -> Result<CrewRun, Refused> {
+fn pause_for_restart(run: &CrewRun) -> Result<CrewRun, Refused> {
     with_work(run, Refused::InvalidTransition, |work| match work {
         CrewWork::InPhase(phase) => Ok((
             run.round_limit,

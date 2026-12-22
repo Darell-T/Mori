@@ -355,7 +355,7 @@ async fn run_step(
             run_commit_step(ctx, config, setup, place.round, step).await?;
             Ok(StepResult::Ok(()))
         }
-        CrewStep::Check(step) => run_check_step(ctx, config, setup, place.round, step).await,
+        CrewStep::Check(step) => run_check_step(ctx, config, setup, place, step).await,
         CrewStep::Review(step) => {
             run_review_step(ctx, config, setup, place, step, tool_events).await
         }
@@ -468,7 +468,7 @@ async fn stop_stored_run_on_error(
     stop_run_on_error(ctx, run_id, slot_id, role, reason).await
 }
 
-pub(super) async fn stop_run_on_error(
+async fn stop_run_on_error(
     ctx: &CrewRunContext,
     run_id: &CrewRunId,
     slot_id: &RosterSlotId,
@@ -946,9 +946,17 @@ async fn run_check_step(
     ctx: &CrewRunContext,
     config: &CrewLaunchConfig,
     setup: &CrewSetup,
-    round: Round,
+    place: StepPlace,
     step: CheckStep,
 ) -> Result<StepResult<()>, CrewRunnerError> {
+    let round = place.round;
+    if place.start == StepStart::AfterRestart {
+        let message = format!(
+            "round {}: changes made while the crew was paused",
+            round.get()
+        );
+        commit_round(ctx, config, setup, round, &message).await?;
+    }
     let receipt = run_auto_check(&setup.builder_worktree, &step.test_command).await?;
     match receipt.outcome {
         CheckOutcome::Passed => {
@@ -1146,9 +1154,33 @@ async fn run_commit_step(
     step: CommitStep,
 ) -> Result<(), CrewRunnerError> {
     let message = format!("round {}: {}", round.get(), step.summary);
+    commit_round(ctx, config, setup, round, &message).await?;
+    advance(
+        ctx,
+        &setup.run_id,
+        [RunEvent::Phase(PhaseEvent::Part {
+            part_id: PartId::new(SINGLE_PART_ID.to_owned()),
+            event: PartEvent::Merged,
+        })],
+        CrewStep::Check(CheckStep {
+            test_command: step.test_command,
+            failed_checks: step.failed_checks,
+        }),
+    )
+    .await?;
+    Ok(())
+}
+
+async fn commit_round(
+    ctx: &CrewRunContext,
+    config: &CrewLaunchConfig,
+    setup: &CrewSetup,
+    round: Round,
+    message: &str,
+) -> Result<(), CrewRunnerError> {
     let commit_sha = ctx
         .worktrees
-        .commit_all_if_dirty(&setup.builder_worktree.path, &message)
+        .commit_all_if_dirty(&setup.builder_worktree.path, message)
         .await?;
     let run_id = setup.run_id.clone();
     let commit = NewCrewCommit {
@@ -1165,19 +1197,6 @@ async fn run_commit_step(
         .folders
         .sync_orchestrator_copy(&ctx.worktrees, &config.crew_branch)
         .await?;
-    advance(
-        ctx,
-        &setup.run_id,
-        [RunEvent::Phase(PhaseEvent::Part {
-            part_id: PartId::new(SINGLE_PART_ID.to_owned()),
-            event: PartEvent::Merged,
-        })],
-        CrewStep::Check(CheckStep {
-            test_command: step.test_command,
-            failed_checks: step.failed_checks,
-        }),
-    )
-    .await?;
     Ok(())
 }
 

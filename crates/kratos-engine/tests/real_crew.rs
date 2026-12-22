@@ -21,7 +21,7 @@ use kratos_engine::server::{self, ClientToken, ServerState};
 use kratos_engine::store_thread;
 use kratos_engine::usage::UsageTracker;
 use kratos_engine::worktrees::Worktrees;
-use kratos_protocol::crews::{CrewFeedKind, CrewRole, CrewWork, RosterSlotId, RunState};
+use kratos_protocol::crews::{CrewFeedKind, CrewRole, CrewRunId, CrewWork, RosterSlotId, RunState};
 use kratos_protocol::{CreateWorkspace, Effort, Permission, Provider, RequiredText};
 use kratos_store::Store;
 use tempfile::TempDir;
@@ -83,12 +83,14 @@ fn init_tiny_crate(dir: &Path) {
 }
 
 struct RealRig {
-    _root: TempDir,
+    root: TempDir,
     repo: PathBuf,
     workspace_id: kratos_protocol::WorkspaceId,
     ctx: CrewRunContext,
     shutdown: Option<oneshot::Sender<()>>,
     serving: tokio::task::JoinHandle<std::io::Result<()>>,
+    store_worker: std::thread::JoinHandle<()>,
+    crew_runs: Arc<CrewRuns>,
 }
 
 impl RealRig {
@@ -96,13 +98,17 @@ impl RealRig {
         #[cfg(windows)]
         kratos_process::contain_current_process().unwrap();
         let root = tempfile::tempdir().unwrap();
+        for folder in ["kratos", "repo", "server"] {
+            fs::create_dir_all(root.path().join(folder)).unwrap();
+        }
+        init_tiny_crate(&root.path().join("repo"));
+        RealRig::open(root, include_codex).await
+    }
+
+    async fn open(root: TempDir, include_codex: bool) -> RealRig {
         let kratos_home = root.path().join("kratos");
         let repo = root.path().join("repo");
         let server_dir = root.path().join("server");
-        fs::create_dir_all(&kratos_home).unwrap();
-        fs::create_dir_all(&repo).unwrap();
-        fs::create_dir_all(&server_dir).unwrap();
-        init_tiny_crate(&repo);
 
         let user_home = std::env::home_dir();
         let codex_home = codex_home_from_env(user_home.as_deref());
@@ -110,7 +116,7 @@ impl RealRig {
 
         let raw_store = Store::open(&kratos_home).unwrap();
         let (store, jobs) = store_thread::channel();
-        std::thread::spawn(move || jobs.run(raw_store));
+        let store_worker = std::thread::spawn(move || jobs.run(raw_store));
         let hub = Hub::new(store.clone());
         let usage = UsageTracker::default();
         let token = ClientToken::issue(&kratos_home).unwrap();
@@ -180,6 +186,15 @@ impl RealRig {
         )
         .await
         .unwrap();
+        let crew_runs = Arc::new(CrewRuns::new(CrewRunContext {
+            kratos_home: kratos_home.clone(),
+            store: store.clone(),
+            hub: hub.clone(),
+            providers: providers.clone(),
+            worktrees: worktrees.clone(),
+            crew_tools: crew_tools.clone(),
+        }));
+        crew_runs.pause_after_restart().await.unwrap();
         let scheduler_handle = scheduler::start(
             hub.clone(),
             store.clone(),
@@ -198,14 +213,7 @@ impl RealRig {
             token,
             worktrees: worktrees.clone(),
             crew_tools: crew_tools.clone(),
-            crew_runs: Arc::new(CrewRuns::new(CrewRunContext {
-                kratos_home: kratos_home.clone(),
-                store: store.clone(),
-                hub: hub.clone(),
-                providers: providers.clone(),
-                worktrees: worktrees.clone(),
-                crew_tools: crew_tools.clone(),
-            })),
+            crew_runs: crew_runs.clone(),
         };
         let (shutdown, stopped) = oneshot::channel();
         let serving = tokio::spawn(server::serve(listener, state, async {
@@ -214,6 +222,9 @@ impl RealRig {
         let ws_path = repo.to_string_lossy().into_owned();
         let workspace = store
             .call(move |store| {
+                if let Some(opened_before) = store.list_workspaces()?.into_iter().next() {
+                    return Ok(opened_before);
+                }
                 store.create_workspace(&CreateWorkspace {
                     name: RequiredText::new("tiny-crew-sample").unwrap(),
                     path: RequiredText::new(&ws_path).unwrap(),
@@ -222,7 +233,7 @@ impl RealRig {
             .await
             .unwrap();
         RealRig {
-            _root: root,
+            root,
             repo,
             workspace_id: workspace.id,
             ctx: CrewRunContext {
@@ -235,6 +246,116 @@ impl RealRig {
             },
             shutdown: Some(shutdown),
             serving,
+            store_worker,
+            crew_runs,
+        }
+    }
+
+    async fn restart(self, include_codex: bool) -> RealRig {
+        self.crew_runs.stop().await;
+        let RealRig {
+            root,
+            ctx,
+            shutdown,
+            serving,
+            store_worker,
+            crew_runs,
+            ..
+        } = self;
+        ctx.providers.shutdown().await;
+        let _ = shutdown.unwrap().send(());
+        serving.await.unwrap().unwrap();
+        drop((ctx, crew_runs));
+        until("the store to close", || async {
+            store_worker.is_finished()
+        })
+        .await;
+        RealRig::open(root, include_codex).await
+    }
+
+    async fn runs(&self, workspace_id: &kratos_protocol::WorkspaceId) -> Vec<CrewRunId> {
+        let workspace_id = workspace_id.clone();
+        self.ctx
+            .store
+            .call(move |store| store.list_crew_runs(&workspace_id))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|stored| stored.id)
+            .collect()
+    }
+
+    async fn state(&self, run_id: &CrewRunId) -> RunState {
+        let run_id = run_id.clone();
+        self.ctx
+            .store
+            .call(move |store| store.crew_run(&run_id))
+            .await
+            .unwrap()
+            .run
+            .state
+    }
+
+    async fn working_roles(&self, run_id: &CrewRunId) -> Vec<CrewRole> {
+        let run_id = run_id.clone();
+        self.ctx
+            .store
+            .call(move |store| {
+                let mut working = Vec::new();
+                for member in store.crew_members(&run_id)? {
+                    let thread = store.provider_thread(&member.thread_id)?;
+                    if thread.lifecycle.running_turn().is_some() {
+                        working.push(member.role);
+                    }
+                }
+                Ok::<_, kratos_store::StoreError>(working)
+            })
+            .await
+            .unwrap()
+    }
+
+    async fn wait_until_working(&self, run_id: &CrewRunId, role: CrewRole) {
+        until(role.as_str(), || async {
+            let state = self.state(run_id).await;
+            assert!(
+                matches!(state, RunState::NoPrYet(CrewWork::InPhase(_))),
+                "the crew stopped before the {} worked: {state:?}",
+                role.as_str()
+            );
+            self.working_roles(run_id).await == [role]
+        })
+        .await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+
+    async fn assert_paused_and_quiet(&self, run_id: &CrewRunId) {
+        for _ in 0..5 {
+            let state = self.state(run_id).await;
+            assert!(
+                matches!(state, RunState::NoPrYet(CrewWork::PausedByRestart { .. })),
+                "{state:?}"
+            );
+            assert_eq!(self.working_roles(run_id).await, []);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+
+    async fn print_feed(&self, run_id: &CrewRunId) {
+        let run_id = run_id.clone();
+        let feed = self
+            .ctx
+            .store
+            .call(move |store| store.crew_feed(&run_id))
+            .await
+            .unwrap();
+        for entry in feed {
+            println!(
+                "{} {} {}: {}",
+                entry.created_at.as_str(),
+                entry.role.as_str(),
+                entry.kind.as_str(),
+                entry.summary
+            );
         }
     }
 
@@ -244,6 +365,17 @@ impl RealRig {
             let _ = sender.send(());
         }
         let _ = self.serving.await;
+    }
+}
+
+async fn until<Fut: Future<Output = bool>>(what: &str, mut check: impl FnMut() -> Fut) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
+    while !check().await {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "waited too long for {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
@@ -299,6 +431,7 @@ async fn real_crew_all_claude_adds_a_function_and_reaches_ready() {
         reviewer: role("reviewer", CrewRole::Reviewer, Provider::Claude, model),
     };
     let result = CrewRunner::start_and_run(&rig.ctx, config).await.unwrap();
+    rig.print_feed(&result.run.id).await;
     assert_clean_branch_and_commits(&result, "add-farewell");
     let run_id = result.run.id;
     let commits = rig
@@ -335,6 +468,7 @@ async fn real_crew_mixed_claude_builder_and_codex_reviewer_reaches_ready() {
         reviewer: role("reviewer", CrewRole::Reviewer, Provider::Codex, codex),
     };
     let result = CrewRunner::start_and_run(&rig.ctx, config).await.unwrap();
+    rig.print_feed(&result.run.id).await;
     assert_clean_branch_and_commits(&result, "add-helper");
     let run_id = result.run.id;
     let feed = rig
@@ -348,5 +482,73 @@ async fn real_crew_mixed_claude_builder_and_codex_reviewer_reaches_ready() {
             .any(|entry| entry.kind == CrewFeedKind::McpIsolationWarning),
         "mixed lane must record Codex MCP isolation warning"
     );
+    rig.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "costs real Claude/Codex usage; run via scripts/run-real-crew-lane.ps1"]
+async fn real_crew_restarted_during_the_build_and_the_review_finishes_after_resume() {
+    let rig = RealRig::start(true).await;
+    let claude = claude_model();
+    let config = CrewLaunchConfig {
+        workspace_id: rig.workspace_id.clone(),
+        project: rig.repo.clone(),
+        title: "Add double helper".to_owned(),
+        prompt: "Add `pub fn double(n: i32) -> i32` with a unit test, and run `cargo test`."
+            .to_owned(),
+        crew_branch: "add-double".to_owned(),
+        permission: Permission::FullAccess,
+        orchestrator: role(
+            "orchestrator",
+            CrewRole::Orchestrator,
+            Provider::Claude,
+            claude.clone(),
+        ),
+        builder: role("builder", CrewRole::Builder, Provider::Claude, claude),
+        reviewer: role(
+            "reviewer",
+            CrewRole::Reviewer,
+            Provider::Codex,
+            codex_model(),
+        ),
+    };
+    let ctx = rig.ctx.clone();
+    let workspace_id = rig.workspace_id.clone();
+    let run_task = tokio::spawn(async move { CrewRunner::start_and_run(&ctx, config).await });
+    until("the crew to be saved", || async {
+        !rig.runs(&workspace_id).await.is_empty()
+    })
+    .await;
+    let run_id = rig.runs(&workspace_id).await.remove(0);
+
+    rig.wait_until_working(&run_id, CrewRole::Orchestrator)
+        .await;
+    rig.wait_until_working(&run_id, CrewRole::Builder).await;
+    run_task.abort();
+    until("the crew task to stop", || async { run_task.is_finished() }).await;
+    let rig = rig.restart(true).await;
+    rig.assert_paused_and_quiet(&run_id).await;
+    rig.crew_runs.resume(run_id.clone()).await.unwrap();
+
+    rig.wait_until_working(&run_id, CrewRole::Reviewer).await;
+    let rig = rig.restart(true).await;
+    rig.assert_paused_and_quiet(&run_id).await;
+    rig.crew_runs.resume(run_id.clone()).await.unwrap();
+
+    until("the crew to stop working", || async {
+        !matches!(
+            rig.state(&run_id).await,
+            RunState::NoPrYet(CrewWork::InPhase(_))
+        )
+    })
+    .await;
+    rig.print_feed(&run_id).await;
+    assert_eq!(
+        rig.state(&run_id).await,
+        RunState::NoPrYet(CrewWork::Finished)
+    );
+    let added = git(&rig.repo, &["show", "add-double:src/lib.rs"]);
+    println!("{added}");
+    assert!(added.contains("pub fn double"), "{added}");
     rig.stop().await;
 }

@@ -576,26 +576,24 @@ async fn restarts_in_review_and_after_the_decision_keep_findings_rounds_and_comm
     rig.stop().await;
 }
 
-async fn assert_resume_stops_the_crew(rig: &TestRig, run_id: &CrewRunId, why: &str) {
+async fn assert_resume_leaves_the_crew_paused(rig: &TestRig, run_id: &CrewRunId, why: &str) {
     assert_eq!(rig.resume_status(run_id).await, 200);
-    rig.wait_for_state(run_id, |state| {
-        matches!(
-            state,
-            RunState::Ended {
-                reason: EndReason::StoppedOnError,
-                ..
-            }
-        )
+    poll_until(|| async {
+        let feed = rig.feed(run_id).await;
+        let last = feed.last().unwrap();
+        if last.kind == CrewFeedKind::PausedByRestart && last.summary.contains(why) {
+            Ok(())
+        } else {
+            Err(format!("the feed ends with {last:?}"))
+        }
     })
     .await;
-    let feed = rig.feed(run_id).await;
-    let last = feed.last().unwrap();
-    assert_eq!(last.kind, CrewFeedKind::RunStopped);
-    assert!(last.summary.contains(why), "{}", last.summary);
+    rig.paused_phase(run_id).await;
+    rig.assert_nothing_launches(2).await;
 }
 
 #[tokio::test]
-async fn a_missing_builder_folder_stops_the_crew_and_says_why() {
+async fn a_missing_builder_folder_keeps_the_crew_paused_and_says_why() {
     let rig = TestRig::start(pass_command()).await;
     let (run_task, run_id, _, builder) =
         crew_with_builder(&rig, pass_command(), Permission::FullAccess).await;
@@ -603,22 +601,124 @@ async fn a_missing_builder_folder_stops_the_crew_and_says_why() {
     let rig = rig.crash_and_reopen(&run_task).await;
     fs::remove_dir_all(&folder).unwrap();
     let name = folder.file_name().unwrap().to_string_lossy().into_owned();
-    assert_resume_stops_the_crew(&rig, &run_id, &name).await;
-    rig.assert_nothing_launches(2).await;
+    assert_resume_leaves_the_crew_paused(&rig, &run_id, &name).await;
     rig.stop().await;
 }
 
 #[tokio::test]
-async fn a_builder_folder_on_another_branch_stops_the_crew_and_says_why() {
+async fn a_builder_folder_on_another_branch_keeps_the_crew_paused_until_it_is_switched_back() {
     let rig = TestRig::start(pass_command()).await;
     let (run_task, run_id, _, builder) =
         crew_with_builder(&rig, pass_command(), Permission::FullAccess).await;
     let folder = find_builder_worktree(&rig.ctx.store, &builder.launch.thread_id()).await;
     let rig = rig.crash_and_reopen(&run_task).await;
     git(&folder, &["checkout", "-b", "elsewhere"]);
-    assert_resume_stops_the_crew(&rig, &run_id, "on branch elsewhere, not greet").await;
-    rig.assert_nothing_launches(2).await;
+    let why = "on branch elsewhere, not greet";
+    assert_resume_leaves_the_crew_paused(&rig, &run_id, why).await;
+
+    git(&folder, &["checkout", "greet"]);
+    assert_eq!(rig.resume_status(&run_id).await, 200);
+    let builder = Agent::started(&rig, 2, CrewRole::Builder).await;
+    builder.write_app(&rig, "hello\n").await;
+    builder.ready(&rig).await;
+    review_and_finish(&rig, &run_id, 3).await;
     rig.stop().await;
+}
+
+#[tokio::test]
+async fn changes_made_while_paused_in_the_tests_are_committed_before_the_tests_run_again() {
+    let rig = TestRig::start(pass_command()).await;
+    let marker = rig.root.path().join("go");
+    let command = check_that_hangs_until(&marker);
+    let (run_task, run_id, _, builder) =
+        crew_with_builder(&rig, &command, Permission::FullAccess).await;
+    builder.write_app(&rig, "broken\n").await;
+    builder.ready(&rig).await;
+    rig.wait_for_state(&run_id, |state| {
+        matches!(
+            state,
+            RunState::NoPrYet(CrewWork::InPhase(Phase::AutoCheck { .. }))
+        )
+    })
+    .await;
+
+    let rig = rig.crash_and_reopen(&run_task).await;
+    fs::write(&marker, "").unwrap();
+    builder.write_app(&rig, "fixed\n").await;
+    assert_eq!(rig.resume_status(&run_id).await, 200);
+    let reviewer = Agent::started(&rig, 2, CrewRole::Reviewer).await;
+    assert!(reviewer.text.contains("+fixed"), "{}", reviewer.text);
+    assert_eq!(git(&rig.repo, &["show", "greet:app.txt"]), "fixed");
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn a_message_still_queued_at_the_restart_becomes_a_draft_and_the_feed_says_so() {
+    let rig = TestRig::start(pass_command()).await;
+    let (run_task, run_id, _, builder) =
+        crew_with_builder(&rig, pass_command(), Permission::FullAccess).await;
+    emit_accept(&builder.launch, &builder.message).await;
+    let builder_id = builder.launch.thread_id();
+    let sent = send_to(&rig, &builder_id, "Use British spelling").await;
+    assert!(sent < 300);
+
+    let rig = rig.crash_and_reopen(&run_task).await;
+    let drafts = rig
+        .ctx
+        .store
+        .call(move |store| store.drafts(&builder_id))
+        .await
+        .unwrap();
+    assert_eq!(drafts.len(), 1);
+    let feed = rig.feed(&run_id).await;
+    let paused = &feed.last().unwrap().summary;
+    assert!(paused.contains("are now drafts"), "{paused}");
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn a_spec_deleted_while_paused_is_written_back_from_the_saved_copy() {
+    let rig = TestRig::start(pass_command()).await;
+    let (run_task, run_id, orchestrator) = launch_crew(&rig, Permission::FullAccess).await;
+    let spec_path = kratos_engine::crews::run_spec_path(&rig.kratos_home, &run_id);
+    fs::write(&spec_path, "# Greet people\n").unwrap();
+    orchestrator.dispatch(&rig, pass_command()).await;
+    Agent::started(&rig, 1, CrewRole::Builder).await;
+
+    let rig = rig.crash_and_reopen(&run_task).await;
+    fs::remove_file(&spec_path).unwrap();
+    assert_eq!(rig.resume_status(&run_id).await, 200);
+    let builder = Agent::started(&rig, 2, CrewRole::Builder).await;
+    assert!(builder.text.contains("# Greet people"), "{}", builder.text);
+    assert_eq!(fs::read_to_string(&spec_path).unwrap(), "# Greet people\n");
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn resume_waits_for_a_missing_provider_instead_of_ending_the_crew() {
+    let rig = TestRig::start(pass_command()).await;
+    let (run_task, run_id, _, _) =
+        crew_with_builder(&rig, pass_command(), Permission::FullAccess).await;
+    let rig = rig.crash_and_reopen(&run_task).await;
+    let mut without_claude = rig.ctx.clone();
+    without_claude.providers.claude = Err("Claude is not installed".to_owned());
+    let refused = CrewRuns::new(without_claude).resume(run_id.clone()).await;
+    assert!(
+        matches!(refused, Err(CrewRunnerError::Unavailable(_))),
+        "{refused:?}"
+    );
+    rig.paused_phase(&run_id).await;
+    assert_eq!(rig.resume_status(&run_id).await, 200);
+    Agent::started(&rig, 2, CrewRole::Builder).await;
+    rig.stop().await;
+}
+
+async fn send_to(rig: &TestRig, thread_id: &ThreadId, text: &str) -> u16 {
+    let (client, route) = (rig.client.clone(), routes::thread_messages(thread_id));
+    let message = json!({ "input": [{ "type": "text", "text": text }] });
+    tokio::task::spawn_blocking(move || client.post(&route, &message).unwrap().status)
+        .await
+        .unwrap()
 }
 
 #[tokio::test]
@@ -649,18 +749,7 @@ async fn resume_is_refused_while_a_crew_agent_answers_the_user() {
         crew_with_builder(&rig, pass_command(), Permission::FullAccess).await;
     let rig = rig.crash_and_reopen(&run_task).await;
     let builder_id = builder.launch.thread_id();
-    let (client, route) = (rig.client.clone(), routes::thread_messages(&builder_id));
-    let sent = tokio::task::spawn_blocking(move || {
-        client
-            .post(
-                &route,
-                &json!({ "input": [{ "type": "text", "text": "How far did you get?" }] }),
-            )
-            .unwrap()
-    })
-    .await
-    .unwrap();
-    assert!(sent.status < 300, "{:?}", sent.body);
+    assert!(send_to(&rig, &builder_id, "How far did you get?").await < 300);
     let answering = Agent::started(&rig, 2, CrewRole::Builder).await;
     emit_accept(&answering.launch, &answering.message).await;
     poll_until(|| async {

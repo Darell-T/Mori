@@ -1,5 +1,5 @@
 param(
-    [ValidateSet('all-claude', 'mixed', 'both')]
+    [ValidateSet('all-claude', 'mixed', 'both', 'restart', 'all')]
     [string]$Lane = 'both',
     [string]$ClaudeModel = 'haiku',
     [string]$CodexModel = 'gpt-5.4-mini'
@@ -14,7 +14,9 @@ $env:KRATOS_REAL_CODEX_MODEL = $CodexModel
 $filter = switch ($Lane) {
     'all-claude' { 'real_crew_all_claude_adds_a_function_and_reaches_ready' }
     'mixed' { 'real_crew_mixed_claude_builder_and_codex_reviewer_reaches_ready' }
-    'both' { '' }
+    'both' { 'reaches_ready' }
+    'restart' { 'real_crew_restarted_during_the_build_and_the_review_finishes_after_resume' }
+    'all' { '' }
 }
 
 $cargoArgs = @('test', '-p', 'kratos-engine', '--test', 'real_crew', '--locked')

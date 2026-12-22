@@ -4,7 +4,7 @@ use std::sync::{Mutex, PoisonError};
 use kratos_crews::run::{self, RestartEvent, RunEvent};
 use kratos_protocol::crews::{CrewFeedKind, CrewRole, CrewRunId, RosterSlotId};
 use kratos_protocol::{
-    Continuation, ContinuationState, MessageStatus, Place, ThreadEventBody, ThreadId,
+    Continuation, ContinuationState, Message, MessageStatus, Place, ThreadEventBody, ThreadId,
 };
 use kratos_store::{
     CrewMemberRecord, NewFeedEntry, ProviderThread, StoreError, StoredCrewRun, ThreadWrite,
@@ -18,13 +18,14 @@ use crate::crews::runner::{
     CrewLaunchConfig, CrewMembersRuntime, CrewRunContext, CrewRunnerError, CrewSetup,
     RoleAssignment, RoleSession, SavedSpec, drive, requests_waiting_on_user,
     resolved_request_event, role_for_error, role_runtime_from_thread, roster_summary,
-    stop_run_on_error, transition_with_feed,
+    transition_with_feed,
 };
 use crate::crews::steps::StepStart;
 use crate::worktrees::check_still_there;
 
 const PAUSED_SUMMARY: &str =
     "Kratos restarted while this crew was working. Resume the crew to continue.";
+const DRAFTED_SUMMARY: &str = "Messages that were still waiting to be sent are now drafts.";
 const RESUMED_SUMMARY: &str = "The crew continues where it stopped.";
 const CONTINUATION_CANCELLED: &str =
     "Kratos restarted, so the crew waits until you resume it instead";
@@ -89,38 +90,49 @@ impl CrewRuns {
 async fn pause_run(ctx: &CrewRunContext, stored: &StoredCrewRun) -> Result<(), CrewRunnerError> {
     let members = members_with_threads(ctx, &stored.id).await?;
     let crew_thread = thread_of(&members, CrewRole::Orchestrator);
+    let mut drafts = Vec::new();
     for (member, thread) in &members {
         if thread.lifecycle.is_archived() {
             continue;
         }
-        let cancelled = settle_member_thread(ctx, &member.thread_id).await?;
+        let settled = settle_member_thread(ctx, &member.thread_id).await?;
+        drafts.extend(settled.drafts);
         if let (CancelledWait::Cancelled(continuation), Some(crew_thread)) =
-            (cancelled, &crew_thread)
+            (settled.cancelled, &crew_thread)
         {
-            let event = ThreadEventBody::CrewContinuationChanged {
-                run_id: stored.id.clone(),
-                role: member.role,
-                slot_id: member.slot_id.clone(),
-                thread_id: member.thread_id.clone(),
-                continuation: Box::new(continuation),
-            };
-            ctx.hub.append(crew_thread.clone(), event).await?;
+            show_cancelled_wait(ctx, member, crew_thread, continuation).await?;
         }
     }
     close_crew_requests(ctx, stored, &members).await?;
-    let entry = feed_entry(
-        &members,
-        role_for_error(&stored.run),
-        CrewFeedKind::PausedByRestart,
-        PAUSED_SUMMARY,
-    );
-    transition_with_feed(
-        ctx,
-        &stored.id,
-        RunEvent::Restart(RestartEvent::EngineRestarted),
-        entry,
-    )
-    .await?;
+    let summary = if drafts.is_empty() {
+        PAUSED_SUMMARY.to_owned()
+    } else {
+        format!("{PAUSED_SUMMARY} {DRAFTED_SUMMARY}")
+    };
+    let role = role_for_error(&stored.run);
+    let entry = feed_entry(&members, role, CrewFeedKind::PausedByRestart, &summary);
+    let restarted = RunEvent::Restart(RestartEvent::EngineRestarted);
+    transition_with_feed(ctx, &stored.id, restarted, entry).await?;
+    Ok(())
+}
+
+async fn show_cancelled_wait(
+    ctx: &CrewRunContext,
+    member: &CrewMemberRecord,
+    crew_thread: &ThreadId,
+    continuation: Continuation,
+) -> Result<(), CrewRunnerError> {
+    if member.thread_id == *crew_thread {
+        return Ok(());
+    }
+    let event = ThreadEventBody::CrewContinuationChanged {
+        run_id: member.run_id.clone(),
+        role: member.role,
+        slot_id: member.slot_id.clone(),
+        thread_id: member.thread_id.clone(),
+        continuation: Box::new(continuation),
+    };
+    ctx.hub.append(crew_thread.clone(), event).await?;
     Ok(())
 }
 
@@ -136,6 +148,9 @@ async fn close_crew_requests(
     ) else {
         return Ok(());
     };
+    if asker.thread_id == crew_thread {
+        return Ok(());
+    }
     for request in requests_waiting_on_user(&stored.run) {
         let event =
             resolved_request_event(&stored.id, role, &asker.slot_id, &asker.thread_id, request);
@@ -149,15 +164,20 @@ enum CancelledWait {
     Cancelled(Continuation),
 }
 
+struct SettledThread {
+    cancelled: CancelledWait,
+    drafts: Vec<Message>,
+}
+
 async fn settle_member_thread(
     ctx: &CrewRunContext,
     thread_id: &ThreadId,
-) -> Result<CancelledWait, StoreError> {
+) -> Result<SettledThread, StoreError> {
     Ok(ctx
         .hub
         .write(thread_id.clone(), |write| {
             let cancelled = cancel_limit_wait(write)?;
-            write.draft_queued_messages()?;
+            let drafts = write.draft_queued_messages()?;
             for message in write.pending_messages()? {
                 if matches!(
                     message.status,
@@ -167,7 +187,7 @@ async fn settle_member_thread(
                 }
             }
             write.resume()?;
-            Ok(cancelled)
+            Ok(SettledThread { cancelled, drafts })
         })
         .await?
         .value)
@@ -223,22 +243,24 @@ async fn continue_run(ctx: &CrewRunContext, stored: &StoredCrewRun) {
         Ok((config, setup)) => drive(ctx, &config, setup, StepStart::AfterRestart)
             .await
             .map(drop),
-        Err(error) => stop_unrestorable_run(ctx, stored, &error).await,
+        Err(error) => pause_again(ctx, stored, &error).await,
     };
     if let Err(error) = outcome {
-        eprintln!("crew run {} stopped: {error}", stored.id);
+        eprintln!("crew run {} could not go on: {error}", stored.id);
     }
 }
 
-async fn stop_unrestorable_run(
+async fn pause_again(
     ctx: &CrewRunContext,
     stored: &StoredCrewRun,
     error: &CrewRunnerError,
 ) -> Result<(), CrewRunnerError> {
     let members = members_with_threads(ctx, &stored.id).await?;
     let role = role_for_error(&stored.run);
-    let reason = format!("The crew could not continue after the restart: {error}");
-    stop_run_on_error(ctx, &stored.id, &slot_of(&members, role), role, &reason).await?;
+    let reason = format!("The crew could not continue: {error}. Fix this, then resume the crew.");
+    let entry = feed_entry(&members, role, CrewFeedKind::PausedByRestart, &reason);
+    let failed = RunEvent::Restart(RestartEvent::ResumeFailed);
+    transition_with_feed(ctx, &stored.id, failed, entry).await?;
     Ok(())
 }
 
