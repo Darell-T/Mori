@@ -184,8 +184,13 @@ fn format_open_findings(findings: &[(FindingId, FindingReport)]) -> String {
     findings
         .iter()
         .map(|(id, report)| {
+            let weight = if report.can_block() {
+                "blocker"
+            } else {
+                "not a blocker"
+            };
             format!(
-                "- {id} ({}:{}): {} Fixed when: {}",
+                "- {id}, {weight} ({}:{}): {} Fixed when: {}",
                 report.location.path,
                 report.location.line,
                 report.problem.trim_end(),
@@ -365,7 +370,7 @@ mod tests {
         );
         assert!(text.contains("r1..r2"));
         assert!(text.contains(
-            "- F1 (src/add.rs:4): Adds one too many. Fixed when: add(1, 1) is 2\n- F3 (src/add.rs:9): Overflows."
+            "- F1, blocker (src/add.rs:4): Adds one too many. Fixed when: add(1, 1) is 2\n- F3, blocker (src/add.rs:9): Overflows."
         ));
         assert!(text.contains("-old\n+new"));
         assert!(text.contains("base..r2"));

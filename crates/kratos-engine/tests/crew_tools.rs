@@ -1032,7 +1032,7 @@ async fn tools_are_refused_in_the_wrong_step_or_after_run_ended() {
 fn action_kind(action: &CrewToolAction) -> &'static str {
     match action {
         CrewToolAction::SetContract { .. } => "set_contract",
-        CrewToolAction::AskContractChange(_) => "propose_contract_change",
+        CrewToolAction::AskContractChange => "propose_contract_change",
         CrewToolAction::DispatchBuilder { .. } => "dispatch_builder",
         CrewToolAction::Ready { .. } => "ready",
         CrewToolAction::SubmitReview { .. } => "submit_review",

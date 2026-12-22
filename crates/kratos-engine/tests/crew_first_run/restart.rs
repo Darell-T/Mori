@@ -1,6 +1,6 @@
 use super::*;
 
-type RunTask = tokio::task::JoinHandle<Result<CrewRunResult, CrewRunnerError>>;
+pub(super) type RunTask = tokio::task::JoinHandle<Result<CrewRunResult, CrewRunnerError>>;
 
 const RESTARTED: &str = "Kratos restarted while this step was in progress";
 
@@ -30,7 +30,7 @@ impl SavedDatabase {
 }
 
 impl TestRig {
-    async fn crash_and_reopen(self, run_task: &RunTask) -> TestRig {
+    pub(super) async fn crash_and_reopen(self, run_task: &RunTask) -> TestRig {
         run_task.abort();
         poll_until(|| async {
             if run_task.is_finished() {
@@ -176,9 +176,9 @@ impl TestRig {
 }
 
 pub(super) struct Agent {
-    launch: Launch,
+    pub(super) launch: Launch,
     seen: HashSet<String>,
-    message: String,
+    pub(super) message: String,
     pub(super) text: String,
 }
 
@@ -717,7 +717,7 @@ async fn resume_waits_for_a_missing_provider_instead_of_ending_the_crew() {
     rig.stop().await;
 }
 
-async fn send_to(rig: &TestRig, thread_id: &ThreadId, text: &str) -> u16 {
+pub(super) async fn send_to(rig: &TestRig, thread_id: &ThreadId, text: &str) -> u16 {
     let (client, route) = (rig.client.clone(), routes::thread_messages(thread_id));
     let message = json!({ "input": [{ "type": "text", "text": text }] });
     tokio::task::spawn_blocking(move || client.post(&route, &message).unwrap().status)

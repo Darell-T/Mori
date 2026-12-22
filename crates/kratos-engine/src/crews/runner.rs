@@ -15,7 +15,7 @@ use kratos_process::OwnedChild;
 use kratos_protocol::crews::{
     AgentState, BreakerTrip, CrewFeedKind, CrewMembers, CrewRole, CrewRun, CrewRunId, CrewWork,
     DecisionQuestion, FindingId, NonEmpty, PartId, PartRun, PartState, Phase, PhaseSnapshot,
-    RosterSlotId, Round, RunState, UsageLimitResume, UserRequestId,
+    ProposalId, RosterSlotId, Round, RunState, UsageLimitResume, UserRequestId,
 };
 use kratos_protocol::{
     Approval, ApprovalId, ApprovalRequest, Continuation, ContinuationState, CreateThread, Effort,
@@ -29,7 +29,7 @@ use kratos_store::{
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
-use crate::crews::contract_change::{ContractChange, ContractProposal, ContractQuestion};
+use crate::crews::contract_change::{ContractChange, is_asking};
 use crate::crews::folders::{
     BuilderWorktree, CrewFolderError, CrewFolders, RunFolder, copies_root, validate_segment,
 };
@@ -111,6 +111,8 @@ pub enum CrewRunnerError {
     Protocol(String),
     #[error("turn failed: {0}")]
     TurnFailed(String),
+    #[error("resume the crew first, then answer its question")]
+    ResumeFirst,
     #[error("this question is no longer open")]
     QuestionClosed,
     #[error("the crew's {} is still working; stop it first", .0.as_str())]
@@ -362,10 +364,8 @@ async fn run_step(
         CrewStep::Decide(step) => {
             run_decide_step(ctx, config, setup, place, step, tool_events).await
         }
-        CrewStep::AskAboutContract(_) => {
-            let run_id = setup.run_id.clone();
-            let waiting = ctx.store.call(move |store| store.crew_run(&run_id)).await?;
-            Ok(StepResult::Stopped(Box::new(waiting)))
+        CrewStep::AskAboutContract(question) => {
+            wait_for_contract_answer(ctx, &setup.run_id, question.proposal.id).await
         }
         CrewStep::Land => finish_run(ctx, &setup.run_id).await,
     }
@@ -526,9 +526,14 @@ fn validate_launch_config(config: &CrewLaunchConfig) -> Result<(), CrewRunnerErr
     Ok(())
 }
 
+struct CreatedWorktree {
+    id: kratos_protocol::WorktreeId,
+    branch: String,
+}
+
 #[derive(Default)]
 struct PartialSetup {
-    worktree_id: Option<kratos_protocol::WorktreeId>,
+    worktree: Option<CreatedWorktree>,
     member_threads: Vec<ThreadId>,
 }
 
@@ -537,6 +542,7 @@ async fn cleanup_partial_setup(
     run_id: &CrewRunId,
     run_dir: &Path,
     project: &Path,
+    base_commit: &str,
     partial: PartialSetup,
 ) {
     let delete_id = run_id.clone();
@@ -547,8 +553,12 @@ async fn cleanup_partial_setup(
     for thread_id in partial.member_threads {
         let _ = ctx.hub.write(thread_id, |write| write.archive()).await;
     }
-    if let Some(worktree_id) = partial.worktree_id {
-        ctx.worktrees.clean_up_unused(&ctx.store, worktree_id).await;
+    if let Some(created) = partial.worktree {
+        ctx.worktrees.clean_up_unused(&ctx.store, created.id).await;
+        let _ = ctx
+            .worktrees
+            .delete_unmoved_branch(project, &created.branch, base_commit)
+            .await;
     }
     for role in [CrewRole::Orchestrator, CrewRole::Reviewer] {
         let copy = crate::crews::role_copy_dir(&ctx.kratos_home, run_id, role);
@@ -632,11 +642,7 @@ async fn populate_run_resources(
     )
     .await;
     if result.is_err() {
-        cleanup_partial_setup(ctx, run_id, run_dir, &config.project, partial).await;
-        let _ = ctx
-            .worktrees
-            .delete_unmoved_branch(&config.project, &config.crew_branch, base_commit)
-            .await;
+        cleanup_partial_setup(ctx, run_id, run_dir, &config.project, base_commit, partial).await;
     }
     result
 }
@@ -682,11 +688,15 @@ async fn prepare_copies(
             &config.crew_branch,
         )
         .await?;
-    partial.worktree_id = Some(builder_worktree.worktree_id.clone());
+    let created = partial.worktree.insert(CreatedWorktree {
+        id: builder_worktree.worktree_id.clone(),
+        branch: builder_worktree.branch.clone(),
+    });
     if builder_worktree.branch != config.crew_branch {
         ctx.worktrees
             .rename_branch(&builder_worktree.path, &config.crew_branch)
             .await?;
+        created.branch.clone_from(&config.crew_branch);
         let wt_id = builder_worktree.worktree_id.clone();
         let branch = config.crew_branch.clone();
         ctx.store
@@ -936,12 +946,12 @@ fn extract_plan_reports(reports: &[RoleReport]) -> Option<(String, String)> {
         | RoleReport::Review(_)
         | RoleReport::SendBack(_)
         | RoleReport::Done
-        | RoleReport::ContractChangeAsked(_) => None,
+        | RoleReport::ContractChangeAsked => None,
     })?;
     let instructions = reports.iter().rev().find_map(|report| match report {
         RoleReport::BuilderInstructions(instructions) => Some(instructions.clone()),
         RoleReport::TestCommand(_)
-        | RoleReport::ContractChangeAsked(_)
+        | RoleReport::ContractChangeAsked
         | RoleReport::Ready(_)
         | RoleReport::Review(_)
         | RoleReport::SendBack(_)
@@ -1152,7 +1162,7 @@ fn extract_ready_summary(reports: &[RoleReport]) -> Option<String> {
     reports.iter().rev().find_map(|report| match report {
         RoleReport::Ready(summary) => Some(summary.clone()),
         RoleReport::TestCommand(_)
-        | RoleReport::ContractChangeAsked(_)
+        | RoleReport::ContractChangeAsked
         | RoleReport::BuilderInstructions(_)
         | RoleReport::Review(_)
         | RoleReport::SendBack(_)
@@ -1357,7 +1367,7 @@ fn extract_review_summary(reports: &[RoleReport]) -> Option<String> {
     reports.iter().rev().find_map(|report| match report {
         RoleReport::Review(summary) => Some(summary.clone()),
         RoleReport::TestCommand(_)
-        | RoleReport::ContractChangeAsked(_)
+        | RoleReport::ContractChangeAsked
         | RoleReport::BuilderInstructions(_)
         | RoleReport::Ready(_)
         | RoleReport::SendBack(_)
@@ -1367,7 +1377,7 @@ fn extract_review_summary(reports: &[RoleReport]) -> Option<String> {
 
 enum DecisionOutcome {
     Done,
-    AskContractChange(Box<ContractProposal>),
+    AskContractChange,
     SendBack(String),
 }
 
@@ -1512,11 +1522,8 @@ async fn save_plan_file_if_changed(
 
 fn extract_decision_choice(reports: &[RoleReport]) -> Option<DecisionOutcome> {
     let asked = reports.iter().rev().find_map(|report| {
-        if let RoleReport::ContractChangeAsked(proposal) = report {
-            Some(DecisionOutcome::AskContractChange(proposal.clone()))
-        } else {
-            None
-        }
+        matches!(report, RoleReport::ContractChangeAsked)
+            .then_some(DecisionOutcome::AskContractChange)
     });
     asked.or_else(|| {
         reports.iter().rev().find_map(|report| match report {
@@ -1524,7 +1531,7 @@ fn extract_decision_choice(reports: &[RoleReport]) -> Option<DecisionOutcome> {
             RoleReport::SendBack(feedback) => Some(DecisionOutcome::SendBack(feedback.clone())),
             RoleReport::TestCommand(_)
             | RoleReport::BuilderInstructions(_)
-            | RoleReport::ContractChangeAsked(_)
+            | RoleReport::ContractChangeAsked
             | RoleReport::Ready(_)
             | RoleReport::Review(_) => None,
         })
@@ -1548,13 +1555,7 @@ async fn apply_decision_choice(
             },
             CrewStep::Land,
         ),
-        DecisionOutcome::AskContractChange(proposal) => (
-            DecisionEvent::AskQuestion(DecisionQuestion::WeakenContract(proposal.id.clone())),
-            CrewStep::AskAboutContract(ContractQuestion {
-                proposal: *proposal,
-                decision: step,
-            }),
-        ),
+        DecisionOutcome::AskContractChange => return Ok(StepResult::Ok(())),
         DecisionOutcome::SendBack(feedback) => (
             DecisionEvent::SendBack {
                 parts: single_part(&config.builder.slot_id, PartState::WaitingForFreeBuilder),
@@ -1597,6 +1598,22 @@ async fn apply_decision_choice(
     )
     .await?;
     Ok(StepResult::Stopped(Box::new(stored)))
+}
+
+async fn wait_for_contract_answer(
+    ctx: &CrewRunContext,
+    run_id: &CrewRunId,
+    proposal_id: ProposalId,
+) -> Result<StepResult<()>, CrewRunnerError> {
+    let lookup = run_id.clone();
+    let stored = ctx.store.call(move |store| store.crew_run(&lookup)).await?;
+    if is_asking(&stored.run, &proposal_id) {
+        return Ok(StepResult::Stopped(Box::new(stored)));
+    }
+    let question = DecisionEvent::AskQuestion(DecisionQuestion::WeakenContract(proposal_id));
+    let asking = RunEvent::Phase(PhaseEvent::Decision(question));
+    let waiting = transition(ctx, run_id, asking).await?;
+    Ok(StepResult::Stopped(Box::new(waiting)))
 }
 
 fn is_paused_by_breaker(run: &CrewRun) -> bool {
@@ -3482,6 +3499,39 @@ mod tests {
             "crew copy worktree entries remained:\n{after}"
         );
         assert_eq!(entries.len(), 2, "unexpected worktree entries:\n{after}");
+
+        fixture.finish();
+    }
+
+    #[tokio::test]
+    async fn a_failed_setup_never_deletes_a_branch_it_did_not_create() {
+        let fixture = MidSetupFixture::new("run-branch-taken").await;
+        let repo = fixture.repo.path();
+        git_in(repo, &["checkout", "-b", &fixture.config.crew_branch]);
+        let before = git_in(repo, &["branch", "--list", "-v"]);
+
+        let failed = fixture.run_populate().await;
+        assert!(failed.is_err(), "the branch name is taken");
+        assert_eq!(git_in(repo, &["branch", "--list", "-v"]), before);
+
+        fixture.finish();
+    }
+
+    #[tokio::test]
+    async fn a_branch_with_new_commits_is_not_deleted() {
+        let fixture = MidSetupFixture::new("run-branch-moved").await;
+        let repo = fixture.repo.path();
+        git_in(repo, &["branch", "moved"]);
+        git_in(repo, &["commit", "--allow-empty", "-m", "newer"]);
+        git_in(repo, &["branch", "--force", "moved", "HEAD"]);
+
+        let refused = fixture
+            .ctx
+            .worktrees
+            .delete_unmoved_branch(repo, "moved", &fixture.base_commit)
+            .await;
+        assert!(refused.is_err());
+        assert!(git_in(repo, &["branch", "--list", "moved"]).contains("moved"));
 
         fixture.finish();
     }

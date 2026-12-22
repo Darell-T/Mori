@@ -968,7 +968,8 @@ async fn the_round_2_reviewer_gets_r1_to_r2_and_the_open_ids() {
     assert!(rev2_text.contains("r1-buggy"), "{rev2_text}");
     assert!(rev2_text.contains("r2-fixed"), "{rev2_text}");
     assert!(!rev2_text.contains("-v1\n"), "{rev2_text}");
-    let open_finding = "- F1 (app.txt:1): buggy greeting Fixed when: app.txt contains r2-fixed";
+    let open_finding =
+        "- F1, blocker (app.txt:1): buggy greeting Fixed when: app.txt contains r2-fixed";
     assert!(decide_text.contains(open_finding), "{decide_text}");
     assert!(rev2_text.contains(open_finding), "{rev2_text}");
     rig.call_crew_tool(

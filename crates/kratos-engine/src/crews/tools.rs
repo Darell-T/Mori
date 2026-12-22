@@ -2,21 +2,27 @@ use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use kratos_crews::contract::{ChangeContext, Contract, TaskKind, TestReportFormat, weakenings};
+use kratos_crews::contract::{
+    ChangeContext, Contract, TaskKind, TestReportFormat, other_changes, weakenings,
+};
 use kratos_crews::findings::{FindingReport, FindingStatus, StoredFinding, parse_stored_finding};
+use kratos_crews::run::Refused;
 use kratos_protocol::crews::{
     CrewFeedKind, CrewRole, CrewRun, CrewRunId, CrewToolOutcome, CrewToolRequest, CrewWork,
     FindingId, LandingStep, Phase, ProposalId, Round, RunState,
 };
 use kratos_protocol::{RequiredText, ThreadId};
-use kratos_store::{CrewMemberRecord, NewCrewFinding, NewFeedEntry, Store, StoreError};
+use kratos_store::{
+    ContractWrite, CrewMemberRecord, NewCrewFinding, NewFeedEntry, Store, StoreError,
+};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 
-use crate::crews::contract_change::ContractProposal;
+use crate::crews::contract_change::{ContractProposal, ContractQuestion, listed};
 use crate::crews::prompts::END_YOUR_TURN;
+use crate::crews::steps::CrewStep;
 use crate::store_thread::StoreThread;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -79,14 +85,14 @@ impl CrewTool {
                 one_string_schema("instructions"),
             ),
             CrewTool::ProposeContractChange => (
-                "Change what must pass. Give the whole new contract. Loosening a check waits for the user.",
+                "Change what must pass. Give only the fields that change; a list replaces the old list. Loosening a check waits for the user.",
                 json!({
                     "type": "object",
-                    "required": ["reason", "contract"],
+                    "required": ["reason", "changes"],
                     "additionalProperties": false,
                     "properties": {
                         "reason": { "type": "string", "minLength": 1 },
-                        "contract": set_contract_schema()
+                        "changes": contract_schema(&[])
                     }
                 }),
             ),
@@ -96,7 +102,7 @@ impl CrewTool {
             ),
             CrewTool::SetContract => (
                 "Record what must pass before this crew run counts as done.",
-                set_contract_schema(),
+                contract_schema(&["test_command"]),
             ),
             CrewTool::Ready => (
                 "Report that the Builder's round is ready for checks and review.",
@@ -150,7 +156,7 @@ pub enum CrewToolAction {
         version: NonZeroU32,
         test_command: String,
     },
-    AskContractChange(Box<ContractProposal>),
+    AskContractChange,
     DispatchBuilder {
         instructions: String,
     },
@@ -251,6 +257,14 @@ impl CrewToolRouter {
             listeners: Arc::clone(&self.listeners),
             rx,
         }
+    }
+
+    pub(super) fn is_driving(&self, run_id: &CrewRunId) -> bool {
+        self.listeners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .by_run
+            .contains_key(run_id)
     }
 
     pub fn evict_threads(&self, threads: &[ThreadId]) {
@@ -421,11 +435,11 @@ fn one_string_schema(field: &str) -> Value {
     })
 }
 
-fn set_contract_schema() -> Value {
+fn contract_schema(required: &[&str]) -> Value {
     let texts = json!({ "type": "array", "items": { "type": "string", "minLength": 1 } });
     json!({
         "type": "object",
-        "required": ["test_command"],
+        "required": required,
         "additionalProperties": false,
         "properties": {
             "test_command": { "type": "string", "minLength": 1 },
@@ -529,7 +543,7 @@ impl SetContractInput {
 #[serde(deny_unknown_fields)]
 struct ProposeContractChangeInput {
     reason: RequiredText,
-    contract: SetContractInput,
+    changes: Map<String, Value>,
 }
 
 #[derive(Deserialize)]
@@ -638,8 +652,21 @@ async fn persist_call(
     let member = member.clone();
     store
         .call(move |store| match parsed {
+            ParsedCall::ProposeContractChange(_)
+            | ParsedCall::DeclareDone(_)
+            | ParsedCall::SendBack(_)
+                if contract_question_is_open(store, &member.run_id)? =>
+            {
+                Ok(PersistOutcome::Refused {
+                    error: format!(
+                        "The user has not answered your contract question yet. {END_YOUR_TURN}"
+                    ),
+                })
+            }
             ParsedCall::SetContract(input) => {
-                save_contract(store, &member, input.into_contract()).map(accepted_outcome)
+                let contract = input.into_contract();
+                let summary = contract.test_command.clone();
+                save_contract(store, &member, contract, &summary).map(accepted_outcome)
             }
             ParsedCall::ProposeContractChange(input) => {
                 persist_contract_change(store, &member, input)
@@ -752,32 +779,85 @@ fn persist_contract_change(
             error: "This crew has no contract that can be changed.".to_owned(),
         });
     };
-    let mut contract = input.contract.into_contract();
-    contract
-        .finish_line_functions
-        .clone_from(&current.finish_line_functions);
+    let contract = match changed_contract(&current, input.changes) {
+        Ok(contract) => contract,
+        Err(error) => return Ok(PersistOutcome::Refused { error }),
+    };
     let weakenings = weakenings(&current, &contract, ChangeContext::BuildingWithoutUserNote);
+    let other_changes = other_changes(&current, &contract);
     if weakenings.is_empty() {
-        return save_contract(store, member, contract).map(accepted_outcome);
+        if other_changes.is_empty() {
+            return Ok(PersistOutcome::Refused {
+                error: "That changes nothing in the contract.".to_owned(),
+            });
+        }
+        let summary = listed(&other_changes);
+        return save_contract(store, member, contract, &summary).map(accepted_outcome);
     }
+    let Ok(CrewStep::Decide(decision)) =
+        serde_json::from_value(store.crew_step(&member.run_id)?.step)
+    else {
+        return Ok(PersistOutcome::Refused {
+            error: "The contract can only be loosened while you decide after a review.".to_owned(),
+        });
+    };
     let proposal = ContractProposal {
         id: ProposalId::new(uuid::Uuid::new_v4().to_string()),
         contract,
         reason: input.reason.into_string(),
         weakenings,
+        other_changes,
     };
-    append_feed(
-        store,
-        member,
-        CrewFeedKind::QuestionAsked,
-        &proposal.question(),
+    let entry = NewFeedEntry {
+        slot_id: member.slot_id.clone(),
+        role: member.role,
+        kind: CrewFeedKind::QuestionAsked,
+        summary: proposal.question(),
+    };
+    let waiting = json!(CrewStep::AskAboutContract(ContractQuestion {
+        proposal,
+        decision,
+    }));
+    let saved = store.change_crew_contract(
+        &member.run_id,
+        &waiting,
+        &ContractWrite::NoNewVersion,
+        &entry,
+        |run| Ok::<_, Refused>(run.clone()),
     )?;
+    if let Err(refused) = saved {
+        return Ok(PersistOutcome::Refused {
+            error: refused.to_string(),
+        });
+    }
     Ok(PersistOutcome::Accepted {
         result: json!({
             "status": "waiting_for_user",
             "message": format!("This loosens a check, so the user decides. {END_YOUR_TURN}"),
         }),
-        action: CrewToolAction::AskContractChange(Box::new(proposal)),
+        action: CrewToolAction::AskContractChange,
+    })
+}
+
+fn contract_question_is_open(store: &Store, run_id: &CrewRunId) -> Result<bool, StoreError> {
+    let step = serde_json::from_value(store.crew_step(run_id)?.step);
+    Ok(matches!(step, Ok(CrewStep::AskAboutContract(_))))
+}
+
+fn changed_contract(current: &Contract, changes: Map<String, Value>) -> Result<Contract, String> {
+    let before = Contract {
+        finish_line_functions: Vec::new(),
+        ..current.clone()
+    };
+    let mut fields: Map<String, Value> =
+        serde_json::from_value(json!(before)).map_err(|error| error.to_string())?;
+    fields.remove("finish_line_functions");
+    fields.extend(changes);
+    let input: SetContractInput = serde_json::from_value(Value::Object(fields))
+        .map_err(|error| format!("Invalid arguments: {error}"))?;
+    Ok(Contract {
+        finish_line_functions: current.finish_line_functions.clone(),
+        ..input.into_contract()
     })
 }
 
@@ -785,10 +865,11 @@ fn save_contract(
     store: &mut Store,
     member: &CrewMemberRecord,
     contract: Contract,
+    summary: &str,
 ) -> Result<(Value, CrewToolAction), StoreError> {
     let saved = store.record_contract_version(&member.run_id, &json!(contract))?;
     let test_command = contract.test_command;
-    append_feed(store, member, CrewFeedKind::SetContract, &test_command)?;
+    append_feed(store, member, CrewFeedKind::SetContract, summary)?;
     let result = json!({
         "status": "accepted",
         "version": saved.version.get(),
@@ -973,7 +1054,7 @@ mod tests {
             ("dispatch_builder", json!({ "instructions": "do it" })),
             (
                 "propose_contract_change",
-                json!({ "reason": "why", "contract": { "test_command": "cargo test" } }),
+                json!({ "reason": "why", "changes": { "test_command": "cargo test" } }),
             ),
             ("send_back", json!({ "feedback": "fix it" })),
             ("set_contract", json!({ "test_command": "cargo test" })),

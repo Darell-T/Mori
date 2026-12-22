@@ -4,7 +4,7 @@ use kratos_protocol::crews::{CrewFeedKind, CrewRunId, Round};
 use kratos_store::{CrewFeedEntry, StoredCrewRun};
 use serde::{Deserialize, Serialize};
 
-use crate::crews::contract_change::{ContractChange, ContractProposal, ContractQuestion};
+use crate::crews::contract_change::{ContractChange, ContractQuestion};
 use crate::crews::prompts::CheckReceipt;
 use crate::crews::runner::{CrewRunContext, CrewRunnerError};
 use crate::crews::tools::{CrewToolAction, current_round};
@@ -133,7 +133,7 @@ pub(super) enum RoleReport {
     Ready(String),
     Review(String),
     SendBack(String),
-    ContractChangeAsked(Box<ContractProposal>),
+    ContractChangeAsked,
     Done,
 }
 
@@ -149,9 +149,7 @@ impl RoleReport {
             CrewToolAction::Ready { summary } => Some(RoleReport::Ready(summary)),
             CrewToolAction::SubmitReview { summary, .. } => Some(RoleReport::Review(summary)),
             CrewToolAction::SendBack { feedback } => Some(RoleReport::SendBack(feedback)),
-            CrewToolAction::AskContractChange(proposal) => {
-                Some(RoleReport::ContractChangeAsked(proposal))
-            }
+            CrewToolAction::AskContractChange => Some(RoleReport::ContractChangeAsked),
             CrewToolAction::DeclareDone { .. } => Some(RoleReport::Done),
             CrewToolAction::MalformedFailed { .. } => None,
         }
@@ -178,5 +176,33 @@ impl RoleReport {
             | CrewFeedKind::PausedByRestart
             | CrewFeedKind::ResumedByUser => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::crews::prompts::CheckOutcome;
+
+    #[test]
+    fn a_decide_step_saved_before_contract_changes_existed_still_loads() {
+        let step = CrewStep::Decide(DecideStep {
+            test_command: "cargo test".to_owned(),
+            receipt: CheckReceipt {
+                command: "cargo test".to_owned(),
+                outcome: CheckOutcome::Passed,
+                output: String::new(),
+            },
+            review_summary: "Looks right".to_owned(),
+            contract_change: ContractChange::NotAsked,
+        });
+        let mut saved = json!(step);
+        let removed = saved["data"]
+            .as_object_mut()
+            .and_then(|data| data.remove("contract_change"));
+        assert_eq!(removed, Some(json!("not_asked")));
+        assert_eq!(serde_json::from_value::<CrewStep>(saved).unwrap(), step);
     }
 }

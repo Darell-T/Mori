@@ -39,6 +39,18 @@ pub enum TestReportFormat {
     DotnetTrx,
 }
 
+impl TestReportFormat {
+    fn as_str(self) -> &'static str {
+        match self {
+            TestReportFormat::CargoOutput => "cargo_output",
+            TestReportFormat::PytestJunit => "pytest_junit",
+            TestReportFormat::JestJson => "jest_json",
+            TestReportFormat::GoTestJson => "go_test_json",
+            TestReportFormat::DotnetTrx => "dotnet_trx",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FinishLineFunction {
@@ -65,11 +77,9 @@ pub struct Contract {
     pub finish_line_functions: Vec<FinishLineFunction>,
 }
 
-impl Contract {
-    fn finish_line_function(&self, wanted: &FinishLineFunction) -> Option<&FinishLineFunction> {
-        self.finish_line_functions
-            .iter()
-            .find(|function| function.path == wanted.path && function.name == wanted.name)
+impl FinishLineFunction {
+    fn has_same_name(&self, other: &FinishLineFunction) -> bool {
+        self.path == other.path && self.name == other.name
     }
 }
 
@@ -89,7 +99,7 @@ pub enum Weakening {
     PreCheckDropped { command: String },
     #[error("the Test command changes from `{old}` to `{new}`")]
     TestCommandChanged { old: String, new: String },
-    #[error("the way test results are read changes")]
+    #[error("the way test results are read changes from `{}` to `{}`", old.as_str(), new.as_str())]
     TestReportChanged {
         old: TestReportFormat,
         new: TestReportFormat,
@@ -102,6 +112,82 @@ pub enum Weakening {
     FinishLineFunctionRemoved { path: String, name: String },
     #[error("the Finish-line test `{name}` in {path} is changed")]
     FinishLineFunctionChanged { path: String, name: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+pub enum OtherChange {
+    #[error("the task changes from `{}` to `{}`", old.as_str(), new.as_str())]
+    TaskRelabeled { old: TaskKind, new: TaskKind },
+    #[error("the check `{command}` also runs")]
+    PreCheckAdded { command: String },
+    #[error("the checks run in another order")]
+    PreChecksReordered,
+    #[error("the fewest tests that must run rises from {old} to {new}")]
+    MinTestsRaised { old: u32, new: u32 },
+    #[error("the existing test `{test}` may no longer be changed")]
+    ExistingTestLocked { test: String },
+    #[error("the Finish-line test `{name}` in {path} is added")]
+    FinishLineFunctionAdded { path: String, name: String },
+}
+
+pub fn other_changes(old: &Contract, new: &Contract) -> Vec<OtherChange> {
+    let relabeled = (old.task_kind != new.task_kind
+        && !old.task_kind.drops_a_proof_when_relabeled(new.task_kind))
+    .then_some(OtherChange::TaskRelabeled {
+        old: old.task_kind,
+        new: new.task_kind,
+    });
+    let min_tests = (new.min_tests > old.min_tests).then_some(OtherChange::MinTestsRaised {
+        old: old.min_tests,
+        new: new.min_tests,
+    });
+    let locked = old
+        .tests_allowed_to_change
+        .difference(&new.tests_allowed_to_change)
+        .map(|test| OtherChange::ExistingTestLocked { test: test.clone() });
+    let added_functions = new
+        .finish_line_functions
+        .iter()
+        .filter(|added| {
+            !old.finish_line_functions
+                .iter()
+                .any(|function| function.has_same_name(added))
+        })
+        .map(|added| OtherChange::FinishLineFunctionAdded {
+            path: added.path.clone(),
+            name: added.name.clone(),
+        });
+    relabeled
+        .into_iter()
+        .chain(other_pre_check_changes(old, new))
+        .chain(min_tests)
+        .chain(locked)
+        .chain(added_functions)
+        .collect()
+}
+
+fn other_pre_check_changes<'a>(
+    old: &'a Contract,
+    new: &'a Contract,
+) -> impl Iterator<Item = OtherChange> + 'a {
+    let added = new
+        .pre_checks
+        .iter()
+        .filter(|command| !old.pre_checks.contains(command))
+        .map(|command| OtherChange::PreCheckAdded {
+            command: command.clone(),
+        });
+    let kept_before = old
+        .pre_checks
+        .iter()
+        .filter(|command| new.pre_checks.contains(command));
+    let kept_after = new
+        .pre_checks
+        .iter()
+        .filter(|command| old.pre_checks.contains(command));
+    let reordered = (!kept_before.eq(kept_after)).then_some(OtherChange::PreChecksReordered);
+    added.chain(reordered)
 }
 
 pub fn weakenings(old: &Contract, new: &Contract, context: ChangeContext) -> Vec<Weakening> {
@@ -168,12 +254,16 @@ fn finish_line_weakenings<'a>(
 ) -> impl Iterator<Item = Weakening> + 'a {
     old.finish_line_functions.iter().filter_map(|function| {
         let (path, name) = (function.path.clone(), function.name.clone());
-        match new.finish_line_function(function) {
-            None => Some(Weakening::FinishLineFunctionRemoved { path, name }),
-            Some(kept) if kept.code != function.code => {
-                Some(Weakening::FinishLineFunctionChanged { path, name })
-            }
-            Some(_) => None,
+        let mut same_name = new
+            .finish_line_functions
+            .iter()
+            .filter(|kept| kept.has_same_name(function))
+            .peekable();
+        if same_name.peek().is_none() {
+            return Some(Weakening::FinishLineFunctionRemoved { path, name });
         }
+        same_name
+            .any(|kept| kept.code != function.code)
+            .then_some(Weakening::FinishLineFunctionChanged { path, name })
     })
 }

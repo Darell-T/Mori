@@ -1,10 +1,10 @@
-use kratos_crews::contract::{Contract, Weakening};
+use kratos_crews::contract::{Contract, OtherChange, Weakening};
 use kratos_crews::run::{self, DecisionEvent, PhaseEvent, Refused, RunEvent};
 use kratos_protocol::crews::{
     AgentState, ContractAnswer, ContractAnswerRequest, CrewFeedKind, CrewRole, CrewRun, CrewRunId,
     CrewWork, DecisionQuestion, Phase, ProposalId, RunState,
 };
-use kratos_store::{SavedContractAnswer, StoredCrewRun};
+use kratos_store::{ContractWrite, StoredCrewRun};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -13,22 +13,32 @@ use crate::crews::runner::{CrewRunContext, CrewRunnerError};
 use crate::crews::steps::{CrewStep, DecideStep, StepStart, saved_step};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ContractProposal {
+pub(super) struct ContractProposal {
     pub id: ProposalId,
     pub contract: Contract,
     pub reason: String,
     pub weakenings: Vec<Weakening>,
+    pub other_changes: Vec<OtherChange>,
 }
 
 impl ContractProposal {
     pub(super) fn question(&self) -> String {
-        let changes: Vec<String> = self.weakenings.iter().map(Weakening::to_string).collect();
+        let also = if self.other_changes.is_empty() {
+            String::new()
+        } else {
+            format!(" It also changes this: {}.", listed(&self.other_changes))
+        };
         format!(
-            "The Orchestrator asks to loosen what this crew must pass: {}. Reason: {}",
-            changes.join("; "),
+            "The Orchestrator asks to loosen what this crew must pass: {}.{also} Reason: {}",
+            listed(&self.weakenings),
             self.reason
         )
     }
+}
+
+pub(super) fn listed(changes: &[impl ToString]) -> String {
+    let changes: Vec<String> = changes.iter().map(ToString::to_string).collect();
+    changes.join("; ")
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,8 +78,11 @@ pub(super) async fn save_answer(
 ) -> Result<StoredCrewRun, CrewRunnerError> {
     let lookup = run_id.clone();
     let stored = ctx.store.call(move |store| store.crew_run(&lookup)).await?;
-    if !is_asking(&stored.run, &request.proposal_id) {
-        return Err(CrewRunnerError::QuestionClosed);
+    if is_paused_by_restart(&stored.run) {
+        return Err(CrewRunnerError::ResumeFirst);
+    }
+    if ctx.crew_tools.is_driving(run_id) {
+        return Err(CrewRunnerError::AgentBusy(CrewRole::Orchestrator));
     }
     let (step, _) = saved_step(ctx, run_id, StepStart::Fresh).await?;
     let CrewStep::AskAboutContract(ContractQuestion { proposal, decision }) = step else {
@@ -78,13 +91,13 @@ pub(super) async fn save_answer(
     let members = members_ready_to_continue(ctx, run_id).await?;
     let (saved, contract_change, test_command, summary) = match request.answer {
         ContractAnswer::Approve => (
-            SavedContractAnswer::NewContract(json!(proposal.contract)),
+            ContractWrite::NewVersion(json!(proposal.contract)),
             ContractChange::Approved,
             proposal.contract.test_command,
             "You approved the change to what this crew must pass.",
         ),
         ContractAnswer::KeepAsItIs => (
-            SavedContractAnswer::Unchanged,
+            ContractWrite::NoNewVersion,
             ContractChange::KeptAsItIs,
             decision.test_command.clone(),
             "You kept what this crew must pass as it is.",
@@ -104,7 +117,7 @@ pub(super) async fn save_answer(
     let run_id = run_id.clone();
     ctx.store
         .call(move |store| {
-            store.answer_crew_contract(&run_id, &next, &saved, &entry, |current| {
+            store.change_crew_contract(&run_id, &next, &saved, &entry, |current| {
                 if !is_asking(current, &request.proposal_id) {
                     return Err(Refused::InvalidTransition);
                 }
@@ -118,7 +131,18 @@ pub(super) async fn save_answer(
         .map_err(|_| CrewRunnerError::QuestionClosed)
 }
 
-fn is_asking(run: &CrewRun, proposal_id: &ProposalId) -> bool {
+fn is_paused_by_restart(run: &CrewRun) -> bool {
+    matches!(
+        run.state,
+        RunState::NoPrYet(CrewWork::PausedByRestart { .. })
+            | RunState::PrOpen {
+                work: CrewWork::PausedByRestart { .. },
+                ..
+            }
+    )
+}
+
+pub(super) fn is_asking(run: &CrewRun, proposal_id: &ProposalId) -> bool {
     let (RunState::NoPrYet(CrewWork::InPhase(phase))
     | RunState::PrOpen {
         work: CrewWork::InPhase(phase),

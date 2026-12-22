@@ -13,7 +13,6 @@ use kratos_store::{CrewMemberRecord, StoreError};
 
 use crate::store_thread::StoreThread;
 
-pub use contract_change::ContractProposal;
 pub use folders::{
     BuilderWorktree, CrewFolderError, CrewFolders, RoleCopy, RunFolder, builder_build_dir,
     role_copy_dir, run_dir, run_plan_path,

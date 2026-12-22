@@ -1,5 +1,6 @@
 use kratos_crews::contract::{
-    ChangeContext, Contract, FinishLineFunction, TaskKind, Weakening, weakenings,
+    ChangeContext, Contract, FinishLineFunction, OtherChange, TaskKind, TestReportFormat,
+    Weakening, other_changes, weakenings,
 };
 
 fn finish_line(name: &str, code: &str) -> FinishLineFunction {
@@ -160,4 +161,87 @@ fn a_change_before_building_or_after_your_builder_note_this_round_needs_no_ok() 
     ] {
         assert_eq!(weakenings(&locked(), &new, context), []);
     }
+}
+
+#[test]
+fn a_finish_line_function_added_again_with_other_code_is_a_weakening() {
+    let found = while_building(|new| {
+        new.finish_line_functions
+            .push(finish_line("saves", "assert!(true);"));
+    });
+    assert_eq!(
+        found,
+        [Weakening::FinishLineFunctionChanged {
+            path: "tests/finish_line.rs".to_owned(),
+            name: "saves".to_owned(),
+        }]
+    );
+}
+
+#[test]
+fn reading_test_results_another_way_is_a_weakening_that_names_both_ways() {
+    let found = while_building(|new| new.test_report = TestReportFormat::GoTestJson);
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        found[0].to_string(),
+        "the way test results are read changes from `cargo_output` to `go_test_json`"
+    );
+}
+
+#[test]
+fn relabeling_a_refactor_is_a_weakening() {
+    let mut refactor = locked();
+    refactor.task_kind = TaskKind::Refactor;
+    for new_kind in [TaskKind::Change, TaskKind::NoTest] {
+        let mut new = refactor.clone();
+        new.task_kind = new_kind;
+        assert_eq!(
+            weakenings(&refactor, &new, ChangeContext::BuildingWithoutUserNote),
+            [Weakening::TaskRelabeled {
+                old: TaskKind::Refactor,
+                new: new_kind,
+            }]
+        );
+    }
+}
+
+#[test]
+fn every_change_that_loosens_nothing_is_still_named() {
+    let mut old = locked();
+    old.task_kind = TaskKind::NoTest;
+    old.tests_allowed_to_change.insert("old_total".to_owned());
+    let mut new = old.clone();
+    new.task_kind = TaskKind::Change;
+    new.pre_checks.reverse();
+    new.pre_checks.push("cargo deny check".to_owned());
+    new.min_tests = 42;
+    new.tests_allowed_to_change.clear();
+    new.finish_line_functions
+        .push(finish_line("reloads", "assert!(reload());"));
+    assert_eq!(
+        weakenings(&old, &new, ChangeContext::BuildingWithoutUserNote),
+        []
+    );
+    assert_eq!(
+        other_changes(&old, &new),
+        [
+            OtherChange::TaskRelabeled {
+                old: TaskKind::NoTest,
+                new: TaskKind::Change,
+            },
+            OtherChange::PreCheckAdded {
+                command: "cargo deny check".to_owned(),
+            },
+            OtherChange::PreChecksReordered,
+            OtherChange::MinTestsRaised { old: 41, new: 42 },
+            OtherChange::ExistingTestLocked {
+                test: "old_total".to_owned(),
+            },
+            OtherChange::FinishLineFunctionAdded {
+                path: "tests/finish_line.rs".to_owned(),
+                name: "reloads".to_owned(),
+            },
+        ]
+    );
+    assert_eq!(other_changes(&old, &old), []);
 }

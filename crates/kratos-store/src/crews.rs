@@ -67,9 +67,9 @@ pub struct CrewMemberRecord {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SavedContractAnswer {
-    NewContract(serde_json::Value),
-    Unchanged,
+pub enum ContractWrite {
+    NewVersion(serde_json::Value),
+    NoNewVersion,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -279,21 +279,21 @@ impl Store {
             .ok_or_else(|| StoreError::UnknownCrewRun(run_id.clone()))
     }
 
-    pub fn answer_crew_contract<E>(
+    pub fn change_crew_contract<E>(
         &mut self,
         run_id: &CrewRunId,
         step: &serde_json::Value,
-        answer: &SavedContractAnswer,
+        write: &ContractWrite,
         entry: &NewFeedEntry,
         transition: impl FnOnce(&CrewRun) -> Result<CrewRun, E>,
     ) -> Result<Result<StoredCrewRun, E>, StoreError> {
         let now = timestamp_now()?;
         self.change_crew_run(run_id, transition, |transaction| {
-            match answer {
-                SavedContractAnswer::NewContract(contract) => {
+            match write {
+                ContractWrite::NewVersion(contract) => {
                     insert_contract_version(transaction, run_id, contract, &now)?;
                 }
-                SavedContractAnswer::Unchanged => {}
+                ContractWrite::NoNewVersion => {}
             }
             insert_feed_entry(transaction, run_id, entry, &now)?;
             save_step(transaction, run_id, step)

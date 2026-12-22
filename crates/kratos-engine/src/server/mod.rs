@@ -408,9 +408,9 @@ impl From<CrewRunnerError> for ApiError {
             CrewRunnerError::Refused(_) => {
                 ApiError::conflict("This crew is not waiting to be resumed after a restart.")
             }
-            conflict @ (CrewRunnerError::AgentBusy(_) | CrewRunnerError::QuestionClosed) => {
-                ApiError::conflict(conflict.to_string())
-            }
+            conflict @ (CrewRunnerError::AgentBusy(_)
+            | CrewRunnerError::QuestionClosed
+            | CrewRunnerError::ResumeFirst) => ApiError::conflict(conflict.to_string()),
             failed @ (CrewRunnerError::Folder(_)
             | CrewRunnerError::Follow(_)
             | CrewRunnerError::Git(_)
