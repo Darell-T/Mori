@@ -196,13 +196,24 @@ impl CrewFolders {
                 "expected a new worktree for crew builder".to_owned(),
             ));
         };
-        let (path, branch) = builder_checkout(worktrees, store, &worktree_id).await?;
+        self.open_builder(worktrees, store, slot_id, &worktree_id)
+            .await
+    }
+
+    pub(crate) async fn open_builder(
+        &self,
+        worktrees: &Worktrees,
+        store: &StoreThread,
+        slot_id: &RosterSlotId,
+        worktree_id: &WorktreeId,
+    ) -> Result<BuilderWorktree, CrewFolderError> {
+        let (path, branch) = builder_checkout(worktrees, store, worktree_id).await?;
         let build_dir = builder_build_dir(&self.kratos_home, &self.run_id, slot_id);
         tokio::fs::create_dir_all(&build_dir)
             .await
             .map_err(|source| io_error(&build_dir, source))?;
         Ok(BuilderWorktree {
-            worktree_id,
+            worktree_id: worktree_id.clone(),
             slot_id: slot_id.clone(),
             path,
             branch,

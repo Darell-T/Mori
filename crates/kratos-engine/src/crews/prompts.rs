@@ -3,6 +3,7 @@ use std::path::Path;
 
 use kratos_protocol::crews::{CrewRole, FindingId, RosterSlotId, Round};
 use kratos_protocol::{Effort, Provider};
+use serde::{Deserialize, Serialize};
 
 const RULE_FILE_NAMES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
 
@@ -53,14 +54,15 @@ pub struct RosterMemberSummary {
     pub effort: Effort,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CheckOutcome {
     Passed,
     Failed { exit_code: Option<i32> },
     TimedOut,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckReceipt {
     pub command: String,
     pub outcome: CheckOutcome,

@@ -4,6 +4,8 @@
 )]
 #[path = "common/mod.rs"]
 mod common;
+#[path = "crew_first_run/restart.rs"]
+mod restart;
 
 use std::collections::HashSet;
 use std::fs;
@@ -15,11 +17,11 @@ use std::time::Duration;
 use fake_agents::codex_control;
 use kratos_api_client::Client;
 use kratos_command_safety::DangerousCommandPlatform;
-use kratos_engine::crews::builder_build_dir;
 use kratos_engine::crews::runner::{
     CrewLaunchConfig, CrewRunContext, CrewRunResult, CrewRunner, CrewRunnerError, RoleAssignment,
 };
 use kratos_engine::crews::tools::CrewToolRouter;
+use kratos_engine::crews::{CrewRuns, builder_build_dir};
 use kratos_engine::hub::Hub;
 use kratos_engine::mcp::McpServer;
 use kratos_engine::providers::claude::ClaudeSettings;
@@ -88,7 +90,7 @@ impl Launch {
 }
 
 struct TestRig {
-    _root: TempDir,
+    root: TempDir,
     repo: PathBuf,
     kratos_home: PathBuf,
     log: PathBuf,
@@ -99,6 +101,8 @@ struct TestRig {
     workspace_id: kratos_protocol::WorkspaceId,
     shutdown: Option<oneshot::Sender<()>>,
     serving: tokio::task::JoinHandle<std::io::Result<()>>,
+    store_worker: std::thread::JoinHandle<()>,
+    crew_runs: Arc<CrewRuns>,
 }
 
 impl TestRig {
@@ -111,12 +115,16 @@ impl TestRig {
         fs::create_dir_all(&kratos_home).unwrap();
         fs::create_dir_all(&repo).unwrap();
         init_repo(&repo, test_command);
+        TestRig::open(root, ManualClock::starting_at(at(RESET - HOUR))).await
+    }
 
+    async fn open(root: TempDir, clock: Arc<ManualClock>) -> TestRig {
+        let kratos_home = root.path().join("kratos");
+        let repo = root.path().join("repo");
         let raw_store = Store::open(&kratos_home).unwrap();
         let (store, jobs) = store_thread::channel();
-        std::thread::spawn(move || jobs.run(raw_store));
+        let store_worker = std::thread::spawn(move || jobs.run(raw_store));
         let hub = Hub::new(store.clone());
-        let clock = ManualClock::starting_at(at(RESET - HOUR));
         let usage = UsageTracker::with_clock(clock.clone());
         let token = ClientToken::issue(&kratos_home).unwrap();
         let worktrees = Arc::new(Worktrees::open(&kratos_home, "gh".into()).unwrap());
@@ -204,6 +212,24 @@ impl TestRig {
         )
         .await
         .unwrap();
+        let ctx = CrewRunContext {
+            kratos_home,
+            store,
+            hub,
+            providers,
+            worktrees,
+            crew_tools,
+        };
+        let crew_runs = Arc::new(CrewRuns::new(ctx.clone()));
+        crew_runs.pause_after_restart().await.unwrap();
+        let CrewRunContext {
+            kratos_home,
+            store,
+            hub,
+            providers,
+            worktrees,
+            crew_tools,
+        } = ctx.clone();
         let scheduler_handle = scheduler::start(
             hub.clone(),
             store.clone(),
@@ -221,8 +247,9 @@ impl TestRig {
             scheduler: Some(scheduler_handle),
             usage,
             token,
-            worktrees: worktrees.clone(),
-            crew_tools: crew_tools.clone(),
+            worktrees,
+            crew_tools,
+            crew_runs: crew_runs.clone(),
         };
         let (shutdown, stopped) = oneshot::channel();
         let serving = tokio::spawn(server::serve(listener, state, async {
@@ -234,6 +261,9 @@ impl TestRig {
         let ws_path = repo.to_string_lossy().into_owned();
         let workspace = store
             .call(move |store| {
+                if let Some(opened_before) = store.list_workspaces()?.into_iter().next() {
+                    return Ok(opened_before);
+                }
                 store.create_workspace(&CreateWorkspace {
                     name: RequiredText::new("repo").unwrap(),
                     path: RequiredText::new(&ws_path).unwrap(),
@@ -241,16 +271,8 @@ impl TestRig {
             })
             .await
             .unwrap();
-        let ctx = CrewRunContext {
-            kratos_home,
-            store,
-            hub,
-            providers,
-            worktrees,
-            crew_tools,
-        };
         TestRig {
-            _root: root,
+            root,
             repo,
             kratos_home: ctx.kratos_home.clone(),
             log,
@@ -261,6 +283,8 @@ impl TestRig {
             workspace_id: workspace.id,
             shutdown: Some(shutdown),
             serving,
+            store_worker,
+            crew_runs,
         }
     }
 
@@ -3131,7 +3155,7 @@ async fn crew_role_model_and_effort_change_via_settings_route_applies_next_turn_
     let mut builder_seen = HashSet::new();
     let (b1, _) = next_user_message(&builder_launch, &mut builder_seen).await;
     let transcript = kratos_claude_client::transcript_path(
-        &rig._root.path().join("home"),
+        &rig.root.path().join("home"),
         &wt_path,
         builder_launch
             .session_id()
@@ -3256,7 +3280,7 @@ async fn crew_role_handoff_switches_provider_between_turns_and_informs_orchestra
     let mut builder_seen = HashSet::new();
     let (b1, _) = next_user_message(&builder_launch, &mut builder_seen).await;
     let transcript = kratos_claude_client::transcript_path(
-        &rig._root.path().join("home"),
+        &rig.root.path().join("home"),
         &wt_path,
         builder_launch
             .session_id()

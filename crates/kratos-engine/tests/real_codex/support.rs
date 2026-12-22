@@ -119,20 +119,29 @@ impl Harness {
             .await
             .unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
-        let state = ServerState {
-            store,
+        let ctx = kratos_engine::crews::CrewRunContext {
+            kratos_home: home.clone(),
+            store: store.clone(),
             hub: hub.clone(),
             providers: kratos_engine::providers::Providers {
                 codex: Ok(provider.clone()),
                 claude: Err("this suite runs no Claude".to_owned()),
             },
-            scheduler: None,
-            usage,
-            token,
             worktrees: std::sync::Arc::new(
                 kratos_engine::worktrees::Worktrees::open(&home, "gh".into()).unwrap(),
             ),
             crew_tools: std::sync::Arc::new(kratos_engine::crews::CrewToolRouter::new()),
+        };
+        let state = ServerState {
+            store,
+            hub: hub.clone(),
+            providers: ctx.providers.clone(),
+            scheduler: None,
+            usage,
+            token,
+            worktrees: ctx.worktrees.clone(),
+            crew_tools: ctx.crew_tools.clone(),
+            crew_runs: std::sync::Arc::new(kratos_engine::crews::CrewRuns::new(ctx)),
         };
         let (shutdown, stopped) = oneshot::channel();
         let serving = tokio::spawn(server::serve(listener, state, async {

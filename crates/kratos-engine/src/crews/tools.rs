@@ -801,14 +801,14 @@ fn append_feed(
         .map(drop)
 }
 
-fn current_round(run: &CrewRun) -> Round {
+pub(super) fn current_round(run: &CrewRun) -> Round {
     let work = match &run.state {
         RunState::NoPrYet(work) | RunState::PrOpen { work, .. } => work,
         RunState::WaitingForOtherCrewPr { .. }
         | RunState::PrMerged { .. }
         | RunState::Ended { .. } => return Round::FIRST,
     };
-    let CrewWork::InPhase(phase) = work else {
+    let (CrewWork::InPhase(phase) | CrewWork::PausedByRestart { phase }) = work else {
         return Round::FIRST;
     };
     match phase {

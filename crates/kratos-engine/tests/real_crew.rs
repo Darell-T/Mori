@@ -8,6 +8,7 @@ use kratos_claude_client::locate_claude;
 use kratos_codex_client::locate_codex;
 use kratos_command_safety::DangerousCommandPlatform;
 use kratos_engine::config::codex_home_from_env;
+use kratos_engine::crews::CrewRuns;
 use kratos_engine::crews::runner::{CrewLaunchConfig, CrewRunContext, CrewRunner, RoleAssignment};
 use kratos_engine::crews::tools::CrewToolRouter;
 use kratos_engine::hub::Hub;
@@ -197,6 +198,14 @@ impl RealRig {
             token,
             worktrees: worktrees.clone(),
             crew_tools: crew_tools.clone(),
+            crew_runs: Arc::new(CrewRuns::new(CrewRunContext {
+                kratos_home: kratos_home.clone(),
+                store: store.clone(),
+                hub: hub.clone(),
+                providers: providers.clone(),
+                worktrees: worktrees.clone(),
+                crew_tools: crew_tools.clone(),
+            })),
         };
         let (shutdown, stopped) = oneshot::channel();
         let serving = tokio::spawn(server::serve(listener, state, async {

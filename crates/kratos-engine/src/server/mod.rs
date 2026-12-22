@@ -26,10 +26,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use kratos_protocol::routes::{
     APPROVAL, CLAUDE_CLI, CLAUDE_CLI_UPDATE, CONTINUATION_SCHEDULE, CREW_MCP_CALL, CREW_MCP_TOOLS,
-    EVENTS, HEALTH, MESSAGE, MESSAGE_DISCARD, MESSAGE_RETRY, MESSAGE_STEER, QUESTION, THREAD,
-    THREAD_ARCHIVE, THREAD_COMMIT, THREAD_DIFF, THREAD_EVENTS, THREAD_HANDOFF, THREAD_MESSAGES,
-    THREAD_PULL_REQUEST, THREAD_RESUME, THREAD_SETTINGS, THREAD_SKILLS, THREAD_STOP, THREADS,
-    USAGE, WORKSPACE_WORKTREES, WORKSPACES,
+    CREW_RESUME, EVENTS, HEALTH, MESSAGE, MESSAGE_DISCARD, MESSAGE_RETRY, MESSAGE_STEER, QUESTION,
+    THREAD, THREAD_ARCHIVE, THREAD_COMMIT, THREAD_DIFF, THREAD_EVENTS, THREAD_HANDOFF,
+    THREAD_MESSAGES, THREAD_PULL_REQUEST, THREAD_RESUME, THREAD_SETTINGS, THREAD_SKILLS,
+    THREAD_STOP, THREADS, USAGE, WORKSPACE_WORKTREES, WORKSPACES,
 };
 use kratos_protocol::{ErrorBody, Health, MessageId, Provider, ThreadId};
 use kratos_store::{ProviderThread, Refusal, StoreError};
@@ -37,7 +37,7 @@ use serde::Serialize;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
-use crate::crews::CrewToolRouter;
+use crate::crews::{CrewRunnerError, CrewRuns, CrewToolRouter};
 use crate::hub::Hub;
 use crate::providers::codex::CodexProvider;
 use crate::providers::{Agent, ProviderError, Providers};
@@ -62,6 +62,7 @@ pub struct ServerState {
     pub token: ClientToken,
     pub worktrees: Arc<Worktrees>,
     pub crew_tools: Arc<CrewToolRouter>,
+    pub crew_runs: Arc<CrewRuns>,
 }
 
 impl ServerState {
@@ -240,6 +241,7 @@ fn user_routes() -> Router<ServerState> {
             }),
         )
         .route(THREAD_RESUME, post(agents::resume))
+        .route(CREW_RESUME, post(crews::resume))
         .route(THREAD_ARCHIVE, post(threads::archive_thread))
         .route(THREAD_HANDOFF, post(handoff::hand_off))
         .route(THREAD_DIFF, get(work::diff))
@@ -392,6 +394,25 @@ impl From<ProviderError> for ApiError {
                 ApiError::unavailable(error.to_string())
             }
             ProviderError::Store(error) => error.into(),
+        }
+    }
+}
+
+impl From<CrewRunnerError> for ApiError {
+    fn from(error: CrewRunnerError) -> ApiError {
+        match error {
+            CrewRunnerError::Store(error) => error.into(),
+            CrewRunnerError::Provider(error) => error.into(),
+            CrewRunnerError::Unavailable(message) => ApiError::unavailable(message),
+            CrewRunnerError::Refused(_) => {
+                ApiError::conflict("This crew is not waiting to be resumed after a restart.")
+            }
+            busy @ CrewRunnerError::AgentBusy(_) => ApiError::conflict(busy.to_string()),
+            failed @ (CrewRunnerError::Folder(_)
+            | CrewRunnerError::Follow(_)
+            | CrewRunnerError::Git(_)
+            | CrewRunnerError::Protocol(_)
+            | CrewRunnerError::TurnFailed(_)) => ApiError::internal(&failed),
         }
     }
 }

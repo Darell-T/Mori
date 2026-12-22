@@ -132,6 +132,12 @@ pub enum EndEvent {
     StopOnError,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestartEvent {
+    EngineRestarted,
+    UserResumed,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RunEvent {
     Phase(PhaseEvent),
@@ -142,6 +148,7 @@ pub enum RunEvent {
     OtherCrewPrMerged,
     OpenPr { pr: PrNumber },
     PrMerged,
+    Restart(RestartEvent),
     End(EndEvent),
 }
 
@@ -185,6 +192,7 @@ pub fn apply(run: &CrewRun, event: RunEvent) -> Result<CrewRun, Refused> {
         RunEvent::OtherCrewPrMerged => apply_other_pr_merged(run),
         RunEvent::OpenPr { pr } => apply_open_pr(run, pr),
         RunEvent::PrMerged => apply_pr_merged(run),
+        RunEvent::Restart(restart) => apply_restart(run, restart),
         RunEvent::End(end) => apply_end(run, end),
     }
 }
@@ -242,7 +250,7 @@ fn end_run(run: &CrewRun, ended_in: PhaseSnapshot, reason: EndReason) -> CrewRun
 
 fn stop_snapshot(work: &CrewWork) -> Result<PhaseSnapshot, Refused> {
     match work {
-        CrewWork::InPhase(phase) => Ok(phase.snapshot()),
+        CrewWork::InPhase(phase) | CrewWork::PausedByRestart { phase } => Ok(phase.snapshot()),
         CrewWork::PausedByBreaker { paused_in, .. } => Ok(*paused_in),
         CrewWork::Finished => Err(Refused::InvalidTransition),
     }
@@ -276,7 +284,7 @@ fn apply_keep_work(run: &CrewRun) -> Result<CrewRun, Refused> {
 
 fn discard_snapshot(work: &CrewWork) -> PhaseSnapshot {
     match work {
-        CrewWork::InPhase(phase) => phase.snapshot(),
+        CrewWork::InPhase(phase) | CrewWork::PausedByRestart { phase } => phase.snapshot(),
         CrewWork::PausedByBreaker { paused_in, .. } => *paused_in,
         CrewWork::Finished => PhaseSnapshot::Landing,
     }
@@ -370,7 +378,9 @@ fn apply_start_follow_up(run: &CrewRun) -> Result<CrewRun, Refused> {
             RoundLimit::DEFAULT,
             CrewWork::InPhase(Phase::WritingSpec(AgentState::Running)),
         )),
-        CrewWork::InPhase(_) | CrewWork::PausedByBreaker { .. } => Err(Refused::InvalidTransition),
+        CrewWork::InPhase(_)
+        | CrewWork::PausedByBreaker { .. }
+        | CrewWork::PausedByRestart { .. } => Err(Refused::InvalidTransition),
     })
 }
 
@@ -393,10 +403,106 @@ fn apply_breaker_tripped(run: &CrewRun, trip: BreakerTrip) -> Result<CrewRun, Re
                 },
             ))
         }
+        CrewWork::InPhase(_)
+        | CrewWork::Finished
+        | CrewWork::PausedByBreaker { .. }
+        | CrewWork::PausedByRestart { .. } => Err(Refused::InvalidTransition),
+    })
+}
+
+fn apply_restart(run: &CrewRun, event: RestartEvent) -> Result<CrewRun, Refused> {
+    match event {
+        RestartEvent::EngineRestarted => apply_engine_restarted(run),
+        RestartEvent::UserResumed => apply_user_resumed(run),
+    }
+}
+
+fn apply_engine_restarted(run: &CrewRun) -> Result<CrewRun, Refused> {
+    with_work(run, Refused::InvalidTransition, |work| match work {
+        CrewWork::InPhase(phase) => Ok((
+            run.round_limit,
+            CrewWork::PausedByRestart {
+                phase: phase_after_restart(phase),
+            },
+        )),
+        CrewWork::Finished
+        | CrewWork::PausedByBreaker { .. }
+        | CrewWork::PausedByRestart { .. } => Err(Refused::InvalidTransition),
+    })
+}
+
+fn apply_user_resumed(run: &CrewRun) -> Result<CrewRun, Refused> {
+    with_work(run, Refused::InvalidTransition, |work| match work {
+        CrewWork::PausedByRestart { phase } => {
+            Ok((run.round_limit, CrewWork::InPhase(phase.clone())))
+        }
         CrewWork::InPhase(_) | CrewWork::Finished | CrewWork::PausedByBreaker { .. } => {
             Err(Refused::InvalidTransition)
         }
     })
+}
+
+fn phase_after_restart(phase: &Phase) -> Phase {
+    match phase {
+        Phase::WritingSpec(agent) => Phase::WritingSpec(agent_after_restart(agent)),
+        Phase::CheckingBaseBranch(check) => Phase::CheckingBaseBranch(*check),
+        Phase::Building { round, parts } => {
+            let mut parts = parts.clone();
+            for part in parts.iter_mut() {
+                part.state = part_after_restart(&part.state);
+            }
+            Phase::Building {
+                round: *round,
+                parts,
+            }
+        }
+        Phase::AutoCheck { round } => Phase::AutoCheck { round: *round },
+        Phase::Reviewing { round, reviewer } => Phase::Reviewing {
+            round: *round,
+            reviewer: agent_after_restart(reviewer),
+        },
+        Phase::DecidingAfterReview { round, decider } => Phase::DecidingAfterReview {
+            round: *round,
+            decider: agent_after_restart(decider),
+        },
+        Phase::Landing(step) => Phase::Landing(landing_after_restart(step)),
+    }
+}
+
+fn agent_after_restart<Q: Clone>(agent: &AgentState<Q>) -> AgentState<Q> {
+    match agent {
+        AgentState::Running
+        | AgentState::PausedForUsageLimit { .. }
+        | AgentState::WaitingForUser(_) => AgentState::Running,
+        AgentState::NeedsYou(question) => AgentState::NeedsYou(question.clone()),
+    }
+}
+
+fn part_after_restart(state: &PartState) -> PartState {
+    match state {
+        PartState::BuilderWorking(agent) => PartState::BuilderWorking(agent_after_restart(agent)),
+        PartState::FixingMergeConflict(agent) => {
+            PartState::FixingMergeConflict(agent_after_restart(agent))
+        }
+        PartState::WaitingForParts(_)
+        | PartState::WaitingForFreeBuilder
+        | PartState::CheckingBeforeMerge
+        | PartState::MergedIntoCrewBranch => state.clone(),
+    }
+}
+
+fn landing_after_restart(step: &LandingStep) -> LandingStep {
+    match step {
+        LandingStep::FixingConflictWithMain(agent) => {
+            LandingStep::FixingConflictWithMain(agent_after_restart(agent))
+        }
+        LandingStep::FittingFinishLineTestIntoSuite(agent) => {
+            LandingStep::FittingFinishLineTestIntoSuite(agent_after_restart(agent))
+        }
+        LandingStep::UpdatingFromMain | LandingStep::AskingWhetherToKeepFinishLineTest => {
+            step.clone()
+        }
+    }
 }
 
 fn next_round_from_snapshot(snapshot: PhaseSnapshot) -> Result<Round, Refused> {
@@ -430,7 +536,9 @@ fn apply_one_more_round(run: &CrewRun, parts: NonEmpty<PartRun>) -> Result<CrewR
                 CrewWork::InPhase(Phase::Building { round, parts }),
             ))
         }
-        CrewWork::InPhase(_) | CrewWork::Finished => Err(Refused::InvalidTransition),
+        CrewWork::InPhase(_) | CrewWork::Finished | CrewWork::PausedByRestart { .. } => {
+            Err(Refused::InvalidTransition)
+        }
     })
 }
 
@@ -445,7 +553,9 @@ fn apply_phase(run: &CrewRun, event: PhaseEvent) -> Result<CrewRun, Refused> {
             let next_work = dispatch_phase(run, phase, event)?;
             Ok((run.round_limit, next_work))
         }
-        CrewWork::Finished | CrewWork::PausedByBreaker { .. } => Err(wrong_state),
+        CrewWork::Finished
+        | CrewWork::PausedByBreaker { .. }
+        | CrewWork::PausedByRestart { .. } => Err(wrong_state),
     })
 }
 

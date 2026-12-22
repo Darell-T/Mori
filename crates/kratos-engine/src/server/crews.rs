@@ -1,13 +1,22 @@
 use axum::body::Body;
-use axum::extract::State;
+use axum::extract::rejection::PathRejection;
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
-use kratos_protocol::crews::{CrewToolOutcome, CrewToolRequest, McpToolCatalog};
+use kratos_protocol::crews::{CrewRunId, CrewToolOutcome, CrewToolRequest, McpToolCatalog};
 
 use super::acting;
 use super::json::read_json;
-use super::{ApiError, ServerState, json_reply};
+use super::{ApiError, ServerState, json_reply, path};
 use crate::crews::{ThreadKind, thread_kind, tools_for_role};
+
+pub(super) async fn resume(
+    State(state): State<ServerState>,
+    id: Result<Path<CrewRunId>, PathRejection>,
+) -> Result<Response, ApiError> {
+    let resumed = state.crew_runs.resume(path(id)?).await?;
+    Ok(json_reply(StatusCode::OK, &resumed.run))
+}
 
 pub(super) async fn mcp_tools(
     State(state): State<ServerState>,

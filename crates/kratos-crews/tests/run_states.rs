@@ -5,8 +5,8 @@ use kratos_crews::run::{
     BoardPostId, BreakerTrip, BuilderQuestion, CrewMembers, CrewRun, CrewWork, DecisionEvent,
     DecisionQuestion, EndEvent, EndReason, FindingId, LandingEvent, LandingStep, NonEmpty,
     PartEvent, PartId, PartRun, PartState, Phase, PhaseEvent, PhaseSnapshot, PrNumber, ProposalId,
-    Refused, ReviewEvent, ReviewerNeverAsks, RosterSlotId, Round, RoundLimit, RunEvent, RunState,
-    SpecAnswer, SpecEvent, SpecQuestion, UserRequestId, apply,
+    Refused, RestartEvent, ReviewEvent, ReviewerNeverAsks, RosterSlotId, Round, RoundLimit,
+    RunEvent, RunState, SpecAnswer, SpecEvent, SpecQuestion, UserRequestId, apply,
 };
 use kratos_protocol::{ApprovalId, QuestionId, Timestamp};
 
@@ -1128,6 +1128,14 @@ fn serde_round_trip_preserves_every_state_shape() {
             members: CrewMembers::OrchestratorBuilderAndReviewer,
             round_limit: RoundLimit::DEFAULT,
             max_parallel_builders: one(),
+            state: RunState::NoPrYet(CrewWork::PausedByRestart {
+                phase: Phase::AutoCheck { round: r2 },
+            }),
+        },
+        CrewRun {
+            members: CrewMembers::OrchestratorBuilderAndReviewer,
+            round_limit: RoundLimit::DEFAULT,
+            max_parallel_builders: one(),
             state: RunState::Ended {
                 ended_in: PhaseSnapshot::AutoCheck(r2),
                 reason: EndReason::KeptWorkAfterBreaker,
@@ -1216,5 +1224,99 @@ fn paused_for_usage_limit_tracks_resume_mode_and_refuses_user_requests() {
     assert_eq!(
         resumed.state,
         RunState::NoPrYet(CrewWork::InPhase(Phase::WritingSpec(AgentState::Running)))
+    );
+}
+
+fn paused_by_restart(run: &CrewRun) -> CrewRun {
+    apply(run, RunEvent::Restart(RestartEvent::EngineRestarted)).unwrap()
+}
+
+#[test]
+fn a_restart_pauses_the_phase_and_resume_returns_to_it_with_the_agent_running() {
+    let r2 = Round::new(2).unwrap();
+    let limited = run_in_phase(
+        CrewMembers::OrchestratorBuilderAndReviewer,
+        one(),
+        Phase::Reviewing {
+            round: r2,
+            reviewer: AgentState::PausedForUsageLimit {
+                resume: kratos_protocol::crews::UsageLimitResume::At(ts()),
+            },
+        },
+    );
+    let running = Phase::Reviewing {
+        round: r2,
+        reviewer: AgentState::Running,
+    };
+
+    let paused = paused_by_restart(&limited);
+    assert_eq!(
+        paused.state,
+        RunState::NoPrYet(CrewWork::PausedByRestart {
+            phase: running.clone()
+        })
+    );
+    let resumed = apply(&paused, RunEvent::Restart(RestartEvent::UserResumed)).unwrap();
+    assert_eq!(resumed.state, RunState::NoPrYet(CrewWork::InPhase(running)));
+    assert_eq!(resumed.round_limit, limited.round_limit);
+}
+
+#[test]
+fn a_restart_keeps_which_parts_were_waiting_and_which_were_working() {
+    let waiting = part("p2", "b2", PartState::WaitingForFreeBuilder);
+    let building = run_in_phase(
+        CrewMembers::OrchestratorBuilderAndReviewer,
+        one(),
+        Phase::Building {
+            round: Round::FIRST,
+            parts: NonEmpty::new(
+                part(
+                    "p1",
+                    "b1",
+                    PartState::BuilderWorking(AgentState::NeedsYou(BuilderQuestion::OpenQuestion(
+                        BoardPostId::new("post-1".to_owned()),
+                    ))),
+                ),
+                vec![waiting],
+            ),
+        },
+    );
+    let resumed = apply(
+        &paused_by_restart(&building),
+        RunEvent::Restart(RestartEvent::UserResumed),
+    )
+    .unwrap();
+    assert_eq!(resumed, building);
+}
+
+#[test]
+fn only_a_run_paused_by_a_restart_can_be_resumed_after_one() {
+    let deciding = run_deciding_round(1);
+    let paused = paused_by_restart(&deciding);
+    let refused = Err(Refused::InvalidTransition);
+    assert_eq!(
+        apply(&deciding, RunEvent::Restart(RestartEvent::UserResumed)),
+        refused
+    );
+    assert_eq!(
+        apply(&paused, RunEvent::Restart(RestartEvent::EngineRestarted)),
+        refused
+    );
+
+    let stopped = apply(&paused, RunEvent::End(EndEvent::StopRun)).unwrap();
+    assert_eq!(
+        stopped.state,
+        RunState::Ended {
+            ended_in: PhaseSnapshot::DecidingAfterReview(Round::FIRST),
+            reason: EndReason::StoppedByYou,
+        }
+    );
+    assert_eq!(
+        apply(&stopped, RunEvent::Restart(RestartEvent::EngineRestarted)),
+        refused
+    );
+    assert_eq!(
+        apply(&stopped, RunEvent::Restart(RestartEvent::UserResumed)),
+        refused
     );
 }

@@ -334,6 +334,8 @@ named_kinds!(CrewFeedKind {
     SendBack = "send_back",
     Ready = "ready",
     SubmitReview = "submit_review",
+    PausedByRestart = "paused_by_restart",
+    ResumedByUser = "resumed_by_user",
 });
 
 named_kinds!(CrewBoardKind {
@@ -379,6 +381,9 @@ pub enum CrewWork {
     PausedByBreaker {
         paused_in: PhaseSnapshot,
         trip: BreakerTrip,
+    },
+    PausedByRestart {
+        phase: Phase,
     },
 }
 
@@ -606,6 +611,8 @@ mod tests {
                 "send_back",
                 "ready",
                 "submit_review",
+                "paused_by_restart",
+                "resumed_by_user",
             ]
         );
         let board_names: Vec<&str> = CrewBoardKind::ALL

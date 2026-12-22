@@ -28,7 +28,7 @@ pub use continuations::{ContinuationNotSendable, ContinueCheckbox};
 pub use crews::{
     ContractVersion, CrewBoardItem, CrewCommitRecord, CrewFeedEntry, CrewFindingRecord,
     CrewMemberRecord, NewBoardItem, NewCrewCommit, NewCrewFinding, NewCrewMember, NewCrewRun,
-    NewFeedEntry, SpecVersion, StoredCrewRun,
+    NewFeedEntry, SpecVersion, StoredCrewRun, StoredCrewStep,
 };
 pub use data_directory::DirectoryError;
 pub use messages::{Enqueued, QueuePlace};

@@ -507,3 +507,68 @@ fn board_and_feed_kind_check_constraints_reject_unknown_values() {
         "expected CHECK constraint failure on feed kind"
     );
 }
+
+#[test]
+fn a_saved_step_moves_with_the_run_and_marks_where_its_feed_begins() {
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let workspace = seed_workspace(&mut store);
+    let run = store
+        .create_crew_run(&sample_new_run(&workspace.id))
+        .unwrap();
+    let first = store.crew_step(&run.id).unwrap();
+    assert_eq!(first.step, json!({ "kind": "write_spec" }));
+    assert_eq!(first.starts_after, Seq::BEFORE_FIRST);
+
+    let entry = NewFeedEntry {
+        slot_id: RosterSlotId::new("builder".to_owned()),
+        role: CrewRole::Builder,
+        kind: CrewFeedKind::Ready,
+        summary: "done".to_owned(),
+    };
+    let written = store.append_crew_feed(&run.id, &entry).unwrap();
+    let refused = store
+        .advance_crew_run(&run.id, &json!({ "kind": "land" }), |_| Err("no"))
+        .unwrap();
+    assert_eq!(refused, Err("no"));
+    assert_eq!(store.crew_step(&run.id).unwrap(), first);
+
+    store
+        .advance_crew_run::<&'static str>(
+            &run.id,
+            &json!({ "kind": "land" }),
+            |run| Ok(run.clone()),
+        )
+        .unwrap()
+        .unwrap();
+    drop(store);
+    let reopened = Store::open(home.path()).unwrap();
+    let saved = reopened.crew_step(&run.id).unwrap();
+    assert_eq!(saved.step, json!({ "kind": "land" }));
+    assert_eq!(saved.starts_after, written.seq);
+}
+
+#[test]
+fn only_runs_with_work_in_progress_are_unfinished() {
+    let home = tempfile::tempdir().unwrap();
+    let mut store = Store::open(home.path()).unwrap();
+    let workspace = seed_workspace(&mut store);
+    let working = store
+        .create_crew_run(&sample_new_run(&workspace.id))
+        .unwrap();
+    let finished = store
+        .create_crew_run(&sample_new_run(&workspace.id))
+        .unwrap();
+    store
+        .transition_crew_run::<&'static str>(&finished.id, |run| {
+            Ok(CrewRun {
+                state: RunState::NoPrYet(CrewWork::Finished),
+                ..run.clone()
+            })
+        })
+        .unwrap()
+        .unwrap();
+    let unfinished = store.unfinished_crew_runs().unwrap();
+    assert_eq!(unfinished.len(), 1);
+    assert_eq!(unfinished[0].id, working.id);
+}

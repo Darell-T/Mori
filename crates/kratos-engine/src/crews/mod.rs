@@ -2,7 +2,9 @@
 
 pub mod folders;
 pub mod prompts;
+pub mod restart;
 pub mod runner;
+mod steps;
 pub mod tools;
 
 use kratos_protocol::ThreadId;
@@ -14,6 +16,7 @@ pub use folders::{
     BuilderWorktree, CrewFolderError, CrewFolders, RoleCopy, RunFolder, builder_build_dir,
     role_copy_dir, run_dir, run_spec_path,
 };
+pub use restart::CrewRuns;
 pub use runner::{
     CrewLaunchConfig, CrewRunContext, CrewRunResult, CrewRunner, CrewRunnerError, RoleAssignment,
 };

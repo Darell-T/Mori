@@ -1,3 +1,4 @@
+use crate::crews::CrewRunId;
 use crate::{ApprovalId, ContinuationId, MessageId, QuestionId, Seq, ThreadId, WorkspaceId};
 
 pub const HEALTH: &str = "/api/health";
@@ -29,6 +30,7 @@ pub const QUESTION: &str = "/api/questions/{id}";
 pub const CONTINUATION_SCHEDULE: &str = "/api/continuations/{id}/schedule";
 pub const CREW_MCP_TOOLS: &str = "/api/crews/mcp/tools";
 pub const CREW_MCP_CALL: &str = "/api/crews/mcp/call";
+pub const CREW_RESUME: &str = "/api/crews/runs/{id}/resume";
 
 pub fn threads_in(workspace_id: &WorkspaceId) -> String {
     format!("{THREADS}?workspaceId={}", encode(workspace_id.as_str()))
@@ -60,6 +62,10 @@ pub fn thread_stop(id: &ThreadId) -> String {
 
 pub fn thread_resume(id: &ThreadId) -> String {
     fill(THREAD_RESUME, &[id.as_str()])
+}
+
+pub fn crew_resume(id: &CrewRunId) -> String {
+    fill(CREW_RESUME, &[id.as_str()])
 }
 
 pub fn thread_settings(id: &ThreadId) -> String {
@@ -185,6 +191,7 @@ mod tests {
             (THREAD_MESSAGES, thread_messages(&thread_id)),
             (THREAD_STOP, thread_stop(&thread_id)),
             (THREAD_RESUME, thread_resume(&thread_id)),
+            (CREW_RESUME, crew_resume(&CrewRunId::new("t".to_owned()))),
             (THREAD_SETTINGS, thread_settings(&thread_id)),
             (THREAD_SKILLS, thread_skills(&thread_id)),
             (THREAD_HANDOFF, thread_handoff(&thread_id)),

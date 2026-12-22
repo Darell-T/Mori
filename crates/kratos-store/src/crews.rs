@@ -1,8 +1,8 @@
 use std::num::NonZeroU32;
 
 use kratos_protocol::crews::{
-    BoardPostId, CrewBoardKind, CrewFeedKind, CrewRole, CrewRun, CrewRunId, FindingId,
-    RosterSlotId, Round,
+    BoardPostId, CrewBoardKind, CrewFeedKind, CrewRole, CrewRun, CrewRunId, CrewWork, FindingId,
+    RosterSlotId, Round, RunState,
 };
 use kratos_protocol::{Seq, ThreadId, Timestamp, WorkspaceId};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
@@ -36,6 +36,12 @@ pub struct StoredCrewRun {
     pub run: CrewRun,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredCrewStep {
+    pub step: serde_json::Value,
+    pub starts_after: Seq,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -227,10 +233,74 @@ impl Store {
             .map_err(Into::into)
     }
 
+    pub fn unfinished_crew_runs(&self) -> Result<Vec<StoredCrewRun>, StoreError> {
+        let mut statement = self.connection.prepare(&format!(
+            "SELECT {RUN_COLUMNS} FROM crew_runs ORDER BY created_at, id"
+        ))?;
+        let rows = statement.query_map([], run_from_row)?;
+        let mut runs = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        runs.retain(|stored| is_in_phase(&stored.run));
+        Ok(runs)
+    }
+
+    pub fn crew_step(&self, run_id: &CrewRunId) -> Result<StoredCrewStep, StoreError> {
+        self.connection
+            .query_row(
+                "SELECT step, step_starts_after FROM crew_runs WHERE id = ?1",
+                [run_id.as_str()],
+                |row| {
+                    Ok(StoredCrewStep {
+                        step: required_column(row, 0)?,
+                        starts_after: Seq::new(row.get(1)?),
+                    })
+                },
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::UnknownCrewRun(run_id.clone()))
+    }
+
+    pub fn advance_crew_run<E>(
+        &mut self,
+        run_id: &CrewRunId,
+        step: &serde_json::Value,
+        transition: impl FnOnce(&CrewRun) -> Result<CrewRun, E>,
+    ) -> Result<Result<StoredCrewRun, E>, StoreError> {
+        self.change_crew_run(run_id, transition, |transaction| {
+            transaction.execute(
+                "UPDATE crew_runs SET step = ?1, step_starts_after =
+                   (SELECT COALESCE(MAX(seq), 0) FROM crew_feed WHERE run_id = ?2)
+                 WHERE id = ?2",
+                params![to_column(step), run_id.as_str()],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn transition_crew_run_with_feed<E>(
+        &mut self,
+        run_id: &CrewRunId,
+        entry: &NewFeedEntry,
+        transition: impl FnOnce(&CrewRun) -> Result<CrewRun, E>,
+    ) -> Result<Result<StoredCrewRun, E>, StoreError> {
+        let now = timestamp_now()?;
+        self.change_crew_run(run_id, transition, |transaction| {
+            insert_feed_entry(transaction, run_id, entry, &now).map(drop)
+        })
+    }
+
     pub fn transition_crew_run<E>(
         &mut self,
         run_id: &CrewRunId,
         transition: impl FnOnce(&CrewRun) -> Result<CrewRun, E>,
+    ) -> Result<Result<StoredCrewRun, E>, StoreError> {
+        self.change_crew_run(run_id, transition, |_| Ok(()))
+    }
+
+    fn change_crew_run<E>(
+        &mut self,
+        run_id: &CrewRunId,
+        transition: impl FnOnce(&CrewRun) -> Result<CrewRun, E>,
+        also: impl FnOnce(&Transaction<'_>) -> Result<(), StoreError>,
     ) -> Result<Result<StoredCrewRun, E>, StoreError> {
         let transaction = self
             .connection
@@ -242,6 +312,7 @@ impl Store {
         };
         let now = timestamp_now()?;
         update_run_state(&transaction, run_id, &next, &now)?;
+        also(&transaction)?;
         transaction.commit()?;
         stored.run = next;
         stored.updated_at = now;
@@ -569,6 +640,17 @@ impl Store {
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(Into::into)
     }
+}
+
+fn is_in_phase(run: &CrewRun) -> bool {
+    matches!(
+        run.state,
+        RunState::NoPrYet(CrewWork::InPhase(_))
+            | RunState::PrOpen {
+                work: CrewWork::InPhase(_),
+                ..
+            }
+    )
 }
 
 fn ensure_exists(connection: &Connection, sql: &str, id: &str) -> rusqlite::Result<bool> {

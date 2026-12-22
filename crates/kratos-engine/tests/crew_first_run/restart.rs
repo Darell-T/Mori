@@ -1,0 +1,684 @@
+use super::*;
+
+type RunTask = tokio::task::JoinHandle<Result<CrewRunResult, CrewRunnerError>>;
+
+const RESTARTED: &str = "Kratos restarted while this step was in progress";
+
+struct SavedDatabase(Vec<(PathBuf, Vec<u8>)>);
+
+impl SavedDatabase {
+    fn read(kratos_home: &Path) -> SavedDatabase {
+        let files = ["kratos.db", "kratos.db-wal"];
+        SavedDatabase(
+            files
+                .iter()
+                .map(|name| kratos_home.join(name))
+                .filter(|path| path.exists())
+                .map(|path| (path.clone(), fs::read(&path).unwrap()))
+                .collect(),
+        )
+    }
+
+    fn put_back(self, kratos_home: &Path) {
+        for name in ["kratos.db", "kratos.db-wal", "kratos.db-shm"] {
+            let _ = fs::remove_file(kratos_home.join(name));
+        }
+        for (path, content) in self.0 {
+            fs::write(path, content).unwrap();
+        }
+    }
+}
+
+impl TestRig {
+    async fn crash_and_reopen(self, run_task: &RunTask) -> TestRig {
+        run_task.abort();
+        poll_until(|| async {
+            if run_task.is_finished() {
+                Ok(())
+            } else {
+                Err("the crew's task is still running".to_owned())
+            }
+        })
+        .await;
+        self.crash_engine_and_reopen().await
+    }
+
+    async fn crash_engine_and_reopen(self) -> TestRig {
+        self.crew_runs.stop().await;
+        let at_crash = SavedDatabase::read(&self.kratos_home);
+        let (root, clock) = self.close().await;
+        at_crash.put_back(&root.path().join("kratos"));
+        TestRig::open(root, clock).await
+    }
+
+    async fn quit_and_reopen(self) -> TestRig {
+        self.crew_runs.stop().await;
+        let (root, clock) = self.close().await;
+        TestRig::open(root, clock).await
+    }
+
+    async fn write_the_history_real_claude_keeps(&self) {
+        for launch in self.launches() {
+            let lookup = launch.thread_id();
+            let thread = self
+                .ctx
+                .store
+                .call(move |store| store.provider_thread(&lookup))
+                .await
+                .unwrap();
+            let history = kratos_claude_client::transcript_path(
+                &self.root.path().join("home"),
+                Path::new(&thread.folder),
+                launch.session_id().parse().unwrap(),
+            );
+            fs::create_dir_all(history.parent().unwrap()).unwrap();
+            fs::write(history, "").unwrap();
+        }
+    }
+
+    async fn close(self) -> (TempDir, Arc<ManualClock>) {
+        self.write_the_history_real_claude_keeps().await;
+        let TestRig {
+            root,
+            clock,
+            ctx,
+            shutdown,
+            serving,
+            store_worker,
+            crew_runs,
+            ..
+        } = self;
+        ctx.providers.shutdown().await;
+        let _ = shutdown.unwrap().send(());
+        serving.await.unwrap().unwrap();
+        drop((ctx, crew_runs));
+        poll_until(|| async {
+            if store_worker.is_finished() {
+                Ok(())
+            } else {
+                Err("the store is still open".to_owned())
+            }
+        })
+        .await;
+        (root, clock)
+    }
+
+    async fn stored_run(&self, run_id: &CrewRunId) -> kratos_store::StoredCrewRun {
+        let lookup = run_id.clone();
+        self.ctx
+            .store
+            .call(move |store| store.crew_run(&lookup))
+            .await
+            .unwrap()
+    }
+
+    async fn feed(&self, run_id: &CrewRunId) -> Vec<kratos_store::CrewFeedEntry> {
+        let lookup = run_id.clone();
+        self.ctx
+            .store
+            .call(move |store| store.crew_feed(&lookup))
+            .await
+            .unwrap()
+    }
+
+    async fn paused_phase(&self, run_id: &CrewRunId) -> Phase {
+        match self.stored_run(run_id).await.run.state {
+            RunState::NoPrYet(CrewWork::PausedByRestart { phase }) => phase,
+            other => panic!("expected a crew paused by the restart, got {other:?}"),
+        }
+    }
+
+    async fn resume_status(&self, run_id: &CrewRunId) -> u16 {
+        self.resume_as(self.client.clone(), run_id).await
+    }
+
+    async fn resume_as(&self, client: Client, run_id: &CrewRunId) -> u16 {
+        let route = routes::crew_resume(run_id);
+        tokio::task::spawn_blocking(move || client.post(&route, &json!({})).unwrap().status)
+            .await
+            .unwrap()
+    }
+
+    async fn launch_at(&self, index: usize) -> Launch {
+        poll_until(|| async {
+            self.launches()
+                .get(index)
+                .cloned()
+                .ok_or_else(|| format!("waiting for fake-claude launch {}", index + 1))
+        })
+        .await
+    }
+
+    async fn assert_nothing_launches(&self, launched: usize) {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(
+            self.launches().len(),
+            launched,
+            "an agent started by itself"
+        );
+    }
+
+    async fn wait_for_state(&self, run_id: &CrewRunId, wanted: impl Fn(&RunState) -> bool) {
+        poll_until(|| async {
+            let state = self.stored_run(run_id).await.run.state;
+            if wanted(&state) {
+                Ok(())
+            } else {
+                Err(format!("still in {state:?}"))
+            }
+        })
+        .await;
+    }
+}
+
+struct Agent {
+    launch: Launch,
+    seen: HashSet<String>,
+    message: String,
+    text: String,
+}
+
+impl Agent {
+    async fn started(rig: &TestRig, index: usize, role: CrewRole) -> Agent {
+        let launch = rig.launch_at(index).await;
+        assert_eq!(rig.role_of(&launch.thread_id()).await.1, role);
+        let mut seen = HashSet::new();
+        let (message, text) = next_user_message(&launch, &mut seen).await;
+        emit_init(&launch).await;
+        Agent {
+            launch,
+            seen,
+            message,
+            text,
+        }
+    }
+
+    async fn next_message(&mut self) {
+        let (message, text) = next_user_message(&self.launch, &mut self.seen).await;
+        self.message = message;
+        self.text = text;
+    }
+
+    async fn call(&self, rig: &TestRig, tool: &str, arguments: Value) {
+        rig.call_crew_tool(&self.launch.thread_id(), tool, arguments)
+            .await;
+    }
+
+    async fn finish(&self) {
+        emit_accept_and_finish(&self.launch, &self.message).await;
+    }
+
+    async fn write_app(&self, rig: &TestRig, text: &str) {
+        let folder = find_builder_worktree(&rig.ctx.store, &self.launch.thread_id()).await;
+        fs::write(folder.join("app.txt"), text).unwrap();
+    }
+
+    async fn ready(&self, rig: &TestRig) {
+        self.call(rig, "ready", json!({ "summary": "Built it" }))
+            .await;
+        self.finish().await;
+    }
+
+    async fn dispatch(&self, rig: &TestRig, test_command: &str) {
+        let contract = json!({ "test_command": test_command });
+        self.call(rig, "set_contract", contract).await;
+        let instructions = json!({ "instructions": "Update app.txt." });
+        self.call(rig, "dispatch_builder", instructions).await;
+        self.finish().await;
+    }
+}
+
+async fn launch_crew(rig: &TestRig, permission: Permission) -> (RunTask, CrewRunId, Agent) {
+    let ctx = rig.ctx.clone();
+    let config = rig.launch_config_with_permission("Greet people.", "greet", permission);
+    let run_task = tokio::spawn(async move { CrewRunner::start_and_run(&ctx, config).await });
+    let orchestrator = Agent::started(rig, 0, CrewRole::Orchestrator).await;
+    let (run_id, _) = rig.role_of(&orchestrator.launch.thread_id()).await;
+    (run_task, run_id, orchestrator)
+}
+
+async fn crew_with_builder(
+    rig: &TestRig,
+    test_command: &str,
+    permission: Permission,
+) -> (RunTask, CrewRunId, Agent, Agent) {
+    let (run_task, run_id, orchestrator) = launch_crew(rig, permission).await;
+    orchestrator.dispatch(rig, test_command).await;
+    let builder = Agent::started(rig, 1, CrewRole::Builder).await;
+    (run_task, run_id, orchestrator, builder)
+}
+
+async fn review_and_finish(rig: &TestRig, run_id: &CrewRunId, reviewer_launch: usize) {
+    let reviewer = Agent::started(rig, reviewer_launch, CrewRole::Reviewer).await;
+    let clean = json!({ "summary": "Looks right", "findings": [] });
+    reviewer.call(rig, "submit_review", clean).await;
+    reviewer.finish().await;
+    let orchestrator = Agent::started(rig, reviewer_launch + 1, CrewRole::Orchestrator).await;
+    declare_done(rig, run_id, &orchestrator).await;
+}
+
+async fn declare_done(rig: &TestRig, run_id: &CrewRunId, orchestrator: &Agent) {
+    orchestrator
+        .call(rig, "declare_done", json!({ "summary": "Done" }))
+        .await;
+    orchestrator.finish().await;
+    rig.wait_for_state(run_id, |state| {
+        *state == RunState::NoPrYet(CrewWork::Finished)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_crew_writing_its_spec_waits_after_a_restart_and_finishes_once_resumed() {
+    let rig = TestRig::start(pass_command()).await;
+    let (run_task, run_id, orchestrator) = launch_crew(&rig, Permission::FullAccess).await;
+    let spec_path = kratos_engine::crews::run_spec_path(&rig.kratos_home, &run_id);
+    fs::write(&spec_path, "# Half a spec\n").unwrap();
+    emit_accept(&orchestrator.launch, &orchestrator.message).await;
+
+    let rig = rig.crash_and_reopen(&run_task).await;
+    assert_eq!(
+        rig.paused_phase(&run_id).await,
+        Phase::WritingSpec(AgentState::Running)
+    );
+    rig.assert_nothing_launches(1).await;
+
+    let as_agent = rig
+        .client
+        .clone()
+        .acting_for(orchestrator.launch.thread_id());
+    assert_eq!(rig.resume_as(as_agent, &run_id).await, 403);
+    assert_eq!(rig.resume_status(&run_id).await, 200);
+    assert_eq!(rig.resume_status(&run_id).await, 409);
+    let kinds: Vec<_> = rig.feed(&run_id).await.iter().map(|e| e.kind).collect();
+    assert_eq!(
+        kinds,
+        [CrewFeedKind::PausedByRestart, CrewFeedKind::ResumedByUser]
+    );
+
+    let orchestrator = Agent::started(&rig, 1, CrewRole::Orchestrator).await;
+    assert!(
+        orchestrator.text.contains(RESTARTED),
+        "{}",
+        orchestrator.text
+    );
+    assert!(orchestrator.text.contains("Greet people."));
+    assert_eq!(fs::read_to_string(&spec_path).unwrap(), "# Half a spec\n");
+    orchestrator.dispatch(&rig, pass_command()).await;
+    let builder = Agent::started(&rig, 2, CrewRole::Builder).await;
+    assert!(!builder.text.contains(RESTARTED), "{}", builder.text);
+    builder.write_app(&rig, "hello\n").await;
+    builder.ready(&rig).await;
+    let reviewer = Agent::started(&rig, 3, CrewRole::Reviewer).await;
+    let clean = json!({ "summary": "Looks right", "findings": [] });
+    reviewer.call(&rig, "submit_review", clean).await;
+    reviewer.finish().await;
+    let mut orchestrator = orchestrator;
+    orchestrator.next_message().await;
+    declare_done(&rig, &run_id, &orchestrator).await;
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn a_usage_limit_that_resets_after_a_restart_wakes_nobody_until_resume() {
+    let rig = TestRig::start(pass_command()).await;
+    let (run_task, run_id, _, builder) =
+        crew_with_builder(&rig, pass_command(), Permission::FullAccess).await;
+    fake_rpc(
+        builder.launch.port,
+        "test/usage",
+        json!({
+            "fiveHour": { "utilization": 0, "resetsAt": measured(RESET + 5 * HOUR) },
+            "sevenDay": { "utilization": 7, "resetsAt": measured(RESET + 100 * HOUR) }
+        }),
+    )
+    .await
+    .unwrap();
+    emit_limit_stop(&builder.launch, &builder.message).await;
+    rig.clock.wait_for_wake_up_at(at(RESET)).await;
+    rig.wait_for_state(&run_id, |state| {
+        matches!(
+            state,
+            RunState::NoPrYet(CrewWork::InPhase(Phase::Building { parts, .. }))
+                if matches!(
+                    parts.head().state,
+                    PartState::BuilderWorking(AgentState::PausedForUsageLimit { .. })
+                )
+        )
+    })
+    .await;
+
+    let rig = rig.crash_and_reopen(&run_task).await;
+    let Phase::Building { parts, .. } = rig.paused_phase(&run_id).await else {
+        panic!("the crew was building");
+    };
+    assert_eq!(
+        parts.head().state,
+        PartState::BuilderWorking(AgentState::Running)
+    );
+    let open = rig
+        .ctx
+        .store
+        .call(|store| store.open_continuations())
+        .await
+        .unwrap();
+    assert_eq!(open, []);
+    rig.clock.advance_to(at(RESET + 1));
+    rig.assert_nothing_launches(2).await;
+
+    assert_eq!(rig.resume_status(&run_id).await, 200);
+    let builder = Agent::started(&rig, 2, CrewRole::Builder).await;
+    assert!(builder.text.contains(RESTARTED), "{}", builder.text);
+    assert!(builder.text.contains("Update app.txt."), "{}", builder.text);
+    builder.write_app(&rig, "hello\n").await;
+    builder.ready(&rig).await;
+    review_and_finish(&rig, &run_id, 3).await;
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn a_restart_closes_the_decision_a_role_was_waiting_for() {
+    let rig = TestRig::start(pass_command()).await;
+    let (run_task, run_id, orchestrator, builder) =
+        crew_with_builder(&rig, pass_command(), Permission::AskMe).await;
+    emit_accept(&builder.launch, &builder.message).await;
+    fake_rpc(
+        builder.launch.port,
+        "test/ask",
+        json!({
+            "requestId": "write-1",
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_name": "Write",
+                "input": { "file_path": "app.txt", "content": "approved\n" },
+                "tool_use_id": "write-1"
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let asked = wait_for_approval_id(&rig, &run_id).await;
+
+    let rig = rig.crash_and_reopen(&run_task).await;
+    rig.paused_phase(&run_id).await;
+    let crew_thread = orchestrator.launch.thread_id();
+    let events = rig
+        .ctx
+        .store
+        .call(move |store| store.events_after(&crew_thread, Seq::BEFORE_FIRST, usize::MAX))
+        .await
+        .unwrap();
+    assert!(events.iter().any(|event| matches!(
+        &event.event,
+        ThreadEventBody::CrewApprovalResolved { approval_id, .. } if *approval_id == asked
+    )));
+
+    assert_eq!(rig.resume_status(&run_id).await, 200);
+    let builder = Agent::started(&rig, 2, CrewRole::Builder).await;
+    builder.write_app(&rig, "hello\n").await;
+    builder.ready(&rig).await;
+    review_and_finish(&rig, &run_id, 3).await;
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn a_builder_that_had_reported_ready_is_not_asked_again() {
+    let rig = TestRig::start(pass_command()).await;
+    let (run_task, run_id, _, builder) =
+        crew_with_builder(&rig, pass_command(), Permission::FullAccess).await;
+    builder.write_app(&rig, "hello\n").await;
+    emit_accept(&builder.launch, &builder.message).await;
+    let summary = json!({ "summary": "Built it" });
+    builder.call(&rig, "ready", summary).await;
+
+    let rig = rig.crash_and_reopen(&run_task).await;
+    assert_eq!(rig.resume_status(&run_id).await, 200);
+    review_and_finish(&rig, &run_id, 2).await;
+    let lookup = run_id.clone();
+    let commits = rig
+        .ctx
+        .store
+        .call(move |store| store.crew_commits(&lookup))
+        .await
+        .unwrap();
+    assert_eq!(commits.len(), 1);
+    let committed = format!("{}:app.txt", commits[0].commit_sha);
+    assert_eq!(git(&rig.repo, &["show", &committed]), "hello");
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn failed_checks_before_a_restart_still_count_towards_the_limit() {
+    let rig = TestRig::start(fail_command()).await;
+    let (run_task, run_id, _, mut builder) =
+        crew_with_builder(&rig, fail_command(), Permission::FullAccess).await;
+    builder.ready(&rig).await;
+    builder.next_message().await;
+    builder.ready(&rig).await;
+    builder.next_message().await;
+
+    let rig = rig.crash_and_reopen(&run_task).await;
+    assert_eq!(rig.resume_status(&run_id).await, 200);
+    let builder = Agent::started(&rig, 2, CrewRole::Builder).await;
+    builder.ready(&rig).await;
+    let tripped = RunState::NoPrYet(CrewWork::PausedByBreaker {
+        paused_in: PhaseSnapshot::AutoCheck(Round::FIRST),
+        trip: BreakerTrip::TooManyCheckFailures,
+    });
+    rig.wait_for_state(&run_id, |state| *state == tripped).await;
+
+    let rig = rig.crash_engine_and_reopen().await;
+    assert_eq!(rig.stored_run(&run_id).await.run.state, tripped);
+    assert_eq!(rig.resume_status(&run_id).await, 409);
+    rig.stop().await;
+}
+
+fn check_that_hangs_until(marker: &Path) -> String {
+    let marker = marker.display();
+    if cfg!(windows) {
+        format!("if not exist {marker} ping -n 60 127.0.0.1")
+    } else {
+        format!("test -e {marker} || sleep 60")
+    }
+}
+
+#[tokio::test]
+async fn tests_that_were_running_run_again_after_resume() {
+    let rig = TestRig::start(pass_command()).await;
+    let marker = rig.root.path().join("go");
+    let command = check_that_hangs_until(&marker);
+    let (run_task, run_id, _, builder) =
+        crew_with_builder(&rig, &command, Permission::FullAccess).await;
+    builder.ready(&rig).await;
+    rig.wait_for_state(&run_id, |state| {
+        matches!(
+            state,
+            RunState::NoPrYet(CrewWork::InPhase(Phase::AutoCheck { .. }))
+        )
+    })
+    .await;
+
+    let rig = rig.crash_and_reopen(&run_task).await;
+    assert_eq!(
+        rig.paused_phase(&run_id).await,
+        Phase::AutoCheck {
+            round: Round::FIRST
+        }
+    );
+    fs::write(&marker, "").unwrap();
+    assert_eq!(rig.resume_status(&run_id).await, 200);
+    review_and_finish(&rig, &run_id, 2).await;
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn restarts_in_review_and_after_the_decision_keep_findings_rounds_and_commits() {
+    let rig = TestRig::start(pass_command()).await;
+    let (run_task, run_id, _, builder) =
+        crew_with_builder(&rig, pass_command(), Permission::FullAccess).await;
+    builder.write_app(&rig, "r1-buggy\n").await;
+    builder.ready(&rig).await;
+    let reviewer = Agent::started(&rig, 2, CrewRole::Reviewer).await;
+    let found = json!({ "summary": "Found F1", "findings": [sample_finding("buggy")] });
+    reviewer.call(&rig, "submit_review", found).await;
+
+    let rig = rig.crash_and_reopen(&run_task).await;
+    assert_eq!(rig.resume_status(&run_id).await, 200);
+    let orchestrator = Agent::started(&rig, 3, CrewRole::Orchestrator).await;
+    assert!(
+        orchestrator.text.contains("Found F1"),
+        "{}",
+        orchestrator.text
+    );
+    let fix = json!({ "feedback": "Fix F1 properly" });
+    orchestrator.call(&rig, "send_back", fix).await;
+
+    let rig = rig.crash_engine_and_reopen().await;
+    assert_eq!(rig.resume_status(&run_id).await, 200);
+    let builder = Agent::started(&rig, 4, CrewRole::Builder).await;
+    assert!(builder.text.contains("Fix F1 properly"), "{}", builder.text);
+    builder.write_app(&rig, "r2-fixed\n").await;
+    builder.ready(&rig).await;
+    Agent::started(&rig, 5, CrewRole::Reviewer).await;
+
+    let rig = rig.crash_engine_and_reopen().await;
+    let round_two = Round::new(2).unwrap();
+    assert_eq!(
+        rig.paused_phase(&run_id).await,
+        Phase::Reviewing {
+            round: round_two,
+            reviewer: AgentState::Running
+        }
+    );
+    assert_eq!(rig.resume_status(&run_id).await, 200);
+    let reviewer = Agent::started(&rig, 6, CrewRole::Reviewer).await;
+    assert!(reviewer.text.contains("-r1-buggy"), "{}", reviewer.text);
+    assert!(reviewer.text.contains("+r2-fixed"), "{}", reviewer.text);
+    let resolved = json!({ "summary": "Fixed", "findings": [], "resolved_finding_ids": ["F1"] });
+    reviewer.call(&rig, "submit_review", resolved).await;
+    reviewer.finish().await;
+    let orchestrator = Agent::started(&rig, 7, CrewRole::Orchestrator).await;
+    declare_done(&rig, &run_id, &orchestrator).await;
+
+    let lookup = run_id.clone();
+    let findings = rig
+        .ctx
+        .store
+        .call(move |store| store.crew_findings(&lookup))
+        .await
+        .unwrap();
+    assert_eq!(findings.len(), 1);
+    let rig = rig.quit_and_reopen().await;
+    assert_eq!(
+        rig.stored_run(&run_id).await.run.state,
+        RunState::NoPrYet(CrewWork::Finished)
+    );
+    rig.stop().await;
+}
+
+async fn assert_resume_stops_the_crew(rig: &TestRig, run_id: &CrewRunId, why: &str) {
+    assert_eq!(rig.resume_status(run_id).await, 200);
+    rig.wait_for_state(run_id, |state| {
+        matches!(
+            state,
+            RunState::Ended {
+                reason: EndReason::StoppedOnError,
+                ..
+            }
+        )
+    })
+    .await;
+    let feed = rig.feed(run_id).await;
+    let last = feed.last().unwrap();
+    assert_eq!(last.kind, CrewFeedKind::RunStopped);
+    assert!(last.summary.contains(why), "{}", last.summary);
+}
+
+#[tokio::test]
+async fn a_missing_builder_folder_stops_the_crew_and_says_why() {
+    let rig = TestRig::start(pass_command()).await;
+    let (run_task, run_id, _, builder) =
+        crew_with_builder(&rig, pass_command(), Permission::FullAccess).await;
+    let folder = find_builder_worktree(&rig.ctx.store, &builder.launch.thread_id()).await;
+    let rig = rig.crash_and_reopen(&run_task).await;
+    fs::remove_dir_all(&folder).unwrap();
+    let name = folder.file_name().unwrap().to_string_lossy().into_owned();
+    assert_resume_stops_the_crew(&rig, &run_id, &name).await;
+    rig.assert_nothing_launches(2).await;
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn a_builder_folder_on_another_branch_stops_the_crew_and_says_why() {
+    let rig = TestRig::start(pass_command()).await;
+    let (run_task, run_id, _, builder) =
+        crew_with_builder(&rig, pass_command(), Permission::FullAccess).await;
+    let folder = find_builder_worktree(&rig.ctx.store, &builder.launch.thread_id()).await;
+    let rig = rig.crash_and_reopen(&run_task).await;
+    git(&folder, &["checkout", "-b", "elsewhere"]);
+    assert_resume_stops_the_crew(&rig, &run_id, "on branch elsewhere, not greet").await;
+    rig.assert_nothing_launches(2).await;
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn quitting_normally_pauses_a_resumed_crew_instead_of_ending_it() {
+    let rig = TestRig::start(pass_command()).await;
+    let (run_task, run_id, _, _) =
+        crew_with_builder(&rig, pass_command(), Permission::FullAccess).await;
+    let rig = rig.crash_and_reopen(&run_task).await;
+    assert_eq!(rig.resume_status(&run_id).await, 200);
+    let builder = Agent::started(&rig, 2, CrewRole::Builder).await;
+    emit_accept(&builder.launch, &builder.message).await;
+
+    let rig = rig.quit_and_reopen().await;
+    rig.paused_phase(&run_id).await;
+    rig.assert_nothing_launches(3).await;
+    assert_eq!(rig.resume_status(&run_id).await, 200);
+    let builder = Agent::started(&rig, 3, CrewRole::Builder).await;
+    builder.write_app(&rig, "hello\n").await;
+    builder.ready(&rig).await;
+    review_and_finish(&rig, &run_id, 4).await;
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn resume_is_refused_while_a_crew_agent_answers_the_user() {
+    let rig = TestRig::start(pass_command()).await;
+    let (run_task, run_id, _, builder) =
+        crew_with_builder(&rig, pass_command(), Permission::FullAccess).await;
+    let rig = rig.crash_and_reopen(&run_task).await;
+    let builder_id = builder.launch.thread_id();
+    let (client, route) = (rig.client.clone(), routes::thread_messages(&builder_id));
+    let sent = tokio::task::spawn_blocking(move || {
+        client
+            .post(
+                &route,
+                &json!({ "input": [{ "type": "text", "text": "How far did you get?" }] }),
+            )
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(sent.status < 300, "{:?}", sent.body);
+    let answering = Agent::started(&rig, 2, CrewRole::Builder).await;
+    emit_accept(&answering.launch, &answering.message).await;
+    poll_until(|| async {
+        let lookup = builder_id.clone();
+        let thread = rig
+            .ctx
+            .store
+            .call(move |store| store.provider_thread(&lookup))
+            .await
+            .unwrap();
+        thread
+            .lifecycle
+            .running_turn()
+            .map(drop)
+            .ok_or_else(|| "the Builder's turn has not started".to_owned())
+    })
+    .await;
+    assert_eq!(rig.resume_status(&run_id).await, 409);
+    rig.paused_phase(&run_id).await;
+    rig.stop().await;
+}

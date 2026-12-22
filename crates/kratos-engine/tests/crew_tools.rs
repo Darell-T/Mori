@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use kratos_api_client::Client;
 use kratos_engine::crews::tools::{CrewToolAction, CrewToolRouter};
+use kratos_engine::crews::{CrewRunContext, CrewRuns};
 use kratos_engine::hub::Hub;
 use kratos_engine::providers::Providers;
 use kratos_engine::server::{self, ClientToken, ServerState};
@@ -47,18 +48,27 @@ impl TestServer {
         let token = ClientToken::issue(&home_path).unwrap();
         let worktrees = Arc::new(Worktrees::open(&home_path, "gh".into()).unwrap());
         let crew_tools = Arc::new(CrewToolRouter::new());
-        let state = ServerState {
+        let ctx = CrewRunContext {
+            kratos_home: home_path.clone(),
             store: store.clone(),
             hub: Hub::new(store.clone()),
             providers: Providers {
                 codex: Err("codex not started in crew_tools test".to_owned()),
                 claude: Err("claude not started in crew_tools test".to_owned()),
             },
+            worktrees,
+            crew_tools: crew_tools.clone(),
+        };
+        let state = ServerState {
+            store: store.clone(),
+            hub: ctx.hub.clone(),
+            providers: ctx.providers.clone(),
             scheduler: None,
             usage: UsageTracker::default(),
             token,
-            worktrees,
+            worktrees: ctx.worktrees.clone(),
             crew_tools: crew_tools.clone(),
+            crew_runs: Arc::new(CrewRuns::new(ctx)),
         };
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
