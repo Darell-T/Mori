@@ -86,23 +86,30 @@ pub const MAX_HITS: usize = 50;
 pub const MAX_HIT_LINE: usize = 200;
 pub(crate) const BACKTRACK_LIMIT: usize = 100_000;
 
-pub(crate) const DEFAULT_PATHS: [&str; 6] = [
+pub(crate) const DEFAULT_PATHS: [&str; 11] = [
     "**/*{sandbox,Sandbox,permission,Permission,approval,Approval,credential,Credential}*",
     "**/.env",
     "**/.env.*",
     "**/build.rs",
     "**/.cargo/config",
     "**/.cargo/config.toml",
+    "**/.npmrc",
+    "**/Dockerfile*",
+    "**/.github/workflows/**",
+    "**/.gitlab-ci.yml",
+    "**/Jenkinsfile",
 ];
 
-pub const DEFAULT_PATTERNS: [&str; 7] = [
+pub const DEFAULT_PATTERNS: [&str; 9] = [
     r"child_process|\bexeca\b|(?<!::)\bspawn(?:Sync)?\(|\bexecFile(?:Sync)?\(|\bexecSync\(|(?<!\.)\bexec\(|\bsubprocess\.|\bos\.system\(",
     r"\bCommand::new\(|\b(?:std|tokio)::process::(?:Command|Child|Stdio)\b|\btokio::process\b",
     r"\bfetch\(|\bhttps?\.(?:request|get)\(|\bnew WebSocket\(|\bnet\.(?:connect|createConnection)\(|\bcreateServer\(|\baxios\b|XMLHttpRequest",
     r"\b(?:reqwest|hyper|ureq|isahc|surf|tungstenite)::|\bTcpStream::connect\b|\bTcpListener::bind\b|\bUdpSocket::bind\b|\btokio::net::|\bstd::net::(?:Tcp|Udp)|\bconnect_async\(|\baxum::serve\b",
     r"\bfs::(?:remove_dir_all|remove_file|remove_dir|write|rename|copy|create_dir_all|hard_link)\b|\btokio::fs::(?:remove|write|rename|copy|create)|\bOpenOptions::new\(|\bFile::create\(|\bsymlink(?:_file|_dir)?\(",
     r"(?i:password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|credential)",
-    r"(?i:permission|sandbox|canUseTool|approval|chmod|setuid|\bsudo\b)",
+    r"(?i:permission|sandbox|approval|chmod|setuid|\bsudo\b)",
+    r"\bexec\.Command(?:Context)?\(|\bProcessBuilder\b|\bgetRuntime\(\)|\bProcess\.Start\(|\bOpen3\.|\b(?:shell_exec|proc_open|popen|passthru)\(|(?<![\w.])system\(",
+    r"\bhttp\.(?:Get|Post|NewRequest|ListenAndServe)|\bnet\.(?:Dial|Listen)|\brequests\.(?:get|post|put|patch|delete|request)\(|\bHttpClient\b|\bURLSession\b|\bcurl_(?:init|exec)\(|\bNet::HTTP\b",
 ];
 
 pub fn default_triggers() -> Vec<Trigger> {
@@ -244,13 +251,24 @@ impl TryFrom<TriggerText> for Trigger {
     }
 }
 
-pub fn security_look(look: SecurityLook, triggers: &[Trigger], diff: &Diff) -> Option<LookReason> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Changes {
+    pub this_round: Diff,
+    pub whole_change: Diff,
+}
+
+pub fn security_look(
+    look: SecurityLook,
+    triggers: &[Trigger],
+    changes: &Changes,
+) -> Option<LookReason> {
     match look {
         SecurityLook::Always => Some(LookReason::AlwaysOn),
         SecurityLook::Never => None,
         SecurityLook::WhenRisky => {
-            let hits = NonEmpty::from_vec(match_triggers(triggers, &diff.files));
-            let added_lines = diff.files.iter().map(|file| file.added.len()).sum();
+            let hits = NonEmpty::from_vec(match_triggers(triggers, &changes.this_round.files));
+            let files = changes.whole_change.files.iter();
+            let added_lines = files.map(|file| file.added.len()).sum();
             hits.map(LookReason::SensitiveCode).or_else(|| {
                 (added_lines >= LARGE_CHANGE_LINES)
                     .then_some(LookReason::LargeChange { added_lines })

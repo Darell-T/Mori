@@ -1,12 +1,11 @@
 use std::fs;
 use std::path::Path;
 
-use kratos_crews::diff::Diff;
 use kratos_crews::findings::{
     ClosedBecause, FindingStatus, Findings, ReviewerReply, Severity, StoredFinding,
 };
 use kratos_crews::security_triggers::{
-    LookReason, TriggerHit, default_triggers, parse_triggers, security_look,
+    Changes, LookReason, TriggerHit, default_triggers, parse_triggers, security_look,
 };
 use kratos_protocol::crews::{CrewRole, FindingId, RosterSlotId, Round, SecurityLook};
 use kratos_protocol::{Effort, Provider};
@@ -150,6 +149,7 @@ fn reviewer_section() -> &'static str {
      Perform a cold, read-only review against the user's exact request and the plan.\n\
      Never edit files on disk.\n\
      A blocker is something that has to change before this work is accepted: say in `impact` what goes wrong and for whom. Use `should_fix` or `note` for everything else.\n\
+     Report each problem once, on its own, even when two are on the same line. Do not report an open finding again.\n\
      Judge this project by its own rules and purpose, not by habits from other projects.\n\
      When a blocker is disputed, withdraw it if they are right, and keep it only if you can say what they missed.\n\
      Report findings and resolved finding IDs strictly through `submit_review`.\n"
@@ -224,7 +224,7 @@ pub(super) fn finding_line(id: FindingId, finding: &StoredFinding) -> String {
         ));
         line.push_str(&match &dispute.reply {
             ReviewerReply::NotYet => "\n  The Reviewer has not answered yet.".to_owned(),
-            ReviewerReply::KeptBlocker(reason) => {
+            ReviewerReply::KeptBlocker { reason, .. } => {
                 format!("\n  The Reviewer kept it: {}", reason.trim())
             }
         });
@@ -285,7 +285,11 @@ fn settled_section(findings: &Findings) -> String {
 const SECURITY_QUESTION: &str = "When the review is done, read the change once more and ask only this: can someone reach data, files, commands or accounts they should not, can outside input be run or misread, or is a secret exposed? Report what you find as normal findings.";
 const SHOWN_HITS: usize = 5;
 
-pub(super) fn security_section(look: SecurityLook, review_md: Option<&str>, diff: &str) -> String {
+pub(super) fn security_section(
+    look: SecurityLook,
+    review_md: Option<&str>,
+    changes: &Changes,
+) -> String {
     let (triggers, note) = match parse_triggers(review_md) {
         Ok(triggers) => (triggers, String::new()),
         Err(error) => (
@@ -295,13 +299,13 @@ pub(super) fn security_section(look: SecurityLook, review_md: Option<&str>, diff
             ),
         ),
     };
-    let Some(reason) = security_look(look, &triggers, &Diff::parse(diff)) else {
+    let Some(reason) = security_look(look, &triggers, changes) else {
         return String::new();
     };
     let why = match reason {
         LookReason::AlwaysOn => "This crew always takes a second look.".to_owned(),
         LookReason::LargeChange { added_lines } => {
-            format!("This change is large: it adds {added_lines} lines.")
+            format!("The whole change is large: it adds {added_lines} lines.")
         }
         LookReason::SensitiveCode(hits) => {
             let shown: Vec<String> = hits.iter().take(SHOWN_HITS).map(hit_text).collect();
@@ -323,7 +327,7 @@ pub fn dispute_round_prompt(round: Round, base_commit: &str, findings: &Findings
     format!(
         "## Disputed Blockers (Round {})\n\n{disputed}\n\n\
          Nothing has changed since your review; `git diff {base_commit}..HEAD` shows the work. \
-         Call `submit_review` with an answer for each of these in `dispute_answers`.\n",
+         Call `submit_review` with only an answer for each of these in `dispute_answers`: leave `findings` and `resolved_finding_ids` empty.\n",
         round.get(),
     )
 }
@@ -414,6 +418,7 @@ pub fn format_check_receipt(receipt: &CheckReceipt) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kratos_crews::diff::Diff;
     use kratos_crews::findings::{FindingReport, Kind, Location, TrackedFinding};
 
     #[test]
@@ -527,13 +532,19 @@ mod tests {
 
     #[test]
     fn the_security_look_follows_the_crew_rules() {
-        assert_eq!(
-            security_section(SecurityLook::WhenRisky, None, PLAIN_DIFF),
-            ""
-        );
-        let always = security_section(SecurityLook::Always, None, PLAIN_DIFF);
+        let section = |look, diff| {
+            let changes = Changes {
+                this_round: Diff::parse(diff),
+                whole_change: Diff::parse(diff),
+            };
+            security_section(look, None, &changes)
+        };
+        let risky_diff = PLAIN_DIFF.replace("a.txt", "permissions.txt");
+        assert_eq!(section(SecurityLook::WhenRisky, PLAIN_DIFF), "");
+        assert!(section(SecurityLook::WhenRisky, &risky_diff).contains("permissions.txt"));
+        let always = section(SecurityLook::Always, PLAIN_DIFF);
         assert!(always.contains("This crew always takes a second look."));
-        assert_eq!(security_section(SecurityLook::Never, None, PLAIN_DIFF), "");
+        assert_eq!(section(SecurityLook::Never, &risky_diff), "");
     }
 
     #[test]

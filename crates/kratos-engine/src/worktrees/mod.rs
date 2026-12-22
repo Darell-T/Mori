@@ -287,8 +287,12 @@ impl Worktrees {
     ) -> Result<String, PlaceError> {
         let range = format!("{from_commit}..{to_commit}");
         let args = [
+            "-c",
+            "core.quotePath=false",
             "diff",
+            "--no-color",
             "--no-ext-diff",
+            "--no-textconv",
             "--src-prefix=a/",
             "--dst-prefix=b/",
             &range,

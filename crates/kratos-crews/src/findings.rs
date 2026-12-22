@@ -96,6 +96,12 @@ impl FindingReport {
         Ok(())
     }
 
+    fn is_same_problem(&self, other: &FindingReport) -> bool {
+        self.location.is_same_place(&other.location)
+            && self.kind == other.kind
+            && self.class.trim().eq_ignore_ascii_case(other.class.trim())
+    }
+
     fn merged_with(self, other: FindingReport) -> FindingReport {
         let (stronger, weaker) = if other.severity < self.severity {
             (other, self)
@@ -104,6 +110,8 @@ impl FindingReport {
         };
         FindingReport {
             problem: with_addition(stronger.problem, &weaker.problem),
+            impact: with_addition(stronger.impact, &weaker.impact),
+            evidence: with_addition(stronger.evidence, &weaker.evidence),
             fixed_when: with_addition(stronger.fixed_when, &weaker.fixed_when),
             ..stronger
         }
@@ -112,7 +120,9 @@ impl FindingReport {
 
 fn with_addition(text: String, addition: &str) -> String {
     let addition = addition.trim();
-    if text.contains(addition) {
+    if text.trim().is_empty() {
+        addition.to_owned()
+    } else if text.contains(addition) {
         text
     } else {
         format!("{} Also: {addition}", text.trim_end())
@@ -139,10 +149,10 @@ pub enum FindingStatus {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "reason", rename_all = "snake_case")]
+#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum ReviewerReply {
     NotYet,
-    KeptBlocker(String),
+    KeptBlocker { round: Round, reason: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,6 +161,23 @@ pub struct Dispute {
     pub raised_by: CrewRole,
     pub reason: String,
     pub reply: ReviewerReply,
+}
+
+impl Dispute {
+    pub fn replaced_the_fix_in(&self, round: Round) -> bool {
+        match (self.raised_by, &self.reply) {
+            (CrewRole::Builder, _) => self.round == round,
+            (CrewRole::Orchestrator | CrewRole::Reviewer, ReviewerReply::NotYet) => {
+                self.round <= round
+            }
+            (
+                CrewRole::Orchestrator | CrewRole::Reviewer,
+                ReviewerReply::KeptBlocker {
+                    round: answered, ..
+                },
+            ) => self.round < round && *answered == round,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,7 +216,7 @@ impl StoredFinding {
     fn times_kept(&self) -> usize {
         self.disputes
             .iter()
-            .filter(|dispute| matches!(dispute.reply, ReviewerReply::KeptBlocker(_)))
+            .filter(|dispute| matches!(dispute.reply, ReviewerReply::KeptBlocker { .. }))
             .count()
     }
 
@@ -348,7 +375,20 @@ impl Findings {
                 because: ClosedBecause::Fixed,
             };
         }
-        for answer in review.dispute_answers {
+        self.answer_disputes(round, review.dispute_answers)?;
+        review
+            .reports
+            .into_iter()
+            .map(|report| self.add_report(round, report))
+            .collect()
+    }
+
+    pub fn answer_disputes(
+        &mut self,
+        round: Round,
+        answers: Vec<DisputeAnswer>,
+    ) -> Result<(), FindingRefused> {
+        for answer in answers {
             self.answer_dispute(round, answer)?;
         }
         if let Some((id, _)) = self
@@ -357,11 +397,7 @@ impl Findings {
         {
             return Err(FindingRefused::DisputeUnanswered(id));
         }
-        review
-            .reports
-            .into_iter()
-            .map(|report| self.add_report(round, report))
-            .collect()
+        Ok(())
     }
 
     fn answer_dispute(
@@ -383,7 +419,10 @@ impl Findings {
             }
             DisputeVerdict::Keep => {
                 if let Some(dispute) = stored.disputes.last_mut() {
-                    dispute.reply = ReviewerReply::KeptBlocker(answer.reason.into_string());
+                    dispute.reply = ReviewerReply::KeptBlocker {
+                        round,
+                        reason: answer.reason.into_string(),
+                    };
                 }
             }
         }
@@ -395,15 +434,10 @@ impl Findings {
         round: Round,
         report: FindingReport,
     ) -> Result<FindingId, FindingRefused> {
-        let same_place = self.0.iter_mut().find(|(_, tracked)| {
-            tracked.stored.is_open()
-                && tracked
-                    .stored
-                    .report
-                    .location
-                    .is_same_place(&report.location)
+        let same_problem = self.0.iter_mut().find(|(_, tracked)| {
+            tracked.stored.is_open() && tracked.stored.report.is_same_problem(&report)
         });
-        if let Some((id, tracked)) = same_place {
+        if let Some((id, tracked)) = same_problem {
             let blocked_before = tracked.stored.report.can_block();
             tracked.stored.report = tracked.stored.report.clone().merged_with(report);
             if !blocked_before && tracked.stored.report.can_block() {

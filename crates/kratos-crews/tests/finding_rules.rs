@@ -8,7 +8,7 @@ use kratos_crews::findings::{
     Findings, Kind, Location, Review, Severity,
 };
 use kratos_crews::security_triggers::{
-    LARGE_CHANGE_LINES, LookReason, default_triggers, parse_triggers, security_look,
+    Changes, LARGE_CHANGE_LINES, LookReason, default_triggers, parse_triggers, security_look,
 };
 use kratos_protocol::RequiredText;
 use kratos_protocol::crews::{BreakerTrip, CrewRole, DisputeRuling, Round, SecurityLook, StopRule};
@@ -108,12 +108,14 @@ fn a_blocker_without_impact_is_refused() {
 }
 
 #[test]
-fn the_same_file_and_line_counts_once() {
+fn the_same_problem_at_the_same_line_counts_once() {
     let mut findings = Findings::default();
     let twice = vec![
         report(Severity::ShouldFix, "src/a.rs", 4),
         FindingReport {
             problem: "leaks a token".to_owned(),
+            impact: "anyone can sign in".to_owned(),
+            evidence: "read the log".to_owned(),
             ..report(Severity::Blocker, "./src/a.rs", 4)
         },
         blocker(5),
@@ -128,10 +130,31 @@ fn the_same_file_and_line_counts_once() {
         merged.stored.report.problem,
         "leaks a token Also: wrong at 4"
     );
+    assert_eq!(
+        merged.stored.report.impact,
+        "anyone can sign in Also: callers get a wrong answer"
+    );
+    assert_eq!(merged.stored.report.evidence, "read the log Also: ran it");
     let again = findings
         .record_review(round(2), review(vec![blocker(4)], &[]))
         .unwrap();
     assert_eq!(again, [id(1)]);
+}
+
+#[test]
+fn two_problems_on_one_line_are_closed_separately() {
+    let missing_check = FindingReport {
+        class: "missing-check".to_owned(),
+        ..blocker(4)
+    };
+    let mut findings = reviewed(vec![review(vec![blocker(4), missing_check], &[])]);
+    dispute(&mut findings, 1, 1).unwrap();
+    findings
+        .record_review(Round::FIRST, answers(DisputeVerdict::Withdraw))
+        .unwrap();
+    assert_eq!(findings.open_blockers(), [id(2)]);
+    let (_, other) = findings.iter().nth(1).unwrap();
+    assert_eq!(other.stored.disputes, []);
 }
 
 #[test]
@@ -227,6 +250,34 @@ fn a_disputed_blocker_is_not_a_failed_fix() {
     assert_eq!(trip(&findings, 2), None);
 }
 
+fn orchestrator_disputes(findings: &mut Findings, at: u8) {
+    let reason = "it is right".to_owned();
+    findings
+        .dispute(id(1), round(at), CrewRole::Orchestrator, reason)
+        .unwrap();
+}
+
+#[test]
+fn a_dispute_sent_along_with_other_work_is_not_a_failed_fix() {
+    let mut findings = reviewed(vec![review(vec![blocker(1)], &[])]);
+    orchestrator_disputes(&mut findings, 1);
+    findings
+        .record_review(round(2), answers(DisputeVerdict::Keep))
+        .unwrap();
+    assert_eq!(trip(&findings, 2), None);
+}
+
+#[test]
+fn a_dispute_after_the_review_does_not_hide_a_failed_fix() {
+    let mut findings = reviewed(vec![review(vec![blocker(1)], &[]), review(vec![], &[])]);
+    orchestrator_disputes(&mut findings, 2);
+    assert_eq!(trip(&findings, 2), None);
+    findings
+        .answer_disputes(round(2), answers(DisputeVerdict::Keep).dispute_answers)
+        .unwrap();
+    assert_eq!(trip(&findings, 2), Some(BreakerTrip::NoBlockerResolved));
+}
+
 #[test]
 fn the_reviewer_has_to_answer_every_dispute() {
     let mut findings = reviewed(vec![review(vec![blocker(1)], &[])]);
@@ -316,10 +367,29 @@ fn added(path: &str, lines: &[&str]) -> Diff {
     ))
 }
 
+fn one_round(diff: &Diff) -> Changes {
+    Changes {
+        this_round: diff.clone(),
+        whole_change: diff.clone(),
+    }
+}
+
+#[test]
+fn small_rounds_that_add_up_to_a_large_change_get_a_security_look() {
+    let changes = Changes {
+        this_round: added("notes/b.txt", &["hello"; 250]),
+        whole_change: added("notes/a.txt", &["hello"; 500]),
+    };
+    assert_eq!(
+        security_look(SecurityLook::WhenRisky, &default_triggers(), &changes),
+        Some(LookReason::LargeChange { added_lines: 500 })
+    );
+}
+
 #[test]
 fn a_large_diff_or_sensitive_path_adds_a_security_look() {
     let triggers = default_triggers();
-    let look = |mode, diff: &Diff| security_look(mode, &triggers, diff);
+    let look = |mode, diff: &Diff| security_look(mode, &triggers, &one_round(diff));
     let small = added("notes/today.txt", &["hello"]);
     let large = added("notes/today.txt", &["hello"; LARGE_CHANGE_LINES]);
     let sensitive = added("src/permission_check.txt", &["hello"]);
@@ -345,7 +415,7 @@ fn a_large_diff_or_sensitive_path_adds_a_security_look() {
 fn a_project_can_name_its_own_risky_code() {
     let review_md = "# Rules\n```kratos-security\npath: recipes/**\n```\n";
     let triggers = parse_triggers(Some(review_md)).unwrap();
-    let look = |diff| security_look(SecurityLook::WhenRisky, &triggers, &diff);
+    let look = |diff| security_look(SecurityLook::WhenRisky, &triggers, &one_round(&diff));
     assert!(look(added("recipes/soup.txt", &["salt"])).is_some());
     assert_eq!(look(added("src/permission_check.txt", &["hello"])), None);
 }

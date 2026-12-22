@@ -138,6 +138,88 @@ async fn agents_settle_a_dispute_without_the_user() {
 }
 
 #[tokio::test]
+async fn answering_a_dispute_cannot_close_or_add_anything_else() {
+    let rig = TestRig::start(pass_command()).await;
+    let mut crew = crew_with_a_blocker(&rig, CrewRules::default()).await;
+    let reason = dispute("The text is meant to be like that");
+    crew.orchestrator
+        .call(&rig, "dispute_finding", reason)
+        .await;
+    crew.orchestrator.finish().await;
+    crew.reviewer.next_message().await;
+    let mut with_new = answer("withdraw", "They are right");
+    with_new["findings"] = json!([sample_finding("another problem")]);
+    let closes = json!({ "summary": "Fixed", "findings": [], "resolved_finding_ids": ["F1"] });
+    for arguments in [with_new, closes] {
+        let why = "only answer the disputes";
+        assert_refused(&rig, &crew.reviewer, "submit_review", arguments, why).await;
+    }
+    let withdraw = answer("withdraw", "They are right");
+    crew.reviewer.call(&rig, "submit_review", withdraw).await;
+    crew.reviewer.finish().await;
+    crew.orchestrator.next_message().await;
+    declare_done(&rig, &crew.run_id, &crew.orchestrator).await;
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn risky_code_gets_a_security_look_whatever_the_git_settings() {
+    let rig = TestRig::start(pass_command()).await;
+    git(&rig.repo, &["config", "color.ui", "always"]);
+    git(&rig.repo, &["config", "diff.noprefix", "true"]);
+    git(&rig.repo, &["config", "diff.mnemonicPrefix", "true"]);
+    let (_, _, _, builder) = crew_with_rules(
+        &rig,
+        pass_command(),
+        Permission::FullAccess,
+        CrewRules::default(),
+    )
+    .await;
+    let folder = find_builder_worktree(&rig.ctx.store, &builder.launch.thread_id()).await;
+    fs::write(folder.join("permissions.txt"), "everyone\n").unwrap();
+    builder.ready(&rig).await;
+    let reviewer = Agent::started(&rig, 2, CrewRole::Reviewer).await;
+    let look = "touches risky code: `permissions.txt`";
+    assert!(reviewer.text.contains(look), "{}", reviewer.text);
+    assert!(!reviewer.text.contains('\u{1b}'));
+    rig.stop().await;
+}
+
+async fn builder_adds_lines(rig: &TestRig, builder: &Agent, file: &str) {
+    let folder = find_builder_worktree(&rig.ctx.store, &builder.launch.thread_id()).await;
+    fs::write(folder.join(file), "hello\n".repeat(250)).unwrap();
+    builder.ready(rig).await;
+}
+
+#[tokio::test]
+async fn small_rounds_that_add_up_to_a_large_change_get_a_security_look() {
+    let rig = TestRig::start(pass_command()).await;
+    let (_, _, mut orchestrator, mut builder) = crew_with_rules(
+        &rig,
+        pass_command(),
+        Permission::FullAccess,
+        CrewRules::default(),
+    )
+    .await;
+    builder_adds_lines(&rig, &builder, "one.txt").await;
+    let mut reviewer = Agent::started(&rig, 2, CrewRole::Reviewer).await;
+    assert!(!reviewer.text.contains("change is large"));
+    let found = json!({ "summary": "One blocker", "findings": [sample_finding("wrong text")] });
+    reviewer.call(&rig, "submit_review", found).await;
+    reviewer.finish().await;
+    orchestrator.next_message().await;
+    let again = json!({ "feedback": "Fix the text" });
+    orchestrator.call(&rig, "send_back", again).await;
+    orchestrator.finish().await;
+    builder.next_message().await;
+    builder_adds_lines(&rig, &builder, "two.txt").await;
+    reviewer.next_message().await;
+    let look = "The whole change is large: it adds 500 lines";
+    assert!(reviewer.text.contains(look), "{}", reviewer.text);
+    rig.stop().await;
+}
+
+#[tokio::test]
 async fn a_builder_can_dispute_and_the_reviewer_must_answer() {
     let rig = TestRig::start(pass_command()).await;
     let mut crew = crew_with_a_blocker(&rig, CrewRules::default()).await;

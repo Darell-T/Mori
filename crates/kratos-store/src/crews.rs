@@ -288,7 +288,7 @@ impl Store {
         transition: impl FnOnce(&CrewRun) -> Result<CrewRun, E>,
     ) -> Result<Result<StoredCrewRun, E>, StoreError> {
         let now = timestamp_now()?;
-        self.change_crew_run(run_id, transition, |transaction| {
+        self.change_crew_run(run_id, transition, |transaction, _| {
             match write {
                 ContractWrite::NewVersion(contract) => {
                     insert_contract_version(transaction, run_id, contract, &now)?;
@@ -305,8 +305,13 @@ impl Store {
         run_id: &CrewRunId,
         step: &serde_json::Value,
         transition: impl FnOnce(&CrewRun) -> Result<CrewRun, E>,
+        entry_for: impl FnOnce(&CrewRun) -> Option<NewFeedEntry>,
     ) -> Result<Result<StoredCrewRun, E>, StoreError> {
-        self.change_crew_run(run_id, transition, |transaction| {
+        let now = timestamp_now()?;
+        self.change_crew_run(run_id, transition, |transaction, next| {
+            if let Some(entry) = entry_for(next) {
+                insert_feed_entry(transaction, run_id, &entry, &now)?;
+            }
             save_step(transaction, run_id, step)
         })
     }
@@ -319,7 +324,7 @@ impl Store {
         transition: impl FnOnce(&CrewRun) -> Result<CrewRun, E>,
     ) -> Result<Result<StoredCrewRun, E>, StoreError> {
         let now = timestamp_now()?;
-        self.change_crew_run(run_id, transition, |transaction| {
+        self.change_crew_run(run_id, transition, |transaction, _| {
             for finding in findings {
                 upsert_finding_in_tx(transaction, run_id, finding, &now)?;
             }
@@ -334,7 +339,7 @@ impl Store {
         transition: impl FnOnce(&CrewRun) -> Result<CrewRun, E>,
     ) -> Result<Result<StoredCrewRun, E>, StoreError> {
         let now = timestamp_now()?;
-        self.change_crew_run(run_id, transition, |transaction| {
+        self.change_crew_run(run_id, transition, |transaction, _| {
             insert_feed_entry(transaction, run_id, entry, &now).map(drop)
         })
     }
@@ -344,14 +349,14 @@ impl Store {
         run_id: &CrewRunId,
         transition: impl FnOnce(&CrewRun) -> Result<CrewRun, E>,
     ) -> Result<Result<StoredCrewRun, E>, StoreError> {
-        self.change_crew_run(run_id, transition, |_| Ok(()))
+        self.change_crew_run(run_id, transition, |_, _| Ok(()))
     }
 
     fn change_crew_run<E>(
         &mut self,
         run_id: &CrewRunId,
         transition: impl FnOnce(&CrewRun) -> Result<CrewRun, E>,
-        also: impl FnOnce(&Transaction<'_>) -> Result<(), StoreError>,
+        also: impl FnOnce(&Transaction<'_>, &CrewRun) -> Result<(), StoreError>,
     ) -> Result<Result<StoredCrewRun, E>, StoreError> {
         let transaction = self
             .connection
@@ -363,7 +368,7 @@ impl Store {
         };
         let now = timestamp_now()?;
         update_run_state(&transaction, run_id, &next, &now)?;
-        also(&transaction)?;
+        also(&transaction, &next)?;
         transaction.commit()?;
         stored.run = next;
         stored.updated_at = now;

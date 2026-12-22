@@ -7,11 +7,13 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use kratos_crews::breaker::{RoundFindings, breaker};
+use kratos_crews::diff::Diff;
 use kratos_crews::findings::Findings;
 use kratos_crews::run::{
     self, AutoCheckEvent, AutoCheckStatus, BaseBranchEvent, BlockerStatus, DecisionEvent, EndEvent,
     LandingEvent, PartEvent, PhaseEvent, PlanEvent, Refused, ReviewEvent, RunEvent,
 };
+use kratos_crews::security_triggers::Changes;
 use kratos_process::OwnedChild;
 use kratos_protocol::crews::{
     AgentState, BreakerTrip, CrewFeedKind, CrewMembers, CrewRole, CrewRules, CrewRun, CrewRunId,
@@ -38,7 +40,7 @@ use crate::crews::folders::{
 use crate::crews::prompts::{self, CheckOutcome, CheckReceipt, RepoRules, RosterMemberSummary};
 use crate::crews::steps::{
     BuildStep, CheckStep, CommitStep, CrewStep, DecideStep, ReviewPurpose, ReviewStep, RoleReport,
-    StepPlace, StepStart, advance, saved_step,
+    StepPlace, StepStart, advance, advance_with_feed, saved_step,
 };
 use crate::crews::tools::{CrewToolAction, CrewToolRouter, RunToolReceiver, saved_findings};
 use crate::hub::{FollowError, Hub};
@@ -479,16 +481,14 @@ async fn stop_run_on_error(
     role: CrewRole,
     reason: &str,
 ) -> Result<StoredCrewRun, CrewRunnerError> {
-    append_feed_entry(
-        ctx,
-        run_id,
-        slot_id,
+    let entry = NewFeedEntry {
+        slot_id: slot_id.clone(),
         role,
-        CrewFeedKind::RunStopped,
-        reason.to_owned(),
-    )
-    .await?;
-    transition(ctx, run_id, RunEvent::End(EndEvent::StopOnError)).await
+        kind: CrewFeedKind::RunStopped,
+        summary: reason.to_owned(),
+    };
+    let stop = RunEvent::End(EndEvent::StopOnError);
+    transition_with_feed(ctx, run_id, stop, entry).await
 }
 
 fn validate_launch_config(config: &CrewLaunchConfig) -> Result<(), CrewRunnerError> {
@@ -1370,18 +1370,22 @@ async fn new_work_prompt(
     step: &ReviewStep,
     (commits, findings): (&RoundCommits, &Findings),
 ) -> Result<String, CrewRunnerError> {
-    let diff = ctx
-        .worktrees
-        .diff_range(
-            &setup.builder_worktree.path,
-            &commits.before,
-            &commits.current,
-        )
+    let folder = &setup.builder_worktree.path;
+    let worktrees = &ctx.worktrees;
+    let diff = worktrees
+        .diff_range(folder, &commits.before, &commits.current)
+        .await?;
+    let whole_diff = worktrees
+        .diff_range(folder, &setup.base_commit, &commits.current)
         .await?;
     let plan = read_plan_or_last_saved(&setup.run_folder, &setup.last_saved_plan)?;
     let review_md = std::fs::read_to_string(config.project.join("REVIEW.md")).ok();
-    let security =
-        prompts::security_section(config.rules.security_look, review_md.as_deref(), &diff);
+    let changes = Changes {
+        this_round: Diff::parse(&diff),
+        whole_change: Diff::parse(&whole_diff),
+    };
+    let look = config.rules.security_look;
+    let security = prompts::security_section(look, review_md.as_deref(), &changes);
     Ok(prompts::reviewer_round_prompt(
         round,
         &config.prompt,
@@ -1629,7 +1633,17 @@ async fn apply_decision_choice(
             }),
         ),
     };
-    let stored = match advance(ctx, &setup.run_id, [decision], next).await {
+    let slot_id = config.orchestrator.slot_id.clone();
+    let stop_entry = move |run: &CrewRun| {
+        breaker_trip(run).map(|trip| NewFeedEntry {
+            slot_id,
+            role: CrewRole::Orchestrator,
+            kind: CrewFeedKind::BreakerTripped,
+            summary: why_stopped(trip, run.round_limit),
+        })
+    };
+    let advanced = advance_with_feed(ctx, &setup.run_id, [decision], next, stop_entry).await;
+    let stored = match advanced {
         Err(CrewRunnerError::Refused(Refused::OpenBlockers)) => {
             let stopped = stop_run_on_error(
                 ctx,
@@ -1643,19 +1657,10 @@ async fn apply_decision_choice(
         }
         advanced => advanced?,
     };
-    let Some(trip) = breaker_trip(&stored.run) else {
-        return Ok(StepResult::Ok(()));
-    };
-    append_feed_entry(
-        ctx,
-        &setup.run_id,
-        &config.orchestrator.slot_id,
-        CrewRole::Orchestrator,
-        CrewFeedKind::BreakerTripped,
-        why_stopped(trip, stored.run.round_limit),
-    )
-    .await?;
-    Ok(StepResult::Stopped(Box::new(stored)))
+    Ok(match breaker_trip(&stored.run) {
+        Some(_) => StepResult::Stopped(Box::new(stored)),
+        None => StepResult::Ok(()),
+    })
 }
 
 fn decided(event: DecisionEvent) -> RunEvent {

@@ -25,7 +25,7 @@ use tokio::sync::mpsc;
 
 use crate::crews::contract_change::{ContractProposal, ContractQuestion, listed};
 use crate::crews::prompts::END_YOUR_TURN;
-use crate::crews::steps::CrewStep;
+use crate::crews::steps::{CrewStep, ReviewPurpose, ReviewStep};
 use crate::store_thread::StoreThread;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -990,6 +990,17 @@ fn contract_question_is_open(store: &Store, run_id: &CrewRunId) -> Result<bool, 
     Ok(matches!(step, Ok(CrewStep::AskAboutContract(_))))
 }
 
+fn is_answering_disputes(store: &Store, run_id: &CrewRunId) -> Result<bool, StoreError> {
+    let step = serde_json::from_value(store.crew_step(run_id)?.step);
+    Ok(matches!(
+        step,
+        Ok(CrewStep::Review(ReviewStep {
+            purpose: ReviewPurpose::AnswerDisputes,
+            ..
+        }))
+    ))
+}
+
 fn changed_contract(current: &Contract, changes: Map<String, Value>) -> Result<Contract, String> {
     let before = Contract {
         finish_line_functions: Vec::new(),
@@ -1047,6 +1058,12 @@ fn persist_submit_review(
     member: &CrewMemberRecord,
     input: SubmitReviewInput,
 ) -> Result<PersistOutcome, StoreError> {
+    let answering = is_answering_disputes(store, &member.run_id)?;
+    if answering && !(input.findings.is_empty() && input.resolved_finding_ids.is_empty()) {
+        return Ok(PersistOutcome::Refused {
+            error: "Nothing changed since your last review, so only answer the disputes here. Leave `findings` and `resolved_finding_ids` empty.".to_owned(),
+        });
+    }
     let round = current_round(&store.crew_run(&member.run_id)?.run);
     let before = saved_findings(store, &member.run_id)?;
     let mut after = before.clone();

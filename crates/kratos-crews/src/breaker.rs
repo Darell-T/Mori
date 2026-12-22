@@ -7,7 +7,7 @@ use crate::findings::{Findings, TrackedFinding};
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RoundFindings {
     pub open_blockers: BTreeSet<FindingId>,
-    pub disputed: BTreeSet<FindingId>,
+    pub disputed_instead_of_fixed: BTreeSet<FindingId>,
 }
 
 impl RoundFindings {
@@ -32,9 +32,9 @@ impl RoundFindings {
                     && tracked.stored.report.can_block()
                     && tracked.stored.was_open_after(round)
             }),
-            disputed: ids(&|tracked| {
+            disputed_instead_of_fixed: ids(&|tracked| {
                 let mut disputes = tracked.stored.disputes.iter();
-                disputes.any(|dispute| dispute.round == round)
+                disputes.any(|dispute| dispute.replaced_the_fix_in(round))
             }),
         }
     }
@@ -43,7 +43,7 @@ impl RoundFindings {
         before
             .open_blockers
             .intersection(&self.open_blockers)
-            .filter(|id| !self.disputed.contains(id))
+            .filter(|id| !self.disputed_instead_of_fixed.contains(id))
             .copied()
             .collect()
     }
@@ -51,7 +51,7 @@ impl RoundFindings {
     fn tried_fixes(&self, before: &RoundFindings) -> BTreeSet<FindingId> {
         before
             .open_blockers
-            .difference(&self.disputed)
+            .difference(&self.disputed_instead_of_fixed)
             .copied()
             .collect()
     }

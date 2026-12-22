@@ -165,7 +165,7 @@ fn a_star_stays_inside_one_folder_and_two_stars_cross_folders() {
     assert_eq!(hits("**/.env.*", "config/.env.local"), 1);
 }
 
-const FIXTURES: [(usize, &str, &str); 14] = [
+const FIXTURES: [(usize, &str, &str); 18] = [
     (
         0,
         "const child = spawn('git', args);",
@@ -228,13 +228,33 @@ const FIXTURES: [(usize, &str, &str); 14] = [
     ),
     (
         6,
-        "if !canUseTool(tool) { deny(); }",
+        "if needsApproval(tool) { deny(); }",
         "let tools = registry.len();",
     ),
     (
         6,
         "std::fs::set_permissions(&path, mode)?;",
         "let permitted = true;",
+    ),
+    (
+        7,
+        "out, err := exec.Command(\"git\", args...).Output()",
+        "out, err := execute(args)",
+    ),
+    (
+        7,
+        "Process p = new ProcessBuilder(args).start();",
+        "Builder b = new ReportBuilder(args);",
+    ),
+    (
+        8,
+        "resp, err := http.Get(url)",
+        "resp, err := cache.Get(url)",
+    ),
+    (
+        8,
+        "body = requests.post(url, json=data)",
+        "count = len(requests)",
     ),
 ];
 
@@ -312,6 +332,8 @@ fn build_scripts_cargo_config_env_files_and_permission_named_files_select_review
         "config/.env.local",
         "src/permissions.rs",
         "src/approvalPolicy.ts",
+        "Dockerfile",
+        ".github/workflows/release.yml",
     ] {
         let hits = match_triggers(&triggers, &[file(path, &[])]);
         assert!(!hits.is_empty(), "{path} selects review");

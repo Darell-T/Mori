@@ -1,7 +1,7 @@
 use kratos_crews::run::{self, Refused, RunEvent};
 use kratos_protocol::Seq;
-use kratos_protocol::crews::{CrewFeedKind, CrewRunId, Round};
-use kratos_store::{CrewFeedEntry, StoredCrewRun};
+use kratos_protocol::crews::{CrewFeedKind, CrewRun, CrewRunId, Round};
+use kratos_store::{CrewFeedEntry, NewFeedEntry, StoredCrewRun};
 use serde::{Deserialize, Serialize};
 
 use crate::crews::contract_change::{ContractChange, ContractQuestion};
@@ -120,17 +120,28 @@ pub(super) async fn advance<const N: usize>(
     events: [RunEvent; N],
     next: CrewStep,
 ) -> Result<StoredCrewRun, CrewRunnerError> {
+    advance_with_feed(ctx, run_id, events, next, |_| None).await
+}
+
+pub(super) async fn advance_with_feed<const N: usize>(
+    ctx: &CrewRunContext,
+    run_id: &CrewRunId,
+    events: [RunEvent; N],
+    next: CrewStep,
+    entry_for: impl FnOnce(&CrewRun) -> Option<NewFeedEntry> + Send + 'static,
+) -> Result<StoredCrewRun, CrewRunnerError> {
     let run_id = run_id.clone();
     let step = serde_json::to_value(next).map_err(|error| {
         CrewRunnerError::Protocol(format!("the crew's next step cannot be saved: {error}"))
     })?;
     ctx.store
         .call(move |store| {
-            store.advance_crew_run(&run_id, &step, |current| {
+            let transition = |current: &CrewRun| {
                 events.iter().try_fold(current.clone(), |run, event| {
                     run::apply(&run, event.clone())
                 })
-            })
+            };
+            store.advance_crew_run(&run_id, &step, transition, entry_for)
         })
         .await?
         .map_err(|refused: Refused| CrewRunnerError::Refused(refused))

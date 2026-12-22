@@ -530,16 +530,23 @@ fn a_saved_step_moves_with_the_run_and_marks_where_its_feed_begins() {
     };
     let written = store.append_crew_feed(&run.id, &entry).unwrap();
     let refused = store
-        .advance_crew_run(&run.id, &json!({ "kind": "land" }), |_| Err("no"))
+        .advance_crew_run(
+            &run.id,
+            &json!({ "kind": "land" }),
+            |_| Err("no"),
+            |_| Some(entry.clone()),
+        )
         .unwrap();
     assert_eq!(refused, Err("no"));
     assert_eq!(store.crew_step(&run.id).unwrap(), first);
+    assert_eq!(store.crew_feed(&run.id).unwrap().len(), 1);
 
     store
         .advance_crew_run::<&'static str>(
             &run.id,
             &json!({ "kind": "land" }),
             |run| Ok(run.clone()),
+            |_| Some(entry.clone()),
         )
         .unwrap()
         .unwrap();
@@ -547,7 +554,10 @@ fn a_saved_step_moves_with_the_run_and_marks_where_its_feed_begins() {
     let reopened = Store::open(home.path()).unwrap();
     let saved = reopened.crew_step(&run.id).unwrap();
     assert_eq!(saved.step, json!({ "kind": "land" }));
-    assert_eq!(saved.starts_after, written.seq);
+    let feed = reopened.crew_feed(&run.id).unwrap();
+    assert_eq!(feed.len(), 2);
+    assert_eq!(feed[0].seq, written.seq);
+    assert_eq!(saved.starts_after, feed[1].seq);
 }
 
 #[test]
