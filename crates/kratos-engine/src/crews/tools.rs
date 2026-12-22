@@ -14,6 +14,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
+use crate::crews::prompts::END_YOUR_TURN;
 use crate::store_thread::StoreThread;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -683,7 +684,7 @@ fn persist_simple_feed(
 ) -> Result<(Value, CrewToolAction), StoreError> {
     append_feed(store, member, kind, text.as_str())?;
     Ok((
-        json!({ "status": "accepted" }),
+        json!({ "status": "accepted", "next": END_YOUR_TURN }),
         make_action(text.into_string()),
     ))
 }
@@ -722,6 +723,7 @@ fn persist_submit_review(
         "status": "accepted",
         "finding_ids": finding_ids,
         "open_blockers": open_blockers,
+        "next": END_YOUR_TURN,
     });
     let action = CrewToolAction::SubmitReview {
         summary: input.summary.into_string(),

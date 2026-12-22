@@ -28,6 +28,9 @@ use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
 
+#[path = "real_crew/harder.rs"]
+mod harder;
+
 fn claude_model() -> String {
     std::env::var("KRATOS_REAL_CLAUDE_MODEL")
         .ok()
@@ -97,7 +100,10 @@ impl RealRig {
     async fn start(include_codex: bool) -> RealRig {
         #[cfg(windows)]
         kratos_process::contain_current_process().unwrap();
-        let root = tempfile::tempdir().unwrap();
+        let root = tempfile::Builder::new()
+            .prefix("kratos-live-crew-")
+            .tempdir_in(std::env::home_dir().unwrap())
+            .unwrap();
         for folder in ["kratos", "repo", "server"] {
             fs::create_dir_all(root.path().join(folder)).unwrap();
         }
@@ -252,6 +258,14 @@ impl RealRig {
     }
 
     async fn restart(self, include_codex: bool) -> RealRig {
+        RealRig::open(self.close().await, include_codex).await
+    }
+
+    async fn stop(self) {
+        self.close().await.close().unwrap();
+    }
+
+    async fn close(self) -> TempDir {
         self.crew_runs.stop().await;
         let RealRig {
             root,
@@ -270,7 +284,7 @@ impl RealRig {
             store_worker.is_finished()
         })
         .await;
-        RealRig::open(root, include_codex).await
+        root
     }
 
     async fn runs(&self, workspace_id: &kratos_protocol::WorkspaceId) -> Vec<CrewRunId> {
@@ -357,14 +371,6 @@ impl RealRig {
                 entry.summary
             );
         }
-    }
-
-    async fn stop(mut self) {
-        self.ctx.providers.shutdown().await;
-        if let Some(sender) = self.shutdown.take() {
-            let _ = sender.send(());
-        }
-        let _ = self.serving.await;
     }
 }
 

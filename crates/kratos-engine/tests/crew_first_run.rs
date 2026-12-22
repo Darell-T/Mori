@@ -851,7 +851,9 @@ async fn the_round_2_reviewer_gets_r1_to_r2_and_the_open_ids() {
 
     let orch_launch = rig.wait_launch(0, &mut run_task).await;
     assert!(orch_launch.has("--strict-mcp-config"));
-    assert!(orch_launch.flag_arg("--mcp-config").is_some());
+    let mcp_config: Value =
+        serde_json::from_str(orch_launch.flag_arg("--mcp-config").unwrap()).unwrap();
+    assert_eq!(mcp_config["mcpServers"]["kratos"]["alwaysLoad"], true);
     let orch_id = orch_launch.thread_id();
     let (run_id, orch_role) = rig.role_of(&orch_id).await;
     assert_eq!(orch_role, CrewRole::Orchestrator);
@@ -1252,6 +1254,13 @@ async fn auto_check_trips_breaker_after_three_failures_in_one_round() {
         .await
         .unwrap();
     assert_eq!(stored.run.state, expected);
+    let stopped = rig.feed(&stored.id).await.pop().unwrap();
+    assert_eq!(stopped.kind, CrewFeedKind::BreakerTripped);
+    assert!(
+        stopped.summary.ends_with("Attempt 3"),
+        "{}",
+        stopped.summary
+    );
     assert_eq!(builder_seen.len(), 3);
     rig.stop().await;
 }

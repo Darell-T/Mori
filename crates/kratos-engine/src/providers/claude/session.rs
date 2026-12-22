@@ -20,7 +20,7 @@ use crate::providers::load_stored_thread;
 use crate::providers::queue::QueueHost;
 use crate::providers::stops::answer_stops;
 
-const DISALLOWED_TOOLS: [&str; 1] = ["Monitor"];
+const DISALLOWED_TOOLS: [&str; 2] = ["Monitor", "ReportFindings"];
 
 impl Actor {
     pub(super) async fn load(&mut self, thread_id: &ThreadId) -> Result<(), ProviderError> {
@@ -479,10 +479,9 @@ fn launch(
     launch.permission_mode = config.mode;
     launch.setting_sources = vec![SettingSource::User];
     if let Some(mcp) = &settings.mcp {
-        let config_json = mcp.claude_config(thread_id);
         launch.mcp_config = match thread.kind {
-            ThreadKind::Normal => McpConfig::Add(config_json),
-            ThreadKind::Crew(_) => McpConfig::Only(config_json),
+            ThreadKind::Normal => McpConfig::Add(mcp.claude_config(thread_id)),
+            ThreadKind::Crew(_) => McpConfig::Only(mcp.claude_crew_config(thread_id)),
         };
     }
     launch.disallowed_tools = DISALLOWED_TOOLS.map(str::to_owned).to_vec();

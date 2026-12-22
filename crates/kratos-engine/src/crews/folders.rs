@@ -1,5 +1,5 @@
 use std::fs::{self, OpenOptions};
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use kratos_protocol::crews::{CrewRole, CrewRunId, RosterSlotId};
@@ -56,17 +56,7 @@ impl RunFolder {
     pub fn open(kratos_home: &Path, run_id: &CrewRunId) -> Result<RunFolder, CrewFolderError> {
         validate_segment("run id", run_id.as_str())?;
         let dir = run_dir(kratos_home, run_id);
-        let spec_path = dir.join(SPEC_FILE);
         fs::create_dir_all(&dir).map_err(|source| io_error(&dir, source))?;
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&spec_path)
-        {
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(source) => return Err(io_error(&spec_path, source)),
-        }
         Ok(RunFolder { dir })
     }
 
@@ -84,8 +74,20 @@ impl RunFolder {
     }
 
     pub fn write_spec(&self, markdown: &str) -> Result<(), CrewFolderError> {
-        let path = self.ensure_plain_spec()?;
-        fs::write(&path, markdown).map_err(|source| io_error(&path, source))
+        match self.ensure_plain_spec() {
+            Ok(path) => fs::write(&path, markdown).map_err(|source| io_error(&path, source)),
+            Err(CrewFolderError::Io { path, source })
+                if source.kind() == io::ErrorKind::NotFound =>
+            {
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+                    .and_then(|mut file| file.write_all(markdown.as_bytes()))
+                    .map_err(|source| io_error(&path, source))
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn ensure_plain_spec(&self) -> Result<PathBuf, CrewFolderError> {

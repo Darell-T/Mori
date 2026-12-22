@@ -75,11 +75,7 @@ async fn the_reviewer_copy_is_at_the_round_commit() {
         run_folder.dir(),
         home.path().join("crews").join(run_id.as_str())
     );
-    let entries: Vec<String> = fs::read_dir(run_folder.dir())
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
-    assert_eq!(entries, vec!["spec.md".to_owned()]);
+    assert_eq!(fs::read_dir(run_folder.dir()).unwrap().count(), 0);
 
     let review_c2 = folders.sync_reviewer_copy(&worktrees, &c2).await.unwrap();
     assert_eq!(review_c2.role, CrewRole::Reviewer);
@@ -306,10 +302,12 @@ fn run_folder_read_and_write_refuse_non_plain_spec() {
     let secret = home.path().join("client-token");
     fs::write(&secret, "SECRET_TOKEN").unwrap();
 
-    fs::remove_file(&spec_path).unwrap();
-    assert!(folder.read_spec().is_err());
-    assert!(folder.write_spec("recreated").is_err());
     assert!(!spec_path.exists());
+    assert!(folder.read_spec().is_err());
+    folder.write_spec("first").unwrap();
+    folder.write_spec("second").unwrap();
+    assert_eq!(folder.read_spec().unwrap(), "second");
+    fs::remove_file(&spec_path).unwrap();
 
     fs::create_dir(&spec_path).unwrap();
     assert!(matches!(

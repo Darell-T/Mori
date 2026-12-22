@@ -112,7 +112,7 @@ impl TestRig {
             .unwrap()
     }
 
-    async fn feed(&self, run_id: &CrewRunId) -> Vec<kratos_store::CrewFeedEntry> {
+    pub(super) async fn feed(&self, run_id: &CrewRunId) -> Vec<kratos_store::CrewFeedEntry> {
         let lookup = run_id.clone();
         self.ctx
             .store

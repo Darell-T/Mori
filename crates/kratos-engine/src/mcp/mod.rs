@@ -57,6 +57,12 @@ impl McpServer {
     pub fn claude_config(&self, thread_id: &ThreadId) -> String {
         json!({ "mcpServers": { "kratos": self.launch(thread_id) } }).to_string()
     }
+
+    pub fn claude_crew_config(&self, thread_id: &ThreadId) -> String {
+        let mut server = self.launch(thread_id);
+        server["alwaysLoad"] = json!(true);
+        json!({ "mcpServers": { "kratos": server } }).to_string()
+    }
 }
 
 pub struct Caller {

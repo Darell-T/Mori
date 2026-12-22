@@ -5,6 +5,8 @@ use kratos_protocol::crews::{CrewRole, FindingId, RosterSlotId, Round};
 use kratos_protocol::{Effort, Provider};
 use serde::{Deserialize, Serialize};
 
+pub(super) const END_YOUR_TURN: &str = "The next crew member starts only when your turn ends. After handing work over, end your turn at once: do not wait, sleep or check on it. Kratos starts your next turn when you are needed.";
+
 const RULE_FILE_NAMES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -117,7 +119,12 @@ fn orchestrator_section(spec_path: &Path, roster: &[RosterMemberSummary]) -> Str
     out.push_str(&format!(
         "\nWrite the spec to `{}`.\n\
          Call `set_contract` with the Test command, then `dispatch_builder` with clear instructions.\n\
-         After each review, call `send_back` with feedback or `declare_done` once checks pass and no blocker is open.\n",
+         After each review, call `send_back` with feedback or `declare_done` once checks pass and no blocker is open.\n\
+         The folder you start in is your own copy, for reading. The Builder works in another folder that Kratos gives it, so never name a folder for it to work in.\n\
+         Kratos gives the Builder and the Reviewer the full spec and the user's request, so keep your instructions to what those leave out.\n\
+         Kratos commits the Builder's work after each round. Never ask for commits.\n\
+         The Builder has to make the Test command pass, so never forbid a change that command needs.\n\
+         {END_YOUR_TURN}\n",
         spec_path.display()
     ));
     out
@@ -136,10 +143,27 @@ fn reviewer_section() -> &'static str {
      Report findings and resolved finding IDs strictly through `submit_review`.\n"
 }
 
-pub fn builder_round_prompt(round: Round, spec: &str, instructions: &str) -> String {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BuilderPlace<'a> {
+    pub folder: &'a Path,
+    pub base_commit: &'a str,
+}
+
+pub fn builder_round_prompt(
+    round: Round,
+    place: BuilderPlace<'_>,
+    spec: &str,
+    instructions: &str,
+) -> String {
     format!(
-        "## Builder Round {}\n\n### Spec\n{}\n\n### Instructions\n{}\n\nWhen finished, call `ready` with a short summary.\n",
+        "## Builder Round {}\n\n### Your folder\n\
+         Work only in `{}`, even if the instructions name another folder.\n\
+         After `ready`, Kratos commits every file git does not ignore, so earlier rounds are already committed and generated files count as your work. \
+         The Reviewer sees `git diff {}`. To take a file out of it, restore the file from that commit, or delete it if it is new.\n\n\
+         ### Spec\n{}\n\n### Instructions\n{}\n\nWhen finished, call `ready` with a short summary. Your work counts as finished only after that call.\n",
         round.get(),
+        place.folder.display(),
+        place.base_commit,
         spec.trim_end(),
         instructions.trim_end(),
     )
@@ -220,6 +244,15 @@ pub fn orchestrator_after_review_prompt(
     )
 }
 
+pub fn failed_check_instructions(receipt: &CheckReceipt) -> String {
+    format!(
+        "Kratos ran the Test command on your work and it failed. Change the code so it passes.\n\
+         If the spec or the Orchestrator's instructions forbid a change the Test command needs, make that change anyway and say so in `ready`. \
+         The user's own request and the repository rules still hold.\n\n{}",
+        format_check_receipt(receipt)
+    )
+}
+
 pub fn format_check_receipt(receipt: &CheckReceipt) -> String {
     let status = match receipt.outcome {
         CheckOutcome::Passed => "passed".to_owned(),
@@ -286,6 +319,7 @@ mod tests {
         assert!(text.contains("claude-sonnet-4-6"));
         assert!(text.contains("gpt-5.4-mini"));
         assert!(text.contains("medium"));
+        assert!(text.contains(END_YOUR_TURN));
     }
 
     #[test]
@@ -315,6 +349,29 @@ mod tests {
         assert!(text.contains("abc1234"));
         assert!(text.contains("git diff abc1234..HEAD"));
         assert!(!text.contains("available on request"));
+    }
+
+    #[test]
+    fn the_builder_is_told_its_folder_and_what_the_reviewer_will_see() {
+        let place = BuilderPlace {
+            folder: Path::new("builder-folder"),
+            base_commit: "abc1234",
+        };
+        let text = builder_round_prompt(Round::FIRST, place, "# Spec", "Do it");
+        assert!(text.contains("Work only in `builder-folder`"));
+        assert!(text.contains("git diff abc1234"));
+    }
+
+    #[test]
+    fn a_failed_check_outranks_the_spec_but_not_the_user() {
+        let text = failed_check_instructions(&CheckReceipt {
+            command: "python check.py".to_owned(),
+            outcome: CheckOutcome::Failed { exit_code: Some(1) },
+            output: "no changelog line".to_owned(),
+        });
+        assert!(text.contains("make that change anyway"));
+        assert!(text.contains("The user's own request and the repository rules still hold"));
+        assert!(text.contains("no changelog line"));
     }
 
     #[test]

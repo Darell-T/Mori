@@ -18,10 +18,10 @@ use kratos_protocol::crews::{
     RunState, UsageLimitResume, UserRequestId,
 };
 use kratos_protocol::{
-    Approval, ApprovalId, Continuation, ContinuationState, CreateThread, Effort, MessageId,
-    MessageInput, MessageOrigin, PauseReason, Permission, Provider, Question, QuestionId,
-    RequiredText, Seq, ThreadEventBody, ThreadId, ThreadSettings, Timestamp, TurnOutcome,
-    WorkspaceId,
+    Approval, ApprovalId, ApprovalRequest, Continuation, ContinuationState, CreateThread, Effort,
+    MessageId, MessageInput, MessageOrigin, PauseReason, Permission, Provider, Question,
+    QuestionId, RequiredText, Seq, ThreadEventBody, ThreadId, ThreadSettings, Timestamp,
+    TurnOutcome, WorkspaceId,
 };
 use kratos_store::{
     NewCrewCommit, NewCrewMember, NewCrewRun, NewFeedEntry, NewPlace, StoreError, StoredCrewRun,
@@ -990,12 +990,13 @@ async fn handle_auto_check_failure(
 ) -> Result<StepResult<()>, CrewRunnerError> {
     let failed_checks = step.failed_checks.saturating_add(1);
     if failed_checks >= MAX_AUTO_CHECK_FAILURES_PER_ROUND {
+        let builder_said = last_ready_summary(ctx, &setup.run_id).await?;
         let entry = NewFeedEntry {
             slot_id: config.builder.slot_id.clone(),
             role: CrewRole::Builder,
             kind: CrewFeedKind::BreakerTripped,
             summary: format!(
-                "Stopped at round {} after {failed_checks} failed auto-checks.",
+                "Stopped at round {} after {failed_checks} failed auto-checks. The Builder's last report: {builder_said}",
                 round.get(),
             ),
         };
@@ -1018,7 +1019,7 @@ async fn handle_auto_check_failure(
         ))],
         CrewStep::Build(BuildStep {
             test_command: step.test_command,
-            instructions: prompts::format_check_receipt(receipt),
+            instructions: prompts::failed_check_instructions(receipt),
             failed_checks,
         }),
     )
@@ -1074,6 +1075,10 @@ async fn run_build_step(
     let spec_path = setup.run_folder.spec_path();
     let round_prompt = place.start.round_prompt(prompts::builder_round_prompt(
         place.round,
+        prompts::BuilderPlace {
+            folder: &setup.builder_worktree.path,
+            base_commit: &setup.base_commit,
+        },
         &spec,
         &step.instructions,
     ));
@@ -2022,6 +2027,48 @@ async fn handle_user_input_event(
     Ok(true)
 }
 
+fn requested_action(request: &ApprovalRequest) -> String {
+    match request {
+        ApprovalRequest::Command { command, .. } => format!("run `{}`", first_line(command)),
+        ApprovalRequest::FileChanges { changes, .. } => {
+            let paths: Vec<&str> = changes.iter().map(|change| change.path.as_str()).collect();
+            format!("change {}", paths.join(", "))
+        }
+        ApprovalRequest::Permissions {
+            reason: Some(reason),
+            ..
+        } => format!("use {}", first_line(reason)),
+        ApprovalRequest::Permissions { reason: None, .. } => "use extra access".to_owned(),
+    }
+}
+
+fn first_line(text: &str) -> String {
+    const SHOWN_CHARS: usize = 160;
+    let line = text.lines().next().unwrap_or_default();
+    let shown: String = line.chars().take(SHOWN_CHARS).collect();
+    if shown.len() < text.trim_end().len() {
+        format!("{shown}…")
+    } else {
+        shown
+    }
+}
+
+async fn last_ready_summary(
+    ctx: &CrewRunContext,
+    run_id: &CrewRunId,
+) -> Result<String, CrewRunnerError> {
+    let run_id = run_id.clone();
+    let feed = ctx
+        .store
+        .call(move |store| store.crew_feed(&run_id))
+        .await?;
+    Ok(feed
+        .into_iter()
+        .rfind(|entry| entry.kind == CrewFeedKind::Ready)
+        .map(|entry| entry.summary)
+        .unwrap_or_default())
+}
+
 async fn handle_approval_requested(
     turn: &TurnContext<'_>,
     session: &RoleSession,
@@ -2030,9 +2077,9 @@ async fn handle_approval_requested(
     let approval_id = approval.id.clone();
     let request = UserRequestId::Approval(approval_id.clone());
     let summary = format!(
-        "{} is waiting for approval {}.",
+        "The {} asks to {}.",
         session.assignment.role.as_str(),
-        approval_id
+        requested_action(&approval.request)
     );
     let event = ThreadEventBody::CrewApprovalRequested {
         run_id: turn.run_id.clone(),
@@ -2059,9 +2106,8 @@ async fn handle_approval_resolved(
 ) -> Result<(), CrewRunnerError> {
     let request = UserRequestId::Approval(approval_id.clone());
     let summary = format!(
-        "{} approval {} resolved.",
-        session.assignment.role.as_str(),
-        approval_id
+        "The {}'s request is settled.",
+        session.assignment.role.as_str()
     );
     let event = ThreadEventBody::CrewApprovalResolved {
         run_id: turn.run_id.clone(),
@@ -2089,9 +2135,14 @@ async fn handle_question_asked(
     let question_id = question.id.clone();
     let request = UserRequestId::Question(question_id.clone());
     let summary = format!(
-        "{} is waiting for an answer to question {}.",
+        "The {} asks: {}",
         session.assignment.role.as_str(),
-        question_id
+        question
+            .items
+            .iter()
+            .map(|item| item.question.as_str())
+            .collect::<Vec<_>>()
+            .join(" ")
     );
     let event = ThreadEventBody::CrewQuestionAsked {
         run_id: turn.run_id.clone(),
@@ -2118,9 +2169,8 @@ async fn handle_question_resolved(
 ) -> Result<(), CrewRunnerError> {
     let request = UserRequestId::Question(question_id.clone());
     let summary = format!(
-        "{} question {} resolved.",
-        session.assignment.role.as_str(),
-        question_id
+        "The {}'s question is settled.",
+        session.assignment.role.as_str()
     );
     let event = ThreadEventBody::CrewQuestionResolved {
         run_id: turn.run_id.clone(),
@@ -2789,7 +2839,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn save_spec_if_changed_records_empty_initial_spec_and_skips_unchanged() {
+    async fn save_spec_if_changed_saves_nothing_before_the_first_write_and_skips_unchanged() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = kratos_store::Store::open(dir.path()).unwrap();
         let (_, run_id) = seed_run(&mut store, "run-spec", dir.path());
@@ -2817,7 +2867,28 @@ mod tests {
         worker.join().unwrap();
 
         let contents: Vec<&str> = versions.iter().map(|v| v.markdown.as_str()).collect();
-        assert_eq!(contents, vec!["", "# v2\n"]);
+        assert_eq!(contents, vec!["# v2\n"]);
+    }
+
+    #[test]
+    fn an_approval_is_described_by_what_the_agent_wants_to_do() {
+        let access = kratos_protocol::ExtraAccess::default();
+        let command = |command: &str| ApprovalRequest::Command {
+            command: command.to_owned(),
+            cwd: None,
+            reason: None,
+            access: access.clone(),
+        };
+        assert_eq!(requested_action(&command("cargo test")), "run `cargo test`");
+        assert_eq!(
+            requested_action(&command("cat <<EOF\nlong text")),
+            "run `cat <<EOF…`"
+        );
+        let edit = ApprovalRequest::Permissions {
+            reason: Some("Edit \"app.txt\"\n{}".to_owned()),
+            access,
+        };
+        assert_eq!(requested_action(&edit), "use Edit \"app.txt\"…");
     }
 
     fn test_context(dir: &Path) -> (CrewRunContext, std::thread::JoinHandle<()>) {
