@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use kratos_claude_client::{CanUseTool, ControlRequest, IncomingControl};
 use kratos_protocol::{
     ApprovalRequest, CappedText, ExtraAccess, Question, QuestionId, QuestionItem, QuestionOption,
-    ThreadId,
+    ThreadId, ToolKind,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -16,6 +16,7 @@ use super::policy::{self, Action, Decision};
 use super::requests::{PendingApproval, PendingQuestion, QuestionAsker};
 use super::shell::{self, Shell};
 use crate::crews::{ThreadKind, builder_build_dir, role_copy_dir, run_dir};
+use crate::providers::tool_rules::rule_for;
 use crate::providers::writes;
 use kratos_protocol::crews::CrewRole;
 
@@ -42,6 +43,16 @@ pub(super) fn edit_path<'a>(tool: &str, input: &'a Value) -> Option<&'a str> {
         _ => return None,
     };
     input[key].as_str().filter(|path| is_clean_text(path))
+}
+
+fn tool_kind(tool: &str) -> Option<ToolKind> {
+    match tool {
+        "Bash" | "PowerShell" => Some(ToolKind::Commands),
+        "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => Some(ToolKind::Edits),
+        "Read" | "Glob" | "Grep" => Some(ToolKind::Reads),
+        "WebFetch" | "WebSearch" => Some(ToolKind::Web),
+        _ => None,
+    }
 }
 
 fn action(
@@ -325,13 +336,19 @@ impl Actor {
     }
 
     async fn on_tool(&mut self, thread_id: &ThreadId, control: IncomingControl, tool: CanUseTool) {
+        let Ok(rules) = self.store.call(|store| store.tool_rules()).await else {
+            let _ = control.answer(
+                json!({ "behavior": "deny", "message": "Kratos could not read the user's tool rules" }),
+            );
+            return;
+        };
         let thread = &self.threads[thread_id];
         let Some(turn_id) = thread.running_id().cloned() else {
             let _ = control
                 .answer(json!({ "behavior": "deny", "message": "No Claude turn is running" }));
             return;
         };
-        let decision = policy::decide(
+        let decision = policy::decide_under_rule(
             thread.turn_settings(),
             action(
                 &tool,
@@ -339,6 +356,7 @@ impl Actor {
                 &self.settings.protected,
                 &thread.kind,
             ),
+            rule_for(&rules, &tool.tool_name, tool_kind(&tool.tool_name)),
         );
         let approval = |control| PendingApproval {
             control,
@@ -357,6 +375,9 @@ impl Actor {
                     asker: QuestionAsker::Tool(tool.input),
                 };
                 self.request_question(thread_id, pending, question).await;
+            }
+            Decision::Block { tool } => {
+                let _ = control.answer(json!({ "behavior": "deny", "message": format!("The user's rule for {tool} blocks this tool. Do not look for another way to do the same thing.") }));
             }
             Decision::Deny => {
                 let _ = control.answer(json!({ "behavior": "deny", "message": "Kratos denied a protected read or an unknown, unreadable, disabled, or plan-exit tool request" }));
@@ -416,7 +437,7 @@ fn file_action(
         return Action::Invalid;
     };
     if writes::is_orchestrator_plan(&target, protected, kind) {
-        return Action::Free;
+        return Action::OwnCrewPlan;
     }
     match writes::destination(&target, Path::new(folder), protected) {
         Ok(destination) => Action::File(destination),

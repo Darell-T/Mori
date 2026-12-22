@@ -158,6 +158,10 @@ impl ThreadSettings {
         }
     }
 
+    pub fn runs_without_asking(&self) -> bool {
+        self.permission == Permission::FullAccess && !self.plan_mode
+    }
+
     pub fn validate_report_format(&self) -> Result<(), crate::ReportFormatError> {
         self.report_format
             .as_ref()

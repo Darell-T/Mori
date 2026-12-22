@@ -1,10 +1,12 @@
-use kratos_protocol::{AskReason, Permission, ThreadSettings};
+use kratos_protocol::{AskReason, Permission, SavedToolRule, ThreadSettings, ToolRule};
 
+use crate::providers::tool_rules::{asked_by, settings_under};
 use crate::providers::writes;
 pub(super) use crate::providers::writes::Destination;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Action {
+    OwnCrewPlan,
     File(Destination),
     Command { flagged: bool },
     Read,
@@ -23,13 +25,41 @@ pub(super) enum Decision {
     Ask(AskReason),
     Question,
     Deny,
+    Block { tool: String },
+}
+
+pub(super) fn decide_under_rule(
+    settings: &ThreadSettings,
+    action: Action,
+    saved: Option<&SavedToolRule>,
+) -> Decision {
+    let Some(saved) = saved.filter(|_| action != Action::OwnCrewPlan) else {
+        return decide(settings, action);
+    };
+    let is_allowed_by_name =
+        action == Action::Unchecked && saved.rule == ToolRule::Allow && !settings.plan_mode;
+    if is_allowed_by_name {
+        return Decision::Allow;
+    }
+    match (
+        decide(&settings_under(settings, saved.rule), action),
+        saved.rule,
+    ) {
+        (Decision::Deny, _) => Decision::Deny,
+        (_, ToolRule::Block) => Decision::Block {
+            tool: saved.tool.clone(),
+        },
+        (Decision::Allow, ToolRule::Ask) => Decision::Ask(asked_by(saved)),
+        (decision, _) => decision,
+    }
 }
 
 pub(super) fn decide(settings: &ThreadSettings, action: Action) -> Decision {
     match action {
         Action::Question => Decision::Question,
-        Action::Free => Decision::Allow,
+        Action::Free | Action::OwnCrewPlan => Decision::Allow,
         Action::Invalid => Decision::Deny,
+        _ if settings.runs_without_asking() => Decision::Allow,
         Action::Unchecked => Decision::Ask(AskReason::Unchecked),
         Action::File(destination) => {
             writes::asks(settings, destination).map_or(Decision::Allow, Decision::Ask)
@@ -44,7 +74,6 @@ pub(super) fn decide(settings: &ThreadSettings, action: Action) -> Decision {
 
 fn decide_mode(settings: &ThreadSettings, action: Action) -> Decision {
     match (action, settings.plan_mode, settings.permission) {
-        (Action::ProtectedRead, false, Permission::FullAccess) => Decision::Allow,
         (Action::ProtectedRead, _, _) => Decision::Deny,
         (Action::ExitPlan, true, _) => Decision::Deny,
         (Action::Command { flagged: true }, _, _) => Decision::Ask(AskReason::Dangerous),
@@ -86,24 +115,116 @@ mod tests {
         assert_eq!(decide(&settings, Action::Question), Decision::Question);
         assert_eq!(decide(&settings, Action::Invalid), Decision::Deny);
         assert_eq!(decide(&settings, Action::ProtectedRead), protected_read);
+        let runs_all = settings.runs_without_asking();
+        let below_full_access = |why| {
+            if runs_all {
+                Decision::Allow
+            } else {
+                Decision::Ask(why)
+            }
+        };
         assert_eq!(
             decide(&settings, Action::Unchecked),
-            Decision::Ask(AskReason::Unchecked)
+            below_full_access(AskReason::Unchecked)
         );
         assert_eq!(
             decide(
                 &settings,
                 Action::File(Destination::Protected("credentials".into()))
             ),
-            Decision::Ask(AskReason::ProtectedFolder {
+            below_full_access(AskReason::ProtectedFolder {
                 path: "credentials".into()
             })
         );
         assert_eq!(
             decide(&settings, Action::Command { flagged: true }),
-            Decision::Ask(AskReason::Dangerous)
+            below_full_access(AskReason::Dangerous)
         );
         assert_eq!(decide(&settings, Action::ExitPlan), exit_plan);
+    }
+
+    #[test]
+    fn a_tool_rule_holds_in_every_permission() {
+        let ruled = Decision::Ask(AskReason::ToolRule {
+            tool: "a tool".to_owned(),
+        });
+        let blocked = Decision::Block {
+            tool: "a tool".to_owned(),
+        };
+        let dangerous = Decision::Ask(AskReason::Dangerous);
+        let (plain, flagged) = (
+            Action::Command { flagged: false },
+            Action::Command { flagged: true },
+        );
+        for (permission, action, rule, expected) in [
+            (Permission::AskMe, &plain, ToolRule::Allow, Decision::Allow),
+            (Permission::AskMe, &flagged, ToolRule::Allow, dangerous),
+            (
+                Permission::AskMe,
+                &Action::Unchecked,
+                ToolRule::Allow,
+                Decision::Allow,
+            ),
+            (Permission::AskMe, &plain, ToolRule::Block, blocked.clone()),
+            (
+                Permission::ApproveForMe,
+                &plain,
+                ToolRule::Ask,
+                ruled.clone(),
+            ),
+            (
+                Permission::ApproveForMe,
+                &Action::ProtectedRead,
+                ToolRule::Allow,
+                Decision::Deny,
+            ),
+            (Permission::FullAccess, &flagged, ToolRule::Ask, ruled),
+            (
+                Permission::FullAccess,
+                &Action::Question,
+                ToolRule::Block,
+                blocked.clone(),
+            ),
+            (Permission::FullAccess, &plain, ToolRule::Block, blocked),
+            (
+                Permission::FullAccess,
+                &Action::OwnCrewPlan,
+                ToolRule::Block,
+                Decision::Allow,
+            ),
+        ] {
+            let settings = ThreadSettings {
+                permission,
+                plan_mode: false,
+                ..ThreadSettings::default()
+            };
+            let saved = SavedToolRule {
+                tool: "a tool".to_owned(),
+                rule,
+            };
+            assert_eq!(
+                decide_under_rule(&settings, action.clone(), Some(&saved)),
+                expected,
+                "{permission:?} {rule:?} {action:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn allowing_a_tool_never_skips_the_ask_in_plan_mode() {
+        let settings = ThreadSettings {
+            permission: Permission::AskMe,
+            plan_mode: true,
+            ..ThreadSettings::default()
+        };
+        let allow = SavedToolRule {
+            tool: "commands".to_owned(),
+            rule: ToolRule::Allow,
+        };
+        for action in [Action::Command { flagged: false }, Action::Unchecked] {
+            let decision = decide_under_rule(&settings, action.clone(), Some(&allow));
+            assert!(matches!(decision, Decision::Ask(_)), "{action:?}");
+        }
     }
 
     fn expected_row(

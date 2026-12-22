@@ -86,6 +86,7 @@ pub enum AskReason {
     Unchecked,
     Escalation,
     ProtectedFolder { path: String },
+    ToolRule { tool: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

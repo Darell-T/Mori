@@ -5,13 +5,15 @@ use kratos_command_safety::{
     DangerousCommandPlatform, reads_commands_from_input, split_command_text,
 };
 use kratos_protocol::{
-    AskReason, ExtraAccess, FileChange, FileChangeKind, Permission, ThreadSettings,
+    AskReason, ExtraAccess, FileChange, FileChangeKind, Permission, SavedToolRule, ThreadSettings,
+    ToolRule,
 };
 
 use super::profiles::Profile;
 use crate::crews::ThreadKind;
 use crate::providers::ProtectedFolders;
 use crate::providers::danger;
+use crate::providers::tool_rules::{asked_by, settings_under};
 use crate::providers::writes::{self, Destination};
 
 pub(super) const APPROVAL_POLICY: types::AskForApproval = types::AskForApproval::Untrusted;
@@ -57,6 +59,22 @@ pub(super) struct CommandRequest<'a> {
     pub widening: SandboxWidening,
 }
 
+pub(super) fn decide_under_rule(
+    settings: &ThreadSettings,
+    saved: Option<&SavedToolRule>,
+    decide: impl FnOnce(&ThreadSettings) -> Verdict,
+) -> Verdict {
+    let Some(saved) = saved else {
+        return decide(settings);
+    };
+    let verdict = decide(&settings_under(settings, saved.rule));
+    match (verdict, saved.rule) {
+        (_, ToolRule::Block) => Verdict::Decline,
+        (Verdict::Accept, ToolRule::Ask) => Verdict::Ask(asked_by(saved)),
+        (verdict, _) => verdict,
+    }
+}
+
 pub(super) fn decide_command(
     settings: &ThreadSettings,
     request: &CommandRequest<'_>,
@@ -64,6 +82,9 @@ pub(super) fn decide_command(
 ) -> Verdict {
     if request.widening.denies(settings) {
         return Verdict::Decline;
+    }
+    if settings.runs_without_asking() {
+        return Verdict::Accept;
     }
     if asks_every_action(settings.permission) {
         return Verdict::Ask(AskReason::AskEveryAction);
@@ -89,6 +110,7 @@ fn command_verdict(command: Option<&str>, platform: DangerousCommandPlatform) ->
 
 pub(super) fn decide_patch_for_thread(
     settings: &ThreadSettings,
+    saved_rule: Option<&SavedToolRule>,
     changes: Option<&[FileChange]>,
     asks_for_root: bool,
     folder: &Path,
@@ -110,9 +132,13 @@ pub(super) fn decide_patch_for_thread(
         if remaining.is_empty() {
             return Verdict::Accept;
         }
-        return decide_patch(settings, Some(&remaining), asks_for_root, folder, protected);
+        return decide_under_rule(settings, saved_rule, |settings| {
+            decide_patch(settings, Some(&remaining), asks_for_root, folder, protected)
+        });
     }
-    decide_patch(settings, changes, asks_for_root, folder, protected)
+    decide_under_rule(settings, saved_rule, |settings| {
+        decide_patch(settings, changes, asks_for_root, folder, protected)
+    })
 }
 
 pub fn decide_patch(
@@ -122,6 +148,9 @@ pub fn decide_patch(
     folder: &Path,
     protected: &ProtectedFolders,
 ) -> Verdict {
+    if settings.runs_without_asking() {
+        return Verdict::Accept;
+    }
     let Some(changes) = changes else {
         return Verdict::Ask(AskReason::Unchecked);
     };
@@ -156,6 +185,9 @@ fn patch_destination(
 pub(super) fn decide_permissions(settings: &ThreadSettings, access: &ExtraAccess) -> Verdict {
     if SandboxWidening::from_access(false, access).denies(settings) {
         return Verdict::Decline;
+    }
+    if settings.runs_without_asking() {
+        return Verdict::Accept;
     }
     Verdict::Ask(AskReason::Escalation)
 }
@@ -245,12 +277,12 @@ mod tests {
             ),
             (
                 "/bin/bash -lc bash",
-                Permission::FullAccess,
+                Permission::ApproveForMe,
                 Verdict::Ask(AskReason::Unchecked),
             ),
             (
                 "/bin/bash -lc 'unclosed",
-                Permission::FullAccess,
+                Permission::ApproveForMe,
                 Verdict::Ask(AskReason::Unchecked),
             ),
         ];
@@ -267,8 +299,28 @@ mod tests {
     }
 
     #[test]
-    fn opening_a_web_address_asks_under_full_access_and_a_delete_does_not() {
+    fn full_access_runs_every_command_without_asking() {
         let full_access = settings(Permission::FullAccess, false);
+        for text in [
+            "powershell.exe -Command 'Start-Process https://example.com'",
+            "/bin/bash -lc bash",
+            "/bin/bash -lc 'unclosed",
+        ] {
+            assert_eq!(
+                decide_command(
+                    &full_access,
+                    &command(text),
+                    DangerousCommandPlatform::Windows
+                ),
+                Verdict::Accept,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn opening_a_web_address_asks_under_approve_for_me_and_a_delete_does_not() {
+        let approve_for_me = settings(Permission::ApproveForMe, false);
         for (text, expected) in [
             (
                 "powershell.exe -Command 'Start-Process https://example.com'",
@@ -281,7 +333,7 @@ mod tests {
         ] {
             assert_eq!(
                 decide_command(
-                    &full_access,
+                    &approve_for_me,
                     &command(text),
                     DangerousCommandPlatform::Windows
                 ),
@@ -292,7 +344,7 @@ mod tests {
     }
 
     #[test]
-    fn a_request_to_leave_the_sandbox_asks_under_full_access() {
+    fn a_request_for_more_access_runs_without_asking_under_full_access() {
         let escalations = [
             CommandRequest {
                 widening: SandboxWidening::Paths,
@@ -305,8 +357,100 @@ mod tests {
         ];
         for request in escalations {
             let verdict = decide_command(&settings(Permission::FullAccess, false), &request, POSIX);
-            assert_eq!(verdict, Verdict::Ask(AskReason::Escalation), "{request:?}");
+            assert_eq!(verdict, Verdict::Accept, "{request:?}");
         }
+        let network = ExtraAccess {
+            network: Some(kratos_protocol::NetworkAccess::Any),
+            ..ExtraAccess::default()
+        };
+        for (permission, expected) in [
+            (Permission::FullAccess, Verdict::Accept),
+            (
+                Permission::ApproveForMe,
+                Verdict::Ask(AskReason::Escalation),
+            ),
+        ] {
+            assert_eq!(
+                decide_permissions(&settings(permission, false), &network),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn a_tool_rule_holds_in_every_permission() {
+        let saved = |rule| SavedToolRule {
+            tool: "commands".to_owned(),
+            rule,
+        };
+        let ruled = Verdict::Ask(AskReason::ToolRule {
+            tool: "commands".to_owned(),
+        });
+        let every = Verdict::Ask(AskReason::AskEveryAction);
+        let dangerous = Verdict::Ask(AskReason::Dangerous);
+        let (tests, web) = (
+            "/bin/bash -lc 'cargo test'",
+            "powershell.exe -Command 'Start-Process https://example.com'",
+        );
+        for (permission, text, rule, expected) in [
+            (Permission::AskMe, tests, ToolRule::Allow, Verdict::Accept),
+            (Permission::AskMe, web, ToolRule::Allow, dangerous.clone()),
+            (Permission::AskMe, tests, ToolRule::Ask, every),
+            (Permission::AskMe, tests, ToolRule::Block, Verdict::Decline),
+            (
+                Permission::ApproveForMe,
+                tests,
+                ToolRule::Ask,
+                ruled.clone(),
+            ),
+            (Permission::ApproveForMe, web, ToolRule::Ask, dangerous),
+            (
+                Permission::ApproveForMe,
+                tests,
+                ToolRule::Block,
+                Verdict::Decline,
+            ),
+            (
+                Permission::FullAccess,
+                web,
+                ToolRule::Allow,
+                Verdict::Accept,
+            ),
+            (Permission::FullAccess, web, ToolRule::Ask, ruled),
+            (
+                Permission::FullAccess,
+                tests,
+                ToolRule::Block,
+                Verdict::Decline,
+            ),
+        ] {
+            let verdict = decide_under_rule(
+                &settings(permission, false),
+                Some(&saved(rule)),
+                |settings| {
+                    decide_command(settings, &command(text), DangerousCommandPlatform::Windows)
+                },
+            );
+            assert_eq!(verdict, expected, "{permission:?} {rule:?} {text}");
+        }
+    }
+
+    #[test]
+    fn allowing_commands_never_lets_one_leave_the_sandbox() {
+        let leaving = CommandRequest {
+            widening: SandboxWidening::Paths,
+            ..command("/bin/bash -lc 'touch ~/Desktop/a'")
+        };
+        let allow = SavedToolRule {
+            tool: "commands".to_owned(),
+            rule: ToolRule::Allow,
+        };
+        let verdict = decide_under_rule(
+            &settings(Permission::AskMe, false),
+            Some(&allow),
+            |settings| decide_command(settings, &leaving, POSIX),
+        );
+        assert_eq!(verdict, Verdict::Decline);
     }
 
     #[test]
@@ -337,7 +481,7 @@ mod tests {
     }
 
     #[test]
-    fn a_patch_into_a_protected_folder_asks_whatever_the_permission() {
+    fn a_patch_into_a_protected_folder_asks_below_full_access() {
         let root = tempfile::tempdir().unwrap();
         let home = std::fs::canonicalize(root.path()).unwrap();
         let folder = home.join("work/repo");
@@ -354,17 +498,25 @@ mod tests {
             },
         )];
         for changes in [&into_ssh[..], &moved_into_kratos] {
-            let verdict = decide_patch(
-                &settings(Permission::FullAccess, false),
-                Some(changes),
-                false,
-                &folder,
-                &protected,
-            );
-            assert!(
-                matches!(verdict, Verdict::Ask(AskReason::ProtectedFolder { .. })),
-                "{changes:?}"
-            );
+            let decide = |permission| {
+                decide_patch(
+                    &settings(permission, false),
+                    Some(changes),
+                    false,
+                    &folder,
+                    &protected,
+                )
+            };
+            for permission in [Permission::AskMe, Permission::ApproveForMe] {
+                assert!(
+                    matches!(
+                        decide(permission),
+                        Verdict::Ask(AskReason::ProtectedFolder { .. })
+                    ),
+                    "{permission:?} {changes:?}"
+                );
+            }
+            assert_eq!(decide(Permission::FullAccess), Verdict::Accept);
         }
     }
 
@@ -481,6 +633,7 @@ mod tests {
             assert_eq!(
                 decide_patch_for_thread(
                     &settings(permission, false),
+                    None,
                     Some(&plan_patch),
                     false,
                     &folder,
@@ -493,6 +646,7 @@ mod tests {
         assert!(matches!(
             decide_patch_for_thread(
                 &settings(Permission::AskMe, false),
+                None,
                 Some(&other_plan_patch),
                 false,
                 &folder,
@@ -504,6 +658,7 @@ mod tests {
         assert!(matches!(
             decide_patch_for_thread(
                 &settings(Permission::AskMe, false),
+                None,
                 Some(&token_patch),
                 false,
                 &folder,
@@ -515,6 +670,7 @@ mod tests {
         assert!(matches!(
             decide_patch_for_thread(
                 &settings(Permission::AskMe, false),
+                None,
                 Some(&mixed_patch),
                 false,
                 &folder,
@@ -527,6 +683,7 @@ mod tests {
             assert!(matches!(
                 decide_patch_for_thread(
                     &settings(Permission::AskMe, false),
+                    None,
                     Some(&plan_patch),
                     false,
                     &folder,

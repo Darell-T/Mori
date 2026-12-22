@@ -5,13 +5,14 @@ use std::{
 
 use gpui::{AppContext as _, AsyncApp, Context, SharedString, WeakEntity};
 use kratos_api_client::{ClientError, EventSocket, Followed};
-use kratos_protocol::{ApprovalDecision, ApprovalId, UsageReport};
+use kratos_protocol::{ApprovalDecision, ApprovalId, SavedToolRule, SetToolRule, UsageReport};
 
 use super::{EngineState, Shell, conversation::append_message};
 use crate::{
     agent::{Answer, Status},
     engine::{self, Engine},
     threads::{Thread, ThreadId},
+    tool_rules::ToolRuleList,
     usage,
 };
 
@@ -27,13 +28,15 @@ impl Shell {
                 .background_spawn(async {
                     let engine = Engine::local_or_launched()?;
                     let saved = engine.saved_threads();
-                    Some((engine, saved))
+                    let rules = engine.tool_rules();
+                    Some((engine, saved, rules))
                 })
                 .await;
             shell
                 .update(cx, |shell, cx| {
                     match found {
-                        Some((engine, saved)) => {
+                        Some((engine, saved, rules)) => {
+                            shell.show_tool_rules(rules);
                             shell.watch_usage(engine.clone(), cx);
                             shell.engine = EngineState::Connected(engine);
                             match saved {
@@ -49,6 +52,31 @@ impl Shell {
                         }
                         None => shell.engine = EngineState::Unavailable,
                     }
+                    cx.notify();
+                })
+                .ok();
+        })
+        .detach();
+    }
+
+    fn show_tool_rules(&mut self, rules: Result<Vec<SavedToolRule>, ClientError>) {
+        match rules {
+            Ok(saved) => self.tool_rules = ToolRuleList::Loaded(saved),
+            Err(error) => self.tool_rules.fail(&error.to_string()),
+        }
+    }
+
+    pub(super) fn save_tool_rule(&mut self, request: SetToolRule, cx: &mut Context<Self>) {
+        let Some(engine) = self.engine.connected().cloned() else {
+            return;
+        };
+        cx.spawn(async move |shell, cx| {
+            let rules = cx
+                .background_spawn(async move { engine.set_tool_rule(&request) })
+                .await;
+            shell
+                .update(cx, |shell, cx| {
+                    shell.show_tool_rules(rules);
                     cx.notify();
                 })
                 .ok();

@@ -51,6 +51,7 @@ pub(crate) fn is_orchestrator_plan(
 
 pub(crate) fn asks(settings: &ThreadSettings, destination: Destination) -> Option<AskReason> {
     match (destination, settings.plan_mode, settings.permission) {
+        (_, false, Permission::FullAccess) => None,
         (Destination::Protected(path), _, _) => Some(AskReason::ProtectedFolder { path }),
         (_, true, _) | (_, _, Permission::AskMe) => Some(AskReason::AskEveryAction),
         (Destination::Outside, false, Permission::ApproveForMe) => Some(AskReason::Escalation),
@@ -109,12 +110,11 @@ mod tests {
                     plan_mode,
                     ..ThreadSettings::default()
                 };
-                assert_eq!(
-                    asks(&settings, protected()),
-                    Some(AskReason::ProtectedFolder {
-                        path: "credentials".into()
-                    })
-                );
+                let expected =
+                    (!settings.runs_without_asking()).then(|| AskReason::ProtectedFolder {
+                        path: "credentials".into(),
+                    });
+                assert_eq!(asks(&settings, protected()), expected);
             }
         }
     }

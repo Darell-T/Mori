@@ -51,6 +51,7 @@ mod themes;
 mod thread;
 mod threads;
 mod title_bar;
+mod tool_rules;
 mod tree;
 mod ui;
 mod updates;

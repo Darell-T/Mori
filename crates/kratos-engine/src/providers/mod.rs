@@ -10,6 +10,7 @@ mod recovery;
 mod requests;
 mod restarts;
 mod stops;
+mod tool_rules;
 pub(crate) mod writes;
 
 pub(crate) use agent::Agent;

@@ -31,7 +31,7 @@ impl Access {
         match self {
             Self::Ask => "Asks before every edit and command.",
             Self::Approve => "Edits the workspace on its own. Asks before risky commands.",
-            Self::Full => "No sandbox. Still asks before a dangerous command.",
+            Self::Full => "No sandbox. Runs everything without asking, unless you set a tool rule.",
         }
     }
 

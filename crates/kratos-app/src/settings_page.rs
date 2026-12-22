@@ -19,12 +19,13 @@ use crate::{
     slider::stepped_slider,
     theme::{self, Appearance, Glass},
     themes::Mode,
+    tool_rules::{ToolRuleChange, ToolRuleList, tool_rules_section},
     ui::{self, toggle_switch},
     wallpaper::{WallpaperSettings, WallpaperSlider},
     working::{Mark, working},
 };
 
-const PAGE_WIDTH: f32 = 680.;
+pub(crate) const PAGE_WIDTH: f32 = 680.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Change {
@@ -38,6 +39,7 @@ pub(crate) enum Change {
     ColorSlot(Slot),
     AgentColor(Provider, u32),
     Theme(ThemeChange),
+    ToolRule(ToolRuleChange),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,6 +69,8 @@ pub(crate) struct Settings {
     pub(crate) agent_hex: [Entity<TextareaState>; Provider::ALL.len()],
     pub(crate) access: Access,
     pub(crate) plan: bool,
+    pub(crate) tool_rules: ToolRuleList,
+    pub(crate) tool_name: Entity<TextareaState>,
     pub(crate) wallpaper: Option<SharedString>,
     pub(crate) wallpaper_settings: WallpaperSettings,
     pub(crate) shells: Vec<&'static str>,
@@ -75,7 +79,7 @@ pub(crate) struct Settings {
     pub(crate) themes: ThemeSettings,
 }
 
-fn on_pick(
+pub(crate) fn on_pick(
     on_change: &OnChange,
     change: Change,
 ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + use<> {
@@ -188,6 +192,11 @@ pub(crate) fn settings_page(settings: &Settings, on_change: &OnChange) -> Div {
                                 ),
                         ),
                     ],
+                ))
+                .child(tool_rules_section(
+                    &settings.tool_rules,
+                    &settings.tool_name,
+                    on_change,
                 ))
                 .child(effort_colors_section(settings, on_change))
                 .child(agent_colors_section(settings, on_change))
@@ -614,7 +623,11 @@ fn color_swatch(color: u32) -> Div {
     div().size(px(10.)).bg(rgb(color))
 }
 
-fn section(title: &'static str, description: &'static str, rows: Vec<AnyElement>) -> Div {
+pub(crate) fn section(
+    title: &'static str,
+    description: &'static str,
+    rows: Vec<AnyElement>,
+) -> Div {
     div()
         .flex()
         .flex_col()
@@ -680,7 +693,7 @@ fn with_description(control: Div, description: impl Into<SharedString>) -> Div {
         )
 }
 
-fn segmented(options: impl IntoIterator<Item = AnyElement>) -> Div {
+pub(crate) fn segmented(options: impl IntoIterator<Item = AnyElement>) -> Div {
     div()
         .p(px(3.))
         .flex()
@@ -691,7 +704,11 @@ fn segmented(options: impl IntoIterator<Item = AnyElement>) -> Div {
         .children(options)
 }
 
-fn option_button(id: (&'static str, usize), selected: bool, label: Div) -> Stateful<Div> {
+pub(crate) fn option_button(
+    id: (&'static str, usize),
+    selected: bool,
+    label: Div,
+) -> Stateful<Div> {
     div()
         .id(id)
         .h(px(30.))

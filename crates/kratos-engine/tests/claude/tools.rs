@@ -1,5 +1,6 @@
 use kratos_protocol::{
-    ApprovalDecision, ApprovalRequest, AskReason, ExtraAccess, Permission, ThreadSettings,
+    ApprovalDecision, ApprovalRequest, AskReason, ExtraAccess, Permission, RequiredText,
+    SetToolRule, ThreadSettings, ToolRule,
 };
 use serde_json::json;
 
@@ -33,7 +34,7 @@ async fn approval_before_answer(
 
 #[tokio::test]
 async fn powershell_quoting_cannot_hide_a_web_launch_from_the_check() {
-    for permission in Permission::ALL {
+    for permission in [Permission::AskMe, Permission::ApproveForMe] {
         let harness = Harness::start(Options {
             settings: ThreadSettings {
                 permission,
@@ -164,6 +165,14 @@ async fn a_shell_command_runs_unasked_only_when_unflagged_and_the_permission_all
                 json!({ "command": flagged }),
             )
             .await;
+            if permission == Permission::FullAccess {
+                assert_eq!(
+                    response(&harness, &launch, "flagged").await["behavior"],
+                    "allow",
+                    "{label}"
+                );
+                continue;
+            }
             let asked = approval(&mut harness).await;
             assert_eq!(asked.why, AskReason::Dangerous, "{label}");
             assert!(
@@ -185,10 +194,104 @@ async fn a_shell_command_runs_unasked_only_when_unflagged_and_the_permission_all
 }
 
 #[tokio::test]
-async fn unknown_tools_and_bad_inputs_never_gain_automatic_permission() {
+async fn full_access_runs_an_unknown_tool_but_still_refuses_an_unreadable_request() {
+    let harness = Harness::start(Options {
+        settings: ThreadSettings {
+            permission: Permission::FullAccess,
+            ..ThreadSettings::default()
+        },
+        ..Options::default()
+    })
+    .await;
+    let launch = harness.begin(A, 1).await;
+    for (id, tool, expected) in [
+        ("unknown", "mcp__github__create_issue", "allow"),
+        ("empty-shell", "Bash", "deny"),
+    ] {
+        send(&harness, &launch, id, tool, json!({})).await;
+        assert_eq!(
+            response(&harness, &launch, id).await["behavior"],
+            expected,
+            "{id}"
+        );
+    }
+    assert!(harness.details().await.approvals.is_empty());
+}
+
+#[tokio::test]
+async fn a_saved_tool_rule_applies_to_the_next_request_even_under_full_access() {
     let mut harness = Harness::start(Options {
         settings: ThreadSettings {
             permission: Permission::FullAccess,
+            ..ThreadSettings::default()
+        },
+        ..Options::default()
+    })
+    .await;
+    let launch = harness.begin(A, 1).await;
+    let list = json!({ "command": "ls" });
+    send(&harness, &launch, "before", "Bash", list.clone()).await;
+    assert_eq!(
+        response(&harness, &launch, "before").await["behavior"],
+        "allow"
+    );
+
+    save_rule(&harness, "commands", ToolRule::Ask).await;
+    save_rule(&harness, "mcp__github__create_issue", ToolRule::Block).await;
+    send(&harness, &launch, "asked", "Bash", list).await;
+    let asked = approval(&mut harness).await;
+    assert_eq!(
+        asked.why,
+        AskReason::ToolRule {
+            tool: "commands".to_owned()
+        }
+    );
+    harness
+        .provider
+        .decide(asked.id, ApprovalDecision::Accept)
+        .await
+        .unwrap();
+    assert_eq!(
+        response(&harness, &launch, "asked").await["behavior"],
+        "allow"
+    );
+
+    send(
+        &harness,
+        &launch,
+        "blocked",
+        "mcp__github__create_issue",
+        json!({}),
+    )
+    .await;
+    let blocked = response(&harness, &launch, "blocked").await;
+    assert_eq!(blocked["behavior"], "deny");
+    assert!(
+        blocked["message"]
+            .as_str()
+            .unwrap()
+            .contains("mcp__github__create_issue"),
+        "{blocked}"
+    );
+}
+
+async fn save_rule(harness: &Harness, tool: &str, rule: ToolRule) {
+    let request = SetToolRule {
+        tool: RequiredText::new(tool).unwrap(),
+        rule: Some(rule),
+    };
+    harness
+        .store
+        .call(move |store| store.set_tool_rule(&request))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn unknown_tools_and_bad_inputs_never_gain_automatic_permission() {
+    let mut harness = Harness::start(Options {
+        settings: ThreadSettings {
+            permission: Permission::ApproveForMe,
             ..ThreadSettings::default()
         },
         ..Options::default()
@@ -238,7 +341,7 @@ async fn unknown_tools_and_bad_inputs_never_gain_automatic_permission() {
 }
 
 #[tokio::test]
-async fn file_writes_follow_d84_and_d93_and_every_protected_folder_always_asks() {
+async fn file_writes_follow_the_permission_and_a_protected_folder_asks_below_full_access() {
     for permission in Permission::ALL {
         for plan_mode in [false, true] {
             let mut harness = Harness::start(Options {
@@ -296,6 +399,10 @@ async fn file_writes_follow_d84_and_d93_and_every_protected_folder_always_asks()
                     json!({ "file_path": harness.root.path().join(folder).join("test.txt") }),
                 )
                 .await;
+                if permission == Permission::FullAccess && !plan_mode {
+                    assert_eq!(response(&harness, &launch, &id).await["behavior"], "allow");
+                    continue;
+                }
                 let asked = approval(&mut harness).await;
                 assert!(
                     matches!(asked.why, AskReason::ProtectedFolder { .. }),
@@ -489,11 +596,7 @@ fn drive_forms(path: &std::path::Path) -> Vec<String> {
 
 #[tokio::test]
 async fn paths_claude_expands_are_judged_as_the_files_they_name() {
-    for permission in [
-        Permission::ApproveForMe,
-        Permission::FullAccess,
-        Permission::AskMe,
-    ] {
+    for permission in [Permission::ApproveForMe, Permission::AskMe] {
         let harness = Harness::start(Options {
             settings: ThreadSettings {
                 permission,

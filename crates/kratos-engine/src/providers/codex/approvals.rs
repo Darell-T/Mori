@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use kratos_codex_client::{IncomingRequest, RequestId, ServerRequest, ServerResponse, types};
 use kratos_protocol::{
     AccessLimit, Approval, ApprovalDecision, ApprovalId, ApprovalOutcome, ApprovalRequest,
-    QuestionId, QuestionOutcome, ThreadId, TurnId,
+    QuestionId, QuestionOutcome, ThreadId, ToolKind, TurnId,
 };
 use kratos_store::Settle;
 use uuid::Uuid;
@@ -17,6 +17,7 @@ use crate::providers::requests::{
     WaitingMap, check_question_limit, record_approval, settle_approval_write,
     settle_question_write, stored_approval, stored_question,
 };
+use crate::providers::tool_rules::rule_for;
 
 pub(super) struct WaitingApproval {
     request: IncomingRequest,
@@ -83,6 +84,10 @@ impl Actor {
             refuse(request);
             return;
         };
+        let Ok(rules) = self.store.call(|store| store.tool_rules()).await else {
+            refuse(request);
+            return;
+        };
         match &request.request {
             ServerRequest::CommandApproval(params) => {
                 let access = wire::command_access(params);
@@ -92,7 +97,11 @@ impl Actor {
                         command: params.command.as_deref(),
                         widening: SandboxWidening::from_access(params.reason.is_some(), &access),
                     };
-                    policy::decide_command(thread.turn_settings(), &ask, self.settings.platform)
+                    policy::decide_under_rule(
+                        thread.turn_settings(),
+                        rule_for(&rules, "shell", Some(ToolKind::Commands)),
+                        |settings| policy::decide_command(settings, &ask, self.settings.platform),
+                    )
                 };
                 let shown = ApprovalRequest::Command {
                     command: params.command.clone().unwrap_or_default(),
@@ -119,6 +128,7 @@ impl Actor {
                     .cloned();
                 let verdict = policy::decide_patch_for_thread(
                     thread.turn_settings(),
+                    rule_for(&rules, "apply_patch", Some(ToolKind::Edits)),
                     changes.as_deref(),
                     params.grant_root.is_some(),
                     std::path::Path::new(&thread.folder),
