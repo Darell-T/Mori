@@ -1,0 +1,163 @@
+use kratos_crews::contract::{
+    ChangeContext, Contract, FinishLineFunction, TaskKind, Weakening, weakenings,
+};
+
+fn finish_line(name: &str, code: &str) -> FinishLineFunction {
+    FinishLineFunction {
+        path: "tests/finish_line.rs".to_owned(),
+        name: name.to_owned(),
+        code: code.to_owned(),
+    }
+}
+
+fn locked() -> Contract {
+    let mut contract: Contract =
+        serde_json::from_value(serde_json::json!({ "test_command": "cargo test" })).unwrap();
+    contract.pre_checks = vec!["cargo fmt --check".to_owned(), "cargo clippy".to_owned()];
+    contract.min_tests = 41;
+    contract.finish_line_functions = vec![finish_line("saves", "assert_eq!(load(), 1);")];
+    contract
+}
+
+fn while_building(change: impl FnOnce(&mut Contract)) -> Vec<Weakening> {
+    let mut new = locked();
+    change(&mut new);
+    weakenings(&locked(), &new, ChangeContext::BuildingWithoutUserNote)
+}
+
+#[test]
+fn a_contract_with_only_a_test_command_is_a_change_with_no_minimum() {
+    let contract: Contract =
+        serde_json::from_value(serde_json::json!({ "test_command": "cargo test" })).unwrap();
+    assert_eq!(contract.task_kind, TaskKind::Change);
+    assert_eq!(contract.min_tests, 0);
+}
+
+#[test]
+fn an_unchanged_contract_is_not_a_weakening() {
+    assert_eq!(while_building(|_| ()), []);
+}
+
+#[test]
+fn adding_a_finish_line_function_is_not_a_weakening() {
+    let found = while_building(|new| {
+        new.finish_line_functions
+            .push(finish_line("reloads", "assert!(reload());"));
+    });
+    assert_eq!(found, []);
+}
+
+#[test]
+fn adding_a_check_or_raising_the_minimum_is_not_a_weakening() {
+    let found = while_building(|new| {
+        new.pre_checks.push("cargo deny check".to_owned());
+        new.min_tests = 42;
+    });
+    assert_eq!(found, []);
+}
+
+#[test]
+fn changing_a_finish_line_function_after_building_starts_is_a_weakening() {
+    let found = while_building(|new| {
+        new.finish_line_functions = vec![finish_line("saves", "assert!(true);")];
+    });
+    assert_eq!(
+        found,
+        [Weakening::FinishLineFunctionChanged {
+            path: "tests/finish_line.rs".to_owned(),
+            name: "saves".to_owned(),
+        }]
+    );
+}
+
+#[test]
+fn removing_a_finish_line_function_is_a_weakening() {
+    let found = while_building(|new| new.finish_line_functions.clear());
+    assert_eq!(
+        found,
+        [Weakening::FinishLineFunctionRemoved {
+            path: "tests/finish_line.rs".to_owned(),
+            name: "saves".to_owned(),
+        }]
+    );
+}
+
+#[test]
+fn lowering_min_tests_from_41_to_40_is_a_weakening() {
+    let found = while_building(|new| new.min_tests = 40);
+    assert_eq!(found, [Weakening::MinTestsLowered { old: 41, new: 40 }]);
+    assert_eq!(
+        found[0].to_string(),
+        "the fewest tests that must run drops from 41 to 40"
+    );
+}
+
+#[test]
+fn relabeling_a_change_as_no_test_is_a_weakening() {
+    let found = while_building(|new| new.task_kind = TaskKind::NoTest);
+    assert_eq!(
+        found,
+        [Weakening::TaskRelabeled {
+            old: TaskKind::Change,
+            new: TaskKind::NoTest,
+        }]
+    );
+}
+
+#[test]
+fn relabeling_a_no_test_task_as_a_change_is_not_a_weakening() {
+    let mut old = locked();
+    old.task_kind = TaskKind::NoTest;
+    let found = weakenings(&old, &locked(), ChangeContext::BuildingWithoutUserNote);
+    assert_eq!(found, []);
+}
+
+#[test]
+fn dropping_a_pre_check_is_a_weakening() {
+    let found = while_building(|new| new.pre_checks.retain(|command| command != "cargo clippy"));
+    assert_eq!(
+        found,
+        [Weakening::PreCheckDropped {
+            command: "cargo clippy".to_owned(),
+        }]
+    );
+}
+
+#[test]
+fn changing_the_test_command_is_a_weakening() {
+    let found = while_building(|new| new.test_command = "true".to_owned());
+    assert_eq!(
+        found,
+        [Weakening::TestCommandChanged {
+            old: "cargo test".to_owned(),
+            new: "true".to_owned(),
+        }]
+    );
+}
+
+#[test]
+fn letting_the_builder_change_an_existing_test_is_a_weakening() {
+    let found = while_building(|new| {
+        new.tests_allowed_to_change
+            .insert("store::saves_a_run".to_owned());
+    });
+    assert_eq!(
+        found,
+        [Weakening::ExistingTestUnlocked {
+            test: "store::saves_a_run".to_owned(),
+        }]
+    );
+}
+
+#[test]
+fn a_change_before_building_or_after_your_builder_note_this_round_needs_no_ok() {
+    let mut new = locked();
+    new.min_tests = 0;
+    new.finish_line_functions.clear();
+    for context in [
+        ChangeContext::BeforeBuilding,
+        ChangeContext::BuildingAfterUserNote,
+    ] {
+        assert_eq!(weakenings(&locked(), &new, context), []);
+    }
+}

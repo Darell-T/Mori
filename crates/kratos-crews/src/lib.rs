@@ -1,5 +1,6 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
+pub mod contract;
 pub mod diff;
 pub mod evidence;
 pub mod findings;
