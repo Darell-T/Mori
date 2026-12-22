@@ -103,7 +103,7 @@ pub(super) fn decide_patch_for_thread(
             .iter()
             .filter(|change| {
                 !changed_paths(change)
-                    .all(|path| writes::is_orchestrator_spec(&folder.join(path), protected, kind))
+                    .all(|path| writes::is_orchestrator_plan(&folder.join(path), protected, kind))
             })
             .cloned()
             .collect();
@@ -439,21 +439,21 @@ mod tests {
     }
 
     #[test]
-    fn only_an_orchestrator_patching_its_own_spec_is_accepted_without_asking() {
+    fn only_an_orchestrator_patching_its_own_plan_is_accepted_without_asking() {
         use kratos_protocol::crews::{CrewRole, CrewRunId, RosterSlotId};
         use kratos_protocol::{ThreadId, Timestamp};
         use kratos_store::CrewMemberRecord;
 
         let root = tempfile::tempdir().unwrap();
         let kratos_home = std::fs::canonicalize(root.path()).unwrap().join("kratos");
-        let spec = kratos_home.join("crews").join("run-1").join("spec.md");
-        let other_spec = kratos_home.join("crews").join("run-2").join("spec.md");
+        let plan = kratos_home.join("crews").join("run-1").join("plan.md");
+        let other_plan = kratos_home.join("crews").join("run-2").join("plan.md");
         let folder = root.path().join("role-copy");
-        std::fs::create_dir_all(spec.parent().unwrap()).unwrap();
-        std::fs::create_dir_all(other_spec.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(plan.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(other_plan.parent().unwrap()).unwrap();
         std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(&spec, "").unwrap();
-        std::fs::write(&other_spec, "").unwrap();
+        std::fs::write(&plan, "").unwrap();
+        std::fs::write(&other_plan, "").unwrap();
         let protected = ProtectedFolders::new(kratos_home.clone(), None, None);
 
         let member = |role| {
@@ -466,14 +466,14 @@ mod tests {
             })
         };
 
-        let spec_patch = [change(&spec.to_string_lossy(), FileChangeKind::Add)];
-        let other_spec_patch = [change(&other_spec.to_string_lossy(), FileChangeKind::Add)];
+        let plan_patch = [change(&plan.to_string_lossy(), FileChangeKind::Add)];
+        let other_plan_patch = [change(&other_plan.to_string_lossy(), FileChangeKind::Add)];
         let token_patch = [change(
             &kratos_home.join("client-token").to_string_lossy(),
             FileChangeKind::Add,
         )];
         let mixed_patch = [
-            change(&spec.to_string_lossy(), FileChangeKind::Add),
+            change(&plan.to_string_lossy(), FileChangeKind::Add),
             change("other.txt", FileChangeKind::Add),
         ];
 
@@ -481,7 +481,7 @@ mod tests {
             assert_eq!(
                 decide_patch_for_thread(
                     &settings(permission, false),
-                    Some(&spec_patch),
+                    Some(&plan_patch),
                     false,
                     &folder,
                     &protected,
@@ -493,7 +493,7 @@ mod tests {
         assert!(matches!(
             decide_patch_for_thread(
                 &settings(Permission::AskMe, false),
-                Some(&other_spec_patch),
+                Some(&other_plan_patch),
                 false,
                 &folder,
                 &protected,
@@ -527,7 +527,7 @@ mod tests {
             assert!(matches!(
                 decide_patch_for_thread(
                     &settings(Permission::AskMe, false),
-                    Some(&spec_patch),
+                    Some(&plan_patch),
                     false,
                     &folder,
                     &protected,

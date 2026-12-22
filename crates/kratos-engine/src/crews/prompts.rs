@@ -75,7 +75,7 @@ pub fn opening_instructions(
     role: CrewRole,
     prompt: &str,
     rules: &RepoRules,
-    spec_path: &Path,
+    plan_path: &Path,
     roster: &[RosterMemberSummary],
 ) -> String {
     let mut out = String::new();
@@ -88,7 +88,7 @@ pub fn opening_instructions(
     }
     out.push_str("## Role Instructions\n");
     match role {
-        CrewRole::Orchestrator => out.push_str(&orchestrator_section(spec_path, roster)),
+        CrewRole::Orchestrator => out.push_str(&orchestrator_section(plan_path, roster)),
         CrewRole::Builder => out.push_str(builder_section()),
         CrewRole::Reviewer => out.push_str(reviewer_section()),
     }
@@ -110,35 +110,35 @@ fn format_roster(roster: &[RosterMemberSummary]) -> String {
     out
 }
 
-fn orchestrator_section(spec_path: &Path, roster: &[RosterMemberSummary]) -> String {
+fn orchestrator_section(plan_path: &Path, roster: &[RosterMemberSummary]) -> String {
     let mut out = String::from(
         "You are the Orchestrator.\n\
          Crew roster:\n",
     );
     out.push_str(&format_roster(roster));
     out.push_str(&format!(
-        "\nWrite the spec to `{}`.\n\
+        "\nWrite the plan to `{}`.\n\
          Call `set_contract` with the Test command, then `dispatch_builder` with clear instructions.\n\
          After each review, call `send_back` with feedback or `declare_done` once checks pass and no blocker is open.\n\
          The folder you start in is your own copy, for reading. The Builder works in another folder that Kratos gives it, so never name a folder for it to work in.\n\
-         Kratos gives the Builder and the Reviewer the full spec and the user's request, so keep your instructions to what those leave out.\n\
+         Kratos gives the Builder and the Reviewer the full plan and the user's request, so keep your instructions to what those leave out.\n\
          Kratos commits the Builder's work after each round. Never ask for commits.\n\
          The Builder has to make the Test command pass, so never forbid a change that command needs.\n\
          {END_YOUR_TURN}\n",
-        spec_path.display()
+        plan_path.display()
     ));
     out
 }
 
 fn builder_section() -> &'static str {
     "You are the Builder.\n\
-     Make the requested changes inside your worktree using the spec given in each round prompt.\n\
+     Make the requested changes inside your worktree using the plan given in each round prompt.\n\
      Run the relevant checks if helpful, then call `ready` with a short summary.\n"
 }
 
 fn reviewer_section() -> &'static str {
     "You are the Reviewer.\n\
-     Perform a cold, read-only review against the user's exact request and the spec.\n\
+     Perform a cold, read-only review against the user's exact request and the plan.\n\
      Never edit files on disk.\n\
      Report findings and resolved finding IDs strictly through `submit_review`.\n"
 }
@@ -152,7 +152,7 @@ pub struct BuilderPlace<'a> {
 pub fn builder_round_prompt(
     round: Round,
     place: BuilderPlace<'_>,
-    spec: &str,
+    plan: &str,
     instructions: &str,
 ) -> String {
     format!(
@@ -160,11 +160,11 @@ pub fn builder_round_prompt(
          Work only in `{}`, even if the instructions name another folder.\n\
          After `ready`, Kratos commits every file git does not ignore, so earlier rounds are already committed and generated files count as your work. \
          The Reviewer sees `git diff {}`. To take a file out of it, restore the file from that commit, or delete it if it is new.\n\n\
-         ### Spec\n{}\n\n### Instructions\n{}\n\nWhen finished, call `ready` with a short summary. Your work counts as finished only after that call.\n",
+         ### Plan\n{}\n\n### Instructions\n{}\n\nWhen finished, call `ready` with a short summary. Your work counts as finished only after that call.\n",
         round.get(),
         place.folder.display(),
         place.base_commit,
-        spec.trim_end(),
+        plan.trim_end(),
         instructions.trim_end(),
     )
 }
@@ -179,7 +179,7 @@ pub struct DiffContext<'a> {
 pub fn reviewer_round_prompt(
     round: Round,
     prompt: &str,
-    spec: &str,
+    plan: &str,
     receipt: &CheckReceipt,
     diff: DiffContext<'_>,
     open_finding_ids: &[FindingId],
@@ -204,10 +204,10 @@ pub fn reviewer_round_prompt(
         String::new()
     };
     format!(
-        "## Review Round {}\n\n### User Request (Verbatim)\n{}\n\n### Spec\n{}\n\n### Auto-check Receipt\n{}\n\n### Open Finding IDs\n{}\n\n### Diff ({})\n```diff\n{}\n```\n{}\nCall `submit_review` with typed findings and any resolved finding IDs.\n",
+        "## Review Round {}\n\n### User Request (Verbatim)\n{}\n\n### Plan\n{}\n\n### Auto-check Receipt\n{}\n\n### Open Finding IDs\n{}\n\n### Diff ({})\n```diff\n{}\n```\n{}\nCall `submit_review` with typed findings and any resolved finding IDs.\n",
         round.get(),
         prompt,
-        spec.trim_end(),
+        plan.trim_end(),
         format_check_receipt(receipt),
         open_line,
         diff.label,
@@ -247,7 +247,7 @@ pub fn orchestrator_after_review_prompt(
 pub fn failed_check_instructions(receipt: &CheckReceipt) -> String {
     format!(
         "Kratos ran the Test command on your work and it failed. Change the code so it passes.\n\
-         If the spec or the Orchestrator's instructions forbid a change the Test command needs, make that change anyway and say so in `ready`. \
+         If the plan or the Orchestrator's instructions forbid a change the Test command needs, make that change anyway and say so in `ready`. \
          The user's own request and the repository rules still hold.\n\n{}",
         format_check_receipt(receipt)
     )
@@ -308,9 +308,9 @@ mod tests {
             },
         ];
         let prompt = "Exact user request.";
-        let spec_path = dir.path().join("spec.md");
+        let plan_path = dir.path().join("plan.md");
         let text =
-            opening_instructions(CrewRole::Orchestrator, prompt, &rules, &spec_path, &roster);
+            opening_instructions(CrewRole::Orchestrator, prompt, &rules, &plan_path, &roster);
         assert!(text.starts_with(prompt));
         assert!(text.contains("AGENTS.md"));
         assert!(text.contains("Follow AGENTS"));
@@ -333,7 +333,7 @@ mod tests {
         let text = reviewer_round_prompt(
             Round::new(2).unwrap(),
             "Add add()",
-            "# Spec",
+            "# Plan",
             &receipt,
             DiffContext {
                 base_commit: "abc1234",
@@ -357,13 +357,13 @@ mod tests {
             folder: Path::new("builder-folder"),
             base_commit: "abc1234",
         };
-        let text = builder_round_prompt(Round::FIRST, place, "# Spec", "Do it");
+        let text = builder_round_prompt(Round::FIRST, place, "# Plan", "Do it");
         assert!(text.contains("Work only in `builder-folder`"));
         assert!(text.contains("git diff abc1234"));
     }
 
     #[test]
-    fn a_failed_check_outranks_the_spec_but_not_the_user() {
+    fn a_failed_check_outranks_the_plan_but_not_the_user() {
         let text = failed_check_instructions(&CheckReceipt {
             command: "python check.py".to_owned(),
             outcome: CheckOutcome::Failed { exit_code: Some(1) },

@@ -21,7 +21,7 @@ pub enum CrewFolderError {
     MissingWorktree(WorktreeId),
     #[error("builder worktree {0} has no branch checked out")]
     DetachedBuilder(PathBuf),
-    #[error("spec file {} is not a plain file", path.display())]
+    #[error("plan file {} is not a plain file", path.display())]
     NotPlainFile { path: PathBuf },
     #[error("cannot access {}: {source}", path.display())]
     Io {
@@ -31,7 +31,7 @@ pub enum CrewFolderError {
     },
 }
 
-const SPEC_FILE: &str = "spec.md";
+const PLAN_FILE: &str = "plan.md";
 
 impl From<PlaceError> for CrewFolderError {
     fn from(error: PlaceError) -> CrewFolderError {
@@ -43,8 +43,8 @@ pub fn run_dir(kratos_home: &Path, run_id: &CrewRunId) -> PathBuf {
     kratos_home.join("crews").join(run_id.as_str())
 }
 
-pub fn run_spec_path(kratos_home: &Path, run_id: &CrewRunId) -> PathBuf {
-    run_dir(kratos_home, run_id).join(SPEC_FILE)
+pub fn run_plan_path(kratos_home: &Path, run_id: &CrewRunId) -> PathBuf {
+    run_dir(kratos_home, run_id).join(PLAN_FILE)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,17 +64,17 @@ impl RunFolder {
         &self.dir
     }
 
-    pub fn spec_path(&self) -> PathBuf {
-        self.dir.join(SPEC_FILE)
+    pub fn plan_path(&self) -> PathBuf {
+        self.dir.join(PLAN_FILE)
     }
 
-    pub fn read_spec(&self) -> Result<String, CrewFolderError> {
-        let path = self.ensure_plain_spec()?;
+    pub fn read_plan(&self) -> Result<String, CrewFolderError> {
+        let path = self.ensure_plain_plan()?;
         fs::read_to_string(&path).map_err(|source| io_error(&path, source))
     }
 
-    pub fn write_spec(&self, markdown: &str) -> Result<(), CrewFolderError> {
-        match self.ensure_plain_spec() {
+    pub fn write_plan(&self, markdown: &str) -> Result<(), CrewFolderError> {
+        match self.ensure_plain_plan() {
             Ok(path) => fs::write(&path, markdown).map_err(|source| io_error(&path, source)),
             Err(CrewFolderError::Io { path, source })
                 if source.kind() == io::ErrorKind::NotFound =>
@@ -90,8 +90,8 @@ impl RunFolder {
         }
     }
 
-    fn ensure_plain_spec(&self) -> Result<PathBuf, CrewFolderError> {
-        let path = self.spec_path();
+    fn ensure_plain_plan(&self) -> Result<PathBuf, CrewFolderError> {
+        let path = self.plan_path();
         let meta = fs::symlink_metadata(&path).map_err(|source| io_error(&path, source))?;
         if !is_plain_file(&meta) {
             return Err(CrewFolderError::NotPlainFile { path });

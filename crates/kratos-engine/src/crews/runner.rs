@@ -9,7 +9,7 @@ use futures_util::StreamExt;
 use kratos_crews::findings::FindingStatus;
 use kratos_crews::run::{
     self, AutoCheckEvent, AutoCheckStatus, BaseBranchEvent, BlockerStatus, DecisionEvent, EndEvent,
-    LandingEvent, PartEvent, PhaseEvent, Refused, ReviewEvent, RunEvent, SpecEvent,
+    LandingEvent, PartEvent, PhaseEvent, PlanEvent, Refused, ReviewEvent, RunEvent,
 };
 use kratos_process::OwnedChild;
 use kratos_protocol::crews::{
@@ -161,7 +161,7 @@ enum ActiveAgentWait {
 
 pub(super) fn requests_waiting_on_user(run: &CrewRun) -> Vec<UserRequestId> {
     [
-        TurnPhase::Spec,
+        TurnPhase::Plan,
         TurnPhase::Builder,
         TurnPhase::Review,
         TurnPhase::Decision,
@@ -184,13 +184,13 @@ fn active_agent_wait(run: &CrewRun, phase: TurnPhase) -> ActiveAgentWait {
         return ActiveAgentWait::Running;
     };
     match (phase, active) {
-        (TurnPhase::Spec, Phase::WritingSpec(agent)) => agent_wait(agent),
+        (TurnPhase::Plan, Phase::WritingPlan(agent)) => agent_wait(agent),
         (TurnPhase::Builder, Phase::Building { parts, .. }) => building_part_wait(parts),
         (TurnPhase::Review, Phase::Reviewing { reviewer, .. }) => agent_wait(reviewer),
         (TurnPhase::Decision, Phase::DecidingAfterReview { decider, .. }) => agent_wait(decider),
         (
-            TurnPhase::Spec | TurnPhase::Builder | TurnPhase::Review | TurnPhase::Decision,
-            Phase::WritingSpec(_)
+            TurnPhase::Plan | TurnPhase::Builder | TurnPhase::Review | TurnPhase::Decision,
+            Phase::WritingPlan(_)
             | Phase::CheckingBaseBranch(_)
             | Phase::Building { .. }
             | Phase::AutoCheck { .. }
@@ -239,7 +239,7 @@ async fn current_agent_wait(turn: &TurnContext<'_>) -> Result<ActiveAgentWait, C
 struct ResumeContext<'a> {
     user_prompt: &'a str,
     rules: &'a RepoRules,
-    spec_path: &'a Path,
+    plan_path: &'a Path,
     roster: &'a [RosterMemberSummary],
     round_prompt: &'a str,
 }
@@ -255,7 +255,7 @@ struct TurnContext<'a> {
 
 #[derive(Clone, Copy)]
 enum TurnPhase {
-    Spec,
+    Plan,
     Builder,
     Review,
     Decision,
@@ -267,7 +267,7 @@ pub(super) struct CrewMembersRuntime {
     pub(super) reviewer: RoleSession,
 }
 
-pub(super) enum SavedSpec {
+pub(super) enum SavedPlan {
     Unsaved,
     Saved(String),
 }
@@ -275,7 +275,7 @@ pub(super) enum SavedSpec {
 pub(super) struct CrewSetup {
     pub(super) run_id: CrewRunId,
     pub(super) run_folder: RunFolder,
-    pub(super) last_saved_spec: SavedSpec,
+    pub(super) last_saved_plan: SavedPlan,
     pub(super) base_commit: String,
     pub(super) builder_worktree: BuilderWorktree,
     pub(super) folders: CrewFolders,
@@ -349,7 +349,7 @@ async fn run_step(
 ) -> Result<StepResult<()>, CrewRunnerError> {
     let (step, place) = saved_step(ctx, &setup.run_id, start).await?;
     match step {
-        CrewStep::WriteSpec => run_spec_step(ctx, config, setup, place, tool_events).await,
+        CrewStep::WritePlan => run_plan_step(ctx, config, setup, place, tool_events).await,
         CrewStep::Build(step) => run_build_step(ctx, config, setup, place, step, tool_events).await,
         CrewStep::Commit(step) => {
             run_commit_step(ctx, config, setup, place.round, step).await?;
@@ -374,7 +374,7 @@ enum StepResult<T> {
     Stopped(Box<StoredCrewRun>),
 }
 
-struct NudgeSpec<'a> {
+struct NudgePlan<'a> {
     prompt: String,
     nudge: &'static str,
     missing_reason: &'a str,
@@ -383,7 +383,7 @@ struct NudgeSpec<'a> {
 async fn run_turn_with_nudge<T>(
     turn: &TurnContext<'_>,
     session: &mut RoleSession,
-    spec: NudgeSpec<'_>,
+    plan: NudgePlan<'_>,
     tool_events: &mut RunToolReceiver,
     extract: impl Fn(&[RoleReport]) -> Option<T>,
 ) -> Result<StepResult<T>, CrewRunnerError> {
@@ -391,7 +391,7 @@ async fn run_turn_with_nudge<T>(
     if let Some(value) = extract(&reports) {
         return Ok(StepResult::Ok(value));
     }
-    for text in [spec.prompt, spec.nudge.to_owned()] {
+    for text in [plan.prompt, plan.nudge.to_owned()] {
         let actions = run_role_turn(turn, session, text, tool_events).await?;
         reports.extend(actions.into_iter().filter_map(RoleReport::from_action));
         if let Some(value) = extract(&reports) {
@@ -403,7 +403,7 @@ async fn run_turn_with_nudge<T>(
         turn.run_id,
         &session.assignment.slot_id,
         session.assignment.role,
-        spec.missing_reason,
+        plan.missing_reason,
     )
     .await?;
     Ok(StepResult::Stopped(Box::new(stopped)))
@@ -443,7 +443,7 @@ pub(super) fn role_for_error(run: &CrewRun) -> CrewRole {
     match snapshot {
         PhaseSnapshot::Building(_) => CrewRole::Builder,
         PhaseSnapshot::Reviewing(_) => CrewRole::Reviewer,
-        PhaseSnapshot::WritingSpec
+        PhaseSnapshot::WritingPlan
         | PhaseSnapshot::CheckingBaseBranch
         | PhaseSnapshot::AutoCheck(_)
         | PhaseSnapshot::DecidingAfterReview(_)
@@ -599,7 +599,7 @@ async fn prepare_run(
     Ok(CrewSetup {
         run_id: stored_run.id,
         run_folder,
-        last_saved_spec: SavedSpec::Unsaved,
+        last_saved_plan: SavedPlan::Unsaved,
         base_commit,
         builder_worktree,
         folders,
@@ -850,23 +850,23 @@ async fn record_codex_warning_if_needed(
     Ok(())
 }
 
-async fn run_spec_step(
+async fn run_plan_step(
     ctx: &CrewRunContext,
     config: &CrewLaunchConfig,
     setup: &mut CrewSetup,
     place: StepPlace,
     tool_events: &mut RunToolReceiver,
 ) -> Result<StepResult<()>, CrewRunnerError> {
-    let spec_path = setup.run_folder.spec_path();
+    let plan_path = setup.run_folder.plan_path();
     let round_prompt = place
         .start
-        .round_prompt("Begin by writing the spec.".to_owned());
+        .round_prompt("Begin by writing the plan.".to_owned());
     let prompt = role_turn_text(
         &mut setup.members.orchestrator,
         CrewRole::Orchestrator,
         &config.prompt,
         &setup.rules,
-        &spec_path,
+        &plan_path,
         &setup.roster,
         round_prompt.clone(),
     );
@@ -875,17 +875,17 @@ async fn run_spec_step(
         ctx,
         run_id: &setup.run_id,
         crew_thread_id: &crew_thread_id,
-        phase: TurnPhase::Spec,
+        phase: TurnPhase::Plan,
         step_starts_after: place.starts_after,
         resume: ResumeContext {
             user_prompt: &config.prompt,
             rules: &setup.rules,
-            spec_path: &spec_path,
+            plan_path: &plan_path,
             roster: &setup.roster,
             round_prompt: &round_prompt,
         },
     };
-    let spec = NudgeSpec {
+    let plan = NudgePlan {
         prompt,
         nudge: "Call `set_contract` (if not already called) and `dispatch_builder` now.",
         missing_reason: "Orchestrator finished without calling set_contract and dispatch_builder.",
@@ -893,21 +893,21 @@ async fn run_spec_step(
     let (test_command, instructions) = match run_turn_with_nudge(
         &turn,
         &mut setup.members.orchestrator,
-        spec,
+        plan,
         tool_events,
-        extract_spec_reports,
+        extract_plan_reports,
     )
     .await?
     {
         StepResult::Ok(pair) => pair,
         StepResult::Stopped(run) => return Ok(StepResult::Stopped(run)),
     };
-    save_spec_if_changed(ctx, setup).await?;
+    save_plan_if_changed(ctx, setup).await?;
     advance(
         ctx,
         &setup.run_id,
         [
-            RunEvent::Phase(PhaseEvent::Spec(SpecEvent::Ready)),
+            RunEvent::Phase(PhaseEvent::Plan(PlanEvent::Ready)),
             RunEvent::Phase(PhaseEvent::BaseBranch(BaseBranchEvent::Passed {
                 parts: single_part(&config.builder.slot_id, PartState::WaitingForFreeBuilder),
             })),
@@ -922,7 +922,7 @@ async fn run_spec_step(
     Ok(StepResult::Ok(()))
 }
 
-fn extract_spec_reports(reports: &[RoleReport]) -> Option<(String, String)> {
+fn extract_plan_reports(reports: &[RoleReport]) -> Option<(String, String)> {
     let test_command = reports.iter().rev().find_map(|report| match report {
         RoleReport::TestCommand(command) => Some(command.clone()),
         RoleReport::BuilderInstructions(_)
@@ -1071,15 +1071,15 @@ async fn run_build_step(
 ) -> Result<StepResult<()>, CrewRunnerError> {
     start_waiting_builder(ctx, &setup.run_id).await?;
     sync_role_session(ctx, &mut setup.members.builder).await?;
-    let spec = read_spec_or_last_saved(&setup.run_folder, &setup.last_saved_spec)?;
-    let spec_path = setup.run_folder.spec_path();
+    let plan = read_plan_or_last_saved(&setup.run_folder, &setup.last_saved_plan)?;
+    let plan_path = setup.run_folder.plan_path();
     let round_prompt = place.start.round_prompt(prompts::builder_round_prompt(
         place.round,
         prompts::BuilderPlace {
             folder: &setup.builder_worktree.path,
             base_commit: &setup.base_commit,
         },
-        &spec,
+        &plan,
         &step.instructions,
     ));
     let text = role_turn_text(
@@ -1087,7 +1087,7 @@ async fn run_build_step(
         CrewRole::Builder,
         &config.prompt,
         &setup.rules,
-        &spec_path,
+        &plan_path,
         &setup.roster,
         round_prompt.clone(),
     );
@@ -1101,12 +1101,12 @@ async fn run_build_step(
         resume: ResumeContext {
             user_prompt: &config.prompt,
             rules: &setup.rules,
-            spec_path: &spec_path,
+            plan_path: &plan_path,
             roster: &setup.roster,
             round_prompt: &round_prompt,
         },
     };
-    let nudge = NudgeSpec {
+    let nudge = NudgePlan {
         prompt: text,
         nudge: "Call `ready` now with a short summary of your work.",
         missing_reason: "Builder finished without calling ready.",
@@ -1213,9 +1213,9 @@ async fn run_review_step(
     step: ReviewStep,
     tool_events: &mut RunToolReceiver,
 ) -> Result<StepResult<()>, CrewRunnerError> {
-    let spec_path = setup.run_folder.spec_path();
+    let plan_path = setup.run_folder.plan_path();
     let (text, round_prompt) =
-        build_reviewer_prompt(ctx, config, setup, place, &step.receipt, &spec_path).await?;
+        build_reviewer_prompt(ctx, config, setup, place, &step.receipt, &plan_path).await?;
     let crew_thread_id = setup.members.orchestrator.thread_id.clone();
     let turn = TurnContext {
         ctx,
@@ -1226,12 +1226,12 @@ async fn run_review_step(
         resume: ResumeContext {
             user_prompt: &config.prompt,
             rules: &setup.rules,
-            spec_path: &spec_path,
+            plan_path: &plan_path,
             roster: &setup.roster,
             round_prompt: &round_prompt,
         },
     };
-    let nudge = NudgeSpec {
+    let nudge = NudgePlan {
         prompt: text,
         nudge: "Call `submit_review` now with your findings and any resolved finding IDs.",
         missing_reason: "Reviewer finished without calling submit_review.",
@@ -1300,7 +1300,7 @@ async fn build_reviewer_prompt(
     setup: &mut CrewSetup,
     place: StepPlace,
     receipt: &CheckReceipt,
-    spec_path: &Path,
+    plan_path: &Path,
 ) -> Result<(String, String), CrewRunnerError> {
     let commits = round_commits(ctx, setup, place.round).await?;
     setup
@@ -1317,11 +1317,11 @@ async fn build_reviewer_prompt(
         .await?;
     let diff_label = diff_range_label(place.round);
     let (open_ids, _) = open_findings(ctx, &setup.run_id).await?;
-    let spec = read_spec_or_last_saved(&setup.run_folder, &setup.last_saved_spec)?;
+    let plan = read_plan_or_last_saved(&setup.run_folder, &setup.last_saved_plan)?;
     let round_prompt = place.start.round_prompt(prompts::reviewer_round_prompt(
         place.round,
         &config.prompt,
-        &spec,
+        &plan,
         receipt,
         prompts::DiffContext {
             base_commit: &setup.base_commit,
@@ -1336,7 +1336,7 @@ async fn build_reviewer_prompt(
         CrewRole::Reviewer,
         &config.prompt,
         &setup.rules,
-        spec_path,
+        plan_path,
         &setup.roster,
         round_prompt.clone(),
     );
@@ -1380,13 +1380,13 @@ async fn run_decide_step(
             open_blockers.len(),
             &setup.roster,
         ));
-    let spec_path = setup.run_folder.spec_path();
+    let plan_path = setup.run_folder.plan_path();
     let prompt = role_turn_text(
         &mut setup.members.orchestrator,
         CrewRole::Orchestrator,
         &config.prompt,
         &setup.rules,
-        &spec_path,
+        &plan_path,
         &setup.roster,
         round_prompt.clone(),
     );
@@ -1405,12 +1405,12 @@ async fn run_decide_step(
         resume: ResumeContext {
             user_prompt: &config.prompt,
             rules: &setup.rules,
-            spec_path: &spec_path,
+            plan_path: &plan_path,
             roster: &setup.roster,
             round_prompt: &round_prompt,
         },
     };
-    let nudge = NudgeSpec {
+    let nudge = NudgePlan {
         prompt,
         nudge: nudge_text,
         missing_reason: "Orchestrator finished without calling declare_done or send_back.",
@@ -1423,7 +1423,7 @@ async fn run_decide_step(
         extract_decision_choice,
     )
     .await?;
-    save_spec_if_changed(ctx, setup).await?;
+    save_plan_if_changed(ctx, setup).await?;
     let choice = match result {
         StepResult::Ok(choice) => choice,
         StepResult::Stopped(run) => return Ok(StepResult::Stopped(run)),
@@ -1431,50 +1431,50 @@ async fn run_decide_step(
     apply_decision_choice(ctx, config, setup, step.test_command, choice, open_blockers).await
 }
 
-async fn save_spec_if_changed(
+async fn save_plan_if_changed(
     ctx: &CrewRunContext,
     setup: &mut CrewSetup,
 ) -> Result<(), CrewRunnerError> {
-    save_spec_file_if_changed(
+    save_plan_file_if_changed(
         &ctx.store,
         &setup.run_id,
         &setup.run_folder,
-        &mut setup.last_saved_spec,
+        &mut setup.last_saved_plan,
     )
     .await
 }
 
-fn read_spec_or_last_saved(
+fn read_plan_or_last_saved(
     run_folder: &RunFolder,
-    last_saved_spec: &SavedSpec,
+    last_saved_plan: &SavedPlan,
 ) -> Result<String, CrewRunnerError> {
-    match run_folder.read_spec() {
-        Ok(spec) => Ok(spec),
-        Err(CrewFolderError::NotPlainFile { .. }) => Ok(saved_spec_text(last_saved_spec)),
+    match run_folder.read_plan() {
+        Ok(plan) => Ok(plan),
+        Err(CrewFolderError::NotPlainFile { .. }) => Ok(saved_plan_text(last_saved_plan)),
         Err(CrewFolderError::Io { source, .. })
             if source.kind() == std::io::ErrorKind::NotFound =>
         {
-            Ok(saved_spec_text(last_saved_spec))
+            Ok(saved_plan_text(last_saved_plan))
         }
         Err(error) => Err(CrewRunnerError::Folder(error)),
     }
 }
 
-fn saved_spec_text(last_saved_spec: &SavedSpec) -> String {
-    match last_saved_spec {
-        SavedSpec::Saved(text) => text.clone(),
-        SavedSpec::Unsaved => String::new(),
+fn saved_plan_text(last_saved_plan: &SavedPlan) -> String {
+    match last_saved_plan {
+        SavedPlan::Saved(text) => text.clone(),
+        SavedPlan::Unsaved => String::new(),
     }
 }
 
-async fn save_spec_file_if_changed(
+async fn save_plan_file_if_changed(
     store: &StoreThread,
     run_id: &CrewRunId,
     run_folder: &RunFolder,
-    last_saved_spec: &mut SavedSpec,
+    last_saved_plan: &mut SavedPlan,
 ) -> Result<(), CrewRunnerError> {
-    let spec = match run_folder.read_spec() {
-        Ok(spec) => spec,
+    let plan = match run_folder.read_plan() {
+        Ok(plan) => plan,
         Err(CrewFolderError::NotPlainFile { .. }) => return Ok(()),
         Err(CrewFolderError::Io { source, .. })
             if source.kind() == std::io::ErrorKind::NotFound =>
@@ -1483,15 +1483,15 @@ async fn save_spec_file_if_changed(
         }
         Err(error) => return Err(CrewRunnerError::Folder(error)),
     };
-    if matches!(last_saved_spec, SavedSpec::Saved(previous) if previous == &spec) {
+    if matches!(last_saved_plan, SavedPlan::Saved(previous) if previous == &plan) {
         return Ok(());
     }
     let run_id = run_id.clone();
-    let markdown = spec.clone();
+    let markdown = plan.clone();
     store
-        .call(move |store| store.record_spec_version(&run_id, &markdown).map(drop))
+        .call(move |store| store.record_plan_version(&run_id, &markdown).map(drop))
         .await?;
-    *last_saved_spec = SavedSpec::Saved(spec);
+    *last_saved_plan = SavedPlan::Saved(plan);
     Ok(())
 }
 
@@ -1978,7 +1978,7 @@ async fn build_resume_text(
         session.assignment.role,
         turn.resume.user_prompt,
         turn.resume.rules,
-        turn.resume.spec_path,
+        turn.resume.plan_path,
         &roster,
         turn.resume.round_prompt.to_owned(),
     ))
@@ -2435,7 +2435,7 @@ fn drain_tool_events(
 
 fn limit_hit_event(phase: TurnPhase, resume: UsageLimitResume) -> RunEvent {
     let phase_event = match phase {
-        TurnPhase::Spec => PhaseEvent::Spec(SpecEvent::UsageLimitHit { resume }),
+        TurnPhase::Plan => PhaseEvent::Plan(PlanEvent::UsageLimitHit { resume }),
         TurnPhase::Builder => PhaseEvent::Part {
             part_id: PartId::new(SINGLE_PART_ID.to_owned()),
             event: PartEvent::UsageLimitHit { resume },
@@ -2448,7 +2448,7 @@ fn limit_hit_event(phase: TurnPhase, resume: UsageLimitResume) -> RunEvent {
 
 fn limit_resumed_event(phase: TurnPhase) -> RunEvent {
     let phase_event = match phase {
-        TurnPhase::Spec => PhaseEvent::Spec(SpecEvent::UsageLimitResumed),
+        TurnPhase::Plan => PhaseEvent::Plan(PlanEvent::UsageLimitResumed),
         TurnPhase::Builder => PhaseEvent::Part {
             part_id: PartId::new(SINGLE_PART_ID.to_owned()),
             event: PartEvent::UsageLimitResumed,
@@ -2461,7 +2461,7 @@ fn limit_resumed_event(phase: TurnPhase) -> RunEvent {
 
 fn user_input_requested_event(phase: TurnPhase, request: UserRequestId) -> RunEvent {
     let phase_event = match phase {
-        TurnPhase::Spec => PhaseEvent::Spec(SpecEvent::UserInputRequested { request }),
+        TurnPhase::Plan => PhaseEvent::Plan(PlanEvent::UserInputRequested { request }),
         TurnPhase::Builder => PhaseEvent::Part {
             part_id: PartId::new(SINGLE_PART_ID.to_owned()),
             event: PartEvent::UserInputRequested { request },
@@ -2474,7 +2474,7 @@ fn user_input_requested_event(phase: TurnPhase, request: UserRequestId) -> RunEv
 
 fn user_input_resolved_event(phase: TurnPhase, request: UserRequestId) -> RunEvent {
     let phase_event = match phase {
-        TurnPhase::Spec => PhaseEvent::Spec(SpecEvent::UserInputResolved { request }),
+        TurnPhase::Plan => PhaseEvent::Plan(PlanEvent::UserInputResolved { request }),
         TurnPhase::Builder => PhaseEvent::Part {
             part_id: PartId::new(SINGLE_PART_ID.to_owned()),
             event: PartEvent::UserInputResolved { request },
@@ -2644,14 +2644,14 @@ fn role_turn_text(
     role: CrewRole,
     prompt: &str,
     rules: &RepoRules,
-    spec_path: &Path,
+    plan_path: &Path,
     roster: &[RosterMemberSummary],
     round_prompt: String,
 ) -> String {
     match session.mark_active() {
         RoleStarted::FirstTurn => format!(
             "{}\n\n{round_prompt}",
-            prompts::opening_instructions(role, prompt, rules, spec_path, roster)
+            prompts::opening_instructions(role, prompt, rules, plan_path, roster)
         ),
         RoleStarted::Active => round_prompt,
     }
@@ -2839,28 +2839,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn save_spec_if_changed_saves_nothing_before_the_first_write_and_skips_unchanged() {
+    async fn save_plan_if_changed_saves_nothing_before_the_first_write_and_skips_unchanged() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = kratos_store::Store::open(dir.path()).unwrap();
-        let (_, run_id) = seed_run(&mut store, "run-spec", dir.path());
+        let (_, run_id) = seed_run(&mut store, "run-plan", dir.path());
         let run_folder = RunFolder::open(dir.path(), &run_id).unwrap();
         let (store_thread, jobs) = crate::store_thread::channel();
         let worker = std::thread::spawn(move || jobs.run(store));
-        let mut last_saved = SavedSpec::Unsaved;
+        let mut last_saved = SavedPlan::Unsaved;
 
-        save_spec_file_if_changed(&store_thread, &run_id, &run_folder, &mut last_saved)
+        save_plan_file_if_changed(&store_thread, &run_id, &run_folder, &mut last_saved)
             .await
             .unwrap();
-        save_spec_file_if_changed(&store_thread, &run_id, &run_folder, &mut last_saved)
+        save_plan_file_if_changed(&store_thread, &run_id, &run_folder, &mut last_saved)
             .await
             .unwrap();
-        run_folder.write_spec("# v2\n").unwrap();
-        save_spec_file_if_changed(&store_thread, &run_id, &run_folder, &mut last_saved)
+        run_folder.write_plan("# v2\n").unwrap();
+        save_plan_file_if_changed(&store_thread, &run_id, &run_folder, &mut last_saved)
             .await
             .unwrap();
 
         let versions = store_thread
-            .call(move |store| store.spec_versions(&run_id))
+            .call(move |store| store.plan_versions(&run_id))
             .await
             .unwrap();
         drop(store_thread);
@@ -2958,17 +2958,17 @@ mod tests {
             sample_role("orch", CrewRole::Orchestrator, Provider::Claude),
         );
         let rules = RepoRules::default();
-        let spec_path = dir.path().join("spec.md");
+        let plan_path = dir.path().join("plan.md");
         let turn = TurnContext {
             ctx: &ctx,
             run_id: &run_id,
             crew_thread_id: &orch_thread,
-            phase: TurnPhase::Spec,
+            phase: TurnPhase::Plan,
             step_starts_after: Seq::BEFORE_FIRST,
             resume: ResumeContext {
                 user_prompt: "test",
                 rules: &rules,
-                spec_path: &spec_path,
+                plan_path: &plan_path,
                 roster: &[],
                 round_prompt: "Continue.",
             },
@@ -3003,7 +3003,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            active_agent_wait(&stored.run, TurnPhase::Spec),
+            active_agent_wait(&stored.run, TurnPhase::Plan),
             ActiveAgentWait::PausedForUsageLimit(UsageLimitResume::ResetTimeUnknown)
         );
         drop(ctx);
@@ -3025,7 +3025,7 @@ mod tests {
         transition(
             &ctx,
             &run_id,
-            RunEvent::Phase(PhaseEvent::Spec(SpecEvent::Ready)),
+            RunEvent::Phase(PhaseEvent::Plan(PlanEvent::Ready)),
         )
         .await
         .unwrap();
@@ -3053,7 +3053,7 @@ mod tests {
             sample_role("builder", CrewRole::Builder, Provider::Claude),
         );
         let rules = RepoRules::default();
-        let spec_path = dir.path().join("spec.md");
+        let plan_path = dir.path().join("plan.md");
         let turn = TurnContext {
             ctx: &ctx,
             run_id: &run_id,
@@ -3063,7 +3063,7 @@ mod tests {
             resume: ResumeContext {
                 user_prompt: "test",
                 rules: &rules,
-                spec_path: &spec_path,
+                plan_path: &plan_path,
                 roster: &[],
                 round_prompt: "Continue.",
             },
@@ -3540,7 +3540,7 @@ mod tests {
         transition(
             &ctx,
             &run_id,
-            RunEvent::Phase(PhaseEvent::Spec(SpecEvent::Ready)),
+            RunEvent::Phase(PhaseEvent::Plan(PlanEvent::Ready)),
         )
         .await
         .unwrap();
@@ -3618,7 +3618,7 @@ mod tests {
         let builder_slot = RosterSlotId::new("builder".to_owned());
         let cases = [
             (
-                RunState::NoPrYet(CrewWork::InPhase(Phase::WritingSpec(AgentState::Running))),
+                RunState::NoPrYet(CrewWork::InPhase(Phase::WritingPlan(AgentState::Running))),
                 CrewRole::Orchestrator,
             ),
             (

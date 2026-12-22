@@ -229,7 +229,7 @@ mod tests {
         let deny = fs_entry(folders.kratos_home(), "deny");
         let kratos = folders.kratos_home();
         let run_dir = kratos.join("crews").join("run-1");
-        let spec = run_dir.join("spec.md");
+        let plan = run_dir.join("plan.md");
         let other_run = kratos.join("crews").join("run-2");
         let orch_copy = kratos
             .join("crew-copies")
@@ -251,7 +251,7 @@ mod tests {
                 },
                 vec![fs_entry(&orch_copy, "write"), fs_entry(&run_dir, "write")],
                 vec![
-                    fs_entry(&spec, "write"),
+                    fs_entry(&plan, "write"),
                     fs_entry(&orch_copy, "read"),
                     fs_entry(&rev_copy, "write"),
                     fs_entry(&build_dir, "write"),
@@ -266,7 +266,7 @@ mod tests {
                 vec![fs_entry(&build_dir, "write")],
                 vec![
                     fs_entry(&run_dir, "write"),
-                    fs_entry(&spec, "read"),
+                    fs_entry(&plan, "read"),
                     fs_entry(&orch_copy, "write"),
                     fs_entry(&rev_copy, "write"),
                     fs_entry(&other_run, "write"),
@@ -280,7 +280,7 @@ mod tests {
                 vec![fs_entry(&rev_copy, "write")],
                 vec![
                     fs_entry(&run_dir, "write"),
-                    fs_entry(&spec, "read"),
+                    fs_entry(&plan, "read"),
                     fs_entry(&rev_copy, "read"),
                     fs_entry(&orch_copy, "write"),
                     fs_entry(&build_dir, "write"),

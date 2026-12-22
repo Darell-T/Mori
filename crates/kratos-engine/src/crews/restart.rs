@@ -12,11 +12,11 @@ use kratos_store::{
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 
-use crate::crews::folders::{BuilderWorktree, CrewFolders, RunFolder, run_spec_path};
+use crate::crews::folders::{BuilderWorktree, CrewFolders, RunFolder, run_plan_path};
 use crate::crews::prompts::RepoRules;
 use crate::crews::runner::{
     CrewLaunchConfig, CrewMembersRuntime, CrewRunContext, CrewRunnerError, CrewSetup,
-    RoleAssignment, RoleSession, SavedSpec, drive, requests_waiting_on_user,
+    RoleAssignment, RoleSession, SavedPlan, drive, requests_waiting_on_user,
     resolved_request_event, role_for_error, role_runtime_from_thread, roster_summary,
     transition_with_feed,
 };
@@ -279,7 +279,7 @@ async fn restore_run(
     let (builder_member, builder_thread) = required_member(&members, CrewRole::Builder)?;
     let builder_worktree =
         restore_builder_worktree(ctx, stored, &folders, builder_member, builder_thread).await?;
-    let (last_saved_spec, run_folder) = restore_spec(ctx, stored, &folders).await?;
+    let (last_saved_plan, run_folder) = restore_plan(ctx, stored, &folders).await?;
     let runtime = CrewMembersRuntime {
         orchestrator: restore_session(ctx, &members, CrewRole::Orchestrator).await?,
         builder: restore_session(ctx, &members, CrewRole::Builder).await?,
@@ -299,7 +299,7 @@ async fn restore_run(
     let setup = CrewSetup {
         run_id: stored.id.clone(),
         run_folder,
-        last_saved_spec,
+        last_saved_plan,
         base_commit: stored.base_commit.clone(),
         builder_worktree,
         folders,
@@ -339,26 +339,26 @@ async fn restore_builder_worktree(
     Ok(builder)
 }
 
-async fn restore_spec(
+async fn restore_plan(
     ctx: &CrewRunContext,
     stored: &StoredCrewRun,
     folders: &CrewFolders,
-) -> Result<(SavedSpec, RunFolder), CrewRunnerError> {
+) -> Result<(SavedPlan, RunFolder), CrewRunnerError> {
     let lookup = stored.id.clone();
     let versions = ctx
         .store
-        .call(move |store| store.spec_versions(&lookup))
+        .call(move |store| store.plan_versions(&lookup))
         .await?;
     let saved = versions
         .into_iter()
         .next_back()
-        .map_or(SavedSpec::Unsaved, |version| {
-            SavedSpec::Saved(version.markdown)
+        .map_or(SavedPlan::Unsaved, |version| {
+            SavedPlan::Saved(version.markdown)
         });
-    let spec_was_deleted = !run_spec_path(&ctx.kratos_home, &stored.id).exists();
+    let plan_was_deleted = !run_plan_path(&ctx.kratos_home, &stored.id).exists();
     let run_folder = folders.ensure_run_folder()?;
-    if let (true, SavedSpec::Saved(markdown)) = (spec_was_deleted, &saved) {
-        run_folder.write_spec(markdown)?;
+    if let (true, SavedPlan::Saved(markdown)) = (plan_was_deleted, &saved) {
+        run_folder.write_plan(markdown)?;
     }
     Ok((saved, run_folder))
 }

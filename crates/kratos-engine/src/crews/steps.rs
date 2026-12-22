@@ -13,7 +13,7 @@ const RESTART_NOTE: &str = "Kratos restarted while this step was in progress. Ch
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub(super) enum CrewStep {
-    WriteSpec,
+    WritePlan,
     Build(BuildStep),
     Commit(CommitStep),
     Check(CheckStep),

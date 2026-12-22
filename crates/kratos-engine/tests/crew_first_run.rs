@@ -806,7 +806,7 @@ fn require_fixed_command() -> &'static str {
     }
 }
 
-async fn write_spec_and_dispatch(
+async fn write_plan_and_dispatch(
     rig: &TestRig,
     orch_launch: &Launch,
     orch_seen: &mut HashSet<String>,
@@ -816,12 +816,12 @@ async fn write_spec_and_dispatch(
     let orch_id = orch_launch.thread_id();
     let (run_id, _) = rig.role_of(&orch_id).await;
     let (u1, _) = next_user_message(orch_launch, orch_seen).await;
-    let spec_path = rig
+    let plan_path = rig
         .kratos_home
         .join("crews")
         .join(run_id.as_str())
-        .join("spec.md");
-    fs::write(&spec_path, "# Spec\nUpdate app.txt.\n").unwrap();
+        .join("plan.md");
+    fs::write(&plan_path, "# Plan\nUpdate app.txt.\n").unwrap();
     rig.call_crew_tool(
         &orch_id,
         "set_contract",
@@ -873,12 +873,12 @@ async fn the_round_2_reviewer_gets_r1_to_r2_and_the_open_ids() {
         "{orch_text}"
     );
 
-    let spec_path = rig
+    let plan_path = rig
         .kratos_home
         .join("crews")
         .join(run_id.as_str())
-        .join("spec.md");
-    fs::write(&spec_path, "# Spec\nUpdate app.txt.\n").unwrap();
+        .join("plan.md");
+    fs::write(&plan_path, "# Plan\nUpdate app.txt.\n").unwrap();
     rig.call_crew_tool(
         &orch_id,
         "set_contract",
@@ -1027,12 +1027,12 @@ async fn a_usage_limit_waits_and_resumes_in_the_same_place() {
     let (run_id, _) = rig.role_of(&orch_id).await;
     let mut orch_seen = HashSet::new();
     let (u1, _) = next_user_message(&orch_launch, &mut orch_seen).await;
-    let spec_path = rig
+    let plan_path = rig
         .kratos_home
         .join("crews")
         .join(run_id.as_str())
-        .join("spec.md");
-    fs::write(&spec_path, "# Spec\nUpdate app.txt.\n").unwrap();
+        .join("plan.md");
+    fs::write(&plan_path, "# Plan\nUpdate app.txt.\n").unwrap();
     rig.call_crew_tool(
         &orch_id,
         "set_contract",
@@ -1160,7 +1160,7 @@ async fn reviewer_sees_full_diff_from_base_after_auto_check_failure() {
     let orch_launch = rig.wait_launch(0, &mut run_task).await;
     let mut orch_seen = HashSet::new();
     let (_, orch_id) =
-        write_spec_and_dispatch(&rig, &orch_launch, &mut orch_seen, command, true).await;
+        write_plan_and_dispatch(&rig, &orch_launch, &mut orch_seen, command, true).await;
 
     let builder_launch = rig.wait_launch(1, &mut run_task).await;
     let builder_id = builder_launch.thread_id();
@@ -1217,7 +1217,7 @@ async fn auto_check_trips_breaker_after_three_failures_in_one_round() {
     let orch_launch = rig.wait_launch(0, &mut run_task).await;
     let mut orch_seen = HashSet::new();
     let (run_id, _) =
-        write_spec_and_dispatch(&rig, &orch_launch, &mut orch_seen, command, true).await;
+        write_plan_and_dispatch(&rig, &orch_launch, &mut orch_seen, command, true).await;
 
     let builder_launch = rig.wait_launch(1, &mut run_task).await;
     let builder_id = builder_launch.thread_id();
@@ -1275,7 +1275,7 @@ async fn missing_tool_call_nudges_once_and_recovers() {
     let orch_launch = rig.wait_launch(0, &mut run_task).await;
     let mut orch_seen = HashSet::new();
     let (_, orch_id) =
-        write_spec_and_dispatch(&rig, &orch_launch, &mut orch_seen, pass_command(), true).await;
+        write_plan_and_dispatch(&rig, &orch_launch, &mut orch_seen, pass_command(), true).await;
 
     let builder_launch = rig.wait_launch(1, &mut run_task).await;
     let builder_id = builder_launch.thread_id();
@@ -1327,7 +1327,7 @@ async fn missing_tool_call_after_nudge_marks_run_stopped_on_error() {
     let orch_launch = rig.wait_launch(0, &mut run_task).await;
     let mut orch_seen = HashSet::new();
     let (run_id, _) =
-        write_spec_and_dispatch(&rig, &orch_launch, &mut orch_seen, pass_command(), true).await;
+        write_plan_and_dispatch(&rig, &orch_launch, &mut orch_seen, pass_command(), true).await;
 
     let builder_launch = rig.wait_launch(1, &mut run_task).await;
     let mut builder_seen = HashSet::new();
@@ -1366,7 +1366,7 @@ async fn declare_done_with_open_blocker_is_refused_nudges_once_and_stops_if_igno
     let orch_launch = rig.wait_launch(0, &mut run_task).await;
     let mut orch_seen = HashSet::new();
     let (run_id, orch_id) =
-        write_spec_and_dispatch(&rig, &orch_launch, &mut orch_seen, pass_command(), true).await;
+        write_plan_and_dispatch(&rig, &orch_launch, &mut orch_seen, pass_command(), true).await;
 
     let builder_launch = rig.wait_launch(1, &mut run_task).await;
     let builder_id = builder_launch.thread_id();
@@ -1429,7 +1429,7 @@ async fn a_role_approval_records_waiting_emits_crew_event_and_resumes_when_answe
     let orch_launch = rig.wait_launch(0, &mut run_task).await;
     let mut orch_seen = HashSet::new();
     let (run_id, orch_id) =
-        write_spec_and_dispatch(&rig, &orch_launch, &mut orch_seen, pass_command(), true).await;
+        write_plan_and_dispatch(&rig, &orch_launch, &mut orch_seen, pass_command(), true).await;
     let mut crew_events = rig
         .ctx
         .hub
@@ -1758,23 +1758,23 @@ async fn invalid_launch_config_fails_without_leaving_run_worktree_or_folder() {
 }
 
 #[tokio::test]
-async fn orchestrator_spec_edits_record_new_spec_versions() {
+async fn orchestrator_plan_edits_record_new_plan_versions() {
     let rig = TestRig::start(pass_command()).await;
     let ctx = rig.ctx.clone();
-    let config = rig.launch_config("Update spec across rounds.", "spec-versions");
+    let config = rig.launch_config("Update plan across rounds.", "plan-versions");
     let mut run_task = tokio::spawn(async move { CrewRunner::start_and_run(&ctx, config).await });
 
     let orch_launch = rig.wait_launch(0, &mut run_task).await;
     let orch_id = orch_launch.thread_id();
     let (run_id, _) = rig.role_of(&orch_id).await;
-    let spec_path = rig
+    let plan_path = rig
         .kratos_home
         .join("crews")
         .join(run_id.as_str())
-        .join("spec.md");
+        .join("plan.md");
     let mut orch_seen = HashSet::new();
     let (u1, _) = next_user_message(&orch_launch, &mut orch_seen).await;
-    fs::write(&spec_path, "# Spec v1\n").unwrap();
+    fs::write(&plan_path, "# Plan v1\n").unwrap();
     rig.call_crew_tool(
         &orch_id,
         "set_contract",
@@ -1806,14 +1806,14 @@ async fn orchestrator_spec_edits_record_new_spec_versions() {
     rig.call_crew_tool(
         &rev_id,
         "submit_review",
-        json!({ "summary": "Revise spec", "findings": [] }),
+        json!({ "summary": "Revise plan", "findings": [] }),
     )
     .await;
     emit_init(&rev_launch).await;
     emit_accept_and_finish(&rev_launch, &r1).await;
 
     let (u2, _) = next_user_message(&orch_launch, &mut orch_seen).await;
-    fs::write(&spec_path, "# Spec v2\n").unwrap();
+    fs::write(&plan_path, "# Plan v2\n").unwrap();
     rig.call_crew_tool(&orch_id, "send_back", json!({ "feedback": "Follow v2." }))
         .await;
     emit_accept_and_finish(&orch_launch, &u2).await;
@@ -1842,16 +1842,16 @@ async fn orchestrator_spec_edits_record_new_spec_versions() {
     let versions = rig
         .ctx
         .store
-        .call(move |store| store.spec_versions(&run_id))
+        .call(move |store| store.plan_versions(&run_id))
         .await
         .unwrap();
     let contents: Vec<&str> = versions.iter().map(|v| v.markdown.as_str()).collect();
-    assert_eq!(contents, vec!["# Spec v1\n", "# Spec v2\n"]);
+    assert_eq!(contents, vec!["# Plan v1\n", "# Plan v2\n"]);
     rig.stop().await;
 }
 
 #[tokio::test]
-async fn codex_roles_under_ask_me_access_own_folders_and_spec_without_widening_kratos_home() {
+async fn codex_roles_under_ask_me_access_own_folders_and_plan_without_widening_kratos_home() {
     let rig = TestRig::start(pass_command()).await;
     let ctx = rig.ctx.clone();
     let config =
@@ -1865,7 +1865,7 @@ async fn codex_roles_under_ask_me_access_own_folders_and_spec_without_widening_k
         .join(orch.run_id.as_str())
         .join("orchestrator");
     let run_dir = rig.kratos_home.join("crews").join(orch.run_id.as_str());
-    let spec_path = run_dir.join("spec.md");
+    let plan_path = run_dir.join("plan.md");
     let kratos_deny = format!("{}=\"deny\"", toml_path(&rig.kratos_home));
     for profile in ["kratos-ask", "kratos-approve"] {
         let table = orch.filesystem_table(profile).await;
@@ -1879,7 +1879,7 @@ async fn codex_roles_under_ask_me_access_own_folders_and_spec_without_widening_k
             "{profile}: {table}"
         );
         assert!(
-            !table.contains(&format!("{}=\"write\"", toml_path(&spec_path))),
+            !table.contains(&format!("{}=\"write\"", toml_path(&plan_path))),
             "{profile}: {table}"
         );
         assert!(
@@ -1908,26 +1908,26 @@ async fn codex_roles_under_ask_me_access_own_folders_and_spec_without_widening_k
             "startedAtMs": 0,
             "item": {
                 "type": "fileChange",
-                "id": "fc-spec",
+                "id": "fc-plan",
                 "status": "inProgress",
-                "changes": [{ "path": spec_path, "kind": { "type": "update", "move_path": null }, "diff": "# Spec\n" }]
+                "changes": [{ "path": plan_path, "kind": { "type": "update", "move_path": null }, "diff": "# Plan\n" }]
             }
         }),
     )
     .await;
     orch.ask(
-        "spec-ask",
+        "plan-ask",
         "item/fileChange/requestApproval",
         json!({
             "threadId": orch.native_id,
             "turnId": "orch-turn-1",
-            "itemId": "fc-spec",
+            "itemId": "fc-plan",
             "startedAtMs": 0
         }),
     )
     .await;
-    let spec_answer = orch.wait_answer("spec-ask").await;
-    assert_eq!(spec_answer["result"], json!({ "decision": "accept" }));
+    let plan_answer = orch.wait_answer("plan-ask").await;
+    assert_eq!(plan_answer["result"], json!({ "decision": "accept" }));
 
     let orch_history = {
         let lookup = orch.thread_id.clone();
@@ -1941,10 +1941,10 @@ async fn codex_roles_under_ask_me_access_own_folders_and_spec_without_widening_k
         orch_history
             .iter()
             .all(|ev| !matches!(ev.event, ThreadEventBody::ApprovalRequested { .. })),
-        "orchestrator spec edit must not ask: {orch_history:?}"
+        "orchestrator plan edit must not ask: {orch_history:?}"
     );
 
-    fs::write(&spec_path, "# Spec\nUpdate app.txt.\n").unwrap();
+    fs::write(&plan_path, "# Plan\nUpdate app.txt.\n").unwrap();
     rig.call_crew_tool(
         &orch.thread_id,
         "set_contract",
@@ -1985,7 +1985,7 @@ async fn codex_roles_under_ask_me_access_own_folders_and_spec_without_widening_k
             "{profile}: {table}"
         );
         assert!(
-            !table.contains(&format!("{}=\"read\"", toml_path(&spec_path))),
+            !table.contains(&format!("{}=\"read\"", toml_path(&plan_path))),
             "{profile}: {table}"
         );
     }
@@ -2017,7 +2017,7 @@ async fn codex_roles_under_ask_me_access_own_folders_and_spec_without_widening_k
             "{profile}: {table}"
         );
         assert!(
-            !table.contains(&format!("{}=\"read\"", toml_path(&spec_path))),
+            !table.contains(&format!("{}=\"read\"", toml_path(&plan_path))),
             "{profile}: {table}"
         );
         assert!(
@@ -2064,7 +2064,7 @@ async fn a_role_question_records_waiting_emits_crew_event_and_resumes_when_answe
     let orch_launch = rig.wait_launch(0, &mut run_task).await;
     let mut orch_seen = HashSet::new();
     let (run_id, orch_id) =
-        write_spec_and_dispatch(&rig, &orch_launch, &mut orch_seen, pass_command(), true).await;
+        write_plan_and_dispatch(&rig, &orch_launch, &mut orch_seen, pass_command(), true).await;
     let mut crew_events = rig
         .ctx
         .hub
@@ -2235,11 +2235,11 @@ async fn a_codex_role_approval_records_waiting_emits_crew_event_and_resumes_when
     let mut run_task = tokio::spawn(async move { CrewRunner::start_and_run(&ctx, config).await });
 
     let orch = rig.wait_codex_role(CrewRole::Orchestrator).await;
-    let spec_path = rig
+    let plan_path = rig
         .kratos_home
         .join("crews")
         .join(orch.run_id.as_str())
-        .join("spec.md");
+        .join("plan.md");
     let mut crew_events = rig
         .ctx
         .hub
@@ -2248,7 +2248,7 @@ async fn a_codex_role_approval_records_waiting_emits_crew_event_and_resumes_when
         .unwrap();
     orch.wait_turn_start(0).await;
     orch.settle_turn("orch-turn-1").await;
-    fs::write(&spec_path, "# Spec\nRun cargo test.\n").unwrap();
+    fs::write(&plan_path, "# Plan\nRun cargo test.\n").unwrap();
     rig.call_crew_tool(
         &orch.thread_id,
         "set_contract",
@@ -2384,7 +2384,7 @@ async fn runner_error_records_run_stopped_feed_entry_with_error_reason() {
     let orch_launch = rig.wait_launch(0, &mut run_task).await;
     let mut orch_seen = HashSet::new();
     let (run_id, _) =
-        write_spec_and_dispatch(&rig, &orch_launch, &mut orch_seen, pass_command(), true).await;
+        write_plan_and_dispatch(&rig, &orch_launch, &mut orch_seen, pass_command(), true).await;
 
     let builder_launch = rig.wait_launch(1, &mut run_task).await;
     let mut builder_seen = HashSet::new();
@@ -2446,7 +2446,7 @@ async fn runner_error_records_run_stopped_feed_entry_with_error_reason() {
     rig.stop().await;
 }
 
-async fn wait_for_writing_spec_approval_id(
+async fn wait_for_writing_plan_approval_id(
     rig: &TestRig,
     run_id: &CrewRunId,
 ) -> kratos_protocol::ApprovalId {
@@ -2461,7 +2461,7 @@ async fn wait_for_writing_spec_approval_id(
                 .await
                 .map_err(|e| e.to_string())?;
             match stored.run.state {
-                RunState::NoPrYet(CrewWork::InPhase(Phase::WritingSpec(
+                RunState::NoPrYet(CrewWork::InPhase(Phase::WritingPlan(
                     AgentState::WaitingForUser(pending),
                 ))) => pending
                     .iter()
@@ -2471,7 +2471,7 @@ async fn wait_for_writing_spec_approval_id(
                     })
                     .ok_or_else(|| format!("expected approval in {pending:?}")),
                 other => Err(format!(
-                    "expected WritingSpec WaitingForUser, got {other:?}"
+                    "expected WritingPlan WaitingForUser, got {other:?}"
                 )),
             }
         }),
@@ -2525,18 +2525,18 @@ async fn orchestrator_approval_emits_only_one_decision_event_on_crew_thread() {
     .await
     .unwrap();
 
-    let approval_id = wait_for_writing_spec_approval_id(&rig, &run_id).await;
+    let approval_id = wait_for_writing_plan_approval_id(&rig, &run_id).await;
 
     decide_approval_http(&rig, &approval_id, ApprovalDecision::Decline).await;
     let answer = wait_for_control_response(orch_launch.port, "orch-write-1").await;
     assert_eq!(answer["behavior"], "deny");
 
-    let spec_path = rig
+    let plan_path = rig
         .kratos_home
         .join("crews")
         .join(run_id.as_str())
-        .join("spec.md");
-    fs::write(&spec_path, "# Spec\nUpdate app.txt.\n").unwrap();
+        .join("plan.md");
+    fs::write(&plan_path, "# Plan\nUpdate app.txt.\n").unwrap();
     rig.call_crew_tool(
         &orch_id,
         "set_contract",
@@ -2628,7 +2628,7 @@ async fn send_back_at_round_limit_pauses_by_breaker_instead_of_stopping_on_error
     let orch_launch = rig.wait_launch(0, &mut run_task).await;
     let mut orch_seen = HashSet::new();
     let (run_id, orch_id) =
-        write_spec_and_dispatch(&rig, &orch_launch, &mut orch_seen, pass_command(), true).await;
+        write_plan_and_dispatch(&rig, &orch_launch, &mut orch_seen, pass_command(), true).await;
 
     let builder_launch = rig.wait_launch(1, &mut run_task).await;
     let builder_id = builder_launch.thread_id();
@@ -2795,11 +2795,11 @@ async fn a_codex_usage_limit_updates_resumes_at_from_continuation_and_resumes() 
 
     let orch = rig.wait_codex_role(CrewRole::Orchestrator).await;
     let run_id = orch.run_id.clone();
-    let spec_path = rig
+    let plan_path = rig
         .kratos_home
         .join("crews")
         .join(run_id.as_str())
-        .join("spec.md");
+        .join("plan.md");
     let mut crew_events = rig
         .ctx
         .hub
@@ -2808,7 +2808,7 @@ async fn a_codex_usage_limit_updates_resumes_at_from_continuation_and_resumes() 
         .unwrap();
     orch.wait_turn_start(0).await;
     orch.settle_turn("orch-turn-1").await;
-    fs::write(&spec_path, "# Spec\nUpdate app.txt.\n").unwrap();
+    fs::write(&plan_path, "# Plan\nUpdate app.txt.\n").unwrap();
     rig.call_crew_tool(
         &orch.thread_id,
         "set_contract",
@@ -2962,7 +2962,7 @@ async fn an_awaiting_user_usage_limit_surfaces_on_crew_thread_and_resumes_when_s
     let orch_launch = rig.wait_launch(0, &mut run_task).await;
     let mut orch_seen = HashSet::new();
     let (run_id, orch_id) =
-        write_spec_and_dispatch(&rig, &orch_launch, &mut orch_seen, pass_command(), true).await;
+        write_plan_and_dispatch(&rig, &orch_launch, &mut orch_seen, pass_command(), true).await;
     let mut crew_events = rig
         .ctx
         .hub
@@ -3156,7 +3156,7 @@ async fn crew_role_model_and_effort_change_via_settings_route_applies_next_turn_
     let orch_launch = rig.wait_launch(0, &mut run_task).await;
     let mut orch_seen = HashSet::new();
     let (_, orch_id) =
-        write_spec_and_dispatch(&rig, &orch_launch, &mut orch_seen, pass_command(), true).await;
+        write_plan_and_dispatch(&rig, &orch_launch, &mut orch_seen, pass_command(), true).await;
 
     let builder_launch = rig.wait_launch(1, &mut run_task).await;
     let builder_id = builder_launch.thread_id();
@@ -3281,7 +3281,7 @@ async fn crew_role_handoff_switches_provider_between_turns_and_informs_orchestra
     let orch_launch = rig.wait_launch(0, &mut run_task).await;
     let mut orch_seen = HashSet::new();
     let (_, orch_id) =
-        write_spec_and_dispatch(&rig, &orch_launch, &mut orch_seen, pass_command(), true).await;
+        write_plan_and_dispatch(&rig, &orch_launch, &mut orch_seen, pass_command(), true).await;
 
     let builder_launch = rig.wait_launch(1, &mut run_task).await;
     let builder_id = builder_launch.thread_id();
@@ -3379,7 +3379,7 @@ async fn crew_handoff_to_codex_is_undone_when_its_warning_cannot_be_saved() {
 
     let orch_launch = rig.wait_launch(0, &mut run_task).await;
     let mut orch_seen = HashSet::new();
-    write_spec_and_dispatch(&rig, &orch_launch, &mut orch_seen, pass_command(), true).await;
+    write_plan_and_dispatch(&rig, &orch_launch, &mut orch_seen, pass_command(), true).await;
 
     let builder_launch = rig.wait_launch(1, &mut run_task).await;
     let builder_id = builder_launch.thread_id();
@@ -3433,7 +3433,7 @@ async fn slash_branch_name_updates_stored_worktree_branch() {
     let orch_launch = rig.wait_launch(0, &mut run_task).await;
     let mut orch_seen = HashSet::new();
     let (_, orch_id) =
-        write_spec_and_dispatch(&rig, &orch_launch, &mut orch_seen, pass_command(), true).await;
+        write_plan_and_dispatch(&rig, &orch_launch, &mut orch_seen, pass_command(), true).await;
 
     let builder_launch = rig.wait_launch(1, &mut run_task).await;
     let builder_id = builder_launch.thread_id();
@@ -3486,16 +3486,16 @@ async fn slash_branch_name_updates_stored_worktree_branch() {
     rig.stop().await;
 }
 
-fn replace_spec_with_link(spec_path: &Path, token_path: &Path) {
-    let _ = fs::remove_file(spec_path);
+fn replace_plan_with_link(plan_path: &Path, token_path: &Path) {
+    let _ = fs::remove_file(plan_path);
     #[cfg(unix)]
-    std::os::unix::fs::symlink(token_path, spec_path).unwrap();
+    std::os::unix::fs::symlink(token_path, plan_path).unwrap();
     #[cfg(windows)]
     {
-        if std::os::windows::fs::symlink_file(token_path, spec_path).is_err() {
+        if std::os::windows::fs::symlink_file(token_path, plan_path).is_err() {
             let output = Command::new("cmd")
                 .args(["/C", "mklink", "/J"])
-                .arg(spec_path)
+                .arg(plan_path)
                 .arg(token_path.parent().unwrap())
                 .output()
                 .unwrap();
@@ -3509,26 +3509,26 @@ fn replace_spec_with_link(spec_path: &Path, token_path: &Path) {
 }
 
 #[tokio::test]
-async fn replacing_or_deleting_spec_does_not_leak_overwrite_or_crash_run() {
+async fn replacing_or_deleting_plan_does_not_leak_overwrite_or_crash_run() {
     for delete in [false, true] {
         let rig = TestRig::start(pass_command()).await;
         let token_path = rig.kratos_home.join("client-token");
         let secret_token = fs::read_to_string(&token_path).unwrap();
         let ctx = rig.ctx.clone();
-        let branch = if delete { "spec-delete" } else { "spec-link" };
-        let config = rig.launch_config("Keep spec safe.", branch);
+        let branch = if delete { "plan-delete" } else { "plan-link" };
+        let config = rig.launch_config("Keep plan safe.", branch);
         let mut run_task =
             tokio::spawn(async move { CrewRunner::start_and_run(&ctx, config).await });
 
         let orch_launch = rig.wait_launch(0, &mut run_task).await;
         let mut orch_seen = HashSet::new();
         let (run_id, orch_id) =
-            write_spec_and_dispatch(&rig, &orch_launch, &mut orch_seen, pass_command(), true).await;
-        let spec_path = rig
+            write_plan_and_dispatch(&rig, &orch_launch, &mut orch_seen, pass_command(), true).await;
+        let plan_path = rig
             .kratos_home
             .join("crews")
             .join(run_id.as_str())
-            .join("spec.md");
+            .join("plan.md");
 
         let builder_launch = rig.wait_launch(1, &mut run_task).await;
         let builder_id = builder_launch.thread_id();
@@ -3536,13 +3536,13 @@ async fn replacing_or_deleting_spec_does_not_leak_overwrite_or_crash_run() {
         let mut builder_seen = HashSet::new();
         let (b1, b1_text) = next_user_message(&builder_launch, &mut builder_seen).await;
         assert!(
-            !b1_text.contains("Read the spec at"),
-            "builder prompt must not point to spec.md: {b1_text}"
+            !b1_text.contains("Read the plan at"),
+            "builder prompt must not point to plan.md: {b1_text}"
         );
         if delete {
-            fs::remove_file(&spec_path).unwrap();
+            fs::remove_file(&plan_path).unwrap();
         } else {
-            replace_spec_with_link(&spec_path, &token_path);
+            replace_plan_with_link(&plan_path, &token_path);
         }
         fs::write(wt_path.join("app.txt"), "done\n").unwrap();
         rig.call_crew_tool(&builder_id, "ready", json!({ "summary": "Done" }))
@@ -3575,7 +3575,7 @@ async fn replacing_or_deleting_spec_does_not_leak_overwrite_or_crash_run() {
         let versions = rig
             .ctx
             .store
-            .call(move |store| store.spec_versions(&run_id))
+            .call(move |store| store.plan_versions(&run_id))
             .await
             .unwrap();
         assert!(
@@ -3597,7 +3597,7 @@ async fn crew_handoff_without_model_and_settings_without_effort_return_conflict(
     let orch_launch = rig.wait_launch(0, &mut run_task).await;
     let mut orch_seen = HashSet::new();
     let (_, orch_id) =
-        write_spec_and_dispatch(&rig, &orch_launch, &mut orch_seen, pass_command(), true).await;
+        write_plan_and_dispatch(&rig, &orch_launch, &mut orch_seen, pass_command(), true).await;
 
     let builder_launch = rig.wait_launch(1, &mut run_task).await;
     let builder_id = builder_launch.thread_id();
@@ -3692,7 +3692,7 @@ async fn handoff_of_builder_paused_on_usage_limit_switches_to_codex_with_crew_pr
     let orch_launch = rig.wait_launch(0, &mut run_task).await;
     let mut orch_seen = HashSet::new();
     let (run_id, orch_id) =
-        write_spec_and_dispatch(&rig, &orch_launch, &mut orch_seen, pass_command(), true).await;
+        write_plan_and_dispatch(&rig, &orch_launch, &mut orch_seen, pass_command(), true).await;
 
     let builder_launch = rig.wait_launch(1, &mut run_task).await;
     let builder_id = builder_launch.thread_id();
@@ -3821,7 +3821,7 @@ async fn manual_resume_of_usage_limit_does_not_emit_stale_awaiting_user_event() 
     let orch_launch = rig.wait_launch(0, &mut run_task).await;
     let mut orch_seen = HashSet::new();
     let (run_id, orch_id) =
-        write_spec_and_dispatch(&rig, &orch_launch, &mut orch_seen, pass_command(), true).await;
+        write_plan_and_dispatch(&rig, &orch_launch, &mut orch_seen, pass_command(), true).await;
     let mut crew_events = rig
         .ctx
         .hub

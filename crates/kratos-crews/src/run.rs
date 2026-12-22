@@ -17,20 +17,20 @@ pub enum BlockerStatus {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SpecAnswer {
+pub enum PlanAnswer {
     Approve,
     Revise,
     ProceedWithoutTest,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SpecEvent {
+pub enum PlanEvent {
     UsageLimitHit { resume: UsageLimitResume },
     UsageLimitResumed,
     UserInputRequested { request: UserRequestId },
     UserInputResolved { request: UserRequestId },
-    AskQuestion(SpecQuestion),
-    AnswerQuestion(SpecAnswer),
+    AskQuestion(PlanQuestion),
+    AnswerQuestion(PlanAnswer),
     Ready,
 }
 
@@ -40,7 +40,7 @@ pub enum BaseBranchEvent {
     FailedInScope,
     FinishLineTestError,
     ProceedDespiteFailure { parts: NonEmpty<PartRun> },
-    ReturnToSpec,
+    ReturnToPlan,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -115,7 +115,7 @@ pub enum LandingEvent {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PhaseEvent {
-    Spec(SpecEvent),
+    Plan(PlanEvent),
     BaseBranch(BaseBranchEvent),
     Part { part_id: PartId, event: PartEvent },
     AutoCheck(AutoCheckEvent),
@@ -377,7 +377,7 @@ fn apply_start_follow_up(run: &CrewRun) -> Result<CrewRun, Refused> {
     with_work(run, Refused::InvalidTransition, |work| match work {
         CrewWork::Finished => Ok((
             RoundLimit::DEFAULT,
-            CrewWork::InPhase(Phase::WritingSpec(AgentState::Running)),
+            CrewWork::InPhase(Phase::WritingPlan(AgentState::Running)),
         )),
         CrewWork::InPhase(_)
         | CrewWork::PausedByBreaker { .. }
@@ -445,7 +445,7 @@ fn apply_user_resumed(run: &CrewRun) -> Result<CrewRun, Refused> {
 
 fn phase_after_restart(phase: &Phase) -> Phase {
     match phase {
-        Phase::WritingSpec(agent) => Phase::WritingSpec(agent_after_restart(agent)),
+        Phase::WritingPlan(agent) => Phase::WritingPlan(agent_after_restart(agent)),
         Phase::CheckingBaseBranch(check) => Phase::CheckingBaseBranch(*check),
         Phase::Building { round, parts } => {
             let mut parts = parts.clone();
@@ -508,7 +508,7 @@ fn landing_after_restart(step: &LandingStep) -> LandingStep {
 
 fn next_round_from_snapshot(snapshot: PhaseSnapshot) -> Result<Round, Refused> {
     match snapshot {
-        PhaseSnapshot::WritingSpec | PhaseSnapshot::CheckingBaseBranch | PhaseSnapshot::Landing => {
+        PhaseSnapshot::WritingPlan | PhaseSnapshot::CheckingBaseBranch | PhaseSnapshot::Landing => {
             Ok(Round::FIRST)
         }
         PhaseSnapshot::Building(round)
@@ -565,8 +565,8 @@ fn dispatch_phase(run: &CrewRun, phase: &Phase, event: PhaseEvent) -> Result<Cre
         return Err(Refused::NotInDecidingAfterReview);
     }
     match (phase, event) {
-        (Phase::WritingSpec(agent), PhaseEvent::Spec(spec_event)) => {
-            apply_writing_spec(run.members, agent, spec_event)
+        (Phase::WritingPlan(agent), PhaseEvent::Plan(plan_event)) => {
+            apply_writing_plan(run.members, agent, plan_event)
         }
         (Phase::CheckingBaseBranch(check), PhaseEvent::BaseBranch(base_event)) => {
             apply_base_branch(run.max_parallel_builders, *check, base_event)
@@ -587,14 +587,14 @@ fn dispatch_phase(run: &CrewRun, phase: &Phase, event: PhaseEvent) -> Result<Cre
             apply_landing(step, landing_event)
         }
         (
-            Phase::WritingSpec(_)
+            Phase::WritingPlan(_)
             | Phase::CheckingBaseBranch(_)
             | Phase::Building { .. }
             | Phase::AutoCheck { .. }
             | Phase::Reviewing { .. }
             | Phase::DecidingAfterReview { .. }
             | Phase::Landing(_),
-            PhaseEvent::Spec(_)
+            PhaseEvent::Plan(_)
             | PhaseEvent::BaseBranch(_)
             | PhaseEvent::Part { .. }
             | PhaseEvent::AutoCheck(_)
@@ -605,86 +605,86 @@ fn dispatch_phase(run: &CrewRun, phase: &Phase, event: PhaseEvent) -> Result<Cre
     }
 }
 
-fn apply_writing_spec(
+fn apply_writing_plan(
     members: CrewMembers,
-    agent: &AgentState<SpecQuestion>,
-    event: SpecEvent,
+    agent: &AgentState<PlanQuestion>,
+    event: PlanEvent,
 ) -> Result<CrewWork, Refused> {
     let phase = match event {
-        SpecEvent::UsageLimitHit { resume } => Phase::WritingSpec(pause_agent(agent, resume)?),
-        SpecEvent::UsageLimitResumed => Phase::WritingSpec(resume_agent(agent)?),
-        SpecEvent::UserInputRequested { request } => {
-            Phase::WritingSpec(wait_for_user(agent, request)?)
+        PlanEvent::UsageLimitHit { resume } => Phase::WritingPlan(pause_agent(agent, resume)?),
+        PlanEvent::UsageLimitResumed => Phase::WritingPlan(resume_agent(agent)?),
+        PlanEvent::UserInputRequested { request } => {
+            Phase::WritingPlan(wait_for_user(agent, request)?)
         }
-        SpecEvent::UserInputResolved { request } => {
-            Phase::WritingSpec(resolve_user_input(agent, &request)?)
+        PlanEvent::UserInputResolved { request } => {
+            Phase::WritingPlan(resolve_user_input(agent, &request)?)
         }
-        other @ (SpecEvent::AskQuestion(_) | SpecEvent::AnswerQuestion(_) | SpecEvent::Ready) => {
-            apply_spec_step(members, agent, other)?
+        other @ (PlanEvent::AskQuestion(_) | PlanEvent::AnswerQuestion(_) | PlanEvent::Ready) => {
+            apply_plan_step(members, agent, other)?
         }
     };
     Ok(CrewWork::InPhase(phase))
 }
 
-fn apply_spec_step(
+fn apply_plan_step(
     members: CrewMembers,
-    agent: &AgentState<SpecQuestion>,
-    event: SpecEvent,
+    agent: &AgentState<PlanQuestion>,
+    event: PlanEvent,
 ) -> Result<Phase, Refused> {
     match event {
-        SpecEvent::AskQuestion(question) => apply_spec_question(members, agent, question),
-        SpecEvent::AnswerQuestion(answer) => apply_spec_answer(agent, answer),
-        SpecEvent::Ready => apply_spec_ready(members, agent),
-        SpecEvent::UsageLimitHit { .. }
-        | SpecEvent::UsageLimitResumed
-        | SpecEvent::UserInputRequested { .. }
-        | SpecEvent::UserInputResolved { .. } => Err(Refused::InvalidTransition),
+        PlanEvent::AskQuestion(question) => apply_plan_question(members, agent, question),
+        PlanEvent::AnswerQuestion(answer) => apply_plan_answer(agent, answer),
+        PlanEvent::Ready => apply_plan_ready(members, agent),
+        PlanEvent::UsageLimitHit { .. }
+        | PlanEvent::UsageLimitResumed
+        | PlanEvent::UserInputRequested { .. }
+        | PlanEvent::UserInputResolved { .. } => Err(Refused::InvalidTransition),
     }
 }
 
-fn apply_spec_question(
+fn apply_plan_question(
     members: CrewMembers,
-    agent: &AgentState<SpecQuestion>,
-    question: SpecQuestion,
+    agent: &AgentState<PlanQuestion>,
+    question: PlanQuestion,
 ) -> Result<Phase, Refused> {
-    if question == SpecQuestion::ApproveSpec
+    if question == PlanQuestion::ApprovePlan
         && matches!(members, CrewMembers::OrchestratorBuilderAndReviewer)
     {
         return Err(Refused::OnlyInTwoMemberCrew);
     }
     match agent {
-        AgentState::Running => Ok(Phase::WritingSpec(AgentState::NeedsYou(question))),
+        AgentState::Running => Ok(Phase::WritingPlan(AgentState::NeedsYou(question))),
         AgentState::PausedForUsageLimit { .. }
         | AgentState::WaitingForUser(_)
         | AgentState::NeedsYou(_) => Err(Refused::InvalidTransition),
     }
 }
 
-fn apply_spec_answer(
-    agent: &AgentState<SpecQuestion>,
-    answer: SpecAnswer,
+fn apply_plan_answer(
+    agent: &AgentState<PlanQuestion>,
+    answer: PlanAnswer,
 ) -> Result<Phase, Refused> {
     let AgentState::NeedsYou(question) = agent else {
         return Err(Refused::InvalidTransition);
     };
     match (question, answer) {
-        (SpecQuestion::ApproveSpec, SpecAnswer::Approve)
-        | (SpecQuestion::NoTestCoversChangedCode, SpecAnswer::ProceedWithoutTest) => {
+        (PlanQuestion::ApprovePlan, PlanAnswer::Approve)
+        | (PlanQuestion::NoTestCoversChangedCode, PlanAnswer::ProceedWithoutTest) => {
             Ok(Phase::CheckingBaseBranch(BaseBranchCheck::TestsRunning))
         }
-        (SpecQuestion::ApproveSpec, SpecAnswer::Revise) => {
-            Ok(Phase::WritingSpec(AgentState::Running))
+        (PlanQuestion::ApprovePlan, PlanAnswer::Revise) => {
+            Ok(Phase::WritingPlan(AgentState::Running))
         }
-        (SpecQuestion::ApproveSpec, SpecAnswer::ProceedWithoutTest)
-        | (SpecQuestion::NoTestCoversChangedCode, SpecAnswer::Approve | SpecAnswer::Revise) => {
+        (PlanQuestion::ApprovePlan, PlanAnswer::ProceedWithoutTest)
+        | (PlanQuestion::NoTestCoversChangedCode, PlanAnswer::Approve | PlanAnswer::Revise) => {
             Err(Refused::MismatchedAnswer)
         }
     }
 }
 
-fn apply_spec_ready(
+fn apply_plan_ready(
     members: CrewMembers,
-    agent: &AgentState<SpecQuestion>,
+    agent: &AgentState<PlanQuestion>,
 ) -> Result<Phase, Refused> {
     if !matches!(agent, AgentState::Running) {
         return Err(Refused::InvalidTransition);
@@ -693,8 +693,8 @@ fn apply_spec_ready(
         CrewMembers::OrchestratorBuilderAndReviewer => {
             Ok(Phase::CheckingBaseBranch(BaseBranchCheck::TestsRunning))
         }
-        CrewMembers::BuilderAndReviewer => Ok(Phase::WritingSpec(AgentState::NeedsYou(
-            SpecQuestion::ApproveSpec,
+        CrewMembers::BuilderAndReviewer => Ok(Phase::WritingPlan(AgentState::NeedsYou(
+            PlanQuestion::ApprovePlan,
         ))),
     }
 }
@@ -707,7 +707,7 @@ fn apply_base_branch(
     let phase = match (check, event) {
         (BaseBranchCheck::TestsRunning, BaseBranchEvent::Passed { parts })
         | (
-            BaseBranchCheck::BaseFailsWhereSpecChanges,
+            BaseBranchCheck::BaseFailsWherePlanChanges,
             BaseBranchEvent::ProceedDespiteFailure { parts },
         ) => {
             validate_parts(max_parallel_builders, &parts)?;
@@ -717,19 +717,19 @@ fn apply_base_branch(
             }
         }
         (BaseBranchCheck::TestsRunning, BaseBranchEvent::FailedInScope) => {
-            Phase::CheckingBaseBranch(BaseBranchCheck::BaseFailsWhereSpecChanges)
+            Phase::CheckingBaseBranch(BaseBranchCheck::BaseFailsWherePlanChanges)
         }
         (BaseBranchCheck::TestsRunning, BaseBranchEvent::FinishLineTestError)
-        | (BaseBranchCheck::BaseFailsWhereSpecChanges, BaseBranchEvent::ReturnToSpec) => {
-            Phase::WritingSpec(AgentState::Running)
+        | (BaseBranchCheck::BaseFailsWherePlanChanges, BaseBranchEvent::ReturnToPlan) => {
+            Phase::WritingPlan(AgentState::Running)
         }
         (
-            BaseBranchCheck::TestsRunning | BaseBranchCheck::BaseFailsWhereSpecChanges,
+            BaseBranchCheck::TestsRunning | BaseBranchCheck::BaseFailsWherePlanChanges,
             BaseBranchEvent::Passed { .. }
             | BaseBranchEvent::FailedInScope
             | BaseBranchEvent::FinishLineTestError
             | BaseBranchEvent::ProceedDespiteFailure { .. }
-            | BaseBranchEvent::ReturnToSpec,
+            | BaseBranchEvent::ReturnToPlan,
         ) => return Err(Refused::InvalidTransition),
     };
     Ok(CrewWork::InPhase(phase))

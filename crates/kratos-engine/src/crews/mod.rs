@@ -14,7 +14,7 @@ use crate::store_thread::StoreThread;
 
 pub use folders::{
     BuilderWorktree, CrewFolderError, CrewFolders, RoleCopy, RunFolder, builder_build_dir,
-    role_copy_dir, run_dir, run_spec_path,
+    role_copy_dir, run_dir, run_plan_path,
 };
 pub use restart::CrewRuns;
 pub use runner::{

@@ -269,17 +269,17 @@ async fn declare_done(rig: &TestRig, run_id: &CrewRunId, orchestrator: &Agent) {
 }
 
 #[tokio::test]
-async fn a_crew_writing_its_spec_waits_after_a_restart_and_finishes_once_resumed() {
+async fn a_crew_writing_its_plan_waits_after_a_restart_and_finishes_once_resumed() {
     let rig = TestRig::start(pass_command()).await;
     let (run_task, run_id, orchestrator) = launch_crew(&rig, Permission::FullAccess).await;
-    let spec_path = kratos_engine::crews::run_spec_path(&rig.kratos_home, &run_id);
-    fs::write(&spec_path, "# Half a spec\n").unwrap();
+    let plan_path = kratos_engine::crews::run_plan_path(&rig.kratos_home, &run_id);
+    fs::write(&plan_path, "# Half a plan\n").unwrap();
     emit_accept(&orchestrator.launch, &orchestrator.message).await;
 
     let rig = rig.crash_and_reopen(&run_task).await;
     assert_eq!(
         rig.paused_phase(&run_id).await,
-        Phase::WritingSpec(AgentState::Running)
+        Phase::WritingPlan(AgentState::Running)
     );
     rig.assert_nothing_launches(1).await;
 
@@ -303,7 +303,7 @@ async fn a_crew_writing_its_spec_waits_after_a_restart_and_finishes_once_resumed
         orchestrator.text
     );
     assert!(orchestrator.text.contains("Greet people."));
-    assert_eq!(fs::read_to_string(&spec_path).unwrap(), "# Half a spec\n");
+    assert_eq!(fs::read_to_string(&plan_path).unwrap(), "# Half a plan\n");
     orchestrator.dispatch(&rig, pass_command()).await;
     let builder = Agent::started(&rig, 2, CrewRole::Builder).await;
     assert!(!builder.text.contains(RESTARTED), "{}", builder.text);
@@ -677,20 +677,20 @@ async fn a_message_still_queued_at_the_restart_becomes_a_draft_and_the_feed_says
 }
 
 #[tokio::test]
-async fn a_spec_deleted_while_paused_is_written_back_from_the_saved_copy() {
+async fn a_plan_deleted_while_paused_is_written_back_from_the_saved_copy() {
     let rig = TestRig::start(pass_command()).await;
     let (run_task, run_id, orchestrator) = launch_crew(&rig, Permission::FullAccess).await;
-    let spec_path = kratos_engine::crews::run_spec_path(&rig.kratos_home, &run_id);
-    fs::write(&spec_path, "# Greet people\n").unwrap();
+    let plan_path = kratos_engine::crews::run_plan_path(&rig.kratos_home, &run_id);
+    fs::write(&plan_path, "# Greet people\n").unwrap();
     orchestrator.dispatch(&rig, pass_command()).await;
     Agent::started(&rig, 1, CrewRole::Builder).await;
 
     let rig = rig.crash_and_reopen(&run_task).await;
-    fs::remove_file(&spec_path).unwrap();
+    fs::remove_file(&plan_path).unwrap();
     assert_eq!(rig.resume_status(&run_id).await, 200);
     let builder = Agent::started(&rig, 2, CrewRole::Builder).await;
     assert!(builder.text.contains("# Greet people"), "{}", builder.text);
-    assert_eq!(fs::read_to_string(&spec_path).unwrap(), "# Greet people\n");
+    assert_eq!(fs::read_to_string(&plan_path).unwrap(), "# Greet people\n");
     rig.stop().await;
 }
 

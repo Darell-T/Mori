@@ -4,9 +4,9 @@ use kratos_crews::run::{
     AgentState, AutoCheckEvent, AutoCheckStatus, BaseBranchCheck, BaseBranchEvent, BlockerStatus,
     BoardPostId, BreakerTrip, BuilderQuestion, CrewMembers, CrewRun, CrewWork, DecisionEvent,
     DecisionQuestion, EndEvent, EndReason, FindingId, LandingEvent, LandingStep, NonEmpty,
-    PartEvent, PartId, PartRun, PartState, Phase, PhaseEvent, PhaseSnapshot, PrNumber, ProposalId,
-    Refused, RestartEvent, ReviewEvent, ReviewerNeverAsks, RosterSlotId, Round, RoundLimit,
-    RunEvent, RunState, SpecAnswer, SpecEvent, SpecQuestion, UserRequestId, apply,
+    PartEvent, PartId, PartRun, PartState, Phase, PhaseEvent, PhaseSnapshot, PlanAnswer, PlanEvent,
+    PlanQuestion, PrNumber, ProposalId, Refused, RestartEvent, ReviewEvent, ReviewerNeverAsks,
+    RosterSlotId, Round, RoundLimit, RunEvent, RunState, UserRequestId, apply,
 };
 use kratos_protocol::{ApprovalId, QuestionId, Timestamp};
 
@@ -72,7 +72,7 @@ fn declare_done_is_refused_outside_deciding_after_review() {
         run_in_phase(
             CrewMembers::OrchestratorBuilderAndReviewer,
             one(),
-            Phase::WritingSpec(AgentState::Running),
+            Phase::WritingPlan(AgentState::Running),
         ),
         run_in_phase(
             CrewMembers::OrchestratorBuilderAndReviewer,
@@ -274,7 +274,7 @@ fn a_follow_up_starts_with_its_own_limit_of_three() {
     assert_eq!(follow_up_no_pr.round_limit, RoundLimit::DEFAULT);
     assert_eq!(
         follow_up_no_pr.state,
-        RunState::NoPrYet(CrewWork::InPhase(Phase::WritingSpec(AgentState::Running)))
+        RunState::NoPrYet(CrewWork::InPhase(Phase::WritingPlan(AgentState::Running)))
     );
 
     let pr_open_with_limit_5 = CrewRun {
@@ -292,7 +292,7 @@ fn a_follow_up_starts_with_its_own_limit_of_three() {
         follow_up_pr_open.state,
         RunState::PrOpen {
             pr,
-            work: CrewWork::InPhase(Phase::WritingSpec(AgentState::Running)),
+            work: CrewWork::InPhase(Phase::WritingPlan(AgentState::Running)),
         }
     );
 }
@@ -306,9 +306,9 @@ fn stop_run_from_any_live_state_ends_and_keeps_the_phase_snapshot() {
             run_in_phase(
                 CrewMembers::OrchestratorBuilderAndReviewer,
                 one(),
-                Phase::WritingSpec(AgentState::Running),
+                Phase::WritingPlan(AgentState::Running),
             ),
-            PhaseSnapshot::WritingSpec,
+            PhaseSnapshot::WritingPlan,
         ),
         (
             run_in_phase(
@@ -436,13 +436,13 @@ fn stop_run_from_any_live_state_ends_and_keeps_the_phase_snapshot() {
 }
 
 #[test]
-fn approve_spec_is_refused_in_a_three_member_crew() {
+fn approve_plan_is_refused_in_a_three_member_crew() {
     let run = CrewRun::start(CrewMembers::OrchestratorBuilderAndReviewer, one());
     assert_eq!(
         apply(
             &run,
-            RunEvent::Phase(PhaseEvent::Spec(SpecEvent::AskQuestion(
-                SpecQuestion::ApproveSpec,
+            RunEvent::Phase(PhaseEvent::Plan(PlanEvent::AskQuestion(
+                PlanQuestion::ApprovePlan,
             ))),
         ),
         Err(Refused::OnlyInTwoMemberCrew)
@@ -464,20 +464,20 @@ fn declare_done_question_is_refused_in_a_three_member_crew() {
 }
 
 #[test]
-fn two_member_crew_accepts_approve_spec_and_declare_done_questions() {
+fn two_member_crew_accepts_approve_plan_and_declare_done_questions() {
     let run = CrewRun::start(CrewMembers::BuilderAndReviewer, one());
-    let awaiting_spec = apply(&run, RunEvent::Phase(PhaseEvent::Spec(SpecEvent::Ready))).unwrap();
+    let awaiting_plan = apply(&run, RunEvent::Phase(PhaseEvent::Plan(PlanEvent::Ready))).unwrap();
     assert_eq!(
-        awaiting_spec.state,
-        RunState::NoPrYet(CrewWork::InPhase(Phase::WritingSpec(AgentState::NeedsYou(
-            SpecQuestion::ApproveSpec
+        awaiting_plan.state,
+        RunState::NoPrYet(CrewWork::InPhase(Phase::WritingPlan(AgentState::NeedsYou(
+            PlanQuestion::ApprovePlan
         ),)))
     );
 
     let checking = apply(
-        &awaiting_spec,
-        RunEvent::Phase(PhaseEvent::Spec(SpecEvent::AnswerQuestion(
-            SpecAnswer::Approve,
+        &awaiting_plan,
+        RunEvent::Phase(PhaseEvent::Plan(PlanEvent::AnswerQuestion(
+            PlanAnswer::Approve,
         ))),
     )
     .unwrap();
@@ -620,71 +620,71 @@ fn stop_on_error_ends_live_and_breaker_runs_with_phase_snapshot() {
 fn waiting_for_user_transitions_and_resolves_across_phases() {
     let approval = UserRequestId::Approval(ApprovalId::new("a-1".to_owned()));
     let question = UserRequestId::Question(QuestionId::new("q-1".to_owned()));
-    let spec = CrewRun::start(CrewMembers::OrchestratorBuilderAndReviewer, one());
-    let spec_waiting = apply(
-        &spec,
-        RunEvent::Phase(PhaseEvent::Spec(SpecEvent::UserInputRequested {
+    let plan = CrewRun::start(CrewMembers::OrchestratorBuilderAndReviewer, one());
+    let plan_waiting = apply(
+        &plan,
+        RunEvent::Phase(PhaseEvent::Plan(PlanEvent::UserInputRequested {
             request: approval.clone(),
         })),
     )
     .unwrap();
     assert_eq!(
-        spec_waiting.state,
-        RunState::NoPrYet(CrewWork::InPhase(Phase::WritingSpec(
+        plan_waiting.state,
+        RunState::NoPrYet(CrewWork::InPhase(Phase::WritingPlan(
             AgentState::WaitingForUser(NonEmpty::singleton(approval.clone()))
         )))
     );
     assert_eq!(
         apply(
-            &spec_waiting,
-            RunEvent::Phase(PhaseEvent::Spec(SpecEvent::Ready))
+            &plan_waiting,
+            RunEvent::Phase(PhaseEvent::Plan(PlanEvent::Ready))
         ),
         Err(Refused::InvalidTransition)
     );
-    let spec_both = apply(
-        &spec_waiting,
-        RunEvent::Phase(PhaseEvent::Spec(SpecEvent::UserInputRequested {
+    let plan_both = apply(
+        &plan_waiting,
+        RunEvent::Phase(PhaseEvent::Plan(PlanEvent::UserInputRequested {
             request: question.clone(),
         })),
     )
     .unwrap();
     assert_eq!(
-        spec_both.state,
-        RunState::NoPrYet(CrewWork::InPhase(Phase::WritingSpec(
+        plan_both.state,
+        RunState::NoPrYet(CrewWork::InPhase(Phase::WritingPlan(
             AgentState::WaitingForUser(NonEmpty::new(approval.clone(), vec![question.clone()]))
         )))
     );
     let unknown = UserRequestId::Question(QuestionId::new("missing".to_owned()));
     assert_eq!(
         apply(
-            &spec_both,
-            RunEvent::Phase(PhaseEvent::Spec(SpecEvent::UserInputResolved {
+            &plan_both,
+            RunEvent::Phase(PhaseEvent::Plan(PlanEvent::UserInputResolved {
                 request: unknown
             }))
         ),
         Err(Refused::InvalidTransition)
     );
-    let spec_only_question = apply(
-        &spec_both,
-        RunEvent::Phase(PhaseEvent::Spec(SpecEvent::UserInputResolved {
+    let plan_only_question = apply(
+        &plan_both,
+        RunEvent::Phase(PhaseEvent::Plan(PlanEvent::UserInputResolved {
             request: approval.clone(),
         })),
     )
     .unwrap();
     assert_eq!(
-        spec_only_question.state,
-        RunState::NoPrYet(CrewWork::InPhase(Phase::WritingSpec(
+        plan_only_question.state,
+        RunState::NoPrYet(CrewWork::InPhase(Phase::WritingPlan(
             AgentState::WaitingForUser(NonEmpty::singleton(question.clone()))
         )))
     );
-    let spec_running = apply(
-        &spec_only_question,
-        RunEvent::Phase(PhaseEvent::Spec(SpecEvent::UserInputResolved {
+    let plan_running = apply(
+        &plan_only_question,
+        RunEvent::Phase(PhaseEvent::Plan(PlanEvent::UserInputResolved {
             request: question,
         })),
     )
     .unwrap();
-    assert_eq!(spec_running, spec);
+    assert_eq!(plan_running, plan);
 
     let r1 = Round::FIRST;
     let building = run_in_phase(
@@ -788,7 +788,7 @@ fn wait_for_other_crew_pr_is_accepted_only_when_finished() {
         run_in_phase(
             CrewMembers::OrchestratorBuilderAndReviewer,
             one(),
-            Phase::WritingSpec(AgentState::Running),
+            Phase::WritingPlan(AgentState::Running),
         ),
         run_in_phase(
             CrewMembers::OrchestratorBuilderAndReviewer,
@@ -980,9 +980,9 @@ fn parallel_builder_limit_and_single_merge_check_are_enforced() {
 }
 
 #[test]
-fn full_happy_path_from_writing_spec_through_landing_to_pr_merged() {
+fn full_happy_path_from_writing_plan_through_landing_to_pr_merged() {
     let run = CrewRun::start(CrewMembers::OrchestratorBuilderAndReviewer, one());
-    let run = apply(&run, RunEvent::Phase(PhaseEvent::Spec(SpecEvent::Ready))).unwrap();
+    let run = apply(&run, RunEvent::Phase(PhaseEvent::Plan(PlanEvent::Ready))).unwrap();
     let run = apply(
         &run,
         RunEvent::Phase(PhaseEvent::BaseBranch(BaseBranchEvent::Passed {
@@ -1094,7 +1094,7 @@ fn serde_round_trip_preserves_every_state_shape() {
         run_in_phase(
             CrewMembers::OrchestratorBuilderAndReviewer,
             one(),
-            Phase::WritingSpec(AgentState::PausedForUsageLimit {
+            Phase::WritingPlan(AgentState::PausedForUsageLimit {
                 resume: kratos_protocol::crews::UsageLimitResume::ResetTimeUnknown,
             }),
         ),
@@ -1165,14 +1165,14 @@ fn paused_for_usage_limit_tracks_resume_mode_and_refuses_user_requests() {
     let run = CrewRun::start(CrewMembers::OrchestratorBuilderAndReviewer, one());
     let waiting = apply(
         &run,
-        RunEvent::Phase(PhaseEvent::Spec(SpecEvent::UsageLimitHit {
+        RunEvent::Phase(PhaseEvent::Plan(PlanEvent::UsageLimitHit {
             resume: UsageLimitResume::ResetTimeUnknown,
         })),
     )
     .unwrap();
     assert_eq!(
         waiting.state,
-        RunState::NoPrYet(CrewWork::InPhase(Phase::WritingSpec(
+        RunState::NoPrYet(CrewWork::InPhase(Phase::WritingPlan(
             AgentState::PausedForUsageLimit {
                 resume: UsageLimitResume::ResetTimeUnknown,
             }
@@ -1180,14 +1180,14 @@ fn paused_for_usage_limit_tracks_resume_mode_and_refuses_user_requests() {
     );
     let at_ts = apply(
         &waiting,
-        RunEvent::Phase(PhaseEvent::Spec(SpecEvent::UsageLimitHit {
+        RunEvent::Phase(PhaseEvent::Plan(PlanEvent::UsageLimitHit {
             resume: UsageLimitResume::At(ts()),
         })),
     )
     .unwrap();
     assert_eq!(
         at_ts.state,
-        RunState::NoPrYet(CrewWork::InPhase(Phase::WritingSpec(
+        RunState::NoPrYet(CrewWork::InPhase(Phase::WritingPlan(
             AgentState::PausedForUsageLimit {
                 resume: UsageLimitResume::At(ts()),
             }
@@ -1196,14 +1196,14 @@ fn paused_for_usage_limit_tracks_resume_mode_and_refuses_user_requests() {
     let cont = ContinuationId::new("c-1".to_owned());
     let needs_you = apply(
         &at_ts,
-        RunEvent::Phase(PhaseEvent::Spec(SpecEvent::UsageLimitHit {
+        RunEvent::Phase(PhaseEvent::Plan(PlanEvent::UsageLimitHit {
             resume: UsageLimitResume::NeedsYou(cont.clone()),
         })),
     )
     .unwrap();
     assert_eq!(
         needs_you.state,
-        RunState::NoPrYet(CrewWork::InPhase(Phase::WritingSpec(
+        RunState::NoPrYet(CrewWork::InPhase(Phase::WritingPlan(
             AgentState::PausedForUsageLimit {
                 resume: UsageLimitResume::NeedsYou(cont),
             }
@@ -1211,19 +1211,19 @@ fn paused_for_usage_limit_tracks_resume_mode_and_refuses_user_requests() {
     );
     let refused = apply(
         &needs_you,
-        RunEvent::Phase(PhaseEvent::Spec(SpecEvent::UserInputRequested {
+        RunEvent::Phase(PhaseEvent::Plan(PlanEvent::UserInputRequested {
             request: UserRequestId::Approval(ApprovalId::new("a-1".to_owned())),
         })),
     );
     assert_eq!(refused, Err(Refused::InvalidTransition));
     let resumed = apply(
         &needs_you,
-        RunEvent::Phase(PhaseEvent::Spec(SpecEvent::UsageLimitResumed)),
+        RunEvent::Phase(PhaseEvent::Plan(PlanEvent::UsageLimitResumed)),
     )
     .unwrap();
     assert_eq!(
         resumed.state,
-        RunState::NoPrYet(CrewWork::InPhase(Phase::WritingSpec(AgentState::Running)))
+        RunState::NoPrYet(CrewWork::InPhase(Phase::WritingPlan(AgentState::Running)))
     );
 }
 

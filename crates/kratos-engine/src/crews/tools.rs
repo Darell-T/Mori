@@ -373,7 +373,7 @@ fn tool_allowed_in_run(tool: CrewTool, run: &CrewRun) -> bool {
     };
     match tool {
         CrewTool::SetContract | CrewTool::DispatchBuilder => {
-            matches!(phase, Phase::WritingSpec(_))
+            matches!(phase, Phase::WritingPlan(_))
         }
         CrewTool::Ready => matches!(
             phase,
@@ -818,7 +818,7 @@ pub(super) fn current_round(run: &CrewRun) -> Round {
         | Phase::AutoCheck { round, .. }
         | Phase::Reviewing { round, .. }
         | Phase::DecidingAfterReview { round, .. } => *round,
-        Phase::WritingSpec(_) | Phase::CheckingBaseBranch(_) | Phase::Landing(_) => Round::FIRST,
+        Phase::WritingPlan(_) | Phase::CheckingBaseBranch(_) | Phase::Landing(_) => Round::FIRST,
     }
 }
 

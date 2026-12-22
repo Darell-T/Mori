@@ -117,7 +117,7 @@ fn a_run_reopened_after_a_crash_is_in_the_same_state() {
 }
 
 #[test]
-fn every_spec_version_is_kept_in_order() {
+fn every_plan_version_is_kept_in_order() {
     let home = tempfile::tempdir().unwrap();
     let (run_id, v1, v2, v3) = {
         let mut store = Store::open(home.path()).unwrap();
@@ -125,21 +125,21 @@ fn every_spec_version_is_kept_in_order() {
         let run = store
             .create_crew_run(&sample_new_run(&workspace.id))
             .unwrap();
-        let v1 = store.record_spec_version(&run.id, "# Spec v1").unwrap();
-        let v2 = store.record_spec_version(&run.id, "# Spec v2").unwrap();
-        let v3 = store.record_spec_version(&run.id, "# Spec v3").unwrap();
+        let v1 = store.record_plan_version(&run.id, "# Plan v1").unwrap();
+        let v2 = store.record_plan_version(&run.id, "# Plan v2").unwrap();
+        let v3 = store.record_plan_version(&run.id, "# Plan v3").unwrap();
         (run.id, v1, v2, v3)
     };
 
     let reopened = Store::open(home.path()).unwrap();
-    let versions = reopened.spec_versions(&run_id).unwrap();
+    let versions = reopened.plan_versions(&run_id).unwrap();
     assert_eq!(versions, vec![v1, v2, v3]);
     assert_eq!(versions[0].version, NonZeroU32::new(1).unwrap());
     assert_eq!(versions[1].version, NonZeroU32::new(2).unwrap());
     assert_eq!(versions[2].version, NonZeroU32::new(3).unwrap());
-    assert_eq!(versions[0].markdown, "# Spec v1");
-    assert_eq!(versions[1].markdown, "# Spec v2");
-    assert_eq!(versions[2].markdown, "# Spec v3");
+    assert_eq!(versions[0].markdown, "# Plan v1");
+    assert_eq!(versions[1].markdown, "# Plan v2");
+    assert_eq!(versions[2].markdown, "# Plan v3");
     assert!(versions.iter().all(|v| v.run_id == run_id));
 }
 
@@ -400,10 +400,10 @@ fn unknown_crew_run_and_unknown_workspace_return_unknown_refusals() {
     );
     assert_unknown_run(store.contract_versions(&missing_run), &missing_run);
     assert_unknown_run(
-        store.record_spec_version(&missing_run, "# Spec"),
+        store.record_plan_version(&missing_run, "# Plan"),
         &missing_run,
     );
-    assert_unknown_run(store.spec_versions(&missing_run), &missing_run);
+    assert_unknown_run(store.plan_versions(&missing_run), &missing_run);
     assert_unknown_run(store.board_items(&missing_run), &missing_run);
     assert_unknown_run(store.crew_findings(&missing_run), &missing_run);
     assert_unknown_run(store.crew_feed(&missing_run), &missing_run);
@@ -517,7 +517,7 @@ fn a_saved_step_moves_with_the_run_and_marks_where_its_feed_begins() {
         .create_crew_run(&sample_new_run(&workspace.id))
         .unwrap();
     let first = store.crew_step(&run.id).unwrap();
-    assert_eq!(first.step, json!({ "kind": "write_spec" }));
+    assert_eq!(first.step, json!({ "kind": "write_plan" }));
     assert_eq!(first.starts_after, Seq::BEFORE_FIRST);
 
     let entry = NewFeedEntry {

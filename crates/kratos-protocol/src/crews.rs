@@ -269,7 +269,7 @@ impl CrewRun {
             members,
             round_limit: RoundLimit::DEFAULT,
             max_parallel_builders,
-            state: RunState::NoPrYet(CrewWork::InPhase(Phase::WritingSpec(AgentState::Running))),
+            state: RunState::NoPrYet(CrewWork::InPhase(Phase::WritingPlan(AgentState::Running))),
         }
     }
 }
@@ -390,7 +390,7 @@ pub enum CrewWork {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum Phase {
-    WritingSpec(AgentState<SpecQuestion>),
+    WritingPlan(AgentState<PlanQuestion>),
     CheckingBaseBranch(BaseBranchCheck),
     Building {
         round: Round,
@@ -413,7 +413,7 @@ pub enum Phase {
 impl Phase {
     pub fn snapshot(&self) -> PhaseSnapshot {
         match self {
-            Phase::WritingSpec(_) => PhaseSnapshot::WritingSpec,
+            Phase::WritingPlan(_) => PhaseSnapshot::WritingPlan,
             Phase::CheckingBaseBranch(_) => PhaseSnapshot::CheckingBaseBranch,
             Phase::Building { round, .. } => PhaseSnapshot::Building(*round),
             Phase::AutoCheck { round } => PhaseSnapshot::AutoCheck(*round),
@@ -480,8 +480,8 @@ pub enum ReviewerNeverAsks {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum SpecQuestion {
-    ApproveSpec,
+pub enum PlanQuestion {
+    ApprovePlan,
     NoTestCoversChangedCode,
 }
 
@@ -489,7 +489,7 @@ pub enum SpecQuestion {
 #[serde(rename_all = "snake_case")]
 pub enum BaseBranchCheck {
     TestsRunning,
-    BaseFailsWhereSpecChanges,
+    BaseFailsWherePlanChanges,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -540,7 +540,7 @@ pub enum EndReason {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum PhaseSnapshot {
-    WritingSpec,
+    WritingPlan,
     CheckingBaseBranch,
     Building(Round),
     AutoCheck(Round),

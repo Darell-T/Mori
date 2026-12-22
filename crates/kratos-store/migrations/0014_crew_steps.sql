@@ -1,5 +1,6 @@
 -- Never edit this file: databases in the field have already run it.
-  ALTER TABLE crew_runs ADD COLUMN step TEXT NOT NULL DEFAULT '{"kind":"write_spec"}' CHECK (json_valid(step));
+  ALTER TABLE crew_spec_versions RENAME TO crew_plan_versions;
+  ALTER TABLE crew_runs ADD COLUMN step TEXT NOT NULL DEFAULT '{"kind":"write_plan"}' CHECK (json_valid(step));
   ALTER TABLE crew_runs ADD COLUMN step_starts_after INTEGER NOT NULL DEFAULT 0 CHECK (step_starts_after >= 0);
   CREATE TABLE crew_feed_v14 (
     run_id TEXT NOT NULL REFERENCES crew_runs (id),

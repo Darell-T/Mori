@@ -245,7 +245,7 @@ async fn each_builder_worktree_gets_its_own_build_folder() {
 }
 
 #[tokio::test]
-async fn run_folder_rejects_path_traversal_and_preserves_existing_spec() {
+async fn run_folder_rejects_path_traversal_and_preserves_existing_plan() {
     let home: TempDir = tempfile::tempdir().unwrap();
     let repo: TempDir = tempfile::tempdir().unwrap();
     init_repo(repo.path());
@@ -285,50 +285,50 @@ async fn run_folder_rejects_path_traversal_and_preserves_existing_spec() {
     ));
 
     let opened = RunFolder::open(home.path(), &valid_run).unwrap();
-    opened.write_spec("# Existing spec\n").unwrap();
+    opened.write_plan("# Existing plan\n").unwrap();
     let reopened = RunFolder::open(home.path(), &valid_run).unwrap();
-    assert_eq!(reopened.read_spec().unwrap(), "# Existing spec\n");
+    assert_eq!(reopened.read_plan().unwrap(), "# Existing plan\n");
 
     drop(store);
     handle.join().unwrap();
 }
 
 #[test]
-fn run_folder_read_and_write_refuse_non_plain_spec() {
+fn run_folder_read_and_write_refuse_non_plain_plan() {
     let home: TempDir = tempfile::tempdir().unwrap();
     let run_id = CrewRunId::new("run-link".to_owned());
     let folder = RunFolder::open(home.path(), &run_id).unwrap();
-    let spec_path = folder.spec_path();
+    let plan_path = folder.plan_path();
     let secret = home.path().join("client-token");
     fs::write(&secret, "SECRET_TOKEN").unwrap();
 
-    assert!(!spec_path.exists());
-    assert!(folder.read_spec().is_err());
-    folder.write_spec("first").unwrap();
-    folder.write_spec("second").unwrap();
-    assert_eq!(folder.read_spec().unwrap(), "second");
-    fs::remove_file(&spec_path).unwrap();
+    assert!(!plan_path.exists());
+    assert!(folder.read_plan().is_err());
+    folder.write_plan("first").unwrap();
+    folder.write_plan("second").unwrap();
+    assert_eq!(folder.read_plan().unwrap(), "second");
+    fs::remove_file(&plan_path).unwrap();
 
-    fs::create_dir(&spec_path).unwrap();
+    fs::create_dir(&plan_path).unwrap();
     assert!(matches!(
-        folder.read_spec(),
+        folder.read_plan(),
         Err(CrewFolderError::NotPlainFile { .. })
     ));
     assert!(matches!(
-        folder.write_spec("overwrite"),
+        folder.write_plan("overwrite"),
         Err(CrewFolderError::NotPlainFile { .. })
     ));
-    fs::remove_dir(&spec_path).unwrap();
+    fs::remove_dir(&plan_path).unwrap();
 
     #[cfg(unix)]
     {
-        std::os::unix::fs::symlink(&secret, &spec_path).unwrap();
+        std::os::unix::fs::symlink(&secret, &plan_path).unwrap();
         assert!(matches!(
-            folder.read_spec(),
+            folder.read_plan(),
             Err(CrewFolderError::NotPlainFile { .. })
         ));
         assert!(matches!(
-            folder.write_spec("overwrite"),
+            folder.write_plan("overwrite"),
             Err(CrewFolderError::NotPlainFile { .. })
         ));
         assert_eq!(fs::read_to_string(&secret).unwrap(), "SECRET_TOKEN");
@@ -340,7 +340,7 @@ fn run_folder_read_and_write_refuse_non_plain_spec() {
         fs::create_dir(&secret_dir).unwrap();
         let output = Command::new("cmd")
             .args(["/C", "mklink", "/J"])
-            .arg(&spec_path)
+            .arg(&plan_path)
             .arg(&secret_dir)
             .output()
             .unwrap();
@@ -350,22 +350,22 @@ fn run_folder_read_and_write_refuse_non_plain_spec() {
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(matches!(
-            folder.read_spec(),
+            folder.read_plan(),
             Err(CrewFolderError::NotPlainFile { .. })
         ));
         assert!(matches!(
-            folder.write_spec("overwrite"),
+            folder.write_plan("overwrite"),
             Err(CrewFolderError::NotPlainFile { .. })
         ));
-        fs::remove_dir(&spec_path).unwrap();
+        fs::remove_dir(&plan_path).unwrap();
 
-        if std::os::windows::fs::symlink_file(&secret, &spec_path).is_ok() {
+        if std::os::windows::fs::symlink_file(&secret, &plan_path).is_ok() {
             assert!(matches!(
-                folder.read_spec(),
+                folder.read_plan(),
                 Err(CrewFolderError::NotPlainFile { .. })
             ));
             assert!(matches!(
-                folder.write_spec("overwrite"),
+                folder.write_plan("overwrite"),
                 Err(CrewFolderError::NotPlainFile { .. })
             ));
             assert_eq!(fs::read_to_string(&secret).unwrap(), "SECRET_TOKEN");

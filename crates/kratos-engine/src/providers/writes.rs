@@ -5,7 +5,7 @@ use kratos_protocol::crews::CrewRole;
 use kratos_protocol::{AskReason, Permission, ThreadSettings};
 
 use super::paths::{ProtectedFolders, resolve_destination, sandbox_may_write};
-use crate::crews::{ThreadKind, run_spec_path};
+use crate::crews::{ThreadKind, run_plan_path};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Destination {
@@ -31,7 +31,7 @@ pub(crate) fn destination(
     })
 }
 
-pub(crate) fn is_orchestrator_spec(
+pub(crate) fn is_orchestrator_plan(
     target: &Path,
     protected: &ProtectedFolders,
     kind: &ThreadKind,
@@ -42,8 +42,8 @@ pub(crate) fn is_orchestrator_spec(
     if member.role != CrewRole::Orchestrator {
         return false;
     }
-    let spec_path = run_spec_path(protected.kratos_home(), &member.run_id);
-    match (resolve_destination(target), resolve_destination(&spec_path)) {
+    let plan_path = run_plan_path(protected.kratos_home(), &member.run_id);
+    match (resolve_destination(target), resolve_destination(&plan_path)) {
         (Ok(actual), Ok(expected)) => actual == expected,
         _ => false,
     }

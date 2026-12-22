@@ -69,7 +69,7 @@ pub struct ContractVersion {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SpecVersion {
+pub struct PlanVersion {
     pub run_id: CrewRunId,
     pub version: NonZeroU32,
     pub markdown: String,
@@ -207,7 +207,7 @@ impl Store {
         for sql in [
             "DELETE FROM crew_members WHERE run_id = ?1",
             "DELETE FROM crew_feed WHERE run_id = ?1",
-            "DELETE FROM crew_spec_versions WHERE run_id = ?1",
+            "DELETE FROM crew_plan_versions WHERE run_id = ?1",
             "DELETE FROM crew_contract_versions WHERE run_id = ?1",
             "DELETE FROM crew_board_items WHERE run_id = ?1",
             "DELETE FROM crew_findings WHERE run_id = ?1",
@@ -423,11 +423,11 @@ impl Store {
             .map_err(Into::into)
     }
 
-    pub fn record_spec_version(
+    pub fn record_plan_version(
         &mut self,
         run_id: &CrewRunId,
         markdown: &str,
-    ) -> Result<SpecVersion, StoreError> {
+    ) -> Result<PlanVersion, StoreError> {
         let now = timestamp_now()?;
         let transaction = self
             .connection
@@ -435,16 +435,16 @@ impl Store {
         ensure_run_exists(&transaction, run_id)?;
         let version = next_version(
             &transaction,
-            "SELECT COALESCE(MAX(version), 0) + 1 FROM crew_spec_versions WHERE run_id = ?1",
+            "SELECT COALESCE(MAX(version), 0) + 1 FROM crew_plan_versions WHERE run_id = ?1",
             run_id,
         )?;
         transaction.execute(
-            "INSERT INTO crew_spec_versions (run_id, version, markdown, created_at)
+            "INSERT INTO crew_plan_versions (run_id, version, markdown, created_at)
              VALUES (?1, ?2, ?3, ?4)",
             params![run_id.as_str(), version.get(), markdown, now.as_str()],
         )?;
         transaction.commit()?;
-        Ok(SpecVersion {
+        Ok(PlanVersion {
             run_id: run_id.clone(),
             version,
             markdown: markdown.to_owned(),
@@ -452,13 +452,13 @@ impl Store {
         })
     }
 
-    pub fn spec_versions(&self, run_id: &CrewRunId) -> Result<Vec<SpecVersion>, StoreError> {
+    pub fn plan_versions(&self, run_id: &CrewRunId) -> Result<Vec<PlanVersion>, StoreError> {
         ensure_run_exists(&self.connection, run_id)?;
         let mut statement = self.connection.prepare(
             "SELECT run_id, version, markdown, created_at
-             FROM crew_spec_versions WHERE run_id = ?1 ORDER BY version",
+             FROM crew_plan_versions WHERE run_id = ?1 ORDER BY version",
         )?;
-        let rows = statement.query_map([run_id.as_str()], spec_from_row)?;
+        let rows = statement.query_map([run_id.as_str()], plan_from_row)?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(Into::into)
     }
@@ -904,8 +904,8 @@ fn contract_from_row(row: &Row<'_>) -> rusqlite::Result<ContractVersion> {
     })
 }
 
-fn spec_from_row(row: &Row<'_>) -> rusqlite::Result<SpecVersion> {
-    Ok(SpecVersion {
+fn plan_from_row(row: &Row<'_>) -> rusqlite::Result<PlanVersion> {
+    Ok(PlanVersion {
         run_id: CrewRunId::new(row.get(0)?),
         version: nonzero_u32_column(row, 1, "version")?,
         markdown: row.get(2)?,

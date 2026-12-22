@@ -962,10 +962,10 @@ async fn tools_are_refused_in_the_wrong_step_or_after_run_ended() {
     .await
     .unwrap();
     for (label, (body, is_error)) in [
-        ("ready in WritingSpec", wrong_step.0),
-        ("submit_review in WritingSpec", wrong_step.1),
-        ("send_back in WritingSpec", wrong_step.2),
-        ("declare_done in WritingSpec", wrong_step.3),
+        ("ready in WritingPlan", wrong_step.0),
+        ("submit_review in WritingPlan", wrong_step.1),
+        ("send_back in WritingPlan", wrong_step.2),
+        ("declare_done in WritingPlan", wrong_step.3),
     ] {
         assert!(is_error, "{label} should be refused: {body}");
     }
@@ -994,7 +994,7 @@ async fn tools_are_refused_in_the_wrong_step_or_after_run_ended() {
         &server.store,
         &fixture.run_id,
         kratos_protocol::crews::RunState::Ended {
-            ended_in: kratos_protocol::crews::PhaseSnapshot::WritingSpec,
+            ended_in: kratos_protocol::crews::PhaseSnapshot::WritingPlan,
             reason: kratos_protocol::crews::EndReason::StoppedByYou,
         },
     )

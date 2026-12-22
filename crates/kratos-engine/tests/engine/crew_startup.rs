@@ -40,7 +40,7 @@ fn the_engine_pauses_a_crew_that_was_working_when_it_last_stopped() {
     assert_eq!(
         store.crew_run(&run_id).unwrap().run.state,
         RunState::NoPrYet(CrewWork::PausedByRestart {
-            phase: Phase::WritingSpec(AgentState::Running)
+            phase: Phase::WritingPlan(AgentState::Running)
         })
     );
     let feed = store.crew_feed(&run_id).unwrap();

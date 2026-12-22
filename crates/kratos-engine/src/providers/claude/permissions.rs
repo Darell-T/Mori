@@ -415,7 +415,7 @@ fn file_action(
     let Some(target) = paths::expand(path, Path::new(folder), protected.home()) else {
         return Action::Invalid;
     };
-    if writes::is_orchestrator_spec(&target, protected, kind) {
+    if writes::is_orchestrator_plan(&target, protected, kind) {
         return Action::Free;
     }
     match writes::destination(&target, Path::new(folder), protected) {
@@ -453,14 +453,14 @@ mod tests {
     }
 
     #[test]
-    fn crew_roles_can_read_glob_and_grep_own_spec_and_copy_but_not_token_or_other_runs() {
+    fn crew_roles_can_read_glob_and_grep_own_plan_and_copy_but_not_token_or_other_runs() {
         let root = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(root.path()).unwrap();
         let kratos_home = base.join(".kratos");
         let run1_dir = kratos_home.join("crews").join("run-1");
         let run2_dir = kratos_home.join("crews").join("run-2");
-        let spec1 = run1_dir.join("spec.md");
-        let spec2 = run2_dir.join("spec.md");
+        let plan1 = run1_dir.join("plan.md");
+        let plan2 = run2_dir.join("plan.md");
         let token = kratos_home.join("client-token");
         let orch_copy = kratos_home
             .join("crew-copies")
@@ -487,8 +487,8 @@ mod tests {
         ] {
             std::fs::create_dir_all(dir).unwrap();
         }
-        std::fs::write(&spec1, "# Spec 1").unwrap();
-        std::fs::write(&spec2, "# Spec 2").unwrap();
+        std::fs::write(&plan1, "# Plan 1").unwrap();
+        std::fs::write(&plan2, "# Plan 2").unwrap();
         std::fs::write(&token, "secret").unwrap();
         std::fs::write(orch_copy.join("lib.rs"), "fn orch() {}").unwrap();
         std::fs::write(rev_copy.join("lib.rs"), "fn rev() {}").unwrap();
@@ -520,9 +520,9 @@ mod tests {
                 let folder_str = folder.to_string_lossy().into_owned();
 
                 let allowed_tools = [
-                    tool("Read", json!({ "file_path": spec1 })),
-                    tool("Glob", json!({ "pattern": "spec.md", "path": run1_dir })),
-                    tool("Grep", json!({ "pattern": "Spec", "path": spec1 })),
+                    tool("Read", json!({ "file_path": plan1 })),
+                    tool("Glob", json!({ "pattern": "plan.md", "path": run1_dir })),
+                    tool("Grep", json!({ "pattern": "Plan", "path": plan1 })),
                     tool("Read", json!({ "file_path": "lib.rs" })),
                     tool("Glob", json!({ "pattern": "*.rs" })),
                     tool("Grep", json!({ "pattern": "fn" })),
@@ -540,9 +540,9 @@ mod tests {
                     tool("Read", json!({ "file_path": token })),
                     tool("Glob", json!({ "pattern": "*token*", "path": kratos_home })),
                     tool("Grep", json!({ "pattern": "secret", "path": token })),
-                    tool("Read", json!({ "file_path": spec2 })),
-                    tool("Glob", json!({ "pattern": "spec.md", "path": run2_dir })),
-                    tool("Grep", json!({ "pattern": "Spec", "path": spec2 })),
+                    tool("Read", json!({ "file_path": plan2 })),
+                    tool("Glob", json!({ "pattern": "plan.md", "path": run2_dir })),
+                    tool("Grep", json!({ "pattern": "Plan", "path": plan2 })),
                     tool("Glob", json!({ "pattern": "**/*", "path": kratos_home })),
                 ];
                 for req in denied_tools {
@@ -571,7 +571,7 @@ mod tests {
             }
 
             let normal_act = action(
-                &tool("Read", json!({ "file_path": spec1 })),
+                &tool("Read", json!({ "file_path": plan1 })),
                 &builder_wt.to_string_lossy(),
                 &protected,
                 &ThreadKind::Normal,
