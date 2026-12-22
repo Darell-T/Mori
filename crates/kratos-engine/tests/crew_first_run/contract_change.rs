@@ -120,7 +120,11 @@ async fn saved_test_commands(rig: &TestRig, run_id: &CrewRunId) -> Vec<String> {
         .collect()
 }
 
-async fn feed_texts(rig: &TestRig, run_id: &CrewRunId, kind: CrewFeedKind) -> Vec<String> {
+pub(super) async fn feed_texts(
+    rig: &TestRig,
+    run_id: &CrewRunId,
+    kind: CrewFeedKind,
+) -> Vec<String> {
     let lookup = run_id.clone();
     let feed = rig
         .ctx
@@ -134,7 +138,13 @@ async fn feed_texts(rig: &TestRig, run_id: &CrewRunId, kind: CrewFeedKind) -> Ve
         .collect()
 }
 
-async fn assert_refused(rig: &TestRig, agent: &Agent, tool: &str, arguments: Value, why: &str) {
+pub(super) async fn assert_refused(
+    rig: &TestRig,
+    agent: &Agent,
+    tool: &str,
+    arguments: Value,
+    why: &str,
+) {
     let (status, body) = rig
         .call_crew_tool_raw(&agent.launch.thread_id(), tool, arguments)
         .await;

@@ -4,7 +4,7 @@ use kratos_protocol::crews::{
     AgentState, ContractAnswer, ContractAnswerRequest, CrewFeedKind, CrewRole, CrewRun, CrewRunId,
     CrewWork, DecisionQuestion, Phase, ProposalId, RunState,
 };
-use kratos_store::{ContractWrite, StoredCrewRun};
+use kratos_store::{ContractWrite, CrewMemberRecord, ProviderThread, StoredCrewRun};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -71,11 +71,10 @@ impl ContractChange {
     }
 }
 
-pub(super) async fn save_answer(
+pub(super) async fn members_ready_for_answer(
     ctx: &CrewRunContext,
     run_id: &CrewRunId,
-    request: ContractAnswerRequest,
-) -> Result<StoredCrewRun, CrewRunnerError> {
+) -> Result<Vec<(CrewMemberRecord, ProviderThread)>, CrewRunnerError> {
     let lookup = run_id.clone();
     let stored = ctx.store.call(move |store| store.crew_run(&lookup)).await?;
     if is_paused_by_restart(&stored.run) {
@@ -84,11 +83,19 @@ pub(super) async fn save_answer(
     if ctx.crew_tools.is_driving(run_id) {
         return Err(CrewRunnerError::AgentBusy(CrewRole::Orchestrator));
     }
+    members_ready_to_continue(ctx, run_id).await
+}
+
+pub(super) async fn save_answer(
+    ctx: &CrewRunContext,
+    run_id: &CrewRunId,
+    request: ContractAnswerRequest,
+) -> Result<StoredCrewRun, CrewRunnerError> {
+    let members = members_ready_for_answer(ctx, run_id).await?;
     let (step, _) = saved_step(ctx, run_id, StepStart::Fresh).await?;
     let CrewStep::AskAboutContract(ContractQuestion { proposal, decision }) = step else {
         return Err(CrewRunnerError::QuestionClosed);
     };
-    let members = members_ready_to_continue(ctx, run_id).await?;
     let (saved, contract_change, test_command, summary) = match request.answer {
         ContractAnswer::Approve => (
             ContractWrite::NewVersion(json!(proposal.contract)),

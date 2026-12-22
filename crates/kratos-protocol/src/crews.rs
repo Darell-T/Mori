@@ -1,5 +1,6 @@
 #![deny(clippy::indexing_slicing)]
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::num::{NonZeroU8, NonZeroU32};
 use std::str::FromStr;
@@ -255,9 +256,60 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for NonEmpty<T> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopRule {
+    BlockersIncreased,
+    BlockerSurvivedTwoRounds,
+    NoBlockerResolved,
+}
+
+impl StopRule {
+    pub const ALL: [StopRule; 3] = [
+        StopRule::BlockersIncreased,
+        StopRule::BlockerSurvivedTwoRounds,
+        StopRule::NoBlockerResolved,
+    ];
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecurityLook {
+    #[default]
+    WhenRisky,
+    Always,
+    Never,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CrewRules {
+    pub rounds_before_asking: RoundLimit,
+    pub failed_checks_before_asking: NonZeroU8,
+    pub disputes_before_asking: NonZeroU8,
+    pub stop_early_when: BTreeSet<StopRule>,
+    pub security_look: SecurityLook,
+}
+
+impl Default for CrewRules {
+    fn default() -> CrewRules {
+        const TWO: NonZeroU8 = NonZeroU8::new(2).expect("2 is non-zero");
+        const THREE: NonZeroU8 = NonZeroU8::new(3).expect("3 is non-zero");
+        CrewRules {
+            rounds_before_asking: RoundLimit::DEFAULT,
+            failed_checks_before_asking: THREE,
+            disputes_before_asking: TWO,
+            stop_early_when: BTreeSet::from(StopRule::ALL),
+            security_look: SecurityLook::WhenRisky,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CrewRun {
     pub members: CrewMembers,
+    #[serde(default)]
+    pub rules: CrewRules,
     pub round_limit: RoundLimit,
     pub max_parallel_builders: NonZeroU8,
     pub state: RunState,
@@ -265,9 +317,18 @@ pub struct CrewRun {
 
 impl CrewRun {
     pub fn start(members: CrewMembers, max_parallel_builders: NonZeroU8) -> CrewRun {
+        CrewRun::start_with_rules(members, max_parallel_builders, CrewRules::default())
+    }
+
+    pub fn start_with_rules(
+        members: CrewMembers,
+        max_parallel_builders: NonZeroU8,
+        rules: CrewRules,
+    ) -> CrewRun {
         CrewRun {
             members,
-            round_limit: RoundLimit::DEFAULT,
+            round_limit: rules.rounds_before_asking,
+            rules,
             max_parallel_builders,
             state: RunState::NoPrYet(CrewWork::InPhase(Phase::WritingPlan(AgentState::Running))),
         }
@@ -336,7 +397,22 @@ named_kinds!(CrewFeedKind {
     SubmitReview = "submit_review",
     PausedByRestart = "paused_by_restart",
     ResumedByUser = "resumed_by_user",
+    DisputeFinding = "dispute_finding",
 });
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DisputeRuling {
+    FixIt,
+    LeaveIt,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DisputeRulingRequest {
+    pub finding_id: FindingId,
+    pub ruling: DisputeRuling,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -627,6 +703,7 @@ mod tests {
                 "submit_review",
                 "paused_by_restart",
                 "resumed_by_user",
+                "dispute_finding",
             ]
         );
         let board_names: Vec<&str> = CrewBoardKind::ALL

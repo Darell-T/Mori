@@ -1,3 +1,5 @@
+use kratos_protocol::crews::CrewRules;
+
 use super::*;
 
 pub(super) type RunTask = tokio::task::JoinHandle<Result<CrewRunResult, CrewRunnerError>>;
@@ -233,8 +235,12 @@ impl Agent {
 }
 
 async fn launch_crew(rig: &TestRig, permission: Permission) -> (RunTask, CrewRunId, Agent) {
-    let ctx = rig.ctx.clone();
     let config = rig.launch_config_with_permission("Greet people.", "greet", permission);
+    launch_config(rig, config).await
+}
+
+async fn launch_config(rig: &TestRig, config: CrewLaunchConfig) -> (RunTask, CrewRunId, Agent) {
+    let ctx = rig.ctx.clone();
     let run_task = tokio::spawn(async move { CrewRunner::start_and_run(&ctx, config).await });
     let orchestrator = Agent::started(rig, 0, CrewRole::Orchestrator).await;
     let (run_id, _) = rig.role_of(&orchestrator.launch.thread_id()).await;
@@ -246,7 +252,18 @@ pub(super) async fn crew_with_builder(
     test_command: &str,
     permission: Permission,
 ) -> (RunTask, CrewRunId, Agent, Agent) {
-    let (run_task, run_id, orchestrator) = launch_crew(rig, permission).await;
+    crew_with_rules(rig, test_command, permission, CrewRules::default()).await
+}
+
+pub(super) async fn crew_with_rules(
+    rig: &TestRig,
+    test_command: &str,
+    permission: Permission,
+    rules: CrewRules,
+) -> (RunTask, CrewRunId, Agent, Agent) {
+    let config = rig.launch_config_with_permission("Greet people.", "greet", permission);
+    let config = CrewLaunchConfig { rules, ..config };
+    let (run_task, run_id, orchestrator) = launch_config(rig, config).await;
     orchestrator.dispatch(rig, test_command).await;
     let builder = Agent::started(rig, 1, CrewRole::Builder).await;
     (run_task, run_id, orchestrator, builder)

@@ -27,11 +27,11 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use kratos_protocol::routes::{
     APPROVAL, CLAUDE_CLI, CLAUDE_CLI_UPDATE, CONTINUATION_SCHEDULE, CREW_CONTRACT_ANSWER,
-    CREW_MCP_CALL, CREW_MCP_TOOLS, CREW_RESUME, EVENTS, HEALTH, MESSAGE, MESSAGE_DISCARD,
-    MESSAGE_RETRY, MESSAGE_STEER, QUESTION, THREAD, THREAD_ARCHIVE, THREAD_COMMIT, THREAD_DIFF,
-    THREAD_EVENTS, THREAD_HANDOFF, THREAD_MESSAGES, THREAD_PULL_REQUEST, THREAD_RESUME,
-    THREAD_SETTINGS, THREAD_SKILLS, THREAD_STOP, THREADS, TOOL_RULES, USAGE, WORKSPACE_WORKTREES,
-    WORKSPACES,
+    CREW_DISPUTE_RULING, CREW_MCP_CALL, CREW_MCP_TOOLS, CREW_RESUME, EVENTS, HEALTH, MESSAGE,
+    MESSAGE_DISCARD, MESSAGE_RETRY, MESSAGE_STEER, QUESTION, THREAD, THREAD_ARCHIVE, THREAD_COMMIT,
+    THREAD_DIFF, THREAD_EVENTS, THREAD_HANDOFF, THREAD_MESSAGES, THREAD_PULL_REQUEST,
+    THREAD_RESUME, THREAD_SETTINGS, THREAD_SKILLS, THREAD_STOP, THREADS, TOOL_RULES, USAGE,
+    WORKSPACE_WORKTREES, WORKSPACES,
 };
 use kratos_protocol::{ErrorBody, Health, MessageId, Provider, ThreadId};
 use kratos_store::{ProviderThread, Refusal, StoreError};
@@ -245,6 +245,7 @@ fn user_routes() -> Router<ServerState> {
         .route(THREAD_RESUME, post(agents::resume))
         .route(CREW_RESUME, post(crews::resume))
         .route(CREW_CONTRACT_ANSWER, post(crews::answer_contract))
+        .route(CREW_DISPUTE_RULING, post(crews::rule_on_dispute))
         .route(THREAD_ARCHIVE, post(threads::archive_thread))
         .route(THREAD_HANDOFF, post(handoff::hand_off))
         .route(THREAD_DIFF, get(work::diff))

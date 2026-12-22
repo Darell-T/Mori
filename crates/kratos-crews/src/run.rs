@@ -87,6 +87,7 @@ pub enum DecisionEvent {
     },
     AskQuestion(DecisionQuestion),
     AnswerQuestion,
+    AskReviewer,
     DeclareDone {
         auto_check: AutoCheckStatus,
         blockers: BlockerStatus,
@@ -218,6 +219,7 @@ fn with_work(
     };
     Ok(CrewRun {
         members: run.members,
+        rules: run.rules.clone(),
         round_limit,
         max_parallel_builders: run.max_parallel_builders,
         state,
@@ -243,6 +245,7 @@ fn apply_end(run: &CrewRun, end: EndEvent) -> Result<CrewRun, Refused> {
 fn end_run(run: &CrewRun, ended_in: PhaseSnapshot, reason: EndReason) -> CrewRun {
     CrewRun {
         members: run.members,
+        rules: run.rules.clone(),
         round_limit: run.round_limit,
         max_parallel_builders: run.max_parallel_builders,
         state: RunState::Ended { ended_in, reason },
@@ -306,6 +309,7 @@ fn apply_open_pr(run: &CrewRun, pr: PrNumber) -> Result<CrewRun, Refused> {
     match &run.state {
         RunState::NoPrYet(CrewWork::Finished) => Ok(CrewRun {
             members: run.members,
+            rules: run.rules.clone(),
             round_limit: run.round_limit,
             max_parallel_builders: run.max_parallel_builders,
             state: RunState::PrOpen {
@@ -328,6 +332,7 @@ fn apply_pr_merged(run: &CrewRun) -> Result<CrewRun, Refused> {
             work: CrewWork::Finished,
         } => Ok(CrewRun {
             members: run.members,
+            rules: run.rules.clone(),
             round_limit: run.round_limit,
             max_parallel_builders: run.max_parallel_builders,
             state: RunState::PrMerged { pr: *pr },
@@ -344,6 +349,7 @@ fn apply_wait_for_other_pr(run: &CrewRun, other_crew_pr: PrNumber) -> Result<Cre
     match &run.state {
         RunState::NoPrYet(CrewWork::Finished) => Ok(CrewRun {
             members: run.members,
+            rules: run.rules.clone(),
             round_limit: run.round_limit,
             max_parallel_builders: run.max_parallel_builders,
             state: RunState::WaitingForOtherCrewPr { other_crew_pr },
@@ -360,6 +366,7 @@ fn apply_other_pr_merged(run: &CrewRun) -> Result<CrewRun, Refused> {
     match &run.state {
         RunState::WaitingForOtherCrewPr { .. } => Ok(CrewRun {
             members: run.members,
+            rules: run.rules.clone(),
             round_limit: run.round_limit,
             max_parallel_builders: run.max_parallel_builders,
             state: RunState::NoPrYet(CrewWork::InPhase(Phase::Landing(
@@ -376,7 +383,7 @@ fn apply_other_pr_merged(run: &CrewRun) -> Result<CrewRun, Refused> {
 fn apply_start_follow_up(run: &CrewRun) -> Result<CrewRun, Refused> {
     with_work(run, Refused::InvalidTransition, |work| match work {
         CrewWork::Finished => Ok((
-            RoundLimit::DEFAULT,
+            run.rules.rounds_before_asking,
             CrewWork::InPhase(Phase::WritingPlan(AgentState::Running)),
         )),
         CrewWork::InPhase(_)
@@ -968,10 +975,17 @@ fn apply_deciding(
         DecisionEvent::AskQuestion(question) => {
             apply_decision_question(run.members, round, decider, question)
         }
+        DecisionEvent::AskReviewer if can_decide(decider) => {
+            Ok(CrewWork::InPhase(Phase::Reviewing {
+                round,
+                reviewer: AgentState::Running,
+            }))
+        }
         other @ (DecisionEvent::UsageLimitHit { .. }
         | DecisionEvent::UsageLimitResumed
         | DecisionEvent::UserInputRequested { .. }
         | DecisionEvent::UserInputResolved { .. }
+        | DecisionEvent::AskReviewer
         | DecisionEvent::AnswerQuestion) => Ok(CrewWork::InPhase(Phase::DecidingAfterReview {
             round,
             decider: apply_decision_agent(decider, other)?,
@@ -990,6 +1004,7 @@ fn apply_decision_agent(
         DecisionEvent::UserInputResolved { request } => resolve_user_input(decider, &request),
         DecisionEvent::AnswerQuestion => answer_agent(decider),
         DecisionEvent::AskQuestion(_)
+        | DecisionEvent::AskReviewer
         | DecisionEvent::DeclareDone { .. }
         | DecisionEvent::SendBack { .. } => Err(Refused::InvalidTransition),
     }

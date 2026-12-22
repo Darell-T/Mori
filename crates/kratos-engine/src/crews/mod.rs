@@ -1,6 +1,7 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
 mod contract_change;
+mod disputes;
 pub mod folders;
 pub mod prompts;
 pub mod restart;

@@ -4,7 +4,8 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use kratos_protocol::crews::{
-    ContractAnswerRequest, CrewRunId, CrewToolOutcome, CrewToolRequest, McpToolCatalog,
+    ContractAnswerRequest, CrewRunId, CrewToolOutcome, CrewToolRequest, DisputeRulingRequest,
+    McpToolCatalog,
 };
 
 use super::acting;
@@ -29,6 +30,17 @@ pub(super) async fn answer_contract(
     let request: ContractAnswerRequest = read_json(body).await?;
     let answered = state.crew_runs.answer_contract(run_id, request).await?;
     Ok(json_reply(StatusCode::OK, &answered.run))
+}
+
+pub(super) async fn rule_on_dispute(
+    State(state): State<ServerState>,
+    id: Result<Path<CrewRunId>, PathRejection>,
+    body: Body,
+) -> Result<Response, ApiError> {
+    let run_id = path(id)?;
+    let request: DisputeRulingRequest = read_json(body).await?;
+    let ruled = state.crew_runs.rule_on_dispute(run_id, request).await?;
+    Ok(json_reply(StatusCode::OK, &ruled.run))
 }
 
 pub(super) async fn mcp_tools(

@@ -142,6 +142,7 @@ pub(super) async fn run_lane_in(rig: RealRig, lane: Lane<'_>, time_limit: Durati
         prompt: lane.prompt.to_owned(),
         crew_branch: lane.name.to_owned(),
         permission: lane.permission,
+        rules: kratos_protocol::crews::CrewRules::default(),
         orchestrator: of("orchestrator", CrewRole::Orchestrator, lane.makers),
         builder: of("builder", CrewRole::Builder, lane.makers),
         reviewer: of("reviewer", CrewRole::Reviewer, lane.reviewer),

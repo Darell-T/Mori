@@ -6,6 +6,8 @@
 mod common;
 #[path = "crew_first_run/contract_change.rs"]
 mod contract_change;
+#[path = "crew_first_run/disputes.rs"]
+mod disputes;
 #[path = "crew_first_run/restart.rs"]
 mod restart;
 
@@ -307,6 +309,7 @@ impl TestRig {
             prompt: prompt.to_owned(),
             crew_branch: branch.to_owned(),
             permission,
+            rules: kratos_protocol::crews::CrewRules::default(),
             orchestrator: role("orchestrator", CrewRole::Orchestrator, "claude-opus-4-6"),
             builder: role("builder", CrewRole::Builder, "claude-sonnet-4-6"),
             reviewer: role("reviewer", CrewRole::Reviewer, "claude-haiku-4-5"),
@@ -326,6 +329,7 @@ impl TestRig {
             prompt: prompt.to_owned(),
             crew_branch: branch.to_owned(),
             permission,
+            rules: kratos_protocol::crews::CrewRules::default(),
             orchestrator: role_with_provider(
                 "orchestrator",
                 CrewRole::Orchestrator,
@@ -773,7 +777,8 @@ fn measured(seconds: u64) -> String {
 
 fn sample_finding(problem: &str) -> Value {
     json!({
-        "severity": "important",
+        "severity": "blocker",
+        "impact": "people see the wrong text",
         "kind": "bug",
         "class": "logic",
         "location": { "path": "app.txt", "line": 1 },
@@ -2639,7 +2644,8 @@ async fn orchestrator_approval_emits_only_one_decision_event_on_crew_thread() {
 async fn send_back_at_round_limit_pauses_by_breaker_instead_of_stopping_on_error() {
     let rig = TestRig::start(pass_command()).await;
     let ctx = rig.ctx.clone();
-    let config = rig.launch_config("Reach the 3-round limit.", "round-limit");
+    let mut config = rig.launch_config("Reach the 3-round limit.", "round-limit");
+    config.rules.stop_early_when.clear();
     let mut run_task = tokio::spawn(async move { CrewRunner::start_and_run(&ctx, config).await });
 
     let orch_launch = rig.wait_launch(0, &mut run_task).await;

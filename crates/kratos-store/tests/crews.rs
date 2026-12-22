@@ -2,8 +2,8 @@ use std::num::{NonZeroU8, NonZeroU32};
 
 use kratos_protocol::crews::{
     AgentState, BoardPostId, BreakerTrip, CrewBoardKind, CrewFeedKind, CrewMembers, CrewRole,
-    CrewRun, CrewRunId, CrewWork, FindingId, NonEmpty, PartId, PartRun, PartState, Phase,
-    PhaseSnapshot, PrNumber, RosterSlotId, Round, RoundLimit, RunState,
+    CrewRules, CrewRun, CrewRunId, CrewWork, FindingId, NonEmpty, PartId, PartRun, PartState,
+    Phase, PhaseSnapshot, PrNumber, RosterSlotId, Round, RoundLimit, RunState,
 };
 use kratos_protocol::{CreateThread, CreateWorkspace, Seq, Thread, Workspace, WorkspaceId};
 use kratos_store::{
@@ -64,6 +64,7 @@ fn a_run_reopened_after_a_crash_is_in_the_same_state() {
             .unwrap();
         let paused_run = CrewRun {
             members: CrewMembers::OrchestratorBuilderAndReviewer,
+            rules: CrewRules::default(),
             round_limit: RoundLimit::new(4).unwrap(),
             max_parallel_builders: NonZeroU8::MIN,
             state: RunState::PrOpen {
@@ -85,6 +86,7 @@ fn a_run_reopened_after_a_crash_is_in_the_same_state() {
             .unwrap();
         let building_run = CrewRun {
             members: CrewMembers::BuilderAndReviewer,
+            rules: CrewRules::default(),
             round_limit: RoundLimit::DEFAULT,
             max_parallel_builders: NonZeroU8::new(2).unwrap(),
             state: RunState::NoPrYet(CrewWork::InPhase(Phase::Building {
@@ -253,7 +255,7 @@ fn members_contracts_board_findings_and_feed_survive_reopening() {
             )
             .unwrap();
         assert_eq!(f1_updated.created_at, f1_initial.created_at);
-        assert_eq!(f1_updated.round, f1_initial.round);
+        assert_eq!(f1_updated.round, Round::new(2).unwrap());
         let f2 = store
             .upsert_crew_finding(
                 &run.id,

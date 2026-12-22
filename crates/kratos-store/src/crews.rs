@@ -311,6 +311,22 @@ impl Store {
         })
     }
 
+    pub fn transition_crew_run_with_findings<E>(
+        &mut self,
+        run_id: &CrewRunId,
+        findings: &[NewCrewFinding],
+        entry: &NewFeedEntry,
+        transition: impl FnOnce(&CrewRun) -> Result<CrewRun, E>,
+    ) -> Result<Result<StoredCrewRun, E>, StoreError> {
+        let now = timestamp_now()?;
+        self.change_crew_run(run_id, transition, |transaction| {
+            for finding in findings {
+                upsert_finding_in_tx(transaction, run_id, finding, &now)?;
+            }
+            insert_feed_entry(transaction, run_id, entry, &now).map(drop)
+        })
+    }
+
     pub fn transition_crew_run_with_feed<E>(
         &mut self,
         run_id: &CrewRunId,
@@ -552,7 +568,7 @@ impl Store {
         Ok(saved)
     }
 
-    pub fn commit_crew_review(
+    pub fn save_crew_findings(
         &mut self,
         run_id: &CrewRunId,
         findings: &[NewCrewFinding],
@@ -734,6 +750,7 @@ fn upsert_finding_in_tx(
         "INSERT INTO crew_findings (run_id, finding_id, round, payload, created_at, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?5)
          ON CONFLICT (run_id, finding_id) DO UPDATE SET
+           round = excluded.round,
            payload = excluded.payload,
            updated_at = excluded.updated_at
          RETURNING round, created_at",

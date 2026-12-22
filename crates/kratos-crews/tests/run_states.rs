@@ -2,11 +2,11 @@ use std::num::NonZeroU8;
 
 use kratos_crews::run::{
     AgentState, AutoCheckEvent, AutoCheckStatus, BaseBranchCheck, BaseBranchEvent, BlockerStatus,
-    BoardPostId, BreakerTrip, BuilderQuestion, CrewMembers, CrewRun, CrewWork, DecisionEvent,
-    DecisionQuestion, EndEvent, EndReason, FindingId, LandingEvent, LandingStep, NonEmpty,
-    PartEvent, PartId, PartRun, PartState, Phase, PhaseEvent, PhaseSnapshot, PlanAnswer, PlanEvent,
-    PlanQuestion, PrNumber, ProposalId, Refused, RestartEvent, ReviewEvent, ReviewerNeverAsks,
-    RosterSlotId, Round, RoundLimit, RunEvent, RunState, UserRequestId, apply,
+    BoardPostId, BreakerTrip, BuilderQuestion, CrewMembers, CrewRules, CrewRun, CrewWork,
+    DecisionEvent, DecisionQuestion, EndEvent, EndReason, FindingId, LandingEvent, LandingStep,
+    NonEmpty, PartEvent, PartId, PartRun, PartState, Phase, PhaseEvent, PhaseSnapshot, PlanAnswer,
+    PlanEvent, PlanQuestion, PrNumber, ProposalId, Refused, RestartEvent, ReviewEvent,
+    ReviewerNeverAsks, RosterSlotId, Round, RoundLimit, RunEvent, RunState, UserRequestId, apply,
 };
 use kratos_protocol::{ApprovalId, QuestionId, Timestamp};
 
@@ -44,6 +44,7 @@ fn declare_done(auto_check: AutoCheckStatus, blockers: BlockerStatus) -> RunEven
 fn run_in_phase(members: CrewMembers, max_parallel: NonZeroU8, phase: Phase) -> CrewRun {
     CrewRun {
         members,
+        rules: CrewRules::default(),
         round_limit: RoundLimit::DEFAULT,
         max_parallel_builders: max_parallel,
         state: RunState::NoPrYet(CrewWork::InPhase(phase)),
@@ -107,12 +108,14 @@ fn declare_done_is_refused_outside_deciding_after_review() {
         ),
         CrewRun {
             members: CrewMembers::OrchestratorBuilderAndReviewer,
+            rules: CrewRules::default(),
             round_limit: RoundLimit::DEFAULT,
             max_parallel_builders: one(),
             state: RunState::NoPrYet(CrewWork::Finished),
         },
         CrewRun {
             members: CrewMembers::OrchestratorBuilderAndReviewer,
+            rules: CrewRules::default(),
             round_limit: RoundLimit::DEFAULT,
             max_parallel_builders: one(),
             state: RunState::NoPrYet(CrewWork::PausedByBreaker {
@@ -122,6 +125,7 @@ fn declare_done_is_refused_outside_deciding_after_review() {
         },
         CrewRun {
             members: CrewMembers::OrchestratorBuilderAndReviewer,
+            rules: CrewRules::default(),
             round_limit: RoundLimit::DEFAULT,
             max_parallel_builders: one(),
             state: RunState::Ended {
@@ -266,6 +270,7 @@ fn a_follow_up_starts_with_its_own_limit_of_three() {
     let pr = PrNumber::new(42).unwrap();
     let ready_with_limit_4 = CrewRun {
         members: CrewMembers::OrchestratorBuilderAndReviewer,
+        rules: CrewRules::default(),
         round_limit: RoundLimit::new(4).unwrap(),
         max_parallel_builders: one(),
         state: RunState::NoPrYet(CrewWork::Finished),
@@ -279,6 +284,7 @@ fn a_follow_up_starts_with_its_own_limit_of_three() {
 
     let pr_open_with_limit_5 = CrewRun {
         members: CrewMembers::OrchestratorBuilderAndReviewer,
+        rules: CrewRules::default(),
         round_limit: RoundLimit::new(5).unwrap(),
         max_parallel_builders: one(),
         state: RunState::PrOpen {
@@ -370,6 +376,7 @@ fn stop_run_from_any_live_state_ends_and_keeps_the_phase_snapshot() {
         (
             CrewRun {
                 members: CrewMembers::OrchestratorBuilderAndReviewer,
+                rules: CrewRules::default(),
                 round_limit: RoundLimit::DEFAULT,
                 max_parallel_builders: one(),
                 state: RunState::NoPrYet(CrewWork::PausedByBreaker {
@@ -382,6 +389,7 @@ fn stop_run_from_any_live_state_ends_and_keeps_the_phase_snapshot() {
         (
             CrewRun {
                 members: CrewMembers::OrchestratorBuilderAndReviewer,
+                rules: CrewRules::default(),
                 round_limit: RoundLimit::DEFAULT,
                 max_parallel_builders: one(),
                 state: RunState::PrOpen {
@@ -411,6 +419,7 @@ fn stop_run_from_any_live_state_ends_and_keeps_the_phase_snapshot() {
 
     let already_ended = CrewRun {
         members: CrewMembers::OrchestratorBuilderAndReviewer,
+        rules: CrewRules::default(),
         round_limit: RoundLimit::DEFAULT,
         max_parallel_builders: one(),
         state: RunState::Ended {
@@ -425,6 +434,7 @@ fn stop_run_from_any_live_state_ends_and_keeps_the_phase_snapshot() {
 
     let merged = CrewRun {
         members: CrewMembers::OrchestratorBuilderAndReviewer,
+        rules: CrewRules::default(),
         round_limit: RoundLimit::DEFAULT,
         max_parallel_builders: one(),
         state: RunState::PrMerged { pr },
@@ -529,6 +539,7 @@ fn stop_run_and_keep_work_after_breaker_end_with_different_reasons() {
     let snapshot = PhaseSnapshot::Reviewing(Round::new(2).unwrap());
     let paused = CrewRun {
         members: CrewMembers::OrchestratorBuilderAndReviewer,
+        rules: CrewRules::default(),
         round_limit: RoundLimit::DEFAULT,
         max_parallel_builders: one(),
         state: RunState::NoPrYet(CrewWork::PausedByBreaker {
@@ -594,6 +605,7 @@ fn stop_on_error_ends_live_and_breaker_runs_with_phase_snapshot() {
 
     let paused = CrewRun {
         members: CrewMembers::OrchestratorBuilderAndReviewer,
+        rules: CrewRules::default(),
         round_limit: RoundLimit::DEFAULT,
         max_parallel_builders: one(),
         state: RunState::NoPrYet(CrewWork::PausedByBreaker {
@@ -824,6 +836,7 @@ fn wait_for_other_crew_pr_is_accepted_only_when_finished() {
         ),
         CrewRun {
             members: CrewMembers::OrchestratorBuilderAndReviewer,
+            rules: CrewRules::default(),
             round_limit: RoundLimit::DEFAULT,
             max_parallel_builders: one(),
             state: RunState::NoPrYet(CrewWork::PausedByBreaker {
@@ -833,6 +846,7 @@ fn wait_for_other_crew_pr_is_accepted_only_when_finished() {
         },
         CrewRun {
             members: CrewMembers::OrchestratorBuilderAndReviewer,
+            rules: CrewRules::default(),
             round_limit: RoundLimit::DEFAULT,
             max_parallel_builders: one(),
             state: RunState::PrOpen {
@@ -842,6 +856,7 @@ fn wait_for_other_crew_pr_is_accepted_only_when_finished() {
         },
         CrewRun {
             members: CrewMembers::OrchestratorBuilderAndReviewer,
+            rules: CrewRules::default(),
             round_limit: RoundLimit::DEFAULT,
             max_parallel_builders: one(),
             state: RunState::Ended {
@@ -861,6 +876,7 @@ fn wait_for_other_crew_pr_is_accepted_only_when_finished() {
 
     let finished = CrewRun {
         members: CrewMembers::OrchestratorBuilderAndReviewer,
+        rules: CrewRules::default(),
         round_limit: RoundLimit::DEFAULT,
         max_parallel_builders: one(),
         state: RunState::NoPrYet(CrewWork::Finished),
@@ -1117,6 +1133,7 @@ fn serde_round_trip_preserves_every_state_shape() {
         ),
         CrewRun {
             members: CrewMembers::OrchestratorBuilderAndReviewer,
+            rules: CrewRules::default(),
             round_limit: RoundLimit::DEFAULT,
             max_parallel_builders: one(),
             state: RunState::NoPrYet(CrewWork::PausedByBreaker {
@@ -1126,6 +1143,7 @@ fn serde_round_trip_preserves_every_state_shape() {
         },
         CrewRun {
             members: CrewMembers::OrchestratorBuilderAndReviewer,
+            rules: CrewRules::default(),
             round_limit: RoundLimit::DEFAULT,
             max_parallel_builders: one(),
             state: RunState::NoPrYet(CrewWork::PausedByRestart {
@@ -1134,6 +1152,7 @@ fn serde_round_trip_preserves_every_state_shape() {
         },
         CrewRun {
             members: CrewMembers::OrchestratorBuilderAndReviewer,
+            rules: CrewRules::default(),
             round_limit: RoundLimit::DEFAULT,
             max_parallel_builders: one(),
             state: RunState::Ended {

@@ -2,7 +2,9 @@ use fancy_regex::RegexBuilder;
 use globset::GlobMatcher;
 use serde::{Deserialize, Serialize};
 
-use crate::diff::DiffFile;
+use kratos_protocol::crews::{NonEmpty, SecurityLook};
+
+use crate::diff::{Diff, DiffFile};
 use crate::paths::compile;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -72,6 +74,14 @@ pub enum TriggerHit {
     },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LookReason {
+    AlwaysOn,
+    SensitiveCode(NonEmpty<TriggerHit>),
+    LargeChange { added_lines: usize },
+}
+
+pub const LARGE_CHANGE_LINES: usize = 400;
 pub const MAX_HITS: usize = 50;
 pub const MAX_HIT_LINE: usize = 200;
 pub(crate) const BACKTRACK_LIMIT: usize = 100_000;
@@ -231,6 +241,21 @@ impl TryFrom<TriggerText> for Trigger {
             }
         };
         Ok(Self(compiled))
+    }
+}
+
+pub fn security_look(look: SecurityLook, triggers: &[Trigger], diff: &Diff) -> Option<LookReason> {
+    match look {
+        SecurityLook::Always => Some(LookReason::AlwaysOn),
+        SecurityLook::Never => None,
+        SecurityLook::WhenRisky => {
+            let hits = NonEmpty::from_vec(match_triggers(triggers, &diff.files));
+            let added_lines = diff.files.iter().map(|file| file.added.len()).sum();
+            hits.map(LookReason::SensitiveCode).or_else(|| {
+                (added_lines >= LARGE_CHANGE_LINES)
+                    .then_some(LookReason::LargeChange { added_lines })
+            })
+        }
     }
 }
 

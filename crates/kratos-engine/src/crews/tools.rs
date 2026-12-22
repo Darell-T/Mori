@@ -1,15 +1,18 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use kratos_crews::contract::{
     ChangeContext, Contract, TaskKind, TestReportFormat, other_changes, weakenings,
 };
-use kratos_crews::findings::{FindingReport, FindingStatus, StoredFinding, parse_stored_finding};
+use kratos_crews::findings::{
+    DisputeAnswer, FindingRefused, FindingReport, Findings, Review, TrackedFinding,
+    parse_stored_finding,
+};
 use kratos_crews::run::Refused;
 use kratos_protocol::crews::{
-    CrewFeedKind, CrewRole, CrewRun, CrewRunId, CrewToolOutcome, CrewToolRequest, CrewWork,
-    FindingId, LandingStep, Phase, ProposalId, Round, RunState,
+    AgentState, CrewFeedKind, CrewRole, CrewRun, CrewRunId, CrewToolOutcome, CrewToolRequest,
+    CrewWork, DecisionQuestion, FindingId, LandingStep, Phase, ProposalId, Round, RunState,
 };
 use kratos_protocol::{RequiredText, ThreadId};
 use kratos_store::{
@@ -29,6 +32,7 @@ use crate::store_thread::StoreThread;
 enum CrewTool {
     DeclareDone,
     DispatchBuilder,
+    DisputeFinding,
     ProposeContractChange,
     SendBack,
     SetContract,
@@ -41,6 +45,7 @@ impl CrewTool {
         match self {
             CrewTool::DeclareDone => "declare_done",
             CrewTool::DispatchBuilder => "dispatch_builder",
+            CrewTool::DisputeFinding => "dispute_finding",
             CrewTool::ProposeContractChange => "propose_contract_change",
             CrewTool::SendBack => "send_back",
             CrewTool::SetContract => "set_contract",
@@ -53,24 +58,13 @@ impl CrewTool {
         match name {
             "declare_done" => Some(CrewTool::DeclareDone),
             "dispatch_builder" => Some(CrewTool::DispatchBuilder),
+            "dispute_finding" => Some(CrewTool::DisputeFinding),
             "propose_contract_change" => Some(CrewTool::ProposeContractChange),
             "send_back" => Some(CrewTool::SendBack),
             "set_contract" => Some(CrewTool::SetContract),
             "ready" => Some(CrewTool::Ready),
             "submit_review" => Some(CrewTool::SubmitReview),
             _ => None,
-        }
-    }
-
-    fn owner(self) -> CrewRole {
-        match self {
-            CrewTool::DeclareDone
-            | CrewTool::DispatchBuilder
-            | CrewTool::ProposeContractChange
-            | CrewTool::SendBack
-            | CrewTool::SetContract => CrewRole::Orchestrator,
-            CrewTool::Ready => CrewRole::Builder,
-            CrewTool::SubmitReview => CrewRole::Reviewer,
         }
     }
 
@@ -83,6 +77,18 @@ impl CrewTool {
             CrewTool::DispatchBuilder => (
                 "Dispatch the Builder with instructions for the work.",
                 one_string_schema("instructions"),
+            ),
+            CrewTool::DisputeFinding => (
+                "Tell the Reviewer why an open blocker is wrong or not worth fixing. The Reviewer has to answer.",
+                json!({
+                    "type": "object",
+                    "required": ["finding_id", "reason"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "finding_id": { "type": "string" },
+                        "reason": { "type": "string", "minLength": 1 }
+                    }
+                }),
             ),
             CrewTool::ProposeContractChange => (
                 "Change what must pass. Give only the fields that change; a list replaces the old list. Loosening a check waits for the user.",
@@ -117,14 +123,15 @@ impl CrewTool {
     }
 }
 
-const ORCHESTRATOR_TOOLS: [CrewTool; 5] = [
+const ORCHESTRATOR_TOOLS: [CrewTool; 6] = [
     CrewTool::DeclareDone,
     CrewTool::DispatchBuilder,
+    CrewTool::DisputeFinding,
     CrewTool::ProposeContractChange,
     CrewTool::SendBack,
     CrewTool::SetContract,
 ];
-const BUILDER_TOOLS: [CrewTool; 1] = [CrewTool::Ready];
+const BUILDER_TOOLS: [CrewTool; 2] = [CrewTool::DisputeFinding, CrewTool::Ready];
 const REVIEWER_TOOLS: [CrewTool; 1] = [CrewTool::SubmitReview];
 
 enum PersistOutcome {
@@ -157,6 +164,9 @@ pub enum CrewToolAction {
         test_command: String,
     },
     AskContractChange,
+    DisputeFinding {
+        finding_id: FindingId,
+    },
     DispatchBuilder {
         instructions: String,
     },
@@ -281,7 +291,8 @@ impl CrewToolRouter {
         request: CrewToolRequest,
     ) -> Result<CrewToolOutcome, StoreError> {
         let CrewToolRequest { name, arguments } = request;
-        let Some(tool) = CrewTool::from_name(&name).filter(|tool| tool.owner() == member.role)
+        let Some(tool) =
+            CrewTool::from_name(&name).filter(|tool| role_tools(member.role).contains(tool))
         else {
             return Ok(CrewToolOutcome::Refused {
                 error: format!("Crew role `{}` cannot call `{name}`.", member.role.as_str()),
@@ -289,7 +300,7 @@ impl CrewToolRouter {
         };
         let lookup_run = member.run_id.clone();
         let stored_run = store.call(move |store| store.crew_run(&lookup_run)).await?;
-        if !tool_allowed_in_run(tool, &stored_run.run) {
+        if !tool_allowed_in_run(tool, member.role, &stored_run.run) {
             return Ok(CrewToolOutcome::Refused {
                 error: format!("Tool `{name}` cannot be called in the run's current step."),
             });
@@ -387,16 +398,38 @@ pub fn is_crew_tool(name: &str) -> bool {
     CrewTool::from_name(name).is_some()
 }
 
-pub fn tools_for_role(role: CrewRole) -> Vec<Value> {
-    let tools: &[CrewTool] = match role {
+fn role_tools(role: CrewRole) -> &'static [CrewTool] {
+    match role {
         CrewRole::Orchestrator => &ORCHESTRATOR_TOOLS,
         CrewRole::Builder => &BUILDER_TOOLS,
         CrewRole::Reviewer => &REVIEWER_TOOLS,
-    };
-    tools.iter().copied().map(CrewTool::definition).collect()
+    }
 }
 
-fn tool_allowed_in_run(tool: CrewTool, run: &CrewRun) -> bool {
+pub fn tools_for_role(role: CrewRole) -> Vec<Value> {
+    role_tools(role)
+        .iter()
+        .copied()
+        .map(CrewTool::definition)
+        .collect()
+}
+
+fn is_deciding(phase: &Phase) -> bool {
+    match phase {
+        Phase::DecidingAfterReview { decider, .. } => !matches!(
+            decider,
+            AgentState::NeedsYou(DecisionQuestion::DisputedBlocker(_))
+        ),
+        Phase::WritingPlan(_)
+        | Phase::CheckingBaseBranch(_)
+        | Phase::Building { .. }
+        | Phase::AutoCheck { .. }
+        | Phase::Reviewing { .. }
+        | Phase::Landing(_) => false,
+    }
+}
+
+fn tool_allowed_in_run(tool: CrewTool, role: CrewRole, run: &CrewRun) -> bool {
     let (RunState::NoPrYet(CrewWork::InPhase(phase))
     | RunState::PrOpen {
         work: CrewWork::InPhase(phase),
@@ -419,8 +452,13 @@ fn tool_allowed_in_run(tool: CrewTool, run: &CrewRun) -> bool {
         ),
         CrewTool::SubmitReview => matches!(phase, Phase::Reviewing { .. }),
         CrewTool::SendBack | CrewTool::DeclareDone | CrewTool::ProposeContractChange => {
-            matches!(phase, Phase::DecidingAfterReview { .. })
+            is_deciding(phase)
         }
+        CrewTool::DisputeFinding => match role {
+            CrewRole::Builder => matches!(phase, Phase::Building { .. }),
+            CrewRole::Orchestrator => is_deciding(phase),
+            CrewRole::Reviewer => false,
+        },
     }
 }
 
@@ -474,6 +512,20 @@ fn submit_review_schema() -> Value {
             "resolved_finding_ids": {
                 "type": "array",
                 "items": { "type": "string" }
+            },
+            "dispute_answers": {
+                "type": "array",
+                "description": "One answer for every disputed blocker.",
+                "items": {
+                    "type": "object",
+                    "required": ["finding_id", "verdict", "reason"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "finding_id": { "type": "string" },
+                        "verdict": { "enum": ["withdraw", "keep"] },
+                        "reason": { "type": "string", "minLength": 1 }
+                    }
+                }
             }
         }
     })
@@ -485,7 +537,7 @@ fn finding_schema() -> Value {
         "required": ["severity", "kind", "class", "location", "problem", "evidence", "fixed_when", "probes"],
         "additionalProperties": false,
         "properties": {
-            "severity": { "enum": ["important", "pre_existing", "nit"] },
+            "severity": { "enum": ["blocker", "should_fix", "note"] },
             "kind": { "enum": ["bug", "constraint", "requirement", "design"] },
             "class": { "type": "string", "minLength": 1 },
             "location": {
@@ -498,6 +550,10 @@ fn finding_schema() -> Value {
                 }
             },
             "problem": { "type": "string", "minLength": 1 },
+            "impact": {
+                "type": "string",
+                "description": "What goes wrong, and for whom: someone using it, another program that depends on it, or the next developer. A blocker needs it."
+            },
             "evidence": { "type": "string", "minLength": 1 },
             "fixed_when": { "type": "string", "minLength": 1 },
             "probes": {
@@ -577,16 +633,39 @@ struct SubmitReviewInput {
     findings: Vec<FindingReport>,
     #[serde(default)]
     resolved_finding_ids: Vec<FindingId>,
+    #[serde(default)]
+    dispute_answers: Vec<DisputeAnswer>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DisputeFindingInput {
+    finding_id: FindingId,
+    reason: RequiredText,
 }
 
 enum ParsedCall {
     SetContract(SetContractInput),
-    ProposeContractChange(ProposeContractChangeInput),
     DispatchBuilder(DispatchBuilderInput),
-    DeclareDone(DeclareDoneInput),
-    SendBack(SendBackInput),
     Ready(ReadyInput),
     SubmitReview(SubmitReviewInput),
+    WhileNoContractQuestion(DecidingCall),
+}
+
+enum DecidingCall {
+    ProposeContractChange(ProposeContractChangeInput),
+    DisputeFinding(DisputeFindingInput),
+    DeclareDone(DeclareDoneInput),
+    SendBack(SendBackInput),
+}
+
+impl DecidingCall {
+    fn parse<T: DeserializeOwned>(
+        arguments: Value,
+        call: impl FnOnce(T) -> DecidingCall,
+    ) -> Result<ParsedCall, String> {
+        parse_input(arguments).map(|input| ParsedCall::WhileNoContractQuestion(call(input)))
+    }
 }
 
 fn parse_input<T: DeserializeOwned>(arguments: Value) -> Result<T, String> {
@@ -597,11 +676,12 @@ fn parse_call(tool: CrewTool, arguments: Value) -> Result<ParsedCall, String> {
     match tool {
         CrewTool::SetContract => parse_input(arguments).map(ParsedCall::SetContract),
         CrewTool::ProposeContractChange => {
-            parse_input(arguments).map(ParsedCall::ProposeContractChange)
+            DecidingCall::parse(arguments, DecidingCall::ProposeContractChange)
         }
         CrewTool::DispatchBuilder => parse_input(arguments).map(ParsedCall::DispatchBuilder),
-        CrewTool::DeclareDone => parse_input(arguments).map(ParsedCall::DeclareDone),
-        CrewTool::SendBack => parse_input(arguments).map(ParsedCall::SendBack),
+        CrewTool::DisputeFinding => DecidingCall::parse(arguments, DecidingCall::DisputeFinding),
+        CrewTool::DeclareDone => DecidingCall::parse(arguments, DecidingCall::DeclareDone),
+        CrewTool::SendBack => DecidingCall::parse(arguments, DecidingCall::SendBack),
         CrewTool::Ready => parse_input(arguments).map(ParsedCall::Ready),
         CrewTool::SubmitReview => {
             let input: SubmitReviewInput = parse_input(arguments)?;
@@ -641,7 +721,9 @@ fn validate_finding(index: usize, finding: &FindingReport) -> Result<(), String>
             "Invalid arguments: findings[{index}].probes entries must not be blank"
         ));
     }
-    Ok(())
+    finding
+        .check_blocker()
+        .map_err(|refused| format!("Invalid arguments: findings[{index}]: {refused}"))
 }
 
 async fn persist_call(
@@ -652,24 +734,13 @@ async fn persist_call(
     let member = member.clone();
     store
         .call(move |store| match parsed {
-            ParsedCall::ProposeContractChange(_)
-            | ParsedCall::DeclareDone(_)
-            | ParsedCall::SendBack(_)
-                if contract_question_is_open(store, &member.run_id)? =>
-            {
-                Ok(PersistOutcome::Refused {
-                    error: format!(
-                        "The user has not answered your contract question yet. {END_YOUR_TURN}"
-                    ),
-                })
-            }
             ParsedCall::SetContract(input) => {
                 let contract = input.into_contract();
                 let summary = contract.test_command.clone();
                 save_contract(store, &member, contract, &summary).map(accepted_outcome)
             }
-            ParsedCall::ProposeContractChange(input) => {
-                persist_contract_change(store, &member, input)
+            ParsedCall::WhileNoContractQuestion(call) => {
+                persist_deciding_call(store, &member, call)
             }
             ParsedCall::DispatchBuilder(input) => persist_simple_feed(
                 store,
@@ -677,15 +748,6 @@ async fn persist_call(
                 CrewFeedKind::DispatchBuilder,
                 input.instructions,
                 |instructions| CrewToolAction::DispatchBuilder { instructions },
-            )
-            .map(accepted_outcome),
-            ParsedCall::DeclareDone(input) => persist_declare_done(store, &member, input),
-            ParsedCall::SendBack(input) => persist_simple_feed(
-                store,
-                &member,
-                CrewFeedKind::SendBack,
-                input.feedback,
-                |feedback| CrewToolAction::SendBack { feedback },
             )
             .map(accepted_outcome),
             ParsedCall::Ready(input) => persist_simple_feed(
@@ -701,6 +763,31 @@ async fn persist_call(
         .await
 }
 
+fn persist_deciding_call(
+    store: &mut Store,
+    member: &CrewMemberRecord,
+    call: DecidingCall,
+) -> Result<PersistOutcome, StoreError> {
+    if contract_question_is_open(store, &member.run_id)? {
+        return Ok(PersistOutcome::Refused {
+            error: format!("The user has not answered your contract question yet. {END_YOUR_TURN}"),
+        });
+    }
+    match call {
+        DecidingCall::ProposeContractChange(input) => persist_contract_change(store, member, input),
+        DecidingCall::DisputeFinding(input) => persist_dispute(store, member, input),
+        DecidingCall::DeclareDone(input) => persist_declare_done(store, member, input),
+        DecidingCall::SendBack(input) => persist_simple_feed(
+            store,
+            member,
+            CrewFeedKind::SendBack,
+            input.feedback,
+            |feedback| CrewToolAction::SendBack { feedback },
+        )
+        .map(accepted_outcome),
+    }
+}
+
 fn accepted_outcome((result, action): (Value, CrewToolAction)) -> PersistOutcome {
     PersistOutcome::Accepted { result, action }
 }
@@ -711,16 +798,20 @@ fn persist_declare_done(
     input: DeclareDoneInput,
 ) -> Result<PersistOutcome, StoreError> {
     let stored_run = store.crew_run(&member.run_id)?;
-    if !tool_allowed_in_run(CrewTool::DeclareDone, &stored_run.run) {
+    if !tool_allowed_in_run(CrewTool::DeclareDone, member.role, &stored_run.run) {
         return Ok(PersistOutcome::Refused {
             error: "Tool `declare_done` cannot be called in the run's current step.".to_owned(),
         });
     }
-    let blockers = open_blocker_ids(store, &member.run_id)?;
+    let blockers: Vec<String> = saved_findings(store, &member.run_id)?
+        .open_blockers()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
     if !blockers.is_empty() {
         return Ok(PersistOutcome::Refused {
             error: format!(
-                "Cannot declare done while blocker(s) remain open: {}. Call send_back instead.",
+                "Cannot declare done while blocker(s) remain open: {}. Call send_back, or dispute_finding if a blocker is wrong.",
                 blockers.join(", ")
             ),
         });
@@ -735,11 +826,10 @@ fn persist_declare_done(
     .map(accepted_outcome)
 }
 
-pub(crate) fn parse_crew_findings(
-    records: &[kratos_store::CrewFindingRecord],
-) -> Result<Vec<(FindingId, Round, StoredFinding)>, StoreError> {
-    records
-        .iter()
+pub(super) fn saved_findings(store: &Store, run_id: &CrewRunId) -> Result<Findings, StoreError> {
+    store
+        .crew_findings(run_id)?
+        .into_iter()
         .map(|record| {
             let stored = parse_stored_finding(&record.payload).map_err(|source| {
                 StoreError::UnreadableFinding {
@@ -747,22 +837,78 @@ pub(crate) fn parse_crew_findings(
                     source,
                 }
             })?;
-            Ok((record.finding_id, record.round, stored))
+            let round = record.round;
+            Ok((record.finding_id, TrackedFinding { round, stored }))
         })
         .collect()
 }
 
-fn open_blocker_ids(
-    store: &Store,
-    run_id: &kratos_protocol::crews::CrewRunId,
-) -> Result<Vec<String>, StoreError> {
-    let records = store.crew_findings(run_id)?;
-    let parsed = parse_crew_findings(&records)?;
-    Ok(parsed
-        .into_iter()
-        .filter(|(_, _, stored)| stored.is_open_blocker())
-        .map(|(id, _, _)| id.to_string())
-        .collect())
+pub(super) fn finding_writes(before: &Findings, after: &Findings) -> Vec<NewCrewFinding> {
+    after
+        .changed_since(before)
+        .map(|(finding_id, tracked)| NewCrewFinding {
+            finding_id,
+            round: tracked.round,
+            payload: json!(tracked.stored),
+        })
+        .collect()
+}
+
+fn persist_dispute(
+    store: &mut Store,
+    member: &CrewMemberRecord,
+    input: DisputeFindingInput,
+) -> Result<PersistOutcome, StoreError> {
+    let round = current_round(&store.crew_run(&member.run_id)?.run);
+    let finding_id = input.finding_id;
+    let reason = input.reason.into_string();
+    let summary = format!("Disputes {finding_id}: {reason}");
+    let before = saved_findings(store, &member.run_id)?;
+    let mut after = before.clone();
+    if let Err(refused) = after.dispute(finding_id, round, member.role, reason) {
+        return Ok(refused_finding(&refused));
+    }
+    save_findings(
+        store,
+        member,
+        (&before, &after),
+        CrewFeedKind::DisputeFinding,
+        summary,
+    )?;
+    let next = match member.role {
+        CrewRole::Orchestrator => {
+            "The Reviewer answers next. If other work has to change now, also call `send_back`. Then end your turn."
+        }
+        CrewRole::Builder | CrewRole::Reviewer => {
+            "The Reviewer answers in the next review. Finish your other work, then call `ready`."
+        }
+    };
+    Ok(PersistOutcome::Accepted {
+        result: json!({ "status": "accepted", "next": next }),
+        action: CrewToolAction::DisputeFinding { finding_id },
+    })
+}
+
+fn refused_finding(refused: &FindingRefused) -> PersistOutcome {
+    PersistOutcome::Refused {
+        error: refused.to_string(),
+    }
+}
+
+fn save_findings(
+    store: &mut Store,
+    member: &CrewMemberRecord,
+    (before, after): (&Findings, &Findings),
+    kind: CrewFeedKind,
+    summary: String,
+) -> Result<(), StoreError> {
+    let entry = NewFeedEntry {
+        slot_id: member.slot_id.clone(),
+        role: member.role,
+        kind,
+        summary,
+    };
+    store.save_crew_findings(&member.run_id, &finding_writes(before, after), &entry)
 }
 
 fn persist_contract_change(
@@ -901,94 +1047,39 @@ fn persist_submit_review(
     member: &CrewMemberRecord,
     input: SubmitReviewInput,
 ) -> Result<PersistOutcome, StoreError> {
-    let stored_run = store.crew_run(&member.run_id)?;
-    let round = current_round(&stored_run.run);
-    let existing_records = store.crew_findings(&member.run_id)?;
-    let mut by_id: BTreeMap<FindingId, (Round, StoredFinding)> =
-        parse_crew_findings(&existing_records)?
-            .into_iter()
-            .map(|(id, orig_round, stored)| (id, (orig_round, stored)))
-            .collect();
-    let writes_resolved = match plan_resolutions(&input.resolved_finding_ids, &mut by_id) {
-        Ok(writes) => writes,
-        Err(error) => return Ok(PersistOutcome::Refused { error }),
+    let round = current_round(&store.crew_run(&member.run_id)?.run);
+    let before = saved_findings(store, &member.run_id)?;
+    let mut after = before.clone();
+    let review = Review {
+        reports: input.findings.clone(),
+        fixed: input.resolved_finding_ids.clone(),
+        dispute_answers: input.dispute_answers,
     };
-    let (finding_ids, mut writes) = plan_new_findings(round, &input.findings, &mut by_id);
-    writes.extend(writes_resolved);
-    let feed_entry = NewFeedEntry {
-        slot_id: member.slot_id.clone(),
-        role: member.role,
-        kind: CrewFeedKind::SubmitReview,
-        summary: input.summary.as_str().to_owned(),
+    let finding_ids = match after.record_review(round, review) {
+        Ok(finding_ids) => finding_ids,
+        Err(refused) => return Ok(refused_finding(&refused)),
     };
-    store.commit_crew_review(&member.run_id, &writes, &feed_entry)?;
-    let open_blockers = by_id
-        .values()
-        .filter(|(_, stored)| stored.is_open_blocker())
-        .count();
+    let summary = input.summary.into_string();
+    save_findings(
+        store,
+        member,
+        (&before, &after),
+        CrewFeedKind::SubmitReview,
+        summary.clone(),
+    )?;
     let result = json!({
         "status": "accepted",
         "finding_ids": finding_ids,
-        "open_blockers": open_blockers,
+        "open_blockers": after.open_blockers().len(),
         "next": END_YOUR_TURN,
     });
     let action = CrewToolAction::SubmitReview {
-        summary: input.summary.into_string(),
+        summary,
         finding_ids,
         findings: input.findings,
         resolved_finding_ids: input.resolved_finding_ids,
     };
     Ok(PersistOutcome::Accepted { result, action })
-}
-
-fn plan_resolutions(
-    resolved_ids: &[FindingId],
-    by_id: &mut BTreeMap<FindingId, (Round, StoredFinding)>,
-) -> Result<Vec<NewCrewFinding>, String> {
-    let mut writes = Vec::with_capacity(resolved_ids.len());
-    for id in resolved_ids {
-        let Some((orig_round, existing)) = by_id.get_mut(id) else {
-            return Err(format!("Cannot resolve unknown finding {id}."));
-        };
-        if existing.status != FindingStatus::Open {
-            return Err(format!("Cannot resolve finding {id}: it is not open."));
-        }
-        existing.status = FindingStatus::Resolved;
-        writes.push(NewCrewFinding {
-            finding_id: *id,
-            round: *orig_round,
-            payload: json!(existing),
-        });
-    }
-    Ok(writes)
-}
-
-fn plan_new_findings(
-    round: Round,
-    reports: &[FindingReport],
-    by_id: &mut BTreeMap<FindingId, (Round, StoredFinding)>,
-) -> (Vec<FindingId>, Vec<NewCrewFinding>) {
-    let mut next_number = by_id.last_key_value().map_or(0, |(id, _)| id.number());
-    let mut ids = Vec::with_capacity(reports.len());
-    let mut writes = Vec::with_capacity(reports.len());
-    for report in reports {
-        next_number = next_number.saturating_add(1);
-        let Some(finding_id) = FindingId::new(next_number) else {
-            continue;
-        };
-        let stored = StoredFinding {
-            status: FindingStatus::Open,
-            report: report.clone(),
-        };
-        writes.push(NewCrewFinding {
-            finding_id,
-            round,
-            payload: json!(&stored),
-        });
-        by_id.insert(finding_id, (round, stored));
-        ids.push(finding_id);
-    }
-    (ids, writes)
 }
 
 fn append_feed(
@@ -1036,12 +1127,13 @@ mod tests {
 
     fn sample_finding_value() -> Value {
         json!({
-            "severity": Severity::Important,
+            "severity": Severity::Blocker,
             "kind": Kind::Bug,
             "class": "logic",
             "location": { "path": "src/lib.rs", "line": 3 },
             "problem": "off by one",
             "evidence": "test failed",
+            "impact": "the next developer reads a wrong total",
             "fixed_when": "test passes",
             "probes": ["cargo test"]
         })
@@ -1052,6 +1144,10 @@ mod tests {
         let cases = [
             ("declare_done", json!({ "summary": "done" })),
             ("dispatch_builder", json!({ "instructions": "do it" })),
+            (
+                "dispute_finding",
+                json!({ "finding_id": "F1", "reason": "it is right" }),
+            ),
             (
                 "propose_contract_change",
                 json!({ "reason": "why", "changes": { "test_command": "cargo test" } }),
@@ -1064,7 +1160,10 @@ mod tests {
                 json!({
                     "summary": "reviewed",
                     "findings": [sample_finding_value()],
-                    "resolved_finding_ids": ["F1"]
+                    "resolved_finding_ids": ["F1"],
+                    "dispute_answers": [
+                        { "finding_id": "F2", "verdict": "keep", "reason": "still wrong" }
+                    ]
                 }),
             ),
         ];

@@ -295,7 +295,8 @@ impl Drop for McpClient {
 
 fn sample_finding(problem: &str) -> Value {
     json!({
-        "severity": "important",
+        "severity": "blocker",
+        "impact": "people see the wrong text",
         "kind": "bug",
         "class": "logic",
         "location": { "path": "src/lib.rs", "line": 12 },
@@ -373,12 +374,13 @@ async fn each_role_lists_only_its_own_tools() {
         [
             "declare_done",
             "dispatch_builder",
+            "dispute_finding",
             "propose_contract_change",
             "send_back",
             "set_contract"
         ]
     );
-    assert_eq!(listed.0.1, ["ready"]);
+    assert_eq!(listed.0.1, ["dispute_finding", "ready"]);
     assert_eq!(listed.0.2, ["submit_review"]);
     assert_eq!(
         listed.0.3,
@@ -707,7 +709,10 @@ async fn crew_tools_persist_contracts_findings_and_emit_events() {
     assert_eq!(findings.len(), 1);
     assert_eq!(findings[0].finding_id, FindingId::new(1).unwrap());
     assert_eq!(findings[0].round, kratos_protocol::crews::Round::FIRST);
-    assert_eq!(findings[0].payload["status"], "resolved");
+    assert_eq!(
+        findings[0].payload["status"],
+        json!({ "kind": "closed", "data": { "round": 2, "because": "fixed" } })
+    );
 
     let feed_kinds: Vec<CrewFeedKind> = feed.iter().map(|entry| entry.kind).collect();
     assert_eq!(
@@ -1034,6 +1039,7 @@ fn action_kind(action: &CrewToolAction) -> &'static str {
         CrewToolAction::SetContract { .. } => "set_contract",
         CrewToolAction::AskContractChange => "propose_contract_change",
         CrewToolAction::DispatchBuilder { .. } => "dispatch_builder",
+        CrewToolAction::DisputeFinding { .. } => "dispute_finding",
         CrewToolAction::Ready { .. } => "ready",
         CrewToolAction::SubmitReview { .. } => "submit_review",
         CrewToolAction::SendBack { .. } => "send_back",

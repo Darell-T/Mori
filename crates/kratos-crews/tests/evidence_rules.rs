@@ -26,6 +26,7 @@ fn finding(severity: Severity, kind: Kind, class: &str, evidence: &str) -> Findi
         class: class.to_owned(),
         location: location("src/a.rs", 3),
         problem: "problem".to_owned(),
+        impact: "people lose their work".to_owned(),
         evidence: evidence.to_owned(),
         fixed_when: "fixed".to_owned(),
         probes: vec![],
@@ -33,23 +34,23 @@ fn finding(severity: Severity, kind: Kind, class: &str, evidence: &str) -> Findi
 }
 
 fn bug(class: &str, evidence: &str) -> FindingReport {
-    finding(Severity::Important, Kind::Bug, class, evidence)
+    finding(Severity::Blocker, Kind::Bug, class, evidence)
 }
 
 fn requirement(class: &str, evidence: &str) -> FindingReport {
-    finding(Severity::Important, Kind::Requirement, class, evidence)
+    finding(Severity::Blocker, Kind::Requirement, class, evidence)
 }
 
-fn nit(class: &str) -> FindingReport {
-    finding(Severity::Nit, Kind::Design, class, "")
+fn note(class: &str) -> FindingReport {
+    finding(Severity::Note, Kind::Design, class, "")
 }
 
 fn design(class: &str) -> FindingReport {
-    finding(Severity::Important, Kind::Design, class, "")
+    finding(Severity::Blocker, Kind::Design, class, "")
 }
 
-fn pre_existing(class: &str) -> FindingReport {
-    finding(Severity::PreExisting, Kind::Bug, class, "")
+fn should_fix(class: &str) -> FindingReport {
+    finding(Severity::ShouldFix, Kind::Bug, class, "")
 }
 
 fn location(path: &str, line: u32) -> Location {
@@ -241,14 +242,14 @@ fn a_bug_with_a_real_location_asks_for_its_command_and_a_quote_is_decided_at_onc
 }
 
 #[test]
-fn a_nit_a_design_opinion_and_a_pre_existing_problem_have_nothing_to_check() {
+fn a_note_a_design_opinion_and_a_should_fix_have_nothing_to_check() {
     let seen = Seen {
         file_text: None,
         sources: &[],
         diff: None,
     };
 
-    for finding in [nit("naming"), design("layering"), pre_existing("old")] {
+    for finding in [note("naming"), design("layering"), should_fix("old")] {
         assert_eq!(start_check(&finding, &seen), Start::NothingToCheck);
     }
 }

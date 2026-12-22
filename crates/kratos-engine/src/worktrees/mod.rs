@@ -286,7 +286,14 @@ impl Worktrees {
         to_commit: &str,
     ) -> Result<String, PlaceError> {
         let range = format!("{from_commit}..{to_commit}");
-        Ok(self.git.run(folder, &["diff", &range], git::QUICK).await?)
+        let args = [
+            "diff",
+            "--no-ext-diff",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            &range,
+        ];
+        Ok(self.git.run(folder, &args, git::QUICK).await?)
     }
 
     pub(crate) async fn delete_unmoved_branch(

@@ -48,6 +48,16 @@ pub(super) struct CheckStep {
 pub(super) struct ReviewStep {
     pub test_command: String,
     pub receipt: CheckReceipt,
+    #[serde(default)]
+    pub purpose: ReviewPurpose,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ReviewPurpose {
+    #[default]
+    NewWork,
+    AnswerDisputes,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -134,6 +144,7 @@ pub(super) enum RoleReport {
     Review(String),
     SendBack(String),
     ContractChangeAsked,
+    Disputed,
     Done,
 }
 
@@ -150,6 +161,7 @@ impl RoleReport {
             CrewToolAction::SubmitReview { summary, .. } => Some(RoleReport::Review(summary)),
             CrewToolAction::SendBack { feedback } => Some(RoleReport::SendBack(feedback)),
             CrewToolAction::AskContractChange => Some(RoleReport::ContractChangeAsked),
+            CrewToolAction::DisputeFinding { .. } => Some(RoleReport::Disputed),
             CrewToolAction::DeclareDone { .. } => Some(RoleReport::Done),
             CrewToolAction::MalformedFailed { .. } => None,
         }
@@ -162,6 +174,7 @@ impl RoleReport {
             CrewFeedKind::Ready => Some(RoleReport::Ready(entry.summary)),
             CrewFeedKind::SubmitReview => Some(RoleReport::Review(entry.summary)),
             CrewFeedKind::SendBack => Some(RoleReport::SendBack(entry.summary)),
+            CrewFeedKind::DisputeFinding => Some(RoleReport::Disputed),
             CrewFeedKind::DeclareDone => Some(RoleReport::Done),
             CrewFeedKind::RunStopped
             | CrewFeedKind::BreakerTripped

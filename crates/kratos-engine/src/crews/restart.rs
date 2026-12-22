@@ -3,7 +3,7 @@ use std::sync::{Mutex, PoisonError};
 
 use kratos_crews::run::{self, RestartEvent, RunEvent};
 use kratos_protocol::crews::{
-    ContractAnswerRequest, CrewFeedKind, CrewRole, CrewRunId, RosterSlotId,
+    ContractAnswerRequest, CrewFeedKind, CrewRole, CrewRunId, DisputeRulingRequest, RosterSlotId,
 };
 use kratos_protocol::{
     Continuation, ContinuationState, Message, MessageStatus, Place, ThreadEventBody, ThreadId,
@@ -15,6 +15,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 
 use crate::crews::contract_change::save_answer;
+use crate::crews::disputes::save_ruling;
 use crate::crews::folders::{BuilderWorktree, CrewFolders, RunFolder, run_plan_path};
 use crate::crews::prompts::RepoRules;
 use crate::crews::runner::{
@@ -82,6 +83,19 @@ impl CrewRuns {
         let ctx = self.ctx.clone();
         self.continue_after(
             async move { save_answer(&ctx, &run_id, request).await },
+            StepStart::Fresh,
+        )
+        .await
+    }
+
+    pub async fn rule_on_dispute(
+        &self,
+        run_id: CrewRunId,
+        request: DisputeRulingRequest,
+    ) -> Result<StoredCrewRun, CrewRunnerError> {
+        let ctx = self.ctx.clone();
+        self.continue_after(
+            async move { save_ruling(&ctx, &run_id, request).await },
             StepStart::Fresh,
         )
         .await
@@ -336,6 +350,7 @@ async fn restore_run(
         prompt: stored.prompt.clone(),
         crew_branch: stored.crew_branch.clone(),
         permission: builder_thread.settings.permission,
+        rules: stored.run.rules.clone(),
         orchestrator: runtime.orchestrator.assignment.clone(),
         builder: runtime.builder.assignment.clone(),
         reviewer: runtime.reviewer.assignment.clone(),

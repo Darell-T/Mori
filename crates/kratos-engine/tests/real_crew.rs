@@ -443,6 +443,7 @@ async fn real_crew_all_claude_adds_a_function_and_reaches_ready() {
         prompt: "Add `pub fn farewell(name: &str) -> String` returning `bye, {name}` with a unit test, and run `cargo test`.".to_owned(),
         crew_branch: "add-farewell".to_owned(),
         permission: Permission::FullAccess,
+        rules: kratos_protocol::crews::CrewRules::default(),
         orchestrator: role("orchestrator", CrewRole::Orchestrator, Provider::Claude, model.clone()),
         builder: role("builder", CrewRole::Builder, Provider::Claude, model.clone()),
         reviewer: role("reviewer", CrewRole::Reviewer, Provider::Claude, model),
@@ -475,6 +476,7 @@ async fn real_crew_mixed_claude_builder_and_codex_reviewer_reaches_ready() {
             .to_owned(),
         crew_branch: "add-helper".to_owned(),
         permission: Permission::FullAccess,
+        rules: kratos_protocol::crews::CrewRules::default(),
         orchestrator: role(
             "orchestrator",
             CrewRole::Orchestrator,
@@ -515,6 +517,7 @@ async fn real_crew_restarted_during_the_build_and_the_review_finishes_after_resu
             .to_owned(),
         crew_branch: "add-double".to_owned(),
         permission: Permission::FullAccess,
+        rules: kratos_protocol::crews::CrewRules::default(),
         orchestrator: role(
             "orchestrator",
             CrewRole::Orchestrator,
