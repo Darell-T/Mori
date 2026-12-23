@@ -26,6 +26,7 @@ mod api;
 mod approvals;
 mod cli;
 mod context_limit;
+pub mod crews;
 mod events;
 mod messages;
 mod places;

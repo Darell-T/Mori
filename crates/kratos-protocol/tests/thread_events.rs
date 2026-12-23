@@ -292,6 +292,92 @@ fn approval_and_question_events_keep_their_stored_shape() {
         },
         r#"{"kind":"approval.closed","approvalId":"a-1","reason":"The turn ended"}"#,
     );
+    assert_wire(
+        ThreadEventBody::CrewApprovalRequested {
+            run_id: kratos_protocol::crews::CrewRunId::new("run-1".into()),
+            role: kratos_protocol::crews::CrewRole::Builder,
+            slot_id: kratos_protocol::crews::RosterSlotId::new("builder".into()),
+            thread_id: kratos_protocol::ThreadId::new("t-1".into()),
+            approval: Box::new(Approval {
+                id: ApprovalId::new("a-9".into()),
+                turn_id: turn(),
+                request: ApprovalRequest::Permissions {
+                    reason: Some("Write app.txt".into()),
+                    access: ExtraAccess::default(),
+                },
+                why: AskReason::AskEveryAction,
+            }),
+        },
+        r#"{"kind":"crew.approvalRequested","runId":"run-1","role":"builder","slotId":"builder","threadId":"t-1","approval":{"id":"a-9","turnId":"turn-1","request":{"type":"permissions","reason":"Write app.txt","access":{"paths":[],"network":null}},"why":{"reason":"askEveryAction"}}}"#,
+    );
+    assert_wire(
+        ThreadEventBody::CrewApprovalResolved {
+            run_id: kratos_protocol::crews::CrewRunId::new("run-1".into()),
+            role: kratos_protocol::crews::CrewRole::Builder,
+            slot_id: kratos_protocol::crews::RosterSlotId::new("builder".into()),
+            thread_id: kratos_protocol::ThreadId::new("t-1".into()),
+            approval_id: ApprovalId::new("a-9".into()),
+        },
+        r#"{"kind":"crew.approvalResolved","runId":"run-1","role":"builder","slotId":"builder","threadId":"t-1","approvalId":"a-9"}"#,
+    );
+    let crew_question = Question {
+        id: QuestionId::new("q-9".into()),
+        turn_id: turn(),
+        items: vec![QuestionItem {
+            id: "db".into(),
+            header: "Database".into(),
+            question: "Which database?".into(),
+            options: vec![QuestionOption {
+                label: "SQLite".into(),
+                description: "One file".into(),
+            }],
+            allows_other: true,
+            secret: false,
+        }],
+        blocking: true,
+    };
+    assert_wire(
+        ThreadEventBody::CrewQuestionAsked {
+            run_id: kratos_protocol::crews::CrewRunId::new("run-1".into()),
+            role: kratos_protocol::crews::CrewRole::Builder,
+            slot_id: kratos_protocol::crews::RosterSlotId::new("builder".into()),
+            thread_id: kratos_protocol::ThreadId::new("t-1".into()),
+            question: Box::new(crew_question),
+        },
+        r#"{"kind":"crew.questionAsked","runId":"run-1","role":"builder","slotId":"builder","threadId":"t-1","question":{"id":"q-9","turnId":"turn-1","items":[{"id":"db","header":"Database","question":"Which database?","options":[{"label":"SQLite","description":"One file"}],"allowsOther":true,"secret":false}],"blocking":true}}"#,
+    );
+    assert_wire(
+        ThreadEventBody::CrewQuestionResolved {
+            run_id: kratos_protocol::crews::CrewRunId::new("run-1".into()),
+            role: kratos_protocol::crews::CrewRole::Builder,
+            slot_id: kratos_protocol::crews::RosterSlotId::new("builder".into()),
+            thread_id: kratos_protocol::ThreadId::new("t-1".into()),
+            question_id: QuestionId::new("q-9".into()),
+        },
+        r#"{"kind":"crew.questionResolved","runId":"run-1","role":"builder","slotId":"builder","threadId":"t-1","questionId":"q-9"}"#,
+    );
+    assert_wire(
+        ThreadEventBody::CrewContinuationChanged {
+            run_id: kratos_protocol::crews::CrewRunId::new("run-1".into()),
+            role: kratos_protocol::crews::CrewRole::Builder,
+            slot_id: kratos_protocol::crews::RosterSlotId::new("builder".into()),
+            thread_id: kratos_protocol::ThreadId::new("t-1".into()),
+            continuation: Box::new(Continuation {
+                id: ContinuationId::new("c-9".into()),
+                turn_id: turn(),
+                waits_on: UsageWait {
+                    provider: Provider::Codex,
+                    account: Some("acct".into()),
+                    limit_ids: vec!["codex".into()],
+                },
+                resets_at: None,
+                state: ContinuationState::AwaitingUser {
+                    why: "The wait is longer than the five-hour window".into(),
+                },
+            }),
+        },
+        r#"{"kind":"crew.continuationChanged","runId":"run-1","role":"builder","slotId":"builder","threadId":"t-1","continuation":{"id":"c-9","turnId":"turn-1","waitsOn":{"provider":"codex","account":"acct","limitIds":["codex"]},"resetsAt":null,"state":"awaitingUser","why":"The wait is longer than the five-hour window"}}"#,
+    );
     let question = Question {
         id: QuestionId::new("q-1".into()),
         turn_id: turn(),
