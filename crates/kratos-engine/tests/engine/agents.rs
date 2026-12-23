@@ -1,6 +1,8 @@
 use fake_agents::codex_control;
 use kratos_api_client::{ApiRequest, Client, ClientError};
-use kratos_protocol::{LiveUpdate, Provider, ServerMessage, Thread, ThreadEventBody};
+use kratos_protocol::{
+    ACTING_THREAD_HEADER, LiveUpdate, Provider, ServerMessage, Thread, ThreadEventBody,
+};
 use serde_json::{Value, json};
 
 use crate::running_engine::{RunningEngine, expect_silence, next_text, post, subscribed};
@@ -211,6 +213,79 @@ fn an_approval_reaches_the_socket_and_the_decision_sent_over_http_reaches_codex(
         .post("/api/approvals/nope", &json!({ "decision": "accept" }))
         .unwrap();
     assert_eq!(unknown.status, 404);
+}
+
+#[test]
+fn an_agent_cannot_answer_an_approval_the_user_s_own_rule_asked_for() {
+    let home = tempfile::tempdir().unwrap();
+    let engine = RunningEngine::start(home.path());
+    let client = engine.client();
+    let full_access = json!({ "model": null, "permission": "fullAccess", "planMode": false,
+                              "contextLimitTokens": null });
+    let asking = engine.create_thread_of(Provider::Codex);
+    let agent = engine.create_thread_of(Provider::Codex);
+    for thread in [&asking, &agent] {
+        let saved = client
+            .put(
+                &format!("/api/threads/{}/settings", thread.id),
+                &full_access,
+            )
+            .unwrap();
+        assert_eq!(saved.status, 200, "{}", saved.body);
+    }
+    let blank = client
+        .put("/api/tool-rules", &json!({ "tool": " ", "rule": "ask" }))
+        .unwrap();
+    assert_eq!(blank.status, 400);
+    let saved = client
+        .put(
+            "/api/tool-rules",
+            &json!({ "tool": "commands", "rule": "ask" }),
+        )
+        .unwrap();
+    assert_eq!(saved.body, json!([{ "tool": "commands", "rule": "ask" }]));
+    let mut socket = subscribed(&engine, &asking.id, 0);
+    client
+        .post(&messages_path(&asking), &json!({ "text": "list files" }))
+        .unwrap();
+    engine.start_turn();
+    engine.fake_codex_request(codex_control::ask(
+        Some("ask-1".into()),
+        "item/commandExecution/requestApproval",
+        json!({ "threadId": "thread-A", "turnId": "turn-1", "itemId": "c1", "startedAtMs": 0,
+                "command": "ls" }),
+    ));
+    let requested = next_message(
+        &mut socket,
+        |message| matches!(message, ServerMessage::Event { event } if matches!(event.event, ThreadEventBody::ApprovalRequested { .. })),
+    );
+    let ServerMessage::Event { event } = requested else {
+        unreachable!("picked an event");
+    };
+    let ThreadEventBody::ApprovalRequested { approval } = event.event else {
+        unreachable!("picked an approval request");
+    };
+    let path = format!("/api/approvals/{}", approval.id);
+
+    let refusals = [&asking, &agent].map(|acting| {
+        let reply = client
+            .send(
+                &ApiRequest::new("POST", &path)
+                    .header(ACTING_THREAD_HEADER, acting.id.as_str())
+                    .header("Content-Type", "application/json")
+                    .body(br#"{"decision":"accept"}"#.to_vec()),
+            )
+            .unwrap();
+        assert_eq!(reply.status, 403, "{}", reply.body);
+        reply.body["error"].as_str().unwrap().to_owned()
+    });
+    let by_user = client
+        .post(&path, &json!({ "decision": "accept" }))
+        .unwrap();
+
+    assert!(refusals[0].contains("your own thread"), "{refusals:?}");
+    assert!(refusals[1].contains("only the user"), "{refusals:?}");
+    assert_eq!(by_user.status, 200, "{}", by_user.body);
 }
 
 #[test]

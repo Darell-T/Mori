@@ -115,15 +115,34 @@ Each thread runs with one of three permissions. Mori decides every command, file
 | -------------- | ---------------------------------------------------------------------- | ---------------------------------------------------------------------- |
 | Ask me         | Asks before every command and file change                              | Asks before every command and file change                              |
 | Approve for me | Asks before a dangerous command or a write outside the thread's folder | Asks before a dangerous command or a write outside the thread's folder |
-| Full access    | Runs without a sandbox and asks before a dangerous command             | Asks before a dangerous command                                        |
+| Full access    | Runs everything without a sandbox and without asking                   | Runs everything without asking                                         |
 
 Under Ask me and Approve for me, Codex runs commands inside Codex's sandbox, which allows writes only in the thread's folder and the system temp folder. Mori points `npm_config_cache` inside the temp folder for those sandboxed Codex profiles so package installs work without exposing the user's global npm cache. Under Plan mode and Full access, Codex keeps the user's normal npm cache.
 
-Claude Code threads run Claude's own `Bash` and `PowerShell` tools directly as the user, with no sandbox, on every system. A `PreToolUse` hook sends every tool request to Mori, including commands Claude Code would otherwise allow without asking. Mori parses Bash and PowerShell commands with tree-sitter, sends unparseable syntax and destructive commands for user approval, and checks PowerShell command names in the syntax tree. Before Mori allows a plan-mode write, it resolves symlinks, junctions, and Windows UNC paths to verify the real destination. Even with these checks, shell safety checks miss many destructive patterns, so an unflagged Claude command can change or delete anything the user can change and can read `<Mori_HOME>/client-token`.
+Claude Code threads run Claude's own `Bash` and `PowerShell` tools directly as the user, with no sandbox, on every system. A `PreToolUse` hook sends every tool request to Mori, including commands Claude Code would otherwise allow without asking. Mori parses Bash and PowerShell commands with tree-sitter, sends unparseable syntax and destructive commands for user approval below Full access, and checks PowerShell command names in the syntax tree. Before Mori allows a plan-mode write, it resolves symlinks, junctions, and Windows UNC paths to verify the real destination. Even with these checks, shell safety checks miss many destructive patterns, so an unflagged Claude command can change or delete anything the user can change and can read `<Mori_HOME>/client-token`.
 
-Mori lets Claude load skills and tool definitions without asking, and asks about any tool it does not recognize. In plan mode, ordinary reads run without asking, Mori denies protected reads, and web and shell tools ask.
+Mori lets Claude load skills and tool definitions without asking, and below Full access asks about any tool it does not recognize. In plan mode, ordinary reads run without asking, Mori denies protected reads, and web and shell tools ask.
 
-Under every permission, a write into a protected folder asks the user. Protected folders include `<Mori_HOME>`, `~/.codex`, `~/.claude`, `~/.ssh`, `~/.gnupg`, `~/.aws`, and `~/.config/gh`.
+Under Ask me, Approve for me, and plan mode, a write into a protected folder asks the user. Under Full access it does not. Protected folders include `<Mori_HOME>`, `~/.codex`, `~/.claude`, `~/.ssh`, `~/.gnupg`, `~/.aws`, and `~/.config/gh`.
+
+### Tool rules
+
+You can set a rule for a tool: allow, ask, or block. A rule holds in every thread and every permission, including Full access, and applies from the next request.
+
+```bash
+cargo run -p Mori-client -- tool-rule commands ask
+cargo run -p Mori-client -- tool-rule mcp__github__create_issue block
+cargo run -p Mori-client -- tool-rule commands default
+cargo run -p Mori-client -- tool-rules
+```
+
+A rule names a kind of tool (`commands`, `edits`, `reads`, or `web`) or one tool by its exact name. The rule for the exact name wins. Letter case does not matter.
+
+- **Allow** skips the question Ask me would ask. A dangerous command, a write outside the thread's folder, and plan mode still ask.
+- **Ask** asks you every time. An agent cannot answer for you, even with Full access.
+- **Block** refuses the tool.
+
+Rules reach only the requests a CLI sends to Mori. Claude Code sends all of them. Codex sends most commands and every file edit, but it runs simple read-only commands such as `ls`, web searches, and its own MCP tools without asking, so `reads`, `web`, and MCP tool rules do not work there. If you choose to accept a Codex command for the whole session, Codex stops sending that command. Blocking `edits` does not stop a command from changing files. An agent with Full access has no sandbox, so it can read `<Mori_HOME>/client-token` and change the rules itself.
 
 Only a Full access thread can create, message, stop, or answer threads in another workspace. Any thread can read across workspaces.
 
@@ -137,7 +156,7 @@ The MCP server attaches the acting thread id to every HTTP request. For `wait_fo
 
 - A created thread receives at most the acting thread's permission. It uses the acting thread's provider unless the agent names another. A Claude Code thread has no sandbox, even when a sandboxed Codex thread created it.
 - Below Full access, a thread created in the same workspace uses the acting thread's own folder or worktree.
-- Only a Full access thread can decide another thread's approval.
+- Only a Full access thread can decide another thread's approval, and never one that a tool rule asked for.
 - No request can act on the acting thread itself.
 - Mori refuses a question answer if the sender has less access than the receiving turn.
 

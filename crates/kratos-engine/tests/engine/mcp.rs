@@ -420,6 +420,12 @@ fn a_request_naming_a_thread_reaches_only_the_routes_kratos_s_tools_call() {
             json!(null),
         ),
         ("GET", "/api/usage".to_owned(), json!(null)),
+        ("GET", "/api/tool-rules".to_owned(), json!(null)),
+        (
+            "PUT",
+            "/api/tool-rules".to_owned(),
+            json!({ "tool": "commands", "rule": "allow" }),
+        ),
     ]
     .into_iter()
     .filter_map(|(method, path, body)| {
@@ -515,7 +521,12 @@ fn only_a_full_access_agent_decides_another_thread_s_approval() {
     let home = tempfile::tempdir().unwrap();
     let engine = RunningEngine::start(home.path());
     let workspace = workspace(&engine);
-    let worker = thread(&engine, &workspace, Provider::Codex, Permission::FullAccess);
+    let worker = thread(
+        &engine,
+        &workspace,
+        Provider::Codex,
+        Permission::ApproveForMe,
+    );
     let asker = thread(&engine, &workspace, Provider::Codex, Permission::AskMe);
     let boss = thread(&engine, &workspace, Provider::Codex, Permission::FullAccess);
     engine
@@ -530,8 +541,7 @@ fn only_a_full_access_agent_decides_another_thread_s_approval() {
         Some("ask-1".into()),
         "item/commandExecution/requestApproval",
         json!({ "threadId": "thread-A", "turnId": "turn-1", "itemId": "c1", "startedAtMs": 0,
-                "command": "ls",
-                "reason": "needs to read the cache" }),
+                "command": "bash" }),
     );
     engine.fake_codex_request(asked);
     let asked_by = std::time::Instant::now() + WAIT;
@@ -557,16 +567,13 @@ fn only_a_full_access_agent_decides_another_thread_s_approval() {
         )
     };
 
-    let (answer, refused) = decide(&mut Mcp::start(&engine, &asker));
-    assert!(
-        refused && answer.to_string().contains("Only a Full access"),
-        "{answer}"
-    );
-    let (answer, refused) = decide(&mut Mcp::start(&engine, &worker));
-    assert!(
-        refused && answer.to_string().contains("your own thread"),
-        "{answer}"
-    );
+    for below_full_access in [&asker, &worker] {
+        let (answer, refused) = decide(&mut Mcp::start(&engine, below_full_access));
+        assert!(
+            refused && answer.to_string().contains("Only a Full access"),
+            "{answer}"
+        );
+    }
     let (answer, refused) = decide(&mut Mcp::start(&engine, &boss));
     assert!(!refused, "{answer}");
     let answers = engine.fake_codex_answers(1);

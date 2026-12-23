@@ -7,8 +7,8 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use kratos_protocol::{
-    ACTING_THREAD_HEADER, AccessLimit, ApprovalId, MessageOrigin, Place, PlaceRequest, Provider,
-    QuestionId, RequiredText, ThreadId, ThreadSettings, WorkspaceId,
+    ACTING_THREAD_HEADER, AccessLimit, ApprovalId, AskReason, MessageOrigin, Place, PlaceRequest,
+    Provider, QuestionId, RequiredText, ThreadId, ThreadSettings, WorkspaceId,
 };
 use kratos_store::{ProviderThread, StoreError};
 
@@ -138,6 +138,7 @@ impl RequestActor {
             .ok_or_else(|| StoreError::UnknownApproval(approval_id.clone()))?;
         if let RequestActor::Thread(acting) = &self {
             acting.require_other_thread(&stored.thread_id)?;
+            require_no_tool_rule(state, &stored.thread_id, approval_id).await?;
         }
         let target_thread = state.active_provider_thread(&stored.thread_id).await?;
         Ok(target_thread.thread.provider)
@@ -262,6 +263,27 @@ fn parse_acting_thread_header(headers: &HeaderMap) -> Result<Option<ThreadId>, A
 
 fn forbidden(message: &str) -> ApiError {
     ApiError::new(StatusCode::FORBIDDEN, message)
+}
+
+async fn require_no_tool_rule(
+    state: &ServerState,
+    thread_id: &ThreadId,
+    approval_id: &ApprovalId,
+) -> Result<(), ApiError> {
+    let lookup = thread_id.clone();
+    let waiting = state
+        .store
+        .call(move |store| store.waiting_approvals(&lookup))
+        .await?;
+    let is_for_the_user = waiting.iter().any(|approval| {
+        approval.id == *approval_id && matches!(approval.why, AskReason::ToolRule { .. })
+    });
+    if is_for_the_user {
+        return Err(forbidden(
+            "The user set a rule to be asked about this tool, so only the user can answer.",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

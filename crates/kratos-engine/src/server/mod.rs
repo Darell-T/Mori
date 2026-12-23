@@ -7,6 +7,7 @@ mod local_only;
 mod private_file;
 mod socket;
 mod threads;
+mod tool_rules;
 mod work;
 mod workspaces;
 
@@ -27,7 +28,7 @@ use kratos_protocol::routes::{
     APPROVAL, CLAUDE_CLI, CLAUDE_CLI_UPDATE, CONTINUATION_SCHEDULE, EVENTS, HEALTH, MESSAGE,
     MESSAGE_DISCARD, MESSAGE_RETRY, MESSAGE_STEER, QUESTION, THREAD, THREAD_ARCHIVE, THREAD_COMMIT,
     THREAD_DIFF, THREAD_EVENTS, THREAD_HANDOFF, THREAD_MESSAGES, THREAD_PULL_REQUEST,
-    THREAD_RESUME, THREAD_SETTINGS, THREAD_SKILLS, THREAD_STOP, THREADS, USAGE,
+    THREAD_RESUME, THREAD_SETTINGS, THREAD_SKILLS, THREAD_STOP, THREADS, TOOL_RULES, USAGE,
     WORKSPACE_WORKTREES, WORKSPACES,
 };
 use kratos_protocol::{ErrorBody, Health, MessageId, Provider, ThreadId};
@@ -245,6 +246,7 @@ fn user_routes() -> Router<ServerState> {
             }),
         )
         .route(USAGE, get(agents::usage))
+        .route(TOOL_RULES, get(tool_rules::list).put(tool_rules::set))
         .route(CLAUDE_CLI, get(agents::claude_cli))
         .route(CLAUDE_CLI_UPDATE, post(agents::update_claude_cli))
         .route(EVENTS, get(socket::events))

@@ -5,7 +5,8 @@ use std::thread;
 use std::time::Duration;
 
 use kratos_protocol::{
-    CreateThread, CreateWorkspace, Seq, Thread, ThreadEvent, ThreadEventBody, ThreadId, WorkspaceId,
+    CreateThread, CreateWorkspace, RequiredText, Seq, SetToolRule, Thread, ThreadEvent,
+    ThreadEventBody, ThreadId, ToolRule, WorkspaceId,
 };
 use kratos_store::{
     BackupId, Checkout, DirectoryError, NewPlace, OpenError, Removal, RemovalEnd, RestoreError,
@@ -16,7 +17,7 @@ use rusqlite::types::Value;
 use serde_json::json;
 use tempfile::TempDir;
 
-const STEPS: [&str; 12] = [
+const STEPS: [&str; 13] = [
     include_str!("../migrations/0001_workspaces_and_threads.sql"),
     include_str!("../migrations/0002_codex_threads.sql"),
     include_str!("../migrations/0003_claude_threads.sql"),
@@ -29,6 +30,7 @@ const STEPS: [&str; 12] = [
     include_str!("../migrations/0010_message_drafts.sql"),
     include_str!("../migrations/0011_thread_effort.sql"),
     include_str!("../migrations/0012_thread_effort_ultra.sql"),
+    include_str!("../migrations/0013_tool_rules.sql"),
 ];
 
 fn home() -> TempDir {
@@ -1170,4 +1172,31 @@ fn a_transition_from_the_wrong_state_changes_nothing_and_a_refused_take_names_th
         WorktreeState::Ready,
         "a kept worktree a thread took is ready again"
     );
+}
+
+#[test]
+fn a_tool_rule_is_replaced_and_removed_whatever_the_case_of_its_name() {
+    let home = home();
+    let set = |store: &Store, tool: &str, rule: Option<ToolRule>| {
+        let request = SetToolRule {
+            tool: RequiredText::new(tool).unwrap(),
+            rule,
+        };
+        let rules = store.set_tool_rule(&request).unwrap();
+        rules
+            .into_iter()
+            .map(|saved| (saved.tool, saved.rule))
+            .collect::<Vec<_>>()
+    };
+    let store = Store::open(home.path()).unwrap();
+    set(&store, "Bash", Some(ToolRule::Ask));
+    assert_eq!(
+        set(&store, "bash", Some(ToolRule::Block)),
+        [("Bash".to_owned(), ToolRule::Block)]
+    );
+    drop(store);
+
+    let reopened = Store::open(home.path()).unwrap();
+    assert_eq!(reopened.tool_rules().unwrap().len(), 1);
+    assert!(set(&reopened, "BASH", None).is_empty());
 }

@@ -7,6 +7,7 @@ mod messages;
 mod migrations;
 mod requests;
 mod threads;
+mod tool_rules;
 mod workspaces;
 mod worktrees;
 mod write;
