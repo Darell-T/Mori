@@ -25,12 +25,57 @@ pub(super) async fn hand_off(
 ) -> Result<Response, ApiError> {
     let thread_id = path(id)?;
     let HandOffThread { provider, model } = read_json(body).await?;
-    let CheckedHandoff {
-        stored,
-        destination,
-        source,
-    } = CheckedHandoff::check(&state, &thread_id, provider, model.clone()).await?;
-    let text = handoff_text(&state, &stored).await?;
+    let crew_member = match crate::crews::thread_kind(&state.store, &thread_id).await? {
+        crate::crews::ThreadKind::Crew(member) => Some(member),
+        crate::crews::ThreadKind::Normal => None,
+    };
+    if crew_member.is_some() && model.is_none() {
+        return Err(ApiError::conflict("Crew threads must specify a model."));
+    }
+    let checked = CheckedHandoff::check(&state, &thread_id, provider, model.clone()).await?;
+    if let Some(member) = crew_member {
+        return hand_off_crew_role(&state, thread_id, checked, member, provider, model).await;
+    }
+    hand_off_with_packet(&state, thread_id, checked, provider, model).await
+}
+
+async fn hand_off_crew_role(
+    state: &ServerState,
+    thread_id: ThreadId,
+    checked: CheckedHandoff<'_>,
+    member: kratos_store::CrewMemberRecord,
+    provider: Provider,
+    model: Option<RequiredText>,
+) -> Result<Response, ApiError> {
+    let codex_warning = (provider == Provider::Codex).then(|| kratos_store::NewFeedEntry {
+        slot_id: member.slot_id,
+        role: member.role,
+        kind: kratos_protocol::crews::CrewFeedKind::McpIsolationWarning,
+        summary: crate::crews::runner::CODEX_MCP_WARNING.to_owned(),
+    });
+    let run_id = member.run_id;
+    state
+        .hub
+        .write(thread_id.clone(), move |write| {
+            write.hand_off_between_turns(provider, model)?;
+            if let Some(entry) = &codex_warning {
+                write.append_crew_feed(&run_id, entry)?;
+            }
+            Ok(())
+        })
+        .await?;
+    close(checked.source.as_ref(), &thread_id).await?;
+    details(state, thread_id, None).await
+}
+
+async fn hand_off_with_packet(
+    state: &ServerState,
+    thread_id: ThreadId,
+    checked: CheckedHandoff<'_>,
+    provider: Provider,
+    model: Option<RequiredText>,
+) -> Result<Response, ApiError> {
+    let text = handoff_text(state, &checked.stored).await?;
     let message = state
         .hub
         .write(thread_id.clone(), move |write| {
@@ -39,11 +84,12 @@ pub(super) async fn hand_off(
         })
         .await?
         .value;
-    close(source.as_ref(), &thread_id).await?;
-    destination
+    close(checked.source.as_ref(), &thread_id).await?;
+    checked
+        .destination
         .send(thread_id.clone(), message.id, message.input, message.origin)
         .await?;
-    details(&state, thread_id, None).await
+    details(state, thread_id, None).await
 }
 
 struct CheckedHandoff<'a> {

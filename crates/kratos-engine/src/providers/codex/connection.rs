@@ -11,11 +11,12 @@ use tokio::sync::mpsc;
 
 use super::actor::{Actor, DeferrableCommand, Done, Frame, Opened, Reply, ServerDone};
 use super::approvals::WaitingRequests;
-use super::profiles::{NpmCache, Profile, launch_arguments};
+use super::profiles::{CrewSandboxAccess, NpmCache, Profile, launch_arguments};
 use super::recovery::{self, EndReason, Unfinished};
 use super::servers::{CloseReason, RunningServer, ServerKey, ServerState, Slot};
 use super::threads::{AttachedThread, ThreadLink, ThreadState};
 use super::{CodexSettings, ProviderError, policy, wire};
+use crate::crews::{ThreadKind, builder_build_dir, thread_kind};
 use crate::mcp::{self, McpServer};
 use crate::providers::commands::forward_frames;
 use crate::providers::load_stored_thread;
@@ -75,21 +76,42 @@ fn thread_config(
     mcp: Option<&McpServer>,
     thread_id: &ThreadId,
     npm_cache: NpmCache,
+    kind: &ThreadKind,
+    codex_home: Option<&std::path::Path>,
+    kratos_home: &std::path::Path,
 ) -> serde_json::Map<String, serde_json::Value> {
     let mut config = serde_json::Map::new();
     if let Some(tokens) = context_limit {
         config.insert("model_context_window".to_owned(), json!(tokens.get()));
     }
+    let mut servers = serde_json::Map::new();
+    if kind.is_crew() {
+        for name in disabled_user_mcp_servers(codex_home) {
+            servers.insert(name, json!({ "enabled": false }));
+        }
+    }
     if let Some(mcp) = mcp {
         let mut kratos = mcp.codex_config(thread_id);
         kratos["default_tools_approval_mode"] = json!("approve");
         kratos["tool_timeout_sec"] = json!(MCP_TOOL_TIMEOUT_SECONDS);
-        config.insert("mcp_servers".to_owned(), json!({ "kratos": kratos }));
+        servers.insert("kratos".to_owned(), kratos);
     }
-    let env_set = match npm_cache.path() {
-        Some(path) => json!({ "npm_config_cache": path.to_string_lossy() }),
-        None => json!({}),
-    };
+    if !servers.is_empty() {
+        config.insert("mcp_servers".to_owned(), serde_json::Value::Object(servers));
+    }
+    let mut env_set = serde_json::Map::new();
+    if let Some(path) = npm_cache.path() {
+        env_set.insert("npm_config_cache".to_owned(), json!(path.to_string_lossy()));
+    }
+    if let ThreadKind::Crew(member) = kind
+        && member.role == kratos_protocol::crews::CrewRole::Builder
+    {
+        let target = builder_build_dir(kratos_home, &member.run_id, &member.slot_id);
+        env_set.insert(
+            "CARGO_TARGET_DIR".to_owned(),
+            json!(target.to_string_lossy()),
+        );
+    }
     config.insert(
         "shell_environment_policy".to_owned(),
         json!({ "set": env_set }),
@@ -97,12 +119,40 @@ fn thread_config(
     config
 }
 
-pub(super) fn launch(settings: &CodexSettings) -> Launch {
+fn disabled_user_mcp_servers(codex_home: Option<&std::path::Path>) -> Vec<String> {
+    let Some(home) = codex_home else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(home.join("config.toml")) else {
+        return Vec::new();
+    };
+    codex_config_mcp_servers(&text)
+}
+
+fn codex_config_mcp_servers(text: &str) -> Vec<String> {
+    let Ok(value) = toml::from_str::<toml::Value>(text) else {
+        return Vec::new();
+    };
+    let Some(servers) = value.get("mcp_servers").and_then(toml::Value::as_table) else {
+        return Vec::new();
+    };
+    servers
+        .keys()
+        .filter(|name| name.as_str() != "kratos")
+        .cloned()
+        .collect()
+}
+
+pub(super) fn launch(settings: &CodexSettings, crew_access: Option<&CrewSandboxAccess>) -> Launch {
     let mut args: Vec<OsString> = vec!["app-server".into()];
     args.extend(settings.extra_args.iter().cloned());
     #[cfg(windows)]
     args.extend(super::sandbox::launch_arguments());
-    args.extend(launch_arguments(&settings.protected, &temp_folder()));
+    args.extend(launch_arguments(
+        &settings.protected,
+        &temp_folder(),
+        crew_access,
+    ));
     Launch {
         program: settings.program.clone(),
         args,
@@ -235,11 +285,15 @@ impl Actor {
         thread.link = ThreadLink::attaching();
         let profile = Profile::for_settings(&effective).id().to_owned();
         let context_limit = effective.context_limit_tokens;
+        let codex_home = self.settings.codex_home_dir();
         let config = thread_config(
             context_limit,
             self.settings.mcp.as_ref(),
             thread_id,
             desired_npm_cache,
+            &thread.kind,
+            codex_home.as_deref(),
+            self.settings.protected.kratos_home(),
         );
         let folder = thread.folder.clone();
         let model = effective
@@ -399,11 +453,15 @@ impl Actor {
         params.approvals_reviewer = Some(policy::APPROVALS_REVIEWER);
         params.permissions = Some(profile.id().to_owned());
         params.model = settings.model.map(RequiredText::into_string);
+        let codex_home = self.settings.codex_home_dir();
         params.config = Some(thread_config(
             context_limit,
             self.settings.mcp.as_ref(),
             thread_id,
             npm_cache,
+            &thread.kind,
+            codex_home.as_deref(),
+            self.settings.protected.kratos_home(),
         ));
         let native_id = attached.native_id.clone();
         thread.link = ThreadLink::attaching();
@@ -596,9 +654,10 @@ impl Actor {
             return Ok(());
         }
         let stored = load_stored_thread(&self.store, thread_id, Provider::Codex, "Codex").await?;
+        let kind = thread_kind(&self.store, thread_id).await?;
         self.threads.insert(
             thread_id.clone(),
-            ThreadState::new(stored.folder, stored.settings),
+            ThreadState::new(stored.folder, stored.settings, kind),
         );
         Ok(())
     }
@@ -837,6 +896,7 @@ mod tests {
             program: "codex".into(),
             extra_args: Vec::new(),
             env_set: Vec::new(),
+            codex_home: std::path::PathBuf::new(),
             server_folder: std::path::PathBuf::from("."),
             protected: crate::providers::ProtectedFolders::new(
                 std::path::PathBuf::from(".kratos"),
@@ -848,7 +908,7 @@ mod tests {
             platform: kratos_command_safety::DangerousCommandPlatform::Posix,
             mcp: None,
         };
-        let launched = launch(&settings);
+        let launched = launch(&settings, None);
         assert!(
             launched
                 .env_set
@@ -872,5 +932,132 @@ mod tests {
         restarts.failed();
         restarts.exited(Instant::now() - SETTLED_AFTER);
         assert!(!restarts.in_backoff());
+    }
+
+    #[test]
+    fn codex_config_mcp_servers_extracts_user_server_names() {
+        let headers = r#"
+[mcp_servers.github] # work comment
+command = "github-mcp"
+
+[mcp_servers.github.env]
+TOKEN = "abc"
+
+[mcp_servers."my.server"]
+command = "local"
+
+[mcp_servers.kratos]
+command = "kratos-engine"
+"#;
+        assert_eq!(
+            codex_config_mcp_servers(headers),
+            vec!["github".to_owned(), "my.server".to_owned()]
+        );
+
+        let inline_table = r#"
+[mcp_servers]
+slack = { command = "slack-mcp" }
+kratos = { command = "kratos-engine" }
+"#;
+        assert_eq!(
+            codex_config_mcp_servers(inline_table),
+            vec!["slack".to_owned()]
+        );
+
+        let dotted = r#"
+mcp_servers.linear.command = "linear-mcp"
+mcp_servers."dot.name".command = "dot-mcp"
+mcp_servers.kratos.command = "kratos-engine"
+"#;
+        assert_eq!(
+            codex_config_mcp_servers(dotted),
+            vec!["dot.name".to_owned(), "linear".to_owned()]
+        );
+    }
+
+    #[test]
+    fn only_builder_codex_threads_get_cargo_target_dir() {
+        use kratos_protocol::crews::{CrewRole, CrewRunId, RosterSlotId};
+        let home = std::path::Path::new(".kratos");
+        let thread_id = ThreadId::new("t-1".to_owned());
+        let member = |role| {
+            ThreadKind::Crew(kratos_store::CrewMemberRecord {
+                run_id: CrewRunId::new("run-1".to_owned()),
+                slot_id: RosterSlotId::new("slot-1".to_owned()),
+                role,
+                thread_id: thread_id.clone(),
+                created_at: kratos_protocol::Timestamp::try_from(
+                    "2026-12-20T00:00:00.000Z".to_owned(),
+                )
+                .unwrap(),
+            })
+        };
+        let builder_cfg = thread_config(
+            None,
+            None,
+            &thread_id,
+            NpmCache::Default,
+            &member(CrewRole::Builder),
+            None,
+            home,
+        );
+        let expected = builder_build_dir(
+            home,
+            &CrewRunId::new("run-1".to_owned()),
+            &RosterSlotId::new("slot-1".to_owned()),
+        );
+        assert_eq!(
+            builder_cfg["shell_environment_policy"]["set"]["CARGO_TARGET_DIR"],
+            json!(expected.to_string_lossy())
+        );
+
+        for kind in [
+            ThreadKind::Normal,
+            member(CrewRole::Orchestrator),
+            member(CrewRole::Reviewer),
+        ] {
+            let cfg = thread_config(None, None, &thread_id, NpmCache::Default, &kind, None, home);
+            assert!(
+                cfg["shell_environment_policy"]["set"]
+                    .get("CARGO_TARGET_DIR")
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn codex_home_dir_prefers_env_set_over_field_and_ignores_ambient_env() {
+        let mut settings = CodexSettings {
+            program: "codex".into(),
+            extra_args: Vec::new(),
+            env_set: Vec::new(),
+            codex_home: std::path::PathBuf::new(),
+            server_folder: std::path::PathBuf::from("."),
+            protected: crate::providers::ProtectedFolders::new(
+                std::path::PathBuf::from(".kratos"),
+                None,
+                Some(std::path::PathBuf::from("ambient-home")),
+            ),
+            stop_timeout: Duration::from_secs(5),
+            request_timeout: Duration::from_secs(5),
+            platform: kratos_command_safety::DangerousCommandPlatform::Posix,
+            mcp: None,
+        };
+        assert_eq!(settings.codex_home_dir(), None);
+
+        settings.codex_home = std::path::PathBuf::from("configured-codex-home");
+        assert_eq!(
+            settings.codex_home_dir(),
+            Some(std::path::PathBuf::from("configured-codex-home"))
+        );
+
+        settings.env_set.push((
+            std::ffi::OsString::from("CODEX_HOME"),
+            std::ffi::OsString::from("override-codex-home"),
+        ));
+        assert_eq!(
+            settings.codex_home_dir(),
+            Some(std::path::PathBuf::from("override-codex-home"))
+        );
     }
 }

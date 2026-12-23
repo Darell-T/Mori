@@ -3455,6 +3455,7 @@ dependencies = [
  "kratos-client",
  "kratos-codex-client",
  "kratos-command-safety",
+ "kratos-crews",
  "kratos-process",
  "kratos-protocol",
  "kratos-store",
@@ -3467,6 +3468,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-stream",
+ "toml 0.8.23",
  "uuid",
  "windows-sys 0.61.2",
 ]

@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use kratos_codex_client::{Codex, methods, types};
@@ -8,6 +9,7 @@ use super::ProviderError;
 use super::actor::{Actor, DeferrableCommand, Reply, ServerDone};
 use super::approvals::WaitingRequests;
 use super::connection::{connect_ready, launch};
+use super::profiles::CrewSandboxAccess;
 use super::servers::{
     CloseReason, MAX_SERVERS, OutstandingRequest, RunningServer, ServerKey, ServerState,
     TerminalCheck,
@@ -61,7 +63,17 @@ impl Actor {
 
     fn start_server(&mut self, key: &ServerKey) {
         self.servers.begin_start(key);
-        let launch = launch(&self.settings);
+        let crew_access = match key {
+            ServerKey::Thread(thread_id) => self.threads.get(thread_id).and_then(|thread| {
+                CrewSandboxAccess::for_thread(
+                    &thread.kind,
+                    Path::new(&thread.folder),
+                    self.settings.protected.kratos_home(),
+                )
+            }),
+            ServerKey::Account => None,
+        };
+        let launch = launch(&self.settings, crew_access.as_ref());
         self.spawn(key, async move {
             let capabilities = serde_json::from_value(json!({ "experimentalApi": true }))
                 .expect("the capabilities match the generated type");

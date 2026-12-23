@@ -1,6 +1,7 @@
 mod acting;
 mod agents;
 mod auth;
+mod crews;
 mod handoff;
 mod json;
 mod local_only;
@@ -25,7 +26,8 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use kratos_protocol::routes::{
-    APPROVAL, CLAUDE_CLI, CLAUDE_CLI_UPDATE, CONTINUATION_SCHEDULE, EVENTS, HEALTH, MESSAGE,
+    APPROVAL, CLAUDE_CLI, CLAUDE_CLI_UPDATE, CONTINUATION_SCHEDULE, CREW_CONTRACT_ANSWER,
+    CREW_DISPUTE_RULING, CREW_MCP_CALL, CREW_MCP_TOOLS, CREW_RESUME, EVENTS, HEALTH, MESSAGE,
     MESSAGE_DISCARD, MESSAGE_RETRY, MESSAGE_STEER, QUESTION, THREAD, THREAD_ARCHIVE, THREAD_COMMIT,
     THREAD_DIFF, THREAD_EVENTS, THREAD_HANDOFF, THREAD_MESSAGES, THREAD_PULL_REQUEST,
     THREAD_RESUME, THREAD_SETTINGS, THREAD_SKILLS, THREAD_STOP, THREADS, TOOL_RULES, USAGE,
@@ -37,6 +39,7 @@ use serde::Serialize;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
+use crate::crews::{CrewRunnerError, CrewRuns, CrewToolRouter};
 use crate::hub::Hub;
 use crate::providers::codex::CodexProvider;
 use crate::providers::{Agent, ProviderError, Providers};
@@ -60,6 +63,8 @@ pub struct ServerState {
     pub usage: UsageTracker,
     pub token: ClientToken,
     pub worktrees: Arc<Worktrees>,
+    pub crew_tools: Arc<CrewToolRouter>,
+    pub crew_runs: Arc<CrewRuns>,
 }
 
 impl ServerState {
@@ -140,7 +145,10 @@ pub async fn serve(
 
 fn router(state: ServerState) -> Router {
     let token = state.token.clone();
+    let crew_guard = middleware::from_fn_with_state(state.clone(), acting::refuse_crew_roles);
     let routes = agent_routes()
+        .route_layer(crew_guard)
+        .merge(crew_mcp_routes())
         .merge(user_routes().route_layer(middleware::from_fn(acting::refuse_agents)))
         .fallback(not_found)
         .method_not_allowed_fallback(not_found)
@@ -199,6 +207,12 @@ fn agent_routes() -> Router<ServerState> {
         .route(EVENTS, get(socket::events))
 }
 
+fn crew_mcp_routes() -> Router<ServerState> {
+    Router::new()
+        .route(CREW_MCP_TOOLS, get(crews::mcp_tools))
+        .route(CREW_MCP_CALL, post(crews::mcp_call))
+}
+
 fn user_routes() -> Router<ServerState> {
     use agents::{MessageAction, ScheduleAction};
     Router::new()
@@ -230,6 +244,9 @@ fn user_routes() -> Router<ServerState> {
             }),
         )
         .route(THREAD_RESUME, post(agents::resume))
+        .route(CREW_RESUME, post(crews::resume))
+        .route(CREW_CONTRACT_ANSWER, post(crews::answer_contract))
+        .route(CREW_DISPUTE_RULING, post(crews::rule_on_dispute))
         .route(THREAD_ARCHIVE, post(threads::archive_thread))
         .route(THREAD_HANDOFF, post(handoff::hand_off))
         .route(THREAD_DIFF, get(work::diff))
@@ -309,6 +326,13 @@ impl ApiError {
         }
     }
 
+    pub(super) fn conflict(message: impl Into<String>) -> ApiError {
+        ApiError {
+            status: StatusCode::CONFLICT,
+            message: message.into(),
+        }
+    }
+
     pub(crate) fn body_too_large() -> ApiError {
         ApiError {
             status: StatusCode::PAYLOAD_TOO_LARGE,
@@ -375,6 +399,27 @@ impl From<ProviderError> for ApiError {
                 ApiError::unavailable(error.to_string())
             }
             ProviderError::Store(error) => error.into(),
+        }
+    }
+}
+
+impl From<CrewRunnerError> for ApiError {
+    fn from(error: CrewRunnerError) -> ApiError {
+        match error {
+            CrewRunnerError::Store(error) => error.into(),
+            CrewRunnerError::Provider(error) => error.into(),
+            CrewRunnerError::Unavailable(message) => ApiError::unavailable(message),
+            CrewRunnerError::Refused(_) => {
+                ApiError::conflict("This crew is not waiting to be resumed after a restart.")
+            }
+            conflict @ (CrewRunnerError::AgentBusy(_)
+            | CrewRunnerError::QuestionClosed
+            | CrewRunnerError::ResumeFirst) => ApiError::conflict(conflict.to_string()),
+            failed @ (CrewRunnerError::Folder(_)
+            | CrewRunnerError::Follow(_)
+            | CrewRunnerError::Git(_)
+            | CrewRunnerError::Protocol(_)
+            | CrewRunnerError::TurnFailed(_)) => ApiError::internal(&failed),
         }
     }
 }

@@ -20,6 +20,7 @@ use kratos_engine::config::{
     ConfigError, agent_key_from_env, codex_home_from_env, home_from_env, mcp_thread_from_env,
     non_empty_var, port_from_env,
 };
+use kratos_engine::crews::{CrewRunContext, CrewRuns, CrewToolRouter};
 use kratos_engine::hub::Hub;
 use kratos_engine::mcp::{self, McpServer};
 use kratos_engine::providers::Providers;
@@ -143,7 +144,7 @@ fn run_server(
         let (limit_stops, stops) = mpsc::unbounded_channel();
         let protected = protected_folders(home, user_home);
         let providers: Providers = Providers::start_all(
-            codex_settings(home, port, token.clone(), protected.clone())
+            codex_settings(home, port, token.clone(), user_home, protected.clone())
                 .map_err(|error| error.to_string()),
             claude_settings(port, token.clone(), user_home, protected)
                 .map_err(|error| error.to_string()),
@@ -153,6 +154,16 @@ fn run_server(
             limit_stops,
         )
         .await?;
+        let (worktrees, crew_tools) = (Arc::new(worktrees), Arc::new(CrewToolRouter::new()));
+        let crew_runs = Arc::new(CrewRuns::new(CrewRunContext {
+            kratos_home: home.to_path_buf(),
+            store: store.clone(),
+            hub: hub.clone(),
+            providers: providers.clone(),
+            worktrees: worktrees.clone(),
+            crew_tools: crew_tools.clone(),
+        }));
+        crew_runs.pause_after_restart().await?;
         let scheduler = if providers.none_running() {
             None
         } else {
@@ -174,11 +185,14 @@ fn run_server(
             scheduler,
             usage,
             token,
-            worktrees: Arc::new(worktrees),
+            worktrees,
+            crew_tools,
+            crew_runs,
         };
         let (sweep_worktrees, sweep_store) = (state.worktrees.clone(), state.store.clone());
         tokio::spawn(async move { sweep_worktrees.sweep(&sweep_store, unfinished).await });
         server::serve(listener, state.clone(), shutdown_signal()).await?;
+        state.crew_runs.stop().await;
         state.providers.shutdown().await;
         Ok(())
     })
@@ -227,6 +241,7 @@ fn codex_settings(
     home: &Path,
     port: u16,
     token: ClientToken,
+    user_home: Option<&Path>,
     protected: ProtectedFolders,
 ) -> Result<CodexSettings, CodexMissing> {
     let codex_exe = std::env::var_os("CODEX_EXE");
@@ -238,6 +253,7 @@ fn codex_settings(
         program,
         extra_args: Vec::<OsString>::new(),
         env_set: Vec::new(),
+        codex_home: codex_home_from_env(user_home).unwrap_or_default(),
         server_folder,
         protected,
         stop_timeout: CODEX_INTERRUPT_GRACE,
