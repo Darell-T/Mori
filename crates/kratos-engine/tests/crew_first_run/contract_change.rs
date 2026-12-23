@@ -168,7 +168,8 @@ async fn loosening_the_contract_waits_for_the_user_and_applies_once_approved() {
 
     let shown = feed_texts(&rig, &run_id, CrewFeedKind::QuestionAsked).await;
     assert_eq!(shown.len(), 1);
-    assert!(shown[0].contains("to `true`"), "{shown:?}");
+    let new_command = format!("to `{ANOTHER_PASSING_COMMAND}`");
+    assert!(shown[0].contains(&new_command), "{shown:?}");
     assert!(shown[0].contains("The old command is wrong."));
 
     assert_eq!(
