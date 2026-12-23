@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use kratos_engine::mcp::McpServer;
+use kratos_engine::server::ClientToken;
 use kratos_protocol::{
     AccessLimit, MessageOrigin, Permission, RequiredText, ThreadId, ThreadSettings,
 };
@@ -194,10 +195,12 @@ async fn the_thread_opens_untrusted_and_the_launch_defines_every_profile() {
 
 #[tokio::test]
 async fn each_thread_starts_the_kratos_mcp_server_for_its_own_id() {
+    let token_home = tempfile::tempdir().unwrap();
+    let token = ClientToken::issue(token_home.path()).unwrap();
     let server = McpServer {
         program: PathBuf::from("kratos-engine"),
-        home: PathBuf::from("kratos-home"),
         port: 4321,
+        token: token.clone(),
     };
     let mut harness = Harness::start(Options {
         mcp: Some(server),
@@ -213,8 +216,8 @@ async fn each_thread_starts_the_kratos_mcp_server_for_its_own_id() {
     assert_eq!(kratos["args"], json!(["mcp"]));
     assert_eq!(
         kratos["env"],
-        json!({ "KRATOS_HOME": "kratos-home", "KRATOS_PORT": "4321",
-                "KRATOS_THREAD_ID": harness.thread_id })
+        json!({ "KRATOS_PORT": "4321", "KRATOS_THREAD_ID": harness.thread_id,
+                "KRATOS_AGENT_KEY": token.agent_key(&harness.thread_id) })
     );
     assert_eq!(kratos["default_tools_approval_mode"], "approve");
     assert!(

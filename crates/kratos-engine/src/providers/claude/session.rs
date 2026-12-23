@@ -474,12 +474,72 @@ fn launch(
     launch.effort = config.effort.clone();
     launch.permission_mode = config.mode;
     launch.setting_sources = vec![SettingSource::User];
+    launch.env_set = settings.env_set.clone();
     if let Some(mcp) = &settings.mcp {
+        launch.env_set.push(mcp.claude_env(thread_id));
         launch.mcp_config = McpConfig::Add(mcp.claude_config(thread_id));
     }
     launch.disallowed_tools = DISALLOWED_TOOLS.map(str::to_owned).to_vec();
-    launch.env_set = settings.env_set.clone();
     launch.control_timeout = settings.control_timeout;
     launch.max_line_bytes = settings.max_line_bytes;
     Ok(launch)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mcp::McpServer;
+    use crate::providers::ProtectedFolders;
+    use crate::server::ClientToken;
+    use kratos_protocol::ThreadSettings;
+
+    fn test_settings(kratos_home: PathBuf, claude_home: PathBuf) -> ClaudeSettings {
+        ClaudeSettings {
+            protected: ProtectedFolders::new(kratos_home, None, None),
+            program: PathBuf::from("claude"),
+            release_feed: String::new(),
+            claude_home,
+            env_set: Vec::new(),
+            stop_timeout: Duration::from_secs(5),
+            idle_close: Duration::from_secs(30),
+            report_turn_wait: Duration::from_secs(5),
+            control_timeout: Duration::from_secs(5),
+            max_line_bytes: kratos_claude_client::MAX_LINE_BYTES,
+            restart_wait: Duration::from_millis(1),
+            max_restarts: 1,
+            mcp: None,
+        }
+    }
+
+    #[test]
+    fn claude_gets_its_thread_s_key_without_showing_it_on_the_command_line() {
+        let root = tempfile::tempdir().unwrap();
+        let token = ClientToken::issue(root.path()).unwrap();
+        let mut settings = test_settings(root.path().join("kratos"), root.path().join("claude"));
+        settings.mcp = Some(McpServer {
+            program: PathBuf::from("kratos-engine"),
+            port: 4200,
+            token: token.clone(),
+        });
+        let thread_settings = ThreadSettings::default();
+        let config = SessionConfig::of(&thread_settings);
+        let thread_id = ThreadId::new("t-1".to_owned());
+        let key = token.agent_key(&thread_id);
+
+        let mut state = ThreadState::new(
+            root.path().to_string_lossy().into_owned(),
+            thread_settings.clone(),
+            NativeSession::Unrecorded(wire::new_session(&thread_id, 0)),
+        );
+        let launched = launch(&settings, &thread_id, &mut state, &config).unwrap();
+        assert!(
+            launched
+                .env_set
+                .contains(&("KRATOS_AGENT_KEY".into(), key.clone().into()))
+        );
+        let McpConfig::Add(shown) = launched.mcp_config else {
+            panic!("Claude was started without Kratos's tools");
+        };
+        assert!(!shown.contains(&key), "{shown}");
+    }
 }

@@ -196,6 +196,7 @@ fn agent_routes() -> Router<ServerState> {
         .route(THREAD_STOP, post(agents::stop))
         .route(APPROVAL, post(agents::decide))
         .route(QUESTION, post(agents::answer))
+        .route(EVENTS, get(socket::events))
 }
 
 fn user_routes() -> Router<ServerState> {
@@ -249,7 +250,6 @@ fn user_routes() -> Router<ServerState> {
         .route(TOOL_RULES, get(tool_rules::list).put(tool_rules::set))
         .route(CLAUDE_CLI, get(agents::claude_cli))
         .route(CLAUDE_CLI_UPDATE, post(agents::update_claude_cli))
-        .route(EVENTS, get(socket::events))
 }
 
 async fn health() -> Response {

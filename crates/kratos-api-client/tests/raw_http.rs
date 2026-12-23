@@ -113,9 +113,7 @@ fn default_credentials_follow_given_headers_without_changing_a_reused_binary_req
     let home = TokenHome::new();
     fs::write(home.0.join(CLIENT_TOKEN_FILE), "  current-token \r\n").unwrap();
     let (client, server) = serve_once(FORBIDDEN);
-    let client = client
-        .with_token_from(&home.0)
-        .acting_for(ThreadId::new("default-thread".to_owned()));
+    let client = client.with_token_from(&home.0);
     let request = ApiRequest::new("POST", "/raw//bytes?x=%2F")
         .header("X-Trace", "first")
         .header("Host", "manual.host")
@@ -126,7 +124,7 @@ fn default_credentials_follow_given_headers_without_changing_a_reused_binary_req
     assert_eq!(
         server.join().unwrap(),
         b"POST /raw//bytes?x=%2F HTTP/1.1\r\nX-Trace: first\r\nHost: manual.host\r\n\
-          Authorization: Bearer current-token\r\nKratos-Thread: default-thread\r\n\
+          Authorization: Bearer current-token\r\n\
           Content-Length: 5\r\nConnection: close\r\n\r\n\0\xff\x80\r\n"
     );
 
@@ -145,15 +143,13 @@ fn mixed_case_explicit_headers_keep_their_order_duplicates_and_raw_values() {
     let home = TokenHome::new();
     fs::write(home.0.join(CLIENT_TOKEN_FILE), "default-token").unwrap();
     let (client, server) = serve_once(FORBIDDEN);
-    let client = client
-        .with_token_from(&home.0)
-        .acting_for(ThreadId::new("default-thread".to_owned()));
+    let client = client.with_token_from(&home.0);
     let request = ApiRequest::new("pOsT", "/raw//empty?name=%2F")
         .header("hOsT", "foreign.example")
         .header("aUtHoRiZaTiOn", "Bearer explicit-one")
         .header("AUTHORIZATION", "Bearer explicit-two")
-        .header("kRaToS-tHrEaD", "explicit-thread")
-        .header("Kratos-Thread", "duplicate-thread")
+        .header("x-RePeAtEd", "one")
+        .header("X-Repeated", "two")
         .header("cOnTeNt-LeNgTh", "0")
         .header("cOnNeCtIoN", "keep-alive")
         .header("X-Raw", "first\r\nX-Injected: second")
@@ -165,18 +161,19 @@ fn mixed_case_explicit_headers_keep_their_order_duplicates_and_raw_values() {
         server.join().unwrap(),
         b"pOsT /raw//empty?name=%2F HTTP/1.1\r\nhOsT: foreign.example\r\n\
           aUtHoRiZaTiOn: Bearer explicit-one\r\nAUTHORIZATION: Bearer explicit-two\r\n\
-          kRaToS-tHrEaD: explicit-thread\r\nKratos-Thread: duplicate-thread\r\n\
+          x-RePeAtEd: one\r\nX-Repeated: two\r\n\
           cOnTeNt-LeNgTh: 0\r\ncOnNeCtIoN: keep-alive\r\n\
           X-Raw: first\r\nX-Injected: second\r\n\r\n"
     );
 }
 
 #[test]
-fn file_tokens_reload_while_pinned_tokens_keep_their_original_presence_and_value() {
+fn file_tokens_reload_while_a_given_token_stays_the_same() {
     let home = TokenHome::new();
     let token_file = home.0.join(CLIENT_TOKEN_FILE);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let client = Client::new(&format!("http://{}", listener.local_addr().unwrap()))
+    let address = listener.local_addr().unwrap();
+    let client = Client::new(&format!("http://{address}"))
         .unwrap()
         .with_token_from(&home.0);
     let server = thread::spawn(move || {
@@ -189,15 +186,15 @@ fn file_tokens_reload_while_pinned_tokens_keep_their_original_presence_and_value
         requests
     });
     let request = ApiRequest::new("GET", "/token").header("Host", "manual.host");
-    let pinned_missing = client.clone().with_current_token().unwrap();
+    let without_token = Client::new(&format!("http://{address}")).unwrap();
     fs::write(&token_file, "first-token").unwrap();
-    let pinned = client.clone().with_current_token().unwrap();
+    let pinned = client.clone().with_token("first-token");
 
     client.send(&request).unwrap();
     fs::write(&token_file, " second-token \n").unwrap();
     client.send(&request).unwrap();
     pinned.send(&request).unwrap();
-    pinned_missing.send(&request).unwrap();
+    without_token.send(&request).unwrap();
     fs::write(&token_file, " \r\n").unwrap();
     client.send(&request).unwrap();
     fs::remove_file(&token_file).unwrap();
@@ -243,7 +240,6 @@ fn unreadable_token_errors_name_the_file_for_http_and_sockets() {
     for error in [
         client.get("/api/workspaces").unwrap_err(),
         client.connect_events(&[]).err().unwrap(),
-        client.clone().with_current_token().unwrap_err(),
     ] {
         assert!(
             error

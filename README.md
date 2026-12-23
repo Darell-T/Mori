@@ -50,7 +50,7 @@ cargo run --release -p Mori-engine
 
 By default, the engine listens at `http://127.0.0.1:4200`, prints `Mori engine listening on http://127.0.0.1:<port>` when ready, and answers `GET /api/health` with `{"ok":true}`. Set `Mori_PORT` to change the port, or set `Mori_PORT=0` to pick a free port. Set `Mori_HOME` to change the data folder from its default `~/.Mori`.
 
-Every route except `/api/health` requires the per-launch bearer token that the engine writes to `<Mori_HOME>/client-token`.
+Every route except `/api/health` requires the per-launch bearer token that the engine writes to `<Mori_HOME>/client-token`, or the narrower key the engine gives each agent (see [Agent tools](#agent-tools)).
 
 ### Set up Codex on Windows
 
@@ -150,9 +150,9 @@ Mori never updates a CLI on its own. `POST /api/agents/claude/cli/update` update
 
 ## Agent tools
 
-Every Codex and Claude Code thread receives a `Mori` MCP server, next to any servers the user set up. The agent's CLI launches `Mori-engine mcp` with the acting thread's id, and that process calls the engine API with the client token. Through it, an agent can list workspaces and threads, read a thread, create a thread, send another thread a labeled message, wait for a turn, stop a turn, answer a question, and decide an approval.
+Every Codex and Claude Code thread receives a `Mori` MCP server, next to any servers the user set up. The agent's CLI launches `Mori-engine mcp` with a key the engine made for that one thread, and that process calls the engine API with it. The key stops working when the engine restarts. Through it, an agent can list workspaces and threads, read a thread, create a thread, send another thread a labeled message, wait for a turn, stop a turn, answer a question, and decide an approval.
 
-The MCP server attaches the acting thread id to every HTTP request. For `wait_for_turn`, it subscribes to the target thread on the authenticated event WebSocket. The engine returns 403 on every route outside `agent_routes` in `crates/Mori-engine/src/server/mod.rs`, including settings updates, steering, scheduling, worktree listing, diffs, commits, pull requests, and archiving. A new route stays closed to agents until you move it into `agent_routes`. On the open routes, the engine enforces these checks against the acting thread:
+The engine reads the acting thread from the key, so an agent cannot use its key as the user or as another thread. For `wait_for_turn`, the MCP server subscribes to the target thread on the event WebSocket. The engine returns 403 on every route outside `agent_routes` in `crates/Mori-engine/src/server/mod.rs`, including settings updates, steering, scheduling, worktree listing, diffs, commits, pull requests, and archiving. A new route stays closed to agents until you move it into `agent_routes`. On the open routes, the engine enforces these checks against the acting thread:
 
 - A created thread receives at most the acting thread's permission. It uses the acting thread's provider unless the agent names another. A Claude Code thread has no sandbox, even when a sandboxed Codex thread created it.
 - Below Yolo, a thread created in the same workspace uses the acting thread's own folder or worktree.
@@ -160,7 +160,7 @@ The MCP server attaches the acting thread id to every HTTP request. For `wait_fo
 - No request can act on the acting thread itself.
 - Mori refuses a question answer if the sender has less access than the receiving turn.
 
-Codex's sandbox does not cover the MCP server, so the server can read `<Mori_HOME>/client-token` and sandboxed commands cannot. Claude Code has no sandbox, so a shell command in a Claude thread can read that file. Tools use the current turn's permission even if you saved different settings for the next turn. MCP connections hold the launch token they started with and must restart with the engine.
+Codex's sandbox keeps commands from reading the user's own key in `<Mori_HOME>/client-token`. A Yolo Codex thread and every Claude Code thread run without a sandbox, so their commands can read that file. Tools use the current turn's permission even if you saved different settings for the next turn. MCP connections hold the key they started with and must restart with the engine.
 
 A message from another thread runs in its own turn and cannot steer a running turn. When that turn starts, the receiving thread drops to the narrower of the two threads' permissions, and into plan mode if either thread is in plan mode. Those narrowed settings persist after the turn until you raise them, because the agent remembers the incoming prompt. Both Codex and Claude Code receive a header before the message naming the sending thread and its permission cap. Before a narrower turn starts, Codex forks its native session with the same history to drop earlier approvals, and Claude reopens its session under the narrower settings. The Mori thread keeps its id in both cases.
 

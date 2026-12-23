@@ -13,6 +13,7 @@ use tokio::sync::watch;
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use tokio_stream::{StreamExt, StreamMap};
 
+use super::auth::KeyHolder;
 use super::json::parse_json;
 use super::{ApiError, MAX_SOCKET_MESSAGE_BYTES, ServerState};
 use crate::hub::{EventPages, FollowError, Hub, LiveStream};
@@ -22,6 +23,7 @@ const BUFFERED_MESSAGE_BYTES: usize = 1024 * 1024;
 
 pub(super) async fn events(
     State(state): State<ServerState>,
+    holder: KeyHolder,
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
     let Ok(upgrade) = upgrade else {
@@ -30,7 +32,7 @@ pub(super) async fn events(
     upgrade
         .max_message_size(BUFFERED_MESSAGE_BYTES)
         .max_frame_size(BUFFERED_MESSAGE_BYTES)
-        .on_upgrade(move |socket| Connection::new(socket, state.hub, state.usage).run())
+        .on_upgrade(move |socket| Connection::new(socket, holder, state.hub, state.usage).run())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -66,6 +68,7 @@ enum FollowItem {
 
 struct Connection {
     socket: WebSocket,
+    holder: KeyHolder,
     hub: Hub,
     follows: StreamMap<FollowKey, FollowStream>,
     usage: UsageTracker,
@@ -73,9 +76,10 @@ struct Connection {
 }
 
 impl Connection {
-    fn new(socket: WebSocket, hub: Hub, usage: UsageTracker) -> Connection {
+    fn new(socket: WebSocket, holder: KeyHolder, hub: Hub, usage: UsageTracker) -> Connection {
         Connection {
             socket,
+            holder,
             hub,
             follows: StreamMap::new(),
             usage,
@@ -134,15 +138,25 @@ impl Connection {
                 self.remove_follow(&thread_id);
                 ControlFlow::Continue(())
             }
-            Ok(ClientMessage::WatchUsage) => {
+            Ok(ClientMessage::WatchUsage) => self.watch_usage().await,
+            Ok(ClientMessage::UnwatchUsage) => {
+                self.usage_changes = None;
+                ControlFlow::Continue(())
+            }
+        }
+    }
+
+    async fn watch_usage(&mut self) -> ControlFlow<()> {
+        match self.holder {
+            KeyHolder::User => {
                 let mut changes = self.usage.watch();
                 changes.mark_unchanged();
                 self.usage_changes = Some(changes);
                 self.send_usage().await
             }
-            Ok(ClientMessage::UnwatchUsage) => {
-                self.usage_changes = None;
-                ControlFlow::Continue(())
+            KeyHolder::Agent(_) => {
+                self.send_error("Only the user can watch usage.".to_owned())
+                    .await
             }
         }
     }

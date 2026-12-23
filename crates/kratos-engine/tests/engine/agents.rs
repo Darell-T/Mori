@@ -1,8 +1,6 @@
 use fake_agents::codex_control;
 use kratos_api_client::{ApiRequest, Client, ClientError};
-use kratos_protocol::{
-    ACTING_THREAD_HEADER, LiveUpdate, Provider, ServerMessage, Thread, ThreadEventBody,
-};
+use kratos_protocol::{LiveUpdate, Provider, ServerMessage, Thread, ThreadEventBody};
 use serde_json::{Value, json};
 
 use crate::running_engine::{RunningEngine, expect_silence, next_text, post, subscribed};
@@ -268,13 +266,9 @@ fn an_agent_cannot_answer_an_approval_the_user_s_own_rule_asked_for() {
     let path = format!("/api/approvals/{}", approval.id);
 
     let refusals = [&asking, &agent].map(|acting| {
-        let reply = client
-            .send(
-                &ApiRequest::new("POST", &path)
-                    .header(ACTING_THREAD_HEADER, acting.id.as_str())
-                    .header("Content-Type", "application/json")
-                    .body(br#"{"decision":"accept"}"#.to_vec()),
-            )
+        let reply = engine
+            .agent(&acting.id)
+            .post(&path, &json!({ "decision": "accept" }))
             .unwrap();
         assert_eq!(reply.status, 403, "{}", reply.body);
         reply.body["error"].as_str().unwrap().to_owned()

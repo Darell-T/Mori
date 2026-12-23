@@ -17,8 +17,8 @@ use kratos_store::{
 };
 
 use kratos_engine::config::{
-    ConfigError, codex_home_from_env, home_from_env, mcp_thread_from_env, non_empty_var,
-    port_from_env,
+    ConfigError, agent_key_from_env, codex_home_from_env, home_from_env, mcp_thread_from_env,
+    non_empty_var, port_from_env,
 };
 use kratos_engine::hub::Hub;
 use kratos_engine::mcp::{self, McpServer};
@@ -64,13 +64,13 @@ fn run() -> Result<(), StartError> {
 }
 
 fn mcp() -> Result<(), StartError> {
-    let (home, _) = home_from_env()?;
     let port = port_from_env()?;
     let thread_id = mcp_thread_from_env().ok_or(StartError::McpThread)?;
+    let agent_key = agent_key_from_env().ok_or(StartError::McpAgentKey)?;
     let client = Client::new(&format!("http://127.0.0.1:{port}"))
         .expect("a loopback address is valid")
-        .with_token_from(&home);
-    let caller = mcp::Caller::new(client, thread_id)?;
+        .with_token(&agent_key);
+    let caller = mcp::Caller::new(client, thread_id);
     mcp::serve(&caller, io::stdin().lock(), io::stdout())?;
     Ok(())
 }
@@ -143,8 +143,10 @@ fn run_server(
         let (limit_stops, stops) = mpsc::unbounded_channel();
         let protected = protected_folders(home, user_home);
         let providers: Providers = Providers::start_all(
-            codex_settings(home, port, protected.clone()).map_err(|error| error.to_string()),
-            claude_settings(home, port, user_home, protected).map_err(|error| error.to_string()),
+            codex_settings(home, port, token.clone(), protected.clone())
+                .map_err(|error| error.to_string()),
+            claude_settings(port, token.clone(), user_home, protected)
+                .map_err(|error| error.to_string()),
             &hub,
             &store,
             &usage,
@@ -191,8 +193,8 @@ fn protected_folders(home: &Path, user_home: Option<&Path>) -> ProtectedFolders 
 }
 
 fn claude_settings(
-    home: &Path,
     port: u16,
+    token: ClientToken,
     user_home: Option<&Path>,
     protected: ProtectedFolders,
 ) -> Result<ClaudeSettings, ClaudeMissing> {
@@ -215,8 +217,8 @@ fn claude_settings(
         max_restarts: MAX_RESTARTS,
         mcp: Some(McpServer {
             program: std::env::current_exe().map_err(ClaudeMissing::Engine)?,
-            home: home.to_path_buf(),
             port,
+            token,
         }),
     })
 }
@@ -224,6 +226,7 @@ fn claude_settings(
 fn codex_settings(
     home: &Path,
     port: u16,
+    token: ClientToken,
     protected: ProtectedFolders,
 ) -> Result<CodexSettings, CodexMissing> {
     let codex_exe = std::env::var_os("CODEX_EXE");
@@ -242,8 +245,8 @@ fn codex_settings(
         platform: DangerousCommandPlatform::host(),
         mcp: Some(McpServer {
             program: std::env::current_exe().map_err(CodexMissing::Engine)?,
-            home: home.to_path_buf(),
             port,
+            token,
         }),
     })
 }
@@ -348,4 +351,6 @@ enum StartError {
     Usage,
     #[error("kratos-engine mcp needs KRATOS_THREAD_ID, the thread whose agent it serves")]
     McpThread,
+    #[error("kratos-engine mcp needs KRATOS_AGENT_KEY, the key the engine gave that agent")]
+    McpAgentKey,
 }

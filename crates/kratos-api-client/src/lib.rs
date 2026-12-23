@@ -7,8 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use kratos_protocol::{
-    ACTING_THREAD_HEADER, CLIENT_TOKEN_FILE, CreateThread, CreateWorkspace, Seq, Thread, ThreadId,
-    Workspace, routes,
+    CLIENT_TOKEN_FILE, CreateThread, CreateWorkspace, Seq, Thread, ThreadId, Workspace, routes,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -21,7 +20,6 @@ pub use socket::{EventSocket, Incoming};
 pub struct Client {
     authority: String,
     token: Token,
-    acting_for: Option<ThreadId>,
 }
 
 #[derive(Clone, Default)]
@@ -51,7 +49,6 @@ impl Client {
             Some(authority) if !authority.is_empty() && !authority.contains('/') => Ok(Client {
                 authority: authority.to_owned(),
                 token: Token::None,
-                acting_for: None,
             }),
             _ => Err(ClientError::Address(base_url.to_owned())),
         }
@@ -62,16 +59,8 @@ impl Client {
         self
     }
 
-    pub fn with_current_token(mut self) -> Result<Client, ClientError> {
-        self.token = match self.bearer()? {
-            Some(bearer) => Token::Fixed(bearer),
-            None => Token::None,
-        };
-        Ok(self)
-    }
-
-    pub fn acting_for(mut self, thread_id: ThreadId) -> Client {
-        self.acting_for = Some(thread_id);
+    pub fn with_token(mut self, token: &str) -> Client {
+        self.token = Token::Fixed(format!("Bearer {token}"));
         self
     }
 
@@ -101,13 +90,7 @@ impl Client {
 
     pub fn send(&self, request: &ApiRequest) -> Result<ApiReply, ClientError> {
         let bearer = self.bearer()?;
-        let default_headers = [
-            ("Authorization", bearer.as_deref()),
-            (
-                ACTING_THREAD_HEADER,
-                self.acting_for.as_ref().map(ThreadId::as_str),
-            ),
-        ];
+        let default_headers = [("Authorization", bearer.as_deref())];
         self.send_raw(&request.encode(&self.authority, &default_headers))
     }
 
@@ -229,8 +212,9 @@ mod tests {
 
     #[test]
     fn debug_output_does_not_reveal_a_fixed_client_token() {
-        let mut client = Client::new("http://127.0.0.1:4200").unwrap();
-        client.token = Token::Fixed("Bearer PRIVATE_TOKEN_FOR_TEST".to_owned());
+        let client = Client::new("http://127.0.0.1:4200")
+            .unwrap()
+            .with_token("PRIVATE_TOKEN_FOR_TEST");
         assert!(!format!("{client:?}").contains("PRIVATE_TOKEN_FOR_TEST"));
     }
 }
