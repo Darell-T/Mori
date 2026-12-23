@@ -24,6 +24,9 @@ kratos-store = { path = "crates/kratos-store" }
 
 # The client token's 256 random bits. The version uuid already uses.
 getrandom = "0.4.3"
+# Derives each agent's own key from the client token. The versions the lock file already had.
+hmac = "0.12.1"
+sha2 = "0.10.9"
 # GPUI from Darell-T/zui: Zeron's zui 15ee708 plus a device-loss recovery that retries for 30 s, hover fades,
 # fade-out on removal, Tab focus rings, and a renderer resize when a window is restored to a new size.
 # gpui-base comes from the matching Darell-T/gpui-component, which pins the same zui rev, so both use one GPUI.

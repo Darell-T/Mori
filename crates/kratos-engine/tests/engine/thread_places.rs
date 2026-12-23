@@ -385,7 +385,7 @@ fn an_agent_below_full_access_can_start_threads_only_where_it_works() {
     let workspace = workspace_at(&engine, &repository);
     let user = engine.client();
     let parent = create(&user, &workspace, "parent", PlaceRequest::NewWorktree);
-    let agent = engine.client().acting_for(parent.id.clone());
+    let agent = engine.agent(&parent.id);
 
     let child = agent
         .create_thread(&CreateThread {

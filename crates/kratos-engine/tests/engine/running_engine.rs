@@ -14,6 +14,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 use fake_agents::codex_control::{self, ControlRequest};
 use kratos_api_client::{Client, EventSocket, Incoming};
+use kratos_engine::server::ClientToken;
 use kratos_protocol::{
     CLIENT_TOKEN_FILE, CreateThread, CreateWorkspace, Message, Provider, RequiredText, Seq,
     ServerMessage, Thread, ThreadEvent, ThreadEventBody, ThreadId, Workspace,
@@ -344,6 +345,14 @@ impl RunningEngine {
         Client::new(&format!("http://127.0.0.1:{}", self.port))
             .unwrap()
             .with_token_from(&self.home)
+    }
+
+    pub fn agent_key(&self, thread_id: &ThreadId) -> String {
+        ClientToken::read(&self.home).unwrap().agent_key(thread_id)
+    }
+
+    pub fn agent(&self, thread_id: &ThreadId) -> Client {
+        self.client().with_token(&self.agent_key(thread_id))
     }
 
     pub fn create_thread(&self) -> Thread {

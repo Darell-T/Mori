@@ -1,3 +1,4 @@
+use kratos_engine::server::ClientToken;
 use kratos_protocol::{
     AgentItem, ApprovalDecision, AskReason, Permission, ThreadEventBody, ThreadSettings,
 };
@@ -603,10 +604,11 @@ async fn a_shell_command_records_the_exit_code_claude_reports_and_none_for_one_s
 
 #[tokio::test]
 async fn normal_claude_thread_passes_kratos_mcp_config_without_strict_mode() {
+    let token_home = tempfile::tempdir().unwrap();
     let mcp = kratos_engine::mcp::McpServer {
         program: std::path::PathBuf::from("/bin/kratos-engine"),
-        home: std::path::PathBuf::from("/tmp/kratos-home"),
         port: 49152,
+        token: ClientToken::issue(token_home.path()).unwrap(),
     };
     let harness = Harness::start(Options {
         mcp: TestMcp::Enabled(mcp.clone()),
@@ -626,9 +628,9 @@ async fn normal_claude_thread_passes_kratos_mcp_config_without_strict_mode() {
                     "command": mcp.program,
                     "args": ["mcp"],
                     "env": {
-                        "KRATOS_HOME": mcp.home,
                         "KRATOS_PORT": "49152",
                         "KRATOS_THREAD_ID": harness.thread_id.as_str(),
+                        "KRATOS_AGENT_KEY": "${KRATOS_AGENT_KEY}",
                     }
                 }
             }

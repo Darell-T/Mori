@@ -3,15 +3,16 @@ use std::path::Path as FilePath;
 use axum::body::Body;
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::Response;
 use kratos_protocol::{
-    ACTING_THREAD_HEADER, AccessLimit, ArchiveThread, ArchivedThread, CreateThread, ListEvents,
-    ListThreads, PlaceRequest, Seq, ThreadId,
+    AccessLimit, ArchiveThread, ArchivedThread, CreateThread, ListEvents, ListThreads,
+    PlaceRequest, Seq, ThreadId,
 };
 use kratos_store::NewPlace;
 
 use super::acting::RequestActor;
+use super::auth::KeyHolder;
 use super::json::read_json;
 use super::{ApiError, ServerState, ThreadPath, json_reply, path};
 use crate::hub::PAGE_BYTES;
@@ -117,16 +118,12 @@ pub(super) async fn archive_thread(
 
 pub(super) async fn thread_details(
     State(state): State<ServerState>,
-    headers: HeaderMap,
+    holder: KeyHolder,
     id: ThreadPath,
 ) -> Result<Response, ApiError> {
     let thread_id = path(id)?;
-    let reads_itself = headers
-        .get(ACTING_THREAD_HEADER)
-        .and_then(|value| value.to_str().ok())
-        == Some(thread_id.as_str());
-    let access = if reads_itself {
-        RequestActor::from_headers(&state, &headers)
+    let access = if holder == KeyHolder::Agent(thread_id.clone()) {
+        RequestActor::load(&state, holder)
             .await?
             .access_when_reading_itself(&thread_id)
     } else {

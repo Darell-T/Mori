@@ -6,7 +6,6 @@ use serde::{Deserialize, Serialize};
 pub const HOME_VAR: &str = "KRATOS_HOME";
 pub const DEFAULT_PORT: u16 = 4200;
 pub const CLIENT_TOKEN_FILE: &str = "client-token";
-pub const ACTING_THREAD_HEADER: &str = "Kratos-Thread";
 
 pub fn engine_home(home_var: Option<OsString>, user_home: Option<&Path>) -> Option<PathBuf> {
     home_var

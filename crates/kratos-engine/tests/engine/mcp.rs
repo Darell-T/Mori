@@ -3,10 +3,10 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use fake_agents::codex_control;
-use kratos_api_client::{ApiRequest, ClientError};
+use kratos_api_client::{ApiRequest, Incoming};
 use kratos_protocol::{
-    ACTING_THREAD_HEADER, CreateThread, Permission, Provider, RequiredText, Thread, ThreadSettings,
-    WorkspaceId,
+    ClientMessage, CreateThread, Permission, Provider, RequiredText, Thread, ThreadId,
+    ThreadSettings, WorkspaceId,
 };
 use serde_json::{Value, json};
 
@@ -23,9 +23,10 @@ impl Mcp {
     fn start(engine: &RunningEngine, thread: &Thread) -> Mcp {
         let mut child = Command::new(env!("CARGO_BIN_EXE_kratos-engine"))
             .arg("mcp")
-            .env("KRATOS_HOME", engine.home())
+            .env_remove("KRATOS_HOME")
             .env("KRATOS_PORT", engine.port().to_string())
             .env("KRATOS_THREAD_ID", thread.id.as_str())
+            .env("KRATOS_AGENT_KEY", engine.agent_key(&thread.id))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -348,10 +349,10 @@ fn the_engine_acts_for_a_thread_only_on_another_thread_that_exists() {
         ),
     ] {
         let request = ApiRequest::new("POST", &path)
-            .header(ACTING_THREAD_HEADER, acting)
             .header("Content-Type", "application/json")
             .body(br#"{"text":"hi"}"#.to_vec());
-        let reply = engine.client().send(&request).unwrap();
+        let acting_id = ThreadId::new(acting.to_owned());
+        let reply = engine.agent(&acting_id).send(&request).unwrap();
         let error = reply.body["error"].as_str().unwrap_or_default();
         assert!(
             reply.status == status && error.contains(reason),
@@ -370,7 +371,7 @@ fn the_engine_acts_for_a_thread_only_on_another_thread_that_exists() {
 }
 
 #[test]
-fn a_request_naming_a_thread_reaches_only_the_routes_kratos_s_tools_call() {
+fn an_agent_s_key_reaches_only_the_routes_kratos_s_tools_call() {
     let home = tempfile::tempdir().unwrap();
     let engine = RunningEngine::start(home.path());
     let client = engine.client();
@@ -395,6 +396,7 @@ fn a_request_naming_a_thread_reaches_only_the_routes_kratos_s_tools_call() {
         ..ThreadSettings::default()
     };
 
+    let as_agent = engine.agent(&agent.id);
     let reached: Vec<String> = [
         ("GET", "/api/health".to_owned(), json!(null)),
         (
@@ -429,26 +431,29 @@ fn a_request_naming_a_thread_reaches_only_the_routes_kratos_s_tools_call() {
     ]
     .into_iter()
     .filter_map(|(method, path, body)| {
-        let mut request =
-            ApiRequest::new(method, &path).header(ACTING_THREAD_HEADER, agent.id.as_str());
+        let mut request = ApiRequest::new(method, &path);
         if !body.is_null() {
             request = request
                 .header("Content-Type", "application/json")
                 .body(body.to_string().into_bytes());
         }
-        let reply = client.send(&request).unwrap();
+        let reply = as_agent.send(&request).unwrap();
         (reply.status != 403).then(|| format!("{method} {path}: {} {}", reply.status, reply.body))
     })
     .collect();
-    let socket = client.connect_events(&[(ACTING_THREAD_HEADER, agent.id.as_str())]);
+    let mut socket = as_agent.connect_events(&[]).unwrap();
+    socket
+        .send_text(json!(ClientMessage::WatchUsage).to_string())
+        .unwrap();
+    let watched_usage = socket.next_incoming(WAIT).unwrap();
 
     assert!(
         reached.is_empty(),
         "an agent's request reached {reached:#?}"
     );
     assert!(
-        matches!(socket, Err(ClientError::Handshake(403))),
-        "the event socket"
+        matches!(&watched_usage, Some(Incoming::Text(text)) if text.contains("Only the user can watch usage")),
+        "{watched_usage:?}"
     );
     assert_eq!(
         state(),
@@ -1225,14 +1230,13 @@ fn an_archived_thread_cannot_act_through_kratos_thread_header() {
         ),
         ("GET", format!("/api/threads/{}", archived.id), None),
     ] {
-        let mut request =
-            ApiRequest::new(method, &path).header(ACTING_THREAD_HEADER, archived.id.as_str());
+        let mut request = ApiRequest::new(method, &path);
         if let Some(body) = body {
             request = request
                 .header("Content-Type", "application/json")
                 .body(body.to_string().into_bytes());
         }
-        let reply = client.send(&request).unwrap();
+        let reply = engine.agent(&archived.id).send(&request).unwrap();
         let error = reply.body["error"].as_str().unwrap_or_default();
         assert!(
             reply.status == 409 && error.contains("archived"),
@@ -1242,16 +1246,10 @@ fn an_archived_thread_cannot_act_through_kratos_thread_header() {
         );
     }
 
-    let other_read = client
-        .send(
-            &ApiRequest::new("GET", &worker_path)
-                .header(ACTING_THREAD_HEADER, archived.id.as_str()),
-        )
-        .unwrap();
+    let other_read = engine.agent(&archived.id).get(&worker_path).unwrap();
     assert_eq!(other_read.status, 200, "{}", other_read.body);
 
     let claude_request = ApiRequest::new("POST", "/api/threads")
-        .header(ACTING_THREAD_HEADER, archived_claude.id.as_str())
         .header("Content-Type", "application/json")
         .body(
             json!({
@@ -1262,7 +1260,10 @@ fn an_archived_thread_cannot_act_through_kratos_thread_header() {
             .to_string()
             .into_bytes(),
         );
-    let claude_reply = client.send(&claude_request).unwrap();
+    let claude_reply = engine
+        .agent(&archived_claude.id)
+        .send(&claude_request)
+        .unwrap();
     let claude_error = claude_reply.body["error"].as_str().unwrap_or_default();
     assert!(
         claude_reply.status == 409 && claude_error.contains("archived"),
@@ -1302,11 +1303,7 @@ fn unknown_approval_or_question_answers_404_without_falling_back_to_codex_and_se
         let user_reply = client.post(path, &body).unwrap();
         assert_eq!(user_reply.status, 404, "user {path}: {}", user_reply.body);
 
-        let agent_request = ApiRequest::new("POST", path)
-            .header(ACTING_THREAD_HEADER, claude_thread.id.as_str())
-            .header("Content-Type", "application/json")
-            .body(body.to_string().into_bytes());
-        let agent_reply = client.send(&agent_request).unwrap();
+        let agent_reply = engine.agent(&claude_thread.id).post(path, &body).unwrap();
         assert_eq!(
             agent_reply.status, 404,
             "agent {path}: {}",

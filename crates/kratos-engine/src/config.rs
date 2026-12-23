@@ -6,6 +6,7 @@ use kratos_protocol::{DEFAULT_PORT, HOME_VAR, ThreadId, engine_home};
 
 pub(crate) const PORT_VAR: &str = "KRATOS_PORT";
 pub(crate) const THREAD_ID_VAR: &str = "KRATOS_THREAD_ID";
+pub(crate) const AGENT_KEY_VAR: &str = "KRATOS_AGENT_KEY";
 
 pub fn home_from_env() -> Result<(PathBuf, Option<PathBuf>), ConfigError> {
     let user_home = std::env::home_dir();
@@ -40,6 +41,12 @@ pub fn mcp_thread_from_env() -> Option<ThreadId> {
         .ok()
         .filter(|id| !id.is_empty())
         .map(ThreadId::new)
+}
+
+pub fn agent_key_from_env() -> Option<String> {
+    std::env::var(AGENT_KEY_VAR)
+        .ok()
+        .filter(|key| !key.is_empty())
 }
 
 pub fn non_empty_var(name: &str) -> Option<OsString> {

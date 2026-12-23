@@ -81,7 +81,7 @@ fn thread_config(
         config.insert("model_context_window".to_owned(), json!(tokens.get()));
     }
     if let Some(mcp) = mcp {
-        let mut kratos = mcp.launch(thread_id);
+        let mut kratos = mcp.codex_config(thread_id);
         kratos["default_tools_approval_mode"] = json!("approve");
         kratos["tool_timeout_sec"] = json!(MCP_TOOL_TIMEOUT_SECONDS);
         config.insert("mcp_servers".to_owned(), json!({ "kratos": kratos }));

@@ -3,19 +3,21 @@ mod transcript;
 mod wait;
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 
-use kratos_api_client::{Client, ClientError};
+use kratos_api_client::Client;
 use kratos_codex_client::RequestId;
-use kratos_protocol::{HOME_VAR, ThreadId};
+use kratos_protocol::ThreadId;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::config::{PORT_VAR, THREAD_ID_VAR};
+use crate::config::{AGENT_KEY_VAR, PORT_VAR, THREAD_ID_VAR};
+use crate::server::ClientToken;
 
 pub const MAX_WAIT_SECONDS: u64 = 1800;
 pub const SUBCOMMAND: &str = "mcp";
@@ -38,22 +40,35 @@ read_thread.";
 #[derive(Clone, Debug)]
 pub struct McpServer {
     pub program: PathBuf,
-    pub home: PathBuf,
     pub port: u16,
+    pub token: ClientToken,
 }
 
 impl McpServer {
-    pub fn launch(&self, thread_id: &ThreadId) -> Value {
-        json!({
-            "command": self.program,
-            "args": [SUBCOMMAND],
-            "env": { (HOME_VAR): self.home, (PORT_VAR): self.port.to_string(),
-                     (THREAD_ID_VAR): thread_id.as_str() },
-        })
+    pub fn codex_config(&self, thread_id: &ThreadId) -> Value {
+        self.launch(thread_id, &self.token.agent_key(thread_id))
     }
 
     pub fn claude_config(&self, thread_id: &ThreadId) -> String {
-        json!({ "mcpServers": { "kratos": self.launch(thread_id) } }).to_string()
+        json!({ "mcpServers": { "kratos": self.claude_launch(thread_id) } }).to_string()
+    }
+
+    pub fn claude_env(&self, thread_id: &ThreadId) -> (OsString, OsString) {
+        (AGENT_KEY_VAR.into(), self.token.agent_key(thread_id).into())
+    }
+
+    fn claude_launch(&self, thread_id: &ThreadId) -> Value {
+        let key_kept_off_the_command_line = format!("${{{AGENT_KEY_VAR}}}");
+        self.launch(thread_id, &key_kept_off_the_command_line)
+    }
+
+    fn launch(&self, thread_id: &ThreadId, agent_key: &str) -> Value {
+        json!({
+            "command": self.program,
+            "args": [SUBCOMMAND],
+            "env": { (PORT_VAR): self.port.to_string(), (THREAD_ID_VAR): thread_id.as_str(),
+                     (AGENT_KEY_VAR): agent_key },
+        })
     }
 }
 
@@ -63,11 +78,8 @@ pub struct Caller {
 }
 
 impl Caller {
-    pub fn new(client: Client, thread_id: ThreadId) -> Result<Caller, ClientError> {
-        Ok(Caller {
-            client: client.with_current_token()?.acting_for(thread_id.clone()),
-            thread_id,
-        })
+    pub fn new(client: Client, thread_id: ThreadId) -> Caller {
+        Caller { client, thread_id }
     }
 }
 
@@ -237,7 +249,7 @@ mod tests {
     #[test]
     fn a_request_of_the_wrong_shape_answers_a_json_rpc_error() {
         let client = Client::new("http://127.0.0.1:9").unwrap();
-        let caller = Caller::new(client, ThreadId::new("t".to_owned())).unwrap();
+        let caller = Caller::new(client, ThreadId::new("t".to_owned()));
         let input = [
             r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"arguments":{}}}"#,
             r#"{"jsonrpc":"2.0","id":2}"#,

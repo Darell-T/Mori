@@ -2,24 +2,46 @@ use std::io;
 
 use axum::extract::FromRequestParts;
 use axum::extract::Request;
+use axum::http::StatusCode;
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use kratos_protocol::{
-    ACTING_THREAD_HEADER, AccessLimit, ApprovalId, AskReason, MessageOrigin, Place, PlaceRequest,
-    Provider, QuestionId, RequiredText, ThreadId, ThreadSettings, WorkspaceId,
+    AccessLimit, ApprovalId, AskReason, MessageOrigin, Place, PlaceRequest, Provider, QuestionId,
+    RequiredText, ThreadId, ThreadSettings, WorkspaceId,
 };
 use kratos_store::{ProviderThread, StoreError};
 
+use super::auth::KeyHolder;
 use super::{ApiError, ServerState};
 
 pub(super) async fn refuse_agents(request: Request, next: Next) -> Response {
-    if request.headers().contains_key(ACTING_THREAD_HEADER) {
-        return forbidden("Kratos's tools cannot call this route. Only the user can.")
-            .into_response();
+    match request.extensions().get() {
+        Some(KeyHolder::Agent(_)) => {
+            forbidden("Kratos's tools cannot call this route. Only the user can.").into_response()
+        }
+        Some(KeyHolder::User) | None => next.run(request).await,
     }
-    next.run(request).await
+}
+
+async fn load_active_acting_thread(
+    state: &ServerState,
+    thread_id: ThreadId,
+) -> Result<ProviderThread, ApiError> {
+    let thread = state
+        .store
+        .call(move |store| store.provider_thread(&thread_id))
+        .await
+        .map_err(|error| match error {
+            StoreError::UnknownThread(_) => {
+                ApiError::bad_request("This key's thread: no such thread")
+            }
+            error => error.into(),
+        })?;
+    if thread.lifecycle.is_archived() {
+        return Err(StoreError::ThreadArchived(thread.thread.id).into());
+    }
+    Ok(thread)
 }
 
 #[derive(Debug)]
@@ -35,7 +57,8 @@ impl FromRequestParts<ServerState> for RequestActor {
         parts: &mut Parts,
         state: &ServerState,
     ) -> Result<Self, Self::Rejection> {
-        RequestActor::from_headers(state, &parts.headers).await
+        let holder = KeyHolder::from_request_parts(parts, state).await?;
+        RequestActor::load(state, holder).await
     }
 }
 
@@ -48,26 +71,14 @@ pub(super) struct ActingThread {
 }
 
 impl RequestActor {
-    pub(super) async fn from_headers(
+    pub(super) async fn load(
         state: &ServerState,
-        headers: &HeaderMap,
+        holder: KeyHolder,
     ) -> Result<RequestActor, ApiError> {
-        let Some(thread_id) = parse_acting_thread_header(headers)? else {
+        let KeyHolder::Agent(thread_id) = holder else {
             return Ok(RequestActor::User);
         };
-        let thread = state
-            .store
-            .call(move |store| store.provider_thread(&thread_id))
-            .await
-            .map_err(|error| match error {
-                StoreError::UnknownThread(_) => {
-                    ApiError::bad_request("Kratos-Thread: no such thread")
-                }
-                error => error.into(),
-            })?;
-        if thread.lifecycle.is_archived() {
-            return Err(StoreError::ThreadArchived(thread.thread.id).into());
-        }
+        let thread = load_active_acting_thread(state, thread_id).await?;
         let access = state
             .agent_of(thread.thread.provider)?
             .access(thread.thread.id.clone())
@@ -248,20 +259,7 @@ impl ActingThread {
     }
 }
 
-fn parse_acting_thread_header(headers: &HeaderMap) -> Result<Option<ThreadId>, ApiError> {
-    let Some(value) = headers.get(ACTING_THREAD_HEADER) else {
-        return Ok(None);
-    };
-    let thread_id = value
-        .to_str()
-        .ok()
-        .filter(|id| !id.is_empty())
-        .map(|id| ThreadId::new(id.to_owned()))
-        .ok_or_else(|| ApiError::bad_request("Kratos-Thread: not a thread id"))?;
-    Ok(Some(thread_id))
-}
-
-fn forbidden(message: &str) -> ApiError {
+pub(super) fn forbidden(message: &str) -> ApiError {
     ApiError::new(StatusCode::FORBIDDEN, message)
 }
 
