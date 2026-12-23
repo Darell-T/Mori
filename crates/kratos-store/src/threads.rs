@@ -280,6 +280,32 @@ impl ThreadWrite<'_> {
         message_id: &MessageId,
         text: RequiredText,
     ) -> Result<Message, StoreError> {
+        let from = self.apply_handoff_switch(to, model)?;
+        let input = vec![MessageInput::Text { text }];
+        let origin = MessageOrigin::Handoff { from };
+        match self.enqueue_message(message_id, input, origin, QueuePlace::Back, 1)? {
+            Enqueued::Added(message) | Enqueued::Existing(message) => Ok(message),
+            Enqueued::Full { .. } => Err(StoreError::HandoffRefused {
+                thread_id: self.thread_id().clone(),
+                why: "messages wait in its queue; remove or discard them first",
+            }),
+        }
+    }
+
+    pub fn hand_off_between_turns(
+        &mut self,
+        to: Provider,
+        model: Option<RequiredText>,
+    ) -> Result<(), StoreError> {
+        self.apply_handoff_switch(to, model)?;
+        Ok(())
+    }
+
+    fn apply_handoff_switch(
+        &mut self,
+        to: Provider,
+        model: Option<RequiredText>,
+    ) -> Result<Provider, StoreError> {
         let thread = self.thread_to_hand_off(to)?;
         let from = thread.thread.provider;
         self.cancel_open_continuation(&format!("The thread moved to {}", to.as_str()))?;
@@ -298,15 +324,7 @@ impl ThreadWrite<'_> {
             model,
             ..thread.settings
         })?;
-        let input = vec![MessageInput::Text { text }];
-        let origin = MessageOrigin::Handoff { from };
-        match self.enqueue_message(message_id, input, origin, QueuePlace::Back, 1)? {
-            Enqueued::Added(message) | Enqueued::Existing(message) => Ok(message),
-            Enqueued::Full { .. } => Err(StoreError::HandoffRefused {
-                thread_id: self.thread_id().clone(),
-                why: "messages wait in its queue; remove or discard them first",
-            }),
-        }
+        Ok(from)
     }
 
     fn thread_to_hand_off(&self, to: Provider) -> Result<ProviderThread, StoreError> {

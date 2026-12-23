@@ -1,6 +1,7 @@
 mod backups;
 mod columns;
 mod continuations;
+mod crews;
 mod data_directory;
 mod events;
 mod messages;
@@ -14,6 +15,7 @@ mod write;
 
 use std::path::{Path, PathBuf};
 
+use kratos_protocol::crews::{CrewRunId, FindingId};
 use kratos_protocol::{
     ApprovalId, ContinuationId, MessageId, MessageStatus, QuestionId, Seq, ThreadId, TurnId,
     WorkspaceId, WorktreeId,
@@ -24,6 +26,12 @@ pub use backups::{
     Backup, BackupError, BackupId, InvalidBackupId, RestoreError, Restored, restore,
 };
 pub use continuations::{ContinuationNotSendable, ContinueCheckbox};
+pub use crews::{
+    ContractVersion, ContractWrite, CrewBoardItem, CrewCommitRecord, CrewFeedEntry,
+    CrewFindingRecord, CrewMemberRecord, NewBoardItem, NewCrewCommit, NewCrewFinding,
+    NewCrewMember, NewCrewRun, NewFeedEntry, PlanVersion, StoredCrewRun, StoredCrewStep,
+    UnreadableCrewRun,
+};
 pub use data_directory::DirectoryError;
 pub use messages::{Enqueued, QueuePlace};
 pub use migrations::SCHEMA_VERSION;
@@ -124,6 +132,8 @@ pub enum StoreError {
     UnknownContinuation(ContinuationId),
     #[error("Unknown worktree {0}")]
     UnknownWorktree(WorktreeId),
+    #[error("Unknown crew run {0}")]
+    UnknownCrewRun(CrewRunId),
     #[error("Worktree {id} is {}, not a reservation a new thread can take", .state.as_sql_str())]
     NotAReservation {
         id: WorktreeId,
@@ -178,6 +188,12 @@ pub enum StoreError {
         #[source]
         source: serde_json::Error,
     },
+    #[error("finding {finding_id} is unreadable: {source}")]
+    UnreadableFinding {
+        finding_id: FindingId,
+        #[source]
+        source: serde_json::Error,
+    },
     #[error(transparent)]
     Sqlite(#[from] rusqlite::Error),
 }
@@ -201,7 +217,8 @@ impl StoreError {
             | StoreError::UnknownApproval(_)
             | StoreError::UnknownQuestion(_)
             | StoreError::UnknownContinuation(_)
-            | StoreError::UnknownWorktree(_) => Some(Refusal::Unknown),
+            | StoreError::UnknownWorktree(_)
+            | StoreError::UnknownCrewRun(_) => Some(Refusal::Unknown),
             StoreError::MessageTransition { .. }
             | StoreError::MessageIdTaken(_)
             | StoreError::NotAReservation { .. }
@@ -214,7 +231,9 @@ impl StoreError {
             | StoreError::ArchiveRefused { .. }
             | StoreError::HandoffRefused { .. }
             | StoreError::AlreadyOnProvider(_) => Some(Refusal::Conflict),
-            StoreError::UnreadableEvent { .. } | StoreError::Sqlite(_) => None,
+            StoreError::UnreadableEvent { .. }
+            | StoreError::UnreadableFinding { .. }
+            | StoreError::Sqlite(_) => None,
         }
     }
 }
