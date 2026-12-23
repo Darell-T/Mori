@@ -10,7 +10,7 @@ Mori is under active development and has no desktop app yet. Clients talk to the
 - **Your CLIs and subscriptions.** Each thread runs through the installed Codex or Claude Code CLI, so you keep its tools and your existing subscription. You can change the model within a provider from the next turn.
 - **Worktrees and finished work.** A thread can work in the project folder, in a new git worktree on its own branch, or in an existing worktree. From the API or command line, you can read the thread's diff, commit with your own git identity, open a pull request through `gh`, and archive the thread cleanly.
 - **Queue and steer.** Messages sent while a turn runs wait in a queue of up to 10 messages, or steer the running turn.
-- **Agents that work together.** A Codex or Claude Code thread can create Codex threads, send labeled messages to threads on either provider, and wait for their turns within permission bounds.
+- **Agents that work together.** A Codex or Claude Code thread can create threads on either provider, send them labeled messages, and wait for their turns within permission bounds.
 - **Planned next.** Continuing a thread on another provider, running crews of agents that plan, build, and review one change, opening threads from another machine, sharing skills across providers, and sandboxing Claude Code commands.
 
 ## Status
@@ -135,7 +135,7 @@ Every Codex and Claude Code thread receives a `Mori` MCP server, next to any ser
 
 The MCP server attaches the acting thread id to every HTTP request. For `wait_for_turn`, it subscribes to the target thread on the authenticated event WebSocket. The engine returns 403 on every route outside `agent_routes` in `crates/Mori-engine/src/server/mod.rs`, including settings updates, steering, scheduling, worktree listing, diffs, commits, pull requests, and archiving. A new route stays closed to agents until you move it into `agent_routes`. On the open routes, the engine enforces these checks against the acting thread:
 
-- A created thread receives at most the acting thread's permission.
+- A created thread receives at most the acting thread's permission. It uses the acting thread's provider unless the agent names another. A Claude Code thread has no sandbox, even when a sandboxed Codex thread created it.
 - Below Full access, a thread created in the same workspace uses the acting thread's own folder or worktree.
 - Only a Full access thread can decide another thread's approval.
 - No request can act on the acting thread itself.
