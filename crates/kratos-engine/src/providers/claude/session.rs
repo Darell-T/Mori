@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use kratos_claude_client::{Launch, SessionId, SessionStart, SettingSource, connect};
+use kratos_claude_client::{Launch, McpConfig, SessionId, SessionStart, SettingSource, connect};
 use kratos_protocol::{Provider, ThreadId};
 use tokio::sync::{mpsc, oneshot};
 
@@ -55,7 +55,7 @@ impl Actor {
             .restarts
             .start_at(Instant::now(), self.settings.max_restarts)
         {
-            Start::Now => launch(&self.settings, thread, &config),
+            Start::Now => launch(&self.settings, thread_id, thread, &config),
             Start::After(wait) => {
                 self.start_after(thread_id, wait);
                 let why =
@@ -453,6 +453,7 @@ pub(super) fn fail_all(waiters: Vec<Waiter>, why: &str) {
 
 fn launch(
     settings: &ClaudeSettings,
+    thread_id: &ThreadId,
     thread: &mut ThreadState,
     config: &SessionConfig,
 ) -> Result<Launch, String> {
@@ -473,6 +474,9 @@ fn launch(
     launch.effort = config.effort.clone();
     launch.permission_mode = config.mode;
     launch.setting_sources = vec![SettingSource::User];
+    if let Some(mcp) = &settings.mcp {
+        launch.mcp_config = McpConfig::Add(mcp.claude_config(thread_id));
+    }
     launch.disallowed_tools = DISALLOWED_TOOLS.map(str::to_owned).to_vec();
     launch.env_set = settings.env_set.clone();
     launch.control_timeout = settings.control_timeout;

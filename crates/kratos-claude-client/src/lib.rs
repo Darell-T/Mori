@@ -10,7 +10,7 @@ pub use connection::{
     Claude, ConnectError, Control, Exit, ExitCause, Incoming, IncomingControl, MAX_LINE_BYTES,
     RequestError, connect,
 };
-pub use launch::{Launch, PermissionMode, SettingSource};
+pub use launch::{Launch, McpConfig, PermissionMode, SettingSource};
 pub use locate::{LocateError, locate_claude};
 pub use protocol::{
     Account, Assistant, Background, CanUseTool, ControlRequest, Elicitation, HookCallback,
