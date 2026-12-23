@@ -19,6 +19,7 @@ use crate::{
     settings_page::{Change, ThemeChange, WallpaperChange},
     theme,
     themes::{self, Theme, ThemeChoice},
+    tool_rules::ToolRuleChange,
     tree::FileTree,
     ui, wallpaper,
 };
@@ -276,6 +277,7 @@ impl Shell {
             Change::Palette(_)
             | Change::ColorSlot(_)
             | Change::Theme(_)
+            | Change::ToolRule(_)
             | Change::AgentColor(..) => {
                 return false;
             }
@@ -301,6 +303,7 @@ impl Shell {
                 self.sync_slot_hex(window, cx);
             }
             Change::Theme(change) => self.handle_theme_change(change, window, cx),
+            Change::ToolRule(change) => self.handle_tool_rule_change(change, window, cx),
             Change::AgentColor(provider, color) => {
                 self.appearance.agent_colors.set(provider, color);
                 self.appearance.agent_hex[provider as usize].update(cx, |state, cx| {
@@ -315,6 +318,23 @@ impl Shell {
             | Change::Shell(_)
             | Change::Wallpaper(_) => {}
         }
+    }
+
+    fn handle_tool_rule_change(
+        &mut self,
+        change: ToolRuleChange,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let typed = self.tool_name.read(cx).value();
+        let Some(request) = self.tool_rules.request(change, &typed) else {
+            return;
+        };
+        if matches!(change, ToolRuleChange::AddTyped(_)) {
+            self.tool_name
+                .update(cx, |state, cx| state.set_value("", window, cx));
+        }
+        self.save_tool_rule(request, cx);
     }
 
     fn handle_wallpaper_change(&mut self, change: WallpaperChange, cx: &mut Context<Self>) {

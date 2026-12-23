@@ -4,7 +4,8 @@ use std::time::Duration;
 use kratos_command_safety::DangerousCommandPlatform;
 use kratos_protocol::{
     AccessLimit, Approval, ApprovalDecision, ApprovalOutcome, AskReason, CLIENT_TOKEN_FILE,
-    MessageOrigin, Permission, QuestionOutcome, ThreadEventBody, ThreadSettings,
+    MessageOrigin, Permission, QuestionOutcome, RequiredText, SetToolRule, ThreadEventBody,
+    ThreadSettings, ToolRule,
 };
 use serde_json::{Value, json};
 
@@ -117,26 +118,70 @@ async fn a_command_in_another_thread_s_turn_is_decided_by_that_thread_s_permissi
 }
 
 #[tokio::test]
-async fn a_dangerous_command_reaches_the_user_under_full_access() {
-    let mut harness = Harness::start(Options {
-        platform: DangerousCommandPlatform::Windows,
-        ..with_permission(Permission::FullAccess)
-    })
-    .await;
+async fn a_dangerous_command_reaches_the_user_only_below_full_access() {
+    for permission in [Permission::ApproveForMe, Permission::FullAccess] {
+        let mut harness = Harness::start(Options {
+            platform: DangerousCommandPlatform::Windows,
+            ..with_permission(permission)
+        })
+        .await;
+        harness.running_turn("a", "turn-1").await;
+
+        harness
+            .ask(
+                "ask-1",
+                COMMAND,
+                command(
+                    "item-1",
+                    "powershell.exe -Command 'Start-Process https://example.com'",
+                ),
+            )
+            .await;
+
+        if permission == Permission::FullAccess {
+            let answers = harness.answered(1).await;
+            assert_eq!(answers[0]["result"], json!({ "decision": "accept" }));
+        } else {
+            assert_eq!(requested(&mut harness).await.why, AskReason::Dangerous);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_saved_tool_rule_applies_to_the_next_request_even_under_full_access() {
+    let mut harness = Harness::start(with_permission(Permission::FullAccess)).await;
     harness.running_turn("a", "turn-1").await;
+    for (tool, rule) in [("commands", ToolRule::Ask), ("edits", ToolRule::Block)] {
+        let request = SetToolRule {
+            tool: RequiredText::new(tool).unwrap(),
+            rule: Some(rule),
+        };
+        harness
+            .store
+            .call(move |store| store.set_tool_rule(&request))
+            .await
+            .unwrap();
+    }
+
+    harness
+        .ask("ask-1", COMMAND, command("item-1", "cargo test"))
+        .await;
+    assert_eq!(
+        requested(&mut harness).await.why,
+        AskReason::ToolRule {
+            tool: "commands".to_owned()
+        }
+    );
 
     harness
         .ask(
-            "ask-1",
-            COMMAND,
-            command(
-                "item-1",
-                "powershell.exe -Command 'Start-Process https://example.com'",
-            ),
+            "ask-2",
+            PATCH,
+            json!({ "threadId": THREAD, "turnId": "turn-1", "itemId": "unseen", "startedAtMs": 0 }),
         )
         .await;
-
-    assert_eq!(requested(&mut harness).await.why, AskReason::Dangerous);
+    let answers = harness.answered(1).await;
+    assert_eq!(answers[0]["result"], json!({ "decision": "decline" }));
 }
 
 #[tokio::test]
@@ -191,11 +236,12 @@ async fn a_bare_shell_reaches_the_user_because_its_later_input_never_does() {
 }
 
 #[tokio::test]
-async fn a_command_that_asks_to_leave_the_sandbox_reaches_the_user() {
-    let mut harness = Harness::start(with_permission(Permission::FullAccess)).await;
+async fn a_command_that_asks_for_paths_and_network_reaches_the_user_with_its_reason() {
+    let mut harness = Harness::start(with_permission(Permission::ApproveForMe)).await;
     harness.running_turn("a", "turn-1").await;
     let mut params = command("item-1", "ls");
     params["reason"] = json!("needs to read the cache");
+    params["additionalPermissions"] = json!({ "network": { "enabled": true } });
 
     harness.ask("ask-1", COMMAND, params).await;
 
@@ -208,8 +254,8 @@ async fn a_command_that_asks_to_leave_the_sandbox_reaches_the_user() {
 }
 
 #[tokio::test]
-async fn a_patch_into_kratos_s_own_folder_reaches_the_user_under_full_access() {
-    let mut harness = Harness::start(with_permission(Permission::FullAccess)).await;
+async fn a_patch_into_kratos_s_own_folder_reaches_the_user_under_approve_for_me() {
+    let mut harness = Harness::start(with_permission(Permission::ApproveForMe)).await;
     harness.running_turn("a", "turn-1").await;
     let target = harness.root.path().join("kratos").join(CLIENT_TOKEN_FILE);
     harness
@@ -240,7 +286,7 @@ async fn a_patch_into_kratos_s_own_folder_reaches_the_user_under_full_access() {
 
 #[tokio::test]
 async fn a_patch_whose_files_codex_never_named_reaches_the_user() {
-    let mut harness = Harness::start(with_permission(Permission::FullAccess)).await;
+    let mut harness = Harness::start(with_permission(Permission::ApproveForMe)).await;
     harness.running_turn("a", "turn-1").await;
 
     harness
@@ -507,7 +553,7 @@ async fn a_turn_waiting_on_the_user_is_never_stopped_by_kratos() {
 
 #[tokio::test]
 async fn a_request_for_more_permissions_grants_what_was_asked_once_accepted() {
-    let mut harness = Harness::start(with_permission(Permission::FullAccess)).await;
+    let mut harness = Harness::start(with_permission(Permission::ApproveForMe)).await;
     harness.running_turn("a", "turn-1").await;
     let wanted = json!({ "network": { "enabled": true } });
     harness

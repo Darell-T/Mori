@@ -6,7 +6,7 @@ use kratos_protocol::{
 
 fn credential_alias_verdict(home: &std::path::Path, path: &str) -> Verdict {
     let settings = ThreadSettings {
-        permission: Permission::FullAccess,
+        permission: Permission::ApproveForMe,
         ..ThreadSettings::default()
     };
     let folders = ProtectedFolders::new(home.join(".kratos"), None, Some(home.into()));
@@ -126,7 +126,7 @@ fn a_patch_through_a_directory_link_still_asks_before_changing_protected_files()
         assert!(made.success());
     }
     let settings = ThreadSettings {
-        permission: Permission::FullAccess,
+        permission: Permission::ApproveForMe,
         ..ThreadSettings::default()
     };
     let folders = ProtectedFolders::new(protected.clone(), None, None);

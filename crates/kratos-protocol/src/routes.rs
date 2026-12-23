@@ -3,6 +3,7 @@ use crate::{ApprovalId, ContinuationId, MessageId, QuestionId, Seq, ThreadId, Wo
 pub const HEALTH: &str = "/api/health";
 pub const EVENTS: &str = "/api/events";
 pub const USAGE: &str = "/api/usage";
+pub const TOOL_RULES: &str = "/api/tool-rules";
 pub const CLAUDE_CLI: &str = "/api/agents/claude/cli";
 pub const CLAUDE_CLI_UPDATE: &str = "/api/agents/claude/cli/update";
 pub const WORKSPACES: &str = "/api/workspaces";

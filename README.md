@@ -109,23 +109,42 @@ Run `Mori-client` with no arguments to list all commands. Set `Mori_HOME` on the
 
 ## Permissions and safety
 
-Each thread runs with one of three permissions. Mori decides every command, file edit, and tool request itself.
+Each thread runs with one of three permissions. The desktop app starts new threads in Yolo until you choose another. An API request that names no permission gets Ask me. In the API, Yolo is `fullAccess`. Mori decides every command, file edit, and tool request itself.
 
 | Permission     | Codex                                                                  | Claude Code                                                            |
 | -------------- | ---------------------------------------------------------------------- | ---------------------------------------------------------------------- |
 | Ask me         | Asks before every command and file change                              | Asks before every command and file change                              |
 | Approve for me | Asks before a dangerous command or a write outside the thread's folder | Asks before a dangerous command or a write outside the thread's folder |
-| Full access    | Runs without a sandbox and asks before a dangerous command             | Asks before a dangerous command                                        |
+| Yolo           | Runs everything without a sandbox and without asking                   | Runs everything without asking                                         |
 
-Under Ask me and Approve for me, Codex runs commands inside Codex's sandbox, which allows writes only in the thread's folder and the system temp folder. Mori points `npm_config_cache` inside the temp folder for those sandboxed Codex profiles so package installs work without exposing the user's global npm cache. Under Plan mode and Full access, Codex keeps the user's normal npm cache.
+Under Ask me and Approve for me, Codex runs commands inside Codex's sandbox, which allows writes only in the thread's folder and the system temp folder. Mori points `npm_config_cache` inside the temp folder for those sandboxed Codex profiles so package installs work without exposing the user's global npm cache. Under Plan mode and Yolo, Codex keeps the user's normal npm cache.
 
-Claude Code threads run Claude's own `Bash` and `PowerShell` tools directly as the user, with no sandbox, on every system. A `PreToolUse` hook sends every tool request to Mori, including commands Claude Code would otherwise allow without asking. Mori parses Bash and PowerShell commands with tree-sitter, sends unparseable syntax and destructive commands for user approval, and checks PowerShell command names in the syntax tree. Before Mori allows a plan-mode write, it resolves symlinks, junctions, and Windows UNC paths to verify the real destination. Even with these checks, shell safety checks miss many destructive patterns, so an unflagged Claude command can change or delete anything the user can change and can read `<Mori_HOME>/client-token`.
+Claude Code threads run Claude's own `Bash` and `PowerShell` tools directly as the user, with no sandbox, on every system. A `PreToolUse` hook sends every tool request to Mori, including commands Claude Code would otherwise allow without asking. Mori parses Bash and PowerShell commands with tree-sitter, sends unparseable syntax and destructive commands for user approval below Yolo, and checks PowerShell command names in the syntax tree. Before Mori allows a plan-mode write, it resolves symlinks, junctions, and Windows UNC paths to verify the real destination. Even with these checks, shell safety checks miss many destructive patterns, so an unflagged Claude command can change or delete anything the user can change and can read `<Mori_HOME>/client-token`.
 
-Mori lets Claude load skills and tool definitions without asking, and asks about any tool it does not recognize. In plan mode, ordinary reads run without asking, Mori denies protected reads, and web and shell tools ask.
+Mori lets Claude load skills and tool definitions without asking, and below Yolo asks about any tool it does not recognize. In plan mode, ordinary reads run without asking, Mori denies protected reads, and web and shell tools ask.
 
-Under every permission, a write into a protected folder asks the user. Protected folders include `<Mori_HOME>`, `~/.codex`, `~/.claude`, `~/.ssh`, `~/.gnupg`, `~/.aws`, and `~/.config/gh`.
+Under Ask me, Approve for me, and plan mode, a write into a protected folder asks the user. Under Yolo it does not. Protected folders include `<Mori_HOME>`, `~/.codex`, `~/.claude`, `~/.ssh`, `~/.gnupg`, `~/.aws`, and `~/.config/gh`.
 
-Only a Full access thread can create, message, stop, or answer threads in another workspace. Any thread can read across workspaces.
+### Tool rules
+
+You can set a rule for a tool: allow, ask, or block. A rule holds in every thread and every permission, including Yolo, and applies from the next request.
+
+```bash
+cargo run -p Mori-client -- tool-rule commands ask
+cargo run -p Mori-client -- tool-rule mcp__github__create_issue block
+cargo run -p Mori-client -- tool-rule commands default
+cargo run -p Mori-client -- tool-rules
+```
+
+A rule names a kind of tool (`commands`, `edits`, `reads`, or `web`) or one tool by its exact name. The rule for the exact name wins. Letter case does not matter.
+
+- **Allow** skips the question Ask me would ask. A dangerous command, a write outside the thread's folder, and plan mode still ask.
+- **Ask** asks you every time. An agent cannot answer for you, even with Yolo.
+- **Block** refuses the tool.
+
+Rules reach only the requests a CLI sends to Mori. Claude Code sends all of them. Codex sends most commands and every file edit, but it runs simple read-only commands such as `ls`, web searches, and its own MCP tools without asking, so `reads`, `web`, and MCP tool rules do not work there. If you choose to accept a Codex command for the whole session, Codex stops sending that command. Blocking `edits` does not stop a command from changing files. An agent with Yolo has no sandbox, so it can read `<Mori_HOME>/client-token` and change the rules itself.
+
+Only a Yolo thread can create, message, stop, or answer threads in another workspace. Any thread can read across workspaces.
 
 Mori never updates a CLI on its own. `POST /api/agents/claude/cli/update` updates Claude Code only when you request it, refuses while a Claude thread or background command runs, enforces bounded `curl` release downloads with restricted protocols, and verifies the binary SHA-256 digest before running the installer.
 
@@ -136,8 +155,8 @@ Every Codex and Claude Code thread receives a `Mori` MCP server, next to any ser
 The MCP server attaches the acting thread id to every HTTP request. For `wait_for_turn`, it subscribes to the target thread on the authenticated event WebSocket. The engine returns 403 on every route outside `agent_routes` in `crates/Mori-engine/src/server/mod.rs`, including settings updates, steering, scheduling, worktree listing, diffs, commits, pull requests, and archiving. A new route stays closed to agents until you move it into `agent_routes`. On the open routes, the engine enforces these checks against the acting thread:
 
 - A created thread receives at most the acting thread's permission. It uses the acting thread's provider unless the agent names another. A Claude Code thread has no sandbox, even when a sandboxed Codex thread created it.
-- Below Full access, a thread created in the same workspace uses the acting thread's own folder or worktree.
-- Only a Full access thread can decide another thread's approval.
+- Below Yolo, a thread created in the same workspace uses the acting thread's own folder or worktree.
+- Only a Yolo thread can decide another thread's approval, and never one that a tool rule asked for.
 - No request can act on the acting thread itself.
 - Mori refuses a question answer if the sender has less access than the receiving turn.
 

@@ -7,8 +7,8 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use kratos_protocol::{
-    ACTING_THREAD_HEADER, AccessLimit, ApprovalId, MessageOrigin, Place, PlaceRequest, Provider,
-    QuestionId, RequiredText, ThreadId, ThreadSettings, WorkspaceId,
+    ACTING_THREAD_HEADER, AccessLimit, ApprovalId, AskReason, MessageOrigin, Place, PlaceRequest,
+    Provider, QuestionId, RequiredText, ThreadId, ThreadSettings, WorkspaceId,
 };
 use kratos_store::{ProviderThread, StoreError};
 
@@ -138,6 +138,7 @@ impl RequestActor {
             .ok_or_else(|| StoreError::UnknownApproval(approval_id.clone()))?;
         if let RequestActor::Thread(acting) = &self {
             acting.require_other_thread(&stored.thread_id)?;
+            require_no_tool_rule(state, &stored.thread_id, approval_id).await?;
         }
         let target_thread = state.active_provider_thread(&stored.thread_id).await?;
         Ok(target_thread.thread.provider)
@@ -177,7 +178,7 @@ impl ActingThread {
     fn require_workspace_access(&self, workspace_id: &WorkspaceId) -> Result<(), ApiError> {
         if self.access != AccessLimit::FULL && self.workspace_id != *workspace_id {
             return Err(forbidden(
-                "Below Full access, Kratos's tools act only on threads in your own workspace. Ask the user to act in another one.",
+                "Below Yolo, Kratos's tools act only on threads in your own workspace. Ask the user to act in another one.",
             ));
         }
         Ok(())
@@ -207,7 +208,7 @@ impl ActingThread {
                 Ok(requested)
             }
             Some(_) => Err(forbidden(
-                "Below Full access, a thread Kratos's tools start works where your own thread works. Ask the user to start it elsewhere.",
+                "Below Yolo, a thread Kratos's tools start works where your own thread works. Ask the user to start it elsewhere.",
             )),
         }
     }
@@ -233,7 +234,7 @@ impl ActingThread {
     fn require_full_access_for_approval(&self) -> Result<(), ApiError> {
         if self.access != AccessLimit::FULL {
             return Err(forbidden(
-                "Only a Full access thread may decide another thread's approval. Ask the user instead.",
+                "Only a Yolo thread may decide another thread's approval. Ask the user instead.",
             ));
         }
         Ok(())
@@ -262,6 +263,27 @@ fn parse_acting_thread_header(headers: &HeaderMap) -> Result<Option<ThreadId>, A
 
 fn forbidden(message: &str) -> ApiError {
     ApiError::new(StatusCode::FORBIDDEN, message)
+}
+
+async fn require_no_tool_rule(
+    state: &ServerState,
+    thread_id: &ThreadId,
+    approval_id: &ApprovalId,
+) -> Result<(), ApiError> {
+    let lookup = thread_id.clone();
+    let waiting = state
+        .store
+        .call(move |store| store.waiting_approvals(&lookup))
+        .await?;
+    let is_for_the_user = waiting.iter().any(|approval| {
+        approval.id == *approval_id && matches!(approval.why, AskReason::ToolRule { .. })
+    });
+    if is_for_the_user {
+        return Err(forbidden(
+            "The user set a rule to be asked about this tool, so only the user can answer.",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -328,9 +350,7 @@ mod tests {
         );
         assert_eq!(
             authorized
-                .expect_err(
-                    "authorize_thread_creation must refuse cross-workspace below Full access"
-                )
+                .expect_err("authorize_thread_creation must refuse cross-workspace below Yolo")
                 .status,
             StatusCode::FORBIDDEN
         );

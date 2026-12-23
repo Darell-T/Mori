@@ -12,9 +12,9 @@ use kratos_api_client::{Client, ClientError, EventSocket, Followed, Incoming};
 use kratos_protocol::{
     ApprovalDecision, ApprovalId, ArchiveThread, ClientMessage, CreateThread, CreateWorkspace,
     DEFAULT_PORT, DecideApproval, Effort as EngineEffort, HOME_VAR, MessageInput, Permission,
-    Place, PlaceRequest, Provider as EngineProvider, RequiredText, SendMessage, Seq, ServerMessage,
-    Thread as EngineThread, ThreadDetails, ThreadId, ThreadSettings, UsageReport, Workspace,
-    engine_home, routes,
+    Place, PlaceRequest, Provider as EngineProvider, RequiredText, SavedToolRule, SendMessage, Seq,
+    ServerMessage, SetToolRule, Thread as EngineThread, ThreadDetails, ThreadId, ThreadSettings,
+    UsageReport, Workspace, engine_home, routes,
 };
 
 use crate::{
@@ -175,6 +175,17 @@ impl Engine {
         self.client.get(routes::USAGE)?.parse()
     }
 
+    pub(crate) fn tool_rules(&self) -> Result<Vec<SavedToolRule>, ClientError> {
+        self.client.get(routes::TOOL_RULES)?.parse()
+    }
+
+    pub(crate) fn set_tool_rule(
+        &self,
+        request: &SetToolRule,
+    ) -> Result<Vec<SavedToolRule>, ClientError> {
+        self.client.put(routes::TOOL_RULES, request)?.parse()
+    }
+
     pub(crate) fn no_project_folder(&self) -> PathBuf {
         self.home.join(NO_PROJECT_FOLDER)
     }
@@ -302,7 +313,7 @@ impl From<Access> for Permission {
         match access {
             Access::Ask => Self::AskMe,
             Access::Approve => Self::ApproveForMe,
-            Access::Full => Self::FullAccess,
+            Access::Yolo => Self::FullAccess,
         }
     }
 }
@@ -312,7 +323,7 @@ impl From<Permission> for Access {
         match permission {
             Permission::AskMe => Self::Ask,
             Permission::ApproveForMe => Self::Approve,
-            Permission::FullAccess => Self::Full,
+            Permission::FullAccess => Self::Yolo,
         }
     }
 }

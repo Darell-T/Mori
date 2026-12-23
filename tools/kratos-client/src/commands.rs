@@ -38,6 +38,8 @@ usage: kratos-client [--url <url>] [--normalize] <command>
   skills <thread-id>
   approve <approval-id> <decision>
   answer <question-id> <answers-json>
+  tool-rules
+  tool-rule <tool> allow|ask|block|default
   schedule <continuation-id>
   unschedule <continuation-id>
   usage
@@ -58,6 +60,10 @@ also deletes the changed, untracked, and ignored files a removal would lose; it 
 default.
 handoff moves a thread to the other provider. The new agent starts from a short message Kratos
 writes from the thread's record, and --model picks its model; without it the provider's default runs.
+tool-rule sets what every thread does with a tool, in every permission. <tool> is commands, edits,
+reads, web, or a tool's exact name, such as mcp__github__create_issue; default removes the rule.
+Codex checks only commands, edits, shell and apply_patch, and runs simple read-only commands without
+checking. A command can still read or change files and use the web, whatever the other rules say.
 The engine is --url, else $KRATOS_URL, else http://127.0.0.1:4200. Requests carry the token the
 engine wrote to $KRATOS_HOME/client-token (default ~/.kratos/client-token), when there is one.
 --normalize replaces ids and times, so two engines' output compares with a plain diff.
@@ -103,7 +109,7 @@ struct Command {
 }
 
 #[rustfmt::skip]
-const COMMANDS: [Command; 33] = [
+const COMMANDS: [Command; 35] = [
     Command { name: "health", positional: 0, options: &[], run: health },
     Command { name: "workspaces", positional: 0, options: &[], run: workspaces },
     Command { name: "create-workspace", positional: 2, options: &[], run: create_workspace },
@@ -132,6 +138,8 @@ const COMMANDS: [Command; 33] = [
     Command { name: "skills", positional: 1, options: &[], run: skills },
     Command { name: "approve", positional: 2, options: &[], run: approve },
     Command { name: "answer", positional: 2, options: &[], run: answer },
+    Command { name: "tool-rules", positional: 0, options: &[], run: tool_rules },
+    Command { name: "tool-rule", positional: 2, options: &[], run: tool_rule },
     Command { name: "schedule", positional: 1, options: &[], run: schedule },
     Command { name: "unschedule", positional: 1, options: &[], run: unschedule },
     Command { name: "usage", positional: 0, options: &[], run: usage_report },
@@ -259,6 +267,12 @@ impl Session {
 
     fn post(&mut self, path: &str, body: &Value) -> Result<(), Failure> {
         let reply = self.client.post(path, body)?;
+        self.print_reply(reply);
+        Ok(())
+    }
+
+    fn put(&mut self, path: &str, body: &Value) -> Result<(), Failure> {
+        let reply = self.client.put(path, body)?;
         self.print_reply(reply);
         Ok(())
     }
@@ -422,9 +436,7 @@ fn pull_request(session: &mut Session, args: &Args) -> Result<(), Failure> {
 fn settings(session: &mut Session, args: &Args) -> Result<(), Failure> {
     let path = routes::thread_settings(&thread_id(args));
     let body = json_argument(&args.positional[1], "settings-json")?;
-    let reply = session.client.put(&path, &body)?;
-    session.print_reply(reply);
-    Ok(())
+    session.put(&path, &body)
 }
 
 fn skills(session: &mut Session, args: &Args) -> Result<(), Failure> {
@@ -440,6 +452,16 @@ fn answer(session: &mut Session, args: &Args) -> Result<(), Failure> {
     let path = routes::question(&QuestionId::new(args.positional[0].clone()));
     let answers = json_argument(&args.positional[1], "answers-json")?;
     session.post(&path, &json!({ "answers": answers }))
+}
+
+fn tool_rules(session: &mut Session, _: &Args) -> Result<(), Failure> {
+    session.get(routes::TOOL_RULES)
+}
+
+fn tool_rule(session: &mut Session, args: &Args) -> Result<(), Failure> {
+    let [tool, rule] = [0, 1].map(|index| args.positional[index].as_str());
+    let rule = (rule != "default").then_some(rule);
+    session.put(routes::TOOL_RULES, &json!({ "tool": tool, "rule": rule }))
 }
 
 fn schedule(session: &mut Session, args: &Args) -> Result<(), Failure> {

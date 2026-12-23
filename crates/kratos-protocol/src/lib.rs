@@ -36,6 +36,7 @@ mod socket;
 mod text;
 mod threads;
 mod time;
+mod tool_rules;
 mod turns;
 mod usage;
 mod workspaces;
@@ -67,6 +68,7 @@ pub use threads::{
     Provider, Thread, ThreadDetails, ThreadId, ThreadSettings,
 };
 pub use time::{Timestamp, TimestampError};
+pub use tool_rules::{SavedToolRule, SetToolRule, ToolKind, ToolRule};
 pub use turns::{
     AgentItem, CappedText, CommandResult, ContextUsage, EditActivity, FileChange, FileChangeKind,
     ItemStatus, TurnChanges, TurnId, TurnOutcome,

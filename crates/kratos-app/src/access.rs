@@ -11,19 +11,20 @@ use crate::{assets::Icon, menu, motion, picker::ChipPlace, theme, ui::toggle_swi
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Access {
     Ask,
-    #[default]
     Approve,
-    Full,
+    #[default]
+    Yolo,
 }
 
 impl Access {
-    pub(crate) const ALL: [Self; 3] = [Self::Ask, Self::Approve, Self::Full];
+    pub(crate) const STRICTEST: Self = Self::Ask;
+    pub(crate) const ALL: [Self; 3] = [Self::Ask, Self::Approve, Self::Yolo];
 
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Ask => "Ask me",
             Self::Approve => "Approve for me",
-            Self::Full => "Full access",
+            Self::Yolo => "Yolo",
         }
     }
 
@@ -31,7 +32,7 @@ impl Access {
         match self {
             Self::Ask => "Asks before every edit and command.",
             Self::Approve => "Edits the workspace on its own. Asks before risky commands.",
-            Self::Full => "No sandbox. Still asks before a dangerous command.",
+            Self::Yolo => "No sandbox. Runs everything without asking, unless you set a tool rule.",
         }
     }
 
@@ -39,13 +40,13 @@ impl Access {
         match self {
             Self::Ask => Icon::HAND,
             Self::Approve => Icon::SHIELD_CHECK,
-            Self::Full => Icon::UNLOCK,
+            Self::Yolo => Icon::UNLOCK,
         }
     }
 
     pub(crate) fn color(self) -> Rgba {
         match self {
-            Self::Full => theme::dark_or_light(0xF0A23C, 0xB5650A),
+            Self::Yolo => theme::dark_or_light(0xF0A23C, 0xB5650A),
             Self::Ask | Self::Approve => theme::text_soft(),
         }
     }
