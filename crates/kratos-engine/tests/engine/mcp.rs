@@ -452,6 +452,39 @@ fn a_request_naming_a_thread_reaches_only_the_routes_kratos_s_tools_call() {
 }
 
 #[test]
+fn an_agent_starts_threads_on_any_provider_and_on_its_own_when_it_names_none() {
+    let home = tempfile::tempdir().unwrap();
+    let engine = RunningEngine::start(home.path());
+    let workspace = workspace(&engine);
+    for own in Provider::ALL {
+        let me = thread(&engine, &workspace, own, Permission::AskMe);
+        let mut mcp = Mcp::start(&engine, &me);
+
+        let (unnamed, refused) = mcp.tool("create_thread", json!({ "title": "helper" }));
+        assert!(!refused, "{unnamed}");
+        assert_eq!(unnamed["provider"], json!(own), "{unnamed}");
+
+        for named in Provider::ALL {
+            let (created, refused) = mcp.tool(
+                "create_thread",
+                json!({ "title": "helper", "provider": named }),
+            );
+            assert!(!refused, "{created}");
+            assert_eq!(created["provider"], json!(named), "{created}");
+        }
+
+        let (unknown, refused) = mcp.tool(
+            "create_thread",
+            json!({ "title": "helper", "provider": "nobody" }),
+        );
+        assert!(
+            refused && unknown.to_string().contains("Invalid arguments"),
+            "{unknown}"
+        );
+    }
+}
+
+#[test]
 fn a_new_thread_never_gets_more_permission_than_the_agent_that_creates_it() {
     let home = tempfile::tempdir().unwrap();
     let engine = RunningEngine::start(home.path());

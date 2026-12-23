@@ -70,8 +70,20 @@ fn simple_tool_action(tool: &CanUseTool) -> Action {
         "TodoWrite" | "EnterPlanMode" => planning_action(tool),
         "WebFetch" | "WebSearch" => web_action(tool),
         "ToolSearch" | "Skill" => Action::Free,
+        _ if is_kratos_mcp_tool(tool) => Action::Free,
         _ => Action::Unchecked,
     }
+}
+
+fn is_kratos_mcp_tool(tool: &CanUseTool) -> bool {
+    let Some(name) = tool.tool_name.strip_prefix("mcp__kratos__") else {
+        return false;
+    };
+    let spoofed = tool
+        .mcp_server
+        .as_ref()
+        .is_some_and(|server| server.name != "kratos" || server.source == "sdk");
+    !spoofed && crate::mcp::is_kratos_tool(name)
 }
 
 fn planning_action(tool: &CanUseTool) -> Action {

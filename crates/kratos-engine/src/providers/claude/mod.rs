@@ -52,6 +52,7 @@ pub struct ClaudeSettings {
     pub max_line_bytes: usize,
     pub restart_wait: Duration,
     pub max_restarts: u32,
+    pub mcp: Option<crate::mcp::McpServer>,
 }
 
 const QUEUED_COMMANDS: usize = 64;

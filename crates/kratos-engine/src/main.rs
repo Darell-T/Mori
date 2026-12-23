@@ -144,7 +144,7 @@ fn run_server(
         let protected = protected_folders(home, user_home);
         let providers: Providers = Providers::start_all(
             codex_settings(home, port, protected.clone()).map_err(|error| error.to_string()),
-            claude_settings(user_home, protected).map_err(|error| error.to_string()),
+            claude_settings(home, port, user_home, protected).map_err(|error| error.to_string()),
             &hub,
             &store,
             &usage,
@@ -191,6 +191,8 @@ fn protected_folders(home: &Path, user_home: Option<&Path>) -> ProtectedFolders 
 }
 
 fn claude_settings(
+    home: &Path,
+    port: u16,
     user_home: Option<&Path>,
     protected: ProtectedFolders,
 ) -> Result<ClaudeSettings, ClaudeMissing> {
@@ -211,6 +213,11 @@ fn claude_settings(
         max_line_bytes: kratos_claude_client::MAX_LINE_BYTES,
         restart_wait: RESTART_WAIT,
         max_restarts: MAX_RESTARTS,
+        mcp: Some(McpServer {
+            program: std::env::current_exe().map_err(ClaudeMissing::Engine)?,
+            home: home.to_path_buf(),
+            port,
+        }),
     })
 }
 
@@ -247,6 +254,8 @@ enum ClaudeMissing {
     Locate(#[from] kratos_claude_client::LocateError),
     #[error("cannot find the user's home folder, where Claude keeps its history")]
     NoHomeFolder,
+    #[error("Kratos could not locate its own executable: {0}")]
+    Engine(#[source] io::Error),
 }
 
 #[derive(Debug, thiserror::Error)]

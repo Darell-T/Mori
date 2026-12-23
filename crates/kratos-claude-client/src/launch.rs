@@ -45,6 +45,13 @@ impl SettingSource {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum McpConfig {
+    #[default]
+    None,
+    Add(String),
+}
+
 #[derive(Clone, Debug)]
 pub struct Launch {
     pub program: PathBuf,
@@ -54,6 +61,7 @@ pub struct Launch {
     pub permission_mode: PermissionMode,
     pub setting_sources: Vec<SettingSource>,
     pub session: SessionStart,
+    pub mcp_config: McpConfig,
     pub disallowed_tools: Vec<String>,
     pub env_set: Vec<(OsString, OsString)>,
     pub control_timeout: Duration,
@@ -72,6 +80,7 @@ impl Launch {
             effort: None,
             permission_mode: PermissionMode::Default,
             setting_sources: Vec::new(),
+            mcp_config: McpConfig::None,
             disallowed_tools: Vec::new(),
             env_set: Vec::new(),
             control_timeout: Duration::from_secs(30),
@@ -81,51 +90,60 @@ impl Launch {
     }
 }
 
+pub(crate) fn command_args(launch: &Launch) -> Vec<OsString> {
+    let sources = launch
+        .setting_sources
+        .iter()
+        .map(|source| source.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut args: Vec<OsString> = [
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--input-format",
+        "stream-json",
+        "--permission-prompt-tool=stdio",
+        "--include-partial-messages",
+        "--replay-user-messages",
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect();
+    args.push(launch.session.flag().into());
+    args.push(format!("--permission-mode={}", launch.permission_mode.as_str()).into());
+    args.push(format!("--setting-sources={sources}").into());
+    if let Some(model) = &launch.model {
+        args.push(format!("--model={model}").into());
+    }
+    if let Some(effort) = &launch.effort {
+        args.push(format!("--effort={effort}").into());
+    }
+    if launch.permission_mode == PermissionMode::BypassPermissions {
+        args.push("--allow-dangerously-skip-permissions".into());
+    }
+    if !launch.disallowed_tools.is_empty() {
+        args.push("--disallowedTools".into());
+        args.push(launch.disallowed_tools.join(",").into());
+    }
+    match &launch.mcp_config {
+        McpConfig::None => {}
+        McpConfig::Add(config) => {
+            args.push("--mcp-config".into());
+            args.push(config.into());
+        }
+    }
+    args
+}
+
 pub(crate) fn spawn(launch: &Launch) -> Result<OwnedChild, ConnectError> {
     let mut command = Command::new(&launch.program);
     command
-        .args([
-            "--output-format",
-            "stream-json",
-            "--verbose",
-            "--input-format",
-            "stream-json",
-            "--permission-prompt-tool=stdio",
-            "--include-partial-messages",
-            "--replay-user-messages",
-        ])
-        .arg(launch.session.flag())
-        .arg(format!(
-            "--permission-mode={}",
-            launch.permission_mode.as_str()
-        ))
-        .arg(format!(
-            "--setting-sources={}",
-            launch
-                .setting_sources
-                .iter()
-                .map(|source| source.as_str())
-                .collect::<Vec<_>>()
-                .join(",")
-        ))
+        .args(command_args(launch))
         .current_dir(&launch.cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if let Some(model) = &launch.model {
-        command.arg(format!("--model={model}"));
-    }
-    if let Some(effort) = &launch.effort {
-        command.arg(format!("--effort={effort}"));
-    }
-    if launch.permission_mode == PermissionMode::BypassPermissions {
-        command.arg("--allow-dangerously-skip-permissions");
-    }
-    if !launch.disallowed_tools.is_empty() {
-        command
-            .arg("--disallowedTools")
-            .arg(launch.disallowed_tools.join(","));
-    }
     command.env("DISABLE_AUTOUPDATER", "1");
     set_environment(&mut command, &launch.env_set);
     OwnedChild::spawn(command).map_err(|source| ConnectError::Spawn {
@@ -146,5 +164,43 @@ pub(crate) fn set_environment(command: &mut Command, env_set: &[(OsString, OsStr
     }
     for (name, value) in env_set {
         command.env(name, value);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SessionId;
+
+    fn args_for(mcp_config: McpConfig) -> Vec<String> {
+        let id: SessionId = "00000000-0000-4000-8000-000000000001".parse().unwrap();
+        let mut launch = Launch::new(
+            PathBuf::from("claude"),
+            PathBuf::from("."),
+            SessionStart::New(id),
+        );
+        launch.mcp_config = mcp_config;
+        command_args(&launch)
+            .into_iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn flag_arg<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+        args.windows(2)
+            .find(|pair| pair[0] == flag)
+            .map(|pair| pair[1].as_str())
+    }
+
+    #[test]
+    fn an_added_mcp_config_keeps_the_servers_the_user_set_up() {
+        let config = r#"{"mcpServers":{"kratos":{"command":"kratos-engine"}}}"#;
+
+        let none = args_for(McpConfig::None);
+        assert_eq!(flag_arg(&none, "--mcp-config"), None);
+
+        let added = args_for(McpConfig::Add(config.to_owned()));
+        assert_eq!(flag_arg(&added, "--mcp-config"), Some(config));
+        assert!(!added.iter().any(|arg| arg == "--strict-mcp-config"));
     }
 }

@@ -37,7 +37,7 @@ const TOOLS: [Tool; 11] = [
     Tool { name: "read_thread", input: read_input, run: read_thread,
         description: "A thread's transcript as short lines, newest last. Pass the returned lastSeq as after to read only what is new." },
     Tool { name: "create_thread", input: create_input, run: create_thread,
-        description: "Start a new Codex thread, in your own workspace unless you name another. Only a Full access thread may name another workspace. It gets your permission unless you ask for less." },
+        description: "Start a new thread, on your own provider and in your own workspace unless you name others. A model has to belong to the provider you pick. Only a Full access thread may name another workspace. It gets your permission unless you ask for less." },
     Tool { name: "send_message", input: send_input, run: send_message,
         description: "Send a message to another thread. It starts a turn when the thread is idle and queues otherwise. The message is labelled with your thread's id, and once its agent has it, that thread runs with no more than your permission until the user raises it. Below Full access, only threads in your own workspace." },
     Tool { name: "wait_for_turn", input: wait_input, run: wait_for_turn,
@@ -49,6 +49,10 @@ const TOOLS: [Tool; 11] = [
     Tool { name: "decide_approval", input: decide_input, run: decide_approval,
         description: "Decide an approval another thread waits on. Only a Full access thread may." },
 ];
+
+pub(super) fn is_known(name: &str) -> bool {
+    TOOLS.iter().any(|tool| tool.name == name)
+}
 
 pub(super) fn list() -> Vec<Value> {
     TOOLS
@@ -106,6 +110,7 @@ struct ReadArguments {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CreateArguments {
     title: RequiredText,
+    provider: Option<Provider>,
     workspace_id: Option<RequiredText>,
     permission: Option<Permission>,
     plan_mode: Option<bool>,
@@ -196,7 +201,7 @@ fn create_thread(call: &Call, arguments: Value) -> Answer {
         &CreateThread {
             workspace_id,
             title: request.title,
-            provider: Provider::Codex,
+            provider: request.provider.unwrap_or(me.thread.provider),
             settings: Some(settings),
             place: None,
         },
@@ -333,6 +338,7 @@ fn create_input() -> Value {
     json!({ "type": "object", "required": ["title"], "additionalProperties": false,
             "properties": {
                 "title": { "type": "string" },
+                "provider": { "enum": Provider::ALL },
                 "workspaceId": { "type": "string" },
                 "permission": { "enum": Permission::ALL },
                 "planMode": { "type": "boolean" },
