@@ -270,6 +270,30 @@ async fn delivers_a_notification_before_the_reply_that_follows_it() {
 }
 
 #[tokio::test]
+async fn an_error_kind_newer_than_the_schema_is_read_as_other() {
+    let (codex, _incoming) = connect_fake().await;
+
+    let sent = json!({ "turns": [
+        { "error": { "message": "no such model", "codexErrorInfo": "modelNotFound" } },
+        { "error": { "message": "limit", "codexErrorInfo": "usageLimitExceeded" } },
+        { "error": { "message": "unnamed", "codexErrorInfo": null } },
+    ] });
+    let read = control(&codex, "test/echo", sent).await;
+
+    let kinds: Vec<&Value> = read["turns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|turn| &turn["error"]["codexErrorInfo"])
+        .collect();
+    assert_eq!(
+        kinds,
+        [&json!("other"), &json!("usageLimitExceeded"), &Value::Null]
+    );
+    codex.close().await;
+}
+
+#[tokio::test]
 async fn answers_a_server_request_under_its_own_id() {
     let (codex, mut incoming) = connect_fake().await;
     control_request(
