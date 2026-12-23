@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use fake_agents::codex_control;
 use kratos_api_client::{ApiReply, Client};
@@ -11,6 +11,8 @@ use tempfile::TempDir;
 use super::claude_threads::{claude_control, first_process_received};
 use super::running_engine::{RunningEngine, WAIT, fake_codex_at, post};
 use super::thread_places::{create, git, new_repository, workspace_at};
+
+const PAST_THE_TURN_WINDOW: Duration = Duration::from_millis(50);
 
 fn hand_off(client: &Client, thread: &Thread, provider: &str) -> ApiReply {
     client
@@ -44,7 +46,7 @@ fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + WAIT;
     while !done() {
         assert!(Instant::now() < deadline, "never {what}");
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -112,6 +114,7 @@ fn a_codex_thread_moves_to_claude_which_gets_the_task_and_the_changes_from_krato
     wait_until("ended the turn", || {
         details(&client, &thread).running_turn.is_none()
     });
+    std::thread::sleep(PAST_THE_TURN_WINDOW);
     std::fs::write(repository.join("README.md"), "the user's own edit\n").unwrap();
 
     let moved = hand_off(&client, &thread, "claude");
