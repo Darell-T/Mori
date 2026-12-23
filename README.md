@@ -11,7 +11,7 @@ Mori is under active development and has no desktop app yet. Clients talk to the
 - **Worktrees and finished work.** A thread can work in the project folder, in a new git worktree on its own branch, or in an existing worktree. From the API or command line, you can read the thread's diff, commit with your own git identity, open a pull request through `gh`, and archive the thread cleanly.
 - **Queue and steer.** Messages sent while a turn runs wait in a queue of up to 10 messages, or steer the running turn.
 - **Agents that work together.** A Codex thread can create threads on either provider, send them labeled messages, and wait for their turns within permission bounds.
-- **Planned next.** Continuing a thread on another provider, running multi-agent Teams loops in the engine, opening threads from another machine, sharing skills across providers, and sandboxing Claude Code commands.
+- **Planned next.** Continuing a thread on another provider, running crews of agents that plan, build, and review one change, opening threads from another machine, sharing skills across providers, and sandboxing Claude Code commands.
 
 ## Status
 
@@ -25,8 +25,7 @@ Mori is under active development and has no desktop app yet. Clients talk to the
 | Agent tools for creating and messaging other threads                                | Working |
 | Context window tracking and per-thread model and window settings                    | Working |
 | Git worktrees per thread, diffs, commits, pull requests, and archive cleanup        | Working |
-| Pure Teams rules crate (`Mori-teams`)                                             | Working |
-| Teams runner wired into the engine                                                  | Planned |
+| Crews, where several agents plan, build, and review one change                      | Planned |
 | Handing a thread to another provider                                                | Planned |
 | Desktop app, file tree, and terminal                                                | Planned |
 | Opening threads from another machine                                                | Planned |
@@ -170,7 +169,6 @@ The workspace tests drive fake Codex and Claude Code binaries in `tools/fake-age
 | `crates/Mori-claude-client`  | Typed client for the Claude Code stream-json protocol and explicit CLI updater                               |
 | `crates/Mori-process`        | Child process management that terminates the whole process tree with its owner                               |
 | `crates/Mori-command-safety` | Dangerous-command checks for Bash and PowerShell, based on `openai/codex`                                    |
-| `crates/Mori-teams`          | Pure Teams workflow rules, prompt builders, permissions, and security triggers over a fact log               |
 | `crates/Mori-api-client`     | HTTP and WebSocket client shared by `Mori-engine mcp`, `Mori-client`, and integration tests              |
 | `tools/Mori-client`          | Command-line client that drives the engine and prints JSON lines                                             |
 | `tools/fake-agents`            | Fake Codex, Claude Code, git, and `gh` binaries used by tests                                                |
