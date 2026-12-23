@@ -1,0 +1,15 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TestRun id="5b0c" name="shop" xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010">
+  <Results>
+    <UnitTestResult testId="a1" testName="Total" outcome="Passed" />
+    <UnitTestResult testId="a2" testName="Shop.CartTests.Discount" outcome="Failed">
+      <Output><ErrorInfo><Message>Expected 90, got 100</Message></ErrorInfo></Output>
+    </UnitTestResult>
+    <UnitTestResult testId="a3" testName="Payment" outcome="NotExecuted" />
+  </Results>
+  <TestDefinitions>
+    <UnitTest name="Total" id="a1"><TestMethod className="Shop.CartTests" name="Total" /></UnitTest>
+    <UnitTest name="Shop.CartTests.Discount" id="a2"><TestMethod className="Shop.CartTests" name="Discount" /></UnitTest>
+    <UnitTest name="Payment" id="a3"><TestMethod className="Shop.CartTests" name="Payment" /></UnitTest>
+  </TestDefinitions>
+</TestRun>

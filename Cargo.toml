@@ -18,6 +18,7 @@ kratos-client = { path = "tools/kratos-client" }
 kratos-claude-client = { path = "crates/kratos-claude-client" }
 kratos-codex-client = { path = "crates/kratos-codex-client" }
 kratos-command-safety = { path = "crates/kratos-command-safety" }
+kratos-crews = { path = "crates/kratos-crews" }
 kratos-process = { path = "crates/kratos-process" }
 kratos-protocol = { path = "crates/kratos-protocol" }
 kratos-store = { path = "crates/kratos-store" }
