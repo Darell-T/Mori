@@ -417,6 +417,31 @@ async fn a_limit_failure_after_stop_is_interrupted_and_does_not_pause() {
     ));
 }
 
+#[tokio::test]
+async fn a_turn_that_fails_with_an_error_kind_kratos_does_not_know_still_ends() {
+    let mut harness = Harness::start(Options::default()).await;
+    harness.running_turn("a", "t1").await;
+    harness
+        .emit(
+            "turn/completed",
+            json!({
+                "threadId": THREAD, "turn": {"id":"t1","items":[],"status":"failed",
+                "error":{"message":"no such model","codexErrorInfo":"modelNotFound"}}
+            }),
+        )
+        .await;
+    let ended = harness
+        .wait_for(|event| matches!(event, ThreadEventBody::TurnCompleted { .. }))
+        .await;
+    assert!(matches!(
+        ended,
+        ThreadEventBody::TurnCompleted {
+            outcome: TurnOutcome::Failed { error },
+            ..
+        } if error == "no such model"
+    ));
+}
+
 async fn stop_a_turn_codex_does_not_end(answer: &str) -> ThreadEventBody {
     let mut harness = Harness::start(Options {
         stop_timeout: Duration::from_millis(300),

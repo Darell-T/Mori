@@ -23,7 +23,7 @@ pub const MAX_WAIT_SECONDS: u64 = 1800;
 pub const SUBCOMMAND: &str = "mcp";
 
 pub(crate) fn is_kratos_tool(name: &str) -> bool {
-    tools::is_known(name)
+    tools::is_known(name) || crate::crews::is_crew_tool(name)
 }
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -36,6 +36,8 @@ const INSTRUCTIONS: &str = "Tools for working with the other threads in Kratos: 
 threads, start new ones, send them messages, wait for their turns, and answer what they ask. The \
 receiver of a message answers in its own thread, so read the answer with wait_for_turn or \
 read_thread.";
+
+const CREW_INSTRUCTIONS: &str = "Tools for your role in the current Kratos crew run.";
 
 #[derive(Clone, Debug)]
 pub struct McpServer {
@@ -51,6 +53,12 @@ impl McpServer {
 
     pub fn claude_config(&self, thread_id: &ThreadId) -> String {
         json!({ "mcpServers": { "kratos": self.claude_launch(thread_id) } }).to_string()
+    }
+
+    pub fn claude_crew_config(&self, thread_id: &ThreadId) -> String {
+        let mut server = self.claude_launch(thread_id);
+        server["alwaysLoad"] = json!(true);
+        json!({ "mcpServers": { "kratos": server } }).to_string()
     }
 
     pub fn claude_env(&self, thread_id: &ThreadId) -> (OsString, OsString) {
@@ -225,10 +233,13 @@ fn answer(call: &Call, request: RpcRequest) -> Value {
             "protocolVersion": params["protocolVersion"].as_str().unwrap_or(PROTOCOL_VERSION),
             "capabilities": { "tools": {} },
             "serverInfo": { "name": "kratos", "version": env!("CARGO_PKG_VERSION") },
-            "instructions": INSTRUCTIONS,
+            "instructions": tools::instructions(call),
         }),
         "ping" => json!({}),
-        "tools/list" => json!({ "tools": tools::list() }),
+        "tools/list" => match tools::list(call) {
+            Ok(tools) => json!({ "tools": tools }),
+            Err(error) => return failure(id, INVALID_REQUEST, &error),
+        },
         "tools/call" => match serde_json::from_value(params) {
             Ok(tool_call) => tools::call(call, tool_call),
             Err(error) => return failure(id, INVALID_PARAMS, &error.to_string()),

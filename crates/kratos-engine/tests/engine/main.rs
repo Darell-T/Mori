@@ -9,6 +9,7 @@ mod caller_errors;
 mod claude_threads;
 mod codex_process;
 mod continuations;
+mod crew_startup;
 mod data_directory;
 mod event_stream;
 mod finished_work;

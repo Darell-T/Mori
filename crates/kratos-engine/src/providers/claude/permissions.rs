@@ -9,14 +9,16 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::super::paths::ProtectedFolders;
+use super::super::paths::{ProtectedFolders, is_within, resolve_destination};
 use super::actor::Actor;
 use super::paths;
 use super::policy::{self, Action, Decision};
 use super::requests::{PendingApproval, PendingQuestion, QuestionAsker};
 use super::shell::{self, Shell};
+use crate::crews::{ThreadKind, builder_build_dir, role_copy_dir, run_dir};
 use crate::providers::tool_rules::rule_for;
 use crate::providers::writes;
+use kratos_protocol::crews::CrewRole;
 
 pub(super) fn startup(control: IncomingControl) {
     let queued = match &control.request {
@@ -53,7 +55,12 @@ fn tool_kind(tool: &str) -> Option<ToolKind> {
     }
 }
 
-fn action(tool: &CanUseTool, folder: &str, protected: &ProtectedFolders) -> Action {
+fn action(
+    tool: &CanUseTool,
+    folder: &str,
+    protected: &ProtectedFolders,
+    kind: &ThreadKind,
+) -> Action {
     if !tool.input.is_object() {
         return Action::Invalid;
     }
@@ -61,8 +68,10 @@ fn action(tool: &CanUseTool, folder: &str, protected: &ProtectedFolders) -> Acti
         return shell::action(shell, &tool.input);
     }
     match tool.tool_name.as_str() {
-        "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => file_action(tool, folder, protected),
-        "Read" | "Glob" | "Grep" => local_read_action(tool, folder, protected),
+        "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => {
+            file_action(tool, folder, protected, kind)
+        }
+        "Read" | "Glob" | "Grep" => local_read_action(tool, folder, protected, kind),
         _ => simple_tool_action(tool),
     }
 }
@@ -156,7 +165,12 @@ fn glob_scopes(tool: &CanUseTool, scope: &Path, home: Option<&Path>) -> Option<[
     joined.is_absolute().then_some([joined, expanded])
 }
 
-fn local_read_action(tool: &CanUseTool, folder: &str, protected: &ProtectedFolders) -> Action {
+fn local_read_action(
+    tool: &CanUseTool,
+    folder: &str,
+    protected: &ProtectedFolders,
+    kind: &ThreadKind,
+) -> Action {
     let Some(scope) = read_scope(tool, folder, protected.home()) else {
         return Action::Invalid;
     };
@@ -168,13 +182,60 @@ fn local_read_action(tool: &CanUseTool, folder: &str, protected: &ProtectedFolde
         searched.extend(extra);
     }
     for path in &searched {
-        match protected.overlaps(path) {
+        match is_protected_read(path, protected, kind) {
             Ok(true) => return Action::ProtectedRead,
             Ok(false) => {}
             Err(_) => return Action::Invalid,
         }
     }
     Action::Read
+}
+
+fn is_protected_read(
+    path: &Path,
+    protected: &ProtectedFolders,
+    kind: &ThreadKind,
+) -> std::io::Result<bool> {
+    if protected.overlaps_read_only(path)? {
+        return Ok(true);
+    }
+    if !protected.overlaps_kratos_home(path)? {
+        return Ok(false);
+    }
+    Ok(!crew_read_allowed(path, protected, kind)?)
+}
+
+fn crew_read_allowed(
+    path: &Path,
+    protected: &ProtectedFolders,
+    kind: &ThreadKind,
+) -> std::io::Result<bool> {
+    let ThreadKind::Crew(member) = kind else {
+        return Ok(false);
+    };
+    let resolved = resolve_destination(path)?;
+    let own_run = resolve_destination(&run_dir(protected.kratos_home(), &member.run_id))?;
+    if is_within(&resolved, &own_run) {
+        return Ok(true);
+    }
+    match member.role {
+        CrewRole::Orchestrator | CrewRole::Reviewer => {
+            let own_copy = resolve_destination(&role_copy_dir(
+                protected.kratos_home(),
+                &member.run_id,
+                member.role,
+            ))?;
+            Ok(is_within(&resolved, &own_copy))
+        }
+        CrewRole::Builder => {
+            let own_build = resolve_destination(&builder_build_dir(
+                protected.kratos_home(),
+                &member.run_id,
+                &member.slot_id,
+            ))?;
+            Ok(is_within(&resolved, &own_build))
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -289,7 +350,12 @@ impl Actor {
         };
         let decision = policy::decide_under_rule(
             thread.turn_settings(),
-            action(&tool, &thread.folder, &self.settings.protected),
+            action(
+                &tool,
+                &thread.folder,
+                &self.settings.protected,
+                &thread.kind,
+            ),
             rule_for(&rules, &tool.tool_name, tool_kind(&tool.tool_name)),
         );
         let approval = |control| PendingApproval {
@@ -358,15 +424,232 @@ fn approval_text(text: &str) -> String {
     )
 }
 
-fn file_action(tool: &CanUseTool, folder: &str, protected: &ProtectedFolders) -> Action {
+fn file_action(
+    tool: &CanUseTool,
+    folder: &str,
+    protected: &ProtectedFolders,
+    kind: &ThreadKind,
+) -> Action {
     let Some(path) = edit_path(&tool.tool_name, &tool.input) else {
         return Action::Invalid;
     };
     let Some(target) = paths::expand(path, Path::new(folder), protected.home()) else {
         return Action::Invalid;
     };
+    if writes::is_orchestrator_plan(&target, protected, kind) {
+        return Action::OwnCrewPlan;
+    }
     match writes::destination(&target, Path::new(folder), protected) {
         Ok(destination) => Action::File(destination),
         Err(_) => Action::Invalid,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kratos_protocol::crews::{CrewRole, CrewRunId, RosterSlotId};
+    use kratos_protocol::{AskReason, Permission, ThreadSettings, Timestamp};
+    use kratos_store::CrewMemberRecord;
+
+    fn tool(name: &str, input: Value) -> CanUseTool {
+        CanUseTool {
+            tool_name: name.to_owned(),
+            input,
+            tool_use_id: "tool-1".to_owned(),
+            permission_suggestions: Vec::new(),
+            mcp_server: None,
+            details: std::collections::BTreeMap::new(),
+        }
+    }
+
+    fn crew_kind(run_id: &str, role: CrewRole) -> ThreadKind {
+        ThreadKind::Crew(CrewMemberRecord {
+            run_id: CrewRunId::new(run_id.to_owned()),
+            slot_id: RosterSlotId::new(role.as_str().to_owned()),
+            role,
+            thread_id: ThreadId::new(format!("t-{}", role.as_str())),
+            created_at: Timestamp::try_from("2026-12-21T00:00:00.000Z".to_owned()).unwrap(),
+        })
+    }
+
+    #[test]
+    fn crew_roles_can_read_glob_and_grep_own_plan_and_copy_but_not_token_or_other_runs() {
+        let root = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(root.path()).unwrap();
+        let kratos_home = base.join(".kratos");
+        let run1_dir = kratos_home.join("crews").join("run-1");
+        let run2_dir = kratos_home.join("crews").join("run-2");
+        let plan1 = run1_dir.join("plan.md");
+        let plan2 = run2_dir.join("plan.md");
+        let token = kratos_home.join("client-token");
+        let orch_copy = kratos_home
+            .join("crew-copies")
+            .join("run-1")
+            .join("orchestrator");
+        let rev_copy = kratos_home
+            .join("crew-copies")
+            .join("run-1")
+            .join("reviewer");
+        let builder_build = kratos_home
+            .join("crew-copies")
+            .join("run-1")
+            .join("builds")
+            .join("builders")
+            .join("builder");
+        let builder_wt = base.join("builder-wt");
+        for dir in [
+            &run1_dir,
+            &run2_dir,
+            &orch_copy,
+            &rev_copy,
+            &builder_build,
+            &builder_wt,
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(&plan1, "# Plan 1").unwrap();
+        std::fs::write(&plan2, "# Plan 2").unwrap();
+        std::fs::write(&token, "secret").unwrap();
+        std::fs::write(orch_copy.join("lib.rs"), "fn orch() {}").unwrap();
+        std::fs::write(rev_copy.join("lib.rs"), "fn rev() {}").unwrap();
+        std::fs::write(builder_build.join("out.log"), "build ok").unwrap();
+        std::fs::write(builder_wt.join("lib.rs"), "fn build() {}").unwrap();
+
+        let protected = ProtectedFolders::new(kratos_home.clone(), None, Some(base));
+
+        for permission in [Permission::AskMe, Permission::ApproveForMe] {
+            let settings = ThreadSettings {
+                permission,
+                plan_mode: false,
+                ..ThreadSettings::default()
+            };
+            let allowed_decision = match permission {
+                Permission::AskMe => Decision::Ask(AskReason::AskEveryAction),
+                Permission::ApproveForMe => Decision::Allow,
+                Permission::FullAccess => Decision::Allow,
+            };
+
+            let role_folders = [
+                (CrewRole::Orchestrator, &orch_copy),
+                (CrewRole::Reviewer, &rev_copy),
+                (CrewRole::Builder, &builder_wt),
+            ];
+
+            for (role, folder) in role_folders {
+                let kind = crew_kind("run-1", role);
+                let folder_str = folder.to_string_lossy().into_owned();
+
+                let allowed_tools = [
+                    tool("Read", json!({ "file_path": plan1 })),
+                    tool("Glob", json!({ "pattern": "plan.md", "path": run1_dir })),
+                    tool("Grep", json!({ "pattern": "Plan", "path": plan1 })),
+                    tool("Read", json!({ "file_path": "lib.rs" })),
+                    tool("Glob", json!({ "pattern": "*.rs" })),
+                    tool("Grep", json!({ "pattern": "fn" })),
+                ];
+                for req in allowed_tools {
+                    let act = action(&req, &folder_str, &protected, &kind);
+                    assert_eq!(
+                        policy::decide(&settings, act),
+                        allowed_decision,
+                        "{permission:?} {role:?} should allow {req:?}"
+                    );
+                }
+
+                let denied_tools = [
+                    tool("Read", json!({ "file_path": token })),
+                    tool("Glob", json!({ "pattern": "*token*", "path": kratos_home })),
+                    tool("Grep", json!({ "pattern": "secret", "path": token })),
+                    tool("Read", json!({ "file_path": plan2 })),
+                    tool("Glob", json!({ "pattern": "plan.md", "path": run2_dir })),
+                    tool("Grep", json!({ "pattern": "Plan", "path": plan2 })),
+                    tool("Glob", json!({ "pattern": "**/*", "path": kratos_home })),
+                ];
+                for req in denied_tools {
+                    let act = action(&req, &folder_str, &protected, &kind);
+                    assert_eq!(
+                        policy::decide(&settings, act),
+                        Decision::Deny,
+                        "{permission:?} {role:?} must deny {req:?}"
+                    );
+                }
+            }
+
+            let orch = crew_kind("run-1", CrewRole::Orchestrator);
+            let rev_file = rev_copy.join("lib.rs");
+            for req in [
+                tool("Read", json!({ "file_path": rev_file })),
+                tool("Glob", json!({ "pattern": "*.rs", "path": rev_copy })),
+                tool("Grep", json!({ "pattern": "fn", "path": rev_copy })),
+            ] {
+                let act = action(&req, &orch_copy.to_string_lossy(), &protected, &orch);
+                assert_eq!(
+                    policy::decide(&settings, act),
+                    Decision::Deny,
+                    "{permission:?} orchestrator must not read reviewer copy: {req:?}"
+                );
+            }
+
+            let normal_act = action(
+                &tool("Read", json!({ "file_path": plan1 })),
+                &builder_wt.to_string_lossy(),
+                &protected,
+                &ThreadKind::Normal,
+            );
+            assert_eq!(policy::decide(&settings, normal_act), Decision::Deny);
+
+            assert_builder_build_dir_read_isolation(
+                &settings,
+                &allowed_decision,
+                &builder_wt,
+                &builder_build,
+                &protected,
+            );
+        }
+    }
+
+    fn assert_builder_build_dir_read_isolation(
+        settings: &ThreadSettings,
+        allowed_decision: &Decision,
+        builder_wt: &Path,
+        builder_build: &Path,
+        protected: &ProtectedFolders,
+    ) {
+        let builder_kind = crew_kind("run-1", CrewRole::Builder);
+        let build_file = builder_build.join("out.log");
+        for req in [
+            tool("Read", json!({ "file_path": build_file })),
+            tool("Glob", json!({ "pattern": "*.log", "path": builder_build })),
+            tool("Grep", json!({ "pattern": "build", "path": builder_build })),
+        ] {
+            let act = action(
+                &req,
+                &builder_wt.to_string_lossy(),
+                protected,
+                &builder_kind,
+            );
+            assert_eq!(
+                policy::decide(settings, act),
+                *allowed_decision,
+                "{:?} builder should read its own build dir: {req:?}",
+                settings.permission
+            );
+        }
+        for role in [CrewRole::Orchestrator, CrewRole::Reviewer] {
+            let kind = crew_kind("run-1", role);
+            let act = action(
+                &tool("Read", json!({ "file_path": build_file })),
+                &builder_wt.to_string_lossy(),
+                protected,
+                &kind,
+            );
+            assert_eq!(
+                policy::decide(settings, act),
+                Decision::Deny,
+                "{:?} {role:?} must not read builder build dir",
+                settings.permission
+            );
+        }
     }
 }

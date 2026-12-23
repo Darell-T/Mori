@@ -39,12 +39,28 @@ pub struct CodexSettings {
     pub program: PathBuf,
     pub extra_args: Vec<std::ffi::OsString>,
     pub env_set: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    pub codex_home: PathBuf,
     pub server_folder: PathBuf,
     pub protected: ProtectedFolders,
     pub stop_timeout: Duration,
     pub request_timeout: Duration,
     pub platform: DangerousCommandPlatform,
     pub mcp: Option<McpServer>,
+}
+
+impl CodexSettings {
+    pub(crate) fn codex_home_dir(&self) -> Option<PathBuf> {
+        if let Some((_, value)) = self
+            .env_set
+            .iter()
+            .rev()
+            .find(|(key, _)| key.eq_ignore_ascii_case("CODEX_HOME"))
+            && !value.is_empty()
+        {
+            return Some(PathBuf::from(value));
+        }
+        (!self.codex_home.as_os_str().is_empty()).then(|| self.codex_home.clone())
+    }
 }
 
 #[derive(Clone)]

@@ -1,7 +1,7 @@
 use std::io;
 
 use axum::extract::FromRequestParts;
-use axum::extract::Request;
+use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::http::request::Parts;
 use axum::middleware::Next;
@@ -21,6 +21,37 @@ pub(super) async fn refuse_agents(request: Request, next: Next) -> Response {
             forbidden("Kratos's tools cannot call this route. Only the user can.").into_response()
         }
         Some(KeyHolder::User) | None => next.run(request).await,
+    }
+}
+
+pub(super) async fn refuse_crew_roles(
+    State(state): State<ServerState>,
+    holder: KeyHolder,
+    request: Request,
+    next: Next,
+) -> Response {
+    let KeyHolder::Agent(thread_id) = holder else {
+        return next.run(request).await;
+    };
+    match crate::crews::thread_kind(&state.store, &thread_id).await {
+        Ok(kind) if kind.is_crew() => {
+            forbidden("Crew roles cannot call Kratos's cross-thread tools.").into_response()
+        }
+        Ok(_) => next.run(request).await,
+        Err(error) => ApiError::from(error).into_response(),
+    }
+}
+
+pub(super) async fn acting_thread(
+    state: &ServerState,
+    holder: KeyHolder,
+) -> Result<ThreadId, ApiError> {
+    match holder {
+        KeyHolder::Agent(thread_id) => {
+            let thread = load_active_acting_thread(state, thread_id).await?;
+            Ok(thread.thread.id)
+        }
+        KeyHolder::User => Err(ApiError::bad_request("Only an agent's key works here")),
     }
 }
 

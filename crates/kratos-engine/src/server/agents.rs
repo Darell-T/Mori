@@ -117,10 +117,49 @@ pub(super) async fn put_settings(
     body: Body,
 ) -> Result<Response, ApiError> {
     let thread_id = path(id)?;
-    let agent = state.agent(&thread_id).await?;
     let settings: ThreadSettings = read_json(body).await?;
+    validate_if_crew_thread(&state, &thread_id, &settings).await?;
+    let agent = state.agent(&thread_id).await?;
     agent.set_settings(thread_id.clone(), settings).await?;
     details(&state, thread_id, None).await
+}
+
+async fn validate_if_crew_thread(
+    state: &ServerState,
+    thread_id: &kratos_protocol::ThreadId,
+    settings: &ThreadSettings,
+) -> Result<(), ApiError> {
+    if !crate::crews::thread_kind(&state.store, thread_id)
+        .await?
+        .is_crew()
+    {
+        return Ok(());
+    }
+    let current = state.active_provider_thread(thread_id).await?;
+    validate_crew_settings(&current.settings, settings)
+}
+
+fn validate_crew_settings(
+    current: &ThreadSettings,
+    requested: &ThreadSettings,
+) -> Result<(), ApiError> {
+    let fixed_unchanged = ThreadSettings {
+        model: current.model.clone(),
+        effort: current.effort,
+        ..requested.clone()
+    } == *current;
+    if !fixed_unchanged {
+        return Err(ApiError::conflict(
+            "Only model and effort can be changed on a crew thread.",
+        ));
+    }
+    if requested.model.is_none() {
+        return Err(ApiError::conflict("Crew threads must specify a model."));
+    }
+    if requested.effort.is_none() {
+        return Err(ApiError::conflict("Crew threads must specify an effort."));
+    }
+    Ok(())
 }
 
 pub(super) async fn skills(
