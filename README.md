@@ -188,6 +188,7 @@ The workspace tests drive fake Codex and Claude Code binaries in `tools/fake-age
 | `crates/Mori-claude-client`  | Typed client for the Claude Code stream-json protocol and explicit CLI updater                               |
 | `crates/Mori-process`        | Child process management that terminates the whole process tree with its owner                               |
 | `crates/Mori-command-safety` | Dangerous-command checks for Bash and PowerShell, based on `openai/codex`                                    |
+| `crates/Mori-crews`          | Crew rules without I/O: run states, contracts, findings, and test results                                    |
 | `crates/Mori-api-client`     | HTTP and WebSocket client shared by `Mori-engine mcp`, `Mori-client`, and integration tests              |
 | `tools/Mori-client`          | Command-line client that drives the engine and prints JSON lines                                             |
 | `tools/fake-agents`            | Fake Codex, Claude Code, git, and `gh` binaries used by tests                                                |
