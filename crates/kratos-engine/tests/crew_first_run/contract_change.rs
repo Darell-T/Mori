@@ -5,6 +5,8 @@ use kratos_protocol::crews::{
 use super::restart::{Agent, RunTask, crew_with_builder, declare_done, send_to};
 use super::*;
 
+const ANOTHER_PASSING_COMMAND: &str = "exit 0";
+
 struct DecidingCrew {
     run_task: RunTask,
     run_id: CrewRunId,
@@ -44,7 +46,12 @@ pub(super) async fn propose(rig: &TestRig, orchestrator: &Agent, changes: Value)
 }
 
 async fn ask_for_a_new_test_command(rig: &TestRig, orchestrator: &Agent) {
-    propose(rig, orchestrator, json!({ "test_command": "true" })).await;
+    propose(
+        rig,
+        orchestrator,
+        json!({ "test_command": ANOTHER_PASSING_COMMAND }),
+    )
+    .await;
     orchestrator.finish().await;
 }
 
@@ -172,7 +179,7 @@ async fn loosening_the_contract_waits_for_the_user_and_applies_once_approved() {
     assert!(orchestrator.text.contains("approved your contract change"));
     assert_eq!(
         saved_test_commands(&rig, &run_id).await,
-        [pass_command(), "true"]
+        [pass_command(), ANOTHER_PASSING_COMMAND]
     );
     declare_done(&rig, &run_id, &orchestrator).await;
     rig.stop().await;
@@ -250,7 +257,12 @@ async fn an_open_contract_question_survives_a_restart() {
 async fn nothing_else_is_decided_while_a_contract_question_waits() {
     let rig = TestRig::start(pass_command()).await;
     let (run_id, mut orchestrator) = crew_deciding(&rig).await;
-    propose(&rig, &orchestrator, json!({ "test_command": "true" })).await;
+    propose(
+        &rig,
+        &orchestrator,
+        json!({ "test_command": ANOTHER_PASSING_COMMAND }),
+    )
+    .await;
     let stricter = json!({ "reason": "Safer.", "changes": { "pre_checks": ["cargo clippy"] } });
     let tools = [
         ("propose_contract_change", stricter),
@@ -337,7 +349,12 @@ async fn the_question_names_every_change_and_approving_saves_exactly_those() {
 async fn a_question_asked_just_before_a_crash_is_still_open_after_resume() {
     let rig = TestRig::start(pass_command()).await;
     let crew = whole_crew_deciding(&rig).await;
-    propose(&rig, &crew.orchestrator, json!({ "test_command": "true" })).await;
+    propose(
+        &rig,
+        &crew.orchestrator,
+        json!({ "test_command": ANOTHER_PASSING_COMMAND }),
+    )
+    .await;
     let rig = rig.crash_and_reopen(&crew.run_task).await;
     let launched = rig.launches().len();
     assert_eq!(rig.resume_status(&crew.run_id).await, 200);
@@ -350,7 +367,7 @@ async fn a_question_asked_just_before_a_crash_is_still_open_after_resume() {
     let orchestrator = Agent::started(&rig, launched, CrewRole::Orchestrator).await;
     assert_eq!(
         saved_test_commands(&rig, &crew.run_id).await,
-        [pass_command(), "true"]
+        [pass_command(), ANOTHER_PASSING_COMMAND]
     );
     declare_done(&rig, &crew.run_id, &orchestrator).await;
     rig.stop().await;
@@ -432,7 +449,7 @@ async fn the_contract_is_set_only_while_planning_and_changed_only_while_deciding
         crew_with_builder(&rig, pass_command(), Permission::FullAccess).await;
     let why = "current step";
     assert_refused(&rig, &orchestrator, "propose_contract_change", change, why).await;
-    let looser = json!({ "test_command": "true" });
+    let looser = json!({ "test_command": ANOTHER_PASSING_COMMAND });
     assert_refused(&rig, &orchestrator, "set_contract", looser.clone(), why).await;
     builder.ready(&rig).await;
     let reviewer = Agent::started(&rig, 2, CrewRole::Reviewer).await;
