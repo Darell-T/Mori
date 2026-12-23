@@ -62,6 +62,8 @@ handoff moves a thread to the other provider. The new agent starts from a short 
 writes from the thread's record, and --model picks its model; without it the provider's default runs.
 tool-rule sets what every thread does with a tool, in every permission. <tool> is commands, edits,
 reads, web, or a tool's exact name, such as mcp__github__create_issue; default removes the rule.
+Codex checks only commands, edits, shell and apply_patch, and runs simple read-only commands without
+checking. A command can still read or change files and use the web, whatever the other rules say.
 The engine is --url, else $KRATOS_URL, else http://127.0.0.1:4200. Requests carry the token the
 engine wrote to $KRATOS_HOME/client-token (default ~/.kratos/client-token), when there is one.
 --normalize replaces ids and times, so two engines' output compares with a plain diff.

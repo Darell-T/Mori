@@ -100,7 +100,7 @@ async fn a_command_sets_the_sandbox_npm_cache_only_for_writable_sandboxes() {
         } else {
             assert!(
                 exec["env"]["npm_config_cache"].is_null(),
-                "Full access command must not read temp npm cache: {exec}"
+                "Yolo command must not read temp npm cache: {exec}"
             );
         }
         harness

@@ -105,7 +105,7 @@ fn rows(saved: &[SavedToolRule]) -> Vec<ToolRow> {
         .map(|rule| ToolRow {
             tool: rule.tool.clone().into(),
             title: rule.tool.clone().into(),
-            detail: "",
+            detail: described_by_name(&rule.tool),
             rule: Some(rule.rule),
         });
     kinds.chain(named).collect()
@@ -119,16 +119,27 @@ fn described(kind: ToolKind) -> (&'static str, &'static str) {
         ),
         ToolKind::Edits => (
             "Edit files",
-            "Covers the edit tools. A command can still change files.",
+            "Covers the edit tools, except Claude's own plan file. A command can still change files.",
         ),
         ToolKind::Reads => (
             "Read files",
-            "Claude only. Codex reads files by running commands.",
+            "Claude only. A command can still read files, and that is how Codex reads them.",
         ),
         ToolKind::Web => (
             "Use the web",
-            "Claude only. Codex searches the web without checking this.",
+            "Claude only. A command can still use the web, and Codex searches it without checking this.",
         ),
+    }
+}
+
+fn described_by_name(tool: &str) -> &'static str {
+    let is_codex_tool = ["shell", "apply_patch"]
+        .iter()
+        .any(|name| tool.eq_ignore_ascii_case(name));
+    if is_codex_tool {
+        "Codex only."
+    } else {
+        "Claude only. Codex checks rules by name only for shell and apply_patch."
     }
 }
 
@@ -154,7 +165,7 @@ pub(crate) fn tool_rules_section(
     }
     section(
         "Tool rules",
-        "Your rules hold in every permission, even Full access. Default follows the thread's permission.",
+        "Your rules apply in every permission, even Yolo, but a Yolo agent that can run commands could still get around them. Default follows the thread's permission.",
         content,
     )
 }
@@ -309,6 +320,19 @@ mod tests {
                 ("mcp__github__create_issue", Some(ToolRule::Ask)),
             ]
         );
+    }
+
+    #[test]
+    fn a_rule_by_name_says_which_agent_follows_it() {
+        for (tool, agent) in [
+            ("Shell", "Codex only."),
+            ("apply_patch", "Codex only."),
+            ("Bash", "Claude only."),
+            ("mcp__github__create_issue", "Claude only."),
+        ] {
+            let named = rows(&[saved(tool, ToolRule::Block)]).pop().unwrap();
+            assert!(named.detail.starts_with(agent), "{tool}: {}", named.detail);
+        }
     }
 
     #[test]

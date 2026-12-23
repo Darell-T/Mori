@@ -82,7 +82,7 @@ pub(crate) fn sender_label(origin: &MessageOrigin) -> Option<String> {
         (true, _) => "Plan mode, which changes nothing",
         (false, Permission::AskMe) => "Ask me",
         (false, Permission::ApproveForMe) => "Approve for me",
-        (false, Permission::FullAccess) => "Full access",
+        (false, Permission::FullAccess) => "Yolo",
     };
     Some(format!(
         "[Message from Kratos thread {}. From this turn on, this thread runs with no more than that \

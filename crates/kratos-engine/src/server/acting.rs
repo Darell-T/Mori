@@ -178,7 +178,7 @@ impl ActingThread {
     fn require_workspace_access(&self, workspace_id: &WorkspaceId) -> Result<(), ApiError> {
         if self.access != AccessLimit::FULL && self.workspace_id != *workspace_id {
             return Err(forbidden(
-                "Below Full access, Kratos's tools act only on threads in your own workspace. Ask the user to act in another one.",
+                "Below Yolo, Kratos's tools act only on threads in your own workspace. Ask the user to act in another one.",
             ));
         }
         Ok(())
@@ -208,7 +208,7 @@ impl ActingThread {
                 Ok(requested)
             }
             Some(_) => Err(forbidden(
-                "Below Full access, a thread Kratos's tools start works where your own thread works. Ask the user to start it elsewhere.",
+                "Below Yolo, a thread Kratos's tools start works where your own thread works. Ask the user to start it elsewhere.",
             )),
         }
     }
@@ -234,7 +234,7 @@ impl ActingThread {
     fn require_full_access_for_approval(&self) -> Result<(), ApiError> {
         if self.access != AccessLimit::FULL {
             return Err(forbidden(
-                "Only a Full access thread may decide another thread's approval. Ask the user instead.",
+                "Only a Yolo thread may decide another thread's approval. Ask the user instead.",
             ));
         }
         Ok(())
@@ -350,9 +350,7 @@ mod tests {
         );
         assert_eq!(
             authorized
-                .expect_err(
-                    "authorize_thread_creation must refuse cross-workspace below Full access"
-                )
+                .expect_err("authorize_thread_creation must refuse cross-workspace below Yolo")
                 .status,
             StatusCode::FORBIDDEN
         );

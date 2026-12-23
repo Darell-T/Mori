@@ -313,7 +313,7 @@ impl From<Access> for Permission {
         match access {
             Access::Ask => Self::AskMe,
             Access::Approve => Self::ApproveForMe,
-            Access::Full => Self::FullAccess,
+            Access::Yolo => Self::FullAccess,
         }
     }
 }
@@ -323,7 +323,7 @@ impl From<Permission> for Access {
         match permission {
             Permission::AskMe => Self::Ask,
             Permission::ApproveForMe => Self::Approve,
-            Permission::FullAccess => Self::Full,
+            Permission::FullAccess => Self::Yolo,
         }
     }
 }

@@ -132,7 +132,7 @@ pub(crate) fn load(path: &Path) -> Saved {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Saved::default(),
         Err(error) => {
             eprintln!("kratos: settings not read from {}: {error}", path.display());
-            return Saved::default();
+            return defaults_for_unreadable_file();
         }
     };
     match serde_json::from_str::<Saved>(&text) {
@@ -142,9 +142,15 @@ pub(crate) fn load(path: &Path) -> Saved {
                 "kratos: settings in {} not understood: {error}",
                 path.display()
             );
-            Saved::default()
+            defaults_for_unreadable_file()
         }
     }
+}
+
+fn defaults_for_unreadable_file() -> Saved {
+    let mut saved = Saved::default();
+    saved.defaults.access = Access::STRICTEST;
+    saved
 }
 
 pub(crate) fn store(path: &Path, saved: &Saved) -> io::Result<()> {
@@ -296,17 +302,15 @@ fn deserialize_glass<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Glass
     deserialize_named(&Glass::ALL, Glass::name, deserializer)
 }
 
+const FORMER_YOLO_NAME: &str = "Full access";
+
 fn deserialize_access<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Access, D::Error> {
-    let mapped = Option::<String>::deserialize(deserializer)?.map(|name| {
-        if name == "Yolo" {
-            Access::Full.name().to_owned()
-        } else {
-            name
-        }
-    });
-    Ok(mapped
-        .and_then(|name| find_by_name(&Access::ALL, &name, Access::name))
-        .unwrap_or_default())
+    let saved = Option::<String>::deserialize(deserializer)?;
+    Ok(match saved.as_deref() {
+        None => Access::default(),
+        Some(FORMER_YOLO_NAME) => Access::Yolo,
+        Some(name) => find_by_name(&Access::ALL, name, Access::name).unwrap_or(Access::STRICTEST),
+    })
 }
 
 fn deserialize_wallpaper_look<'de, D: Deserializer<'de>>(
@@ -432,7 +436,7 @@ mod tests {
             defaults: ThreadDefaults::new(
                 Provider::OpenAi.models()[2],
                 Effort::Ultra,
-                Access::Full,
+                Access::Yolo,
                 true,
             ),
             colors,
@@ -492,12 +496,31 @@ mod tests {
     }
 
     #[test]
-    fn missing_or_malformed_file_returns_defaults() {
+    fn a_missing_file_starts_in_yolo_and_an_unreadable_one_asks() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join(FILE_NAME);
         assert_eq!(load(&path), Saved::default());
+        assert_eq!(load(&path).defaults.access, Access::Yolo);
+
         fs::write(&path, "{ not json").unwrap();
-        assert_eq!(load(&path), Saved::default());
+        let unreadable = load(&path);
+        assert_eq!(unreadable.defaults.access, Access::Ask);
+        assert_eq!(unreadable.colors, Saved::default().colors);
+    }
+
+    #[test]
+    fn a_saved_permission_keeps_its_meaning_and_an_unknown_one_asks() {
+        for (saved, expected) in [
+            (r#"{ "access": "Ask me" }"#, Access::Ask),
+            (r#"{ "access": "Approve for me" }"#, Access::Approve),
+            (r#"{ "access": "Yolo" }"#, Access::Yolo),
+            (r#"{ "access": "Full access" }"#, Access::Yolo),
+            (r#"{ "access": "Something else" }"#, Access::Ask),
+            ("{}", Access::Yolo),
+        ] {
+            let defaults: ThreadDefaults = serde_json::from_str(saved).unwrap();
+            assert_eq!(defaults.access, expected, "{saved}");
+        }
     }
 
     #[test]
@@ -516,7 +539,7 @@ mod tests {
         .unwrap();
         assert_eq!(saved.defaults.model, Model::default());
         assert_eq!(saved.defaults.effort(), Effort::Ultrathink);
-        assert_eq!(saved.defaults.access, Access::Full);
+        assert_eq!(saved.defaults.access, Access::Yolo);
         assert_eq!(saved.colors, Colors::default());
         assert_eq!(
             saved.agent_colors.get(Provider::Claude),
