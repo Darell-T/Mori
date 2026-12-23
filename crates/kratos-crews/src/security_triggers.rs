@@ -41,7 +41,8 @@ impl PartialEq for Trigger {
             (Compiled::Code { pattern: left, .. }, Compiled::Code { pattern: right, .. }) => {
                 left == right
             }
-            _ => false,
+            (Compiled::Path { .. }, Compiled::Code { .. })
+            | (Compiled::Code { .. }, Compiled::Path { .. }) => false,
         }
     }
 }
