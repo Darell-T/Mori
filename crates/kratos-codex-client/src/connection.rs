@@ -454,8 +454,26 @@ impl Next {
     }
 }
 
+fn read_unknown_error_kinds_as_other(node: &mut Value) {
+    match node {
+        Value::Array(items) => items.iter_mut().for_each(read_unknown_error_kinds_as_other),
+        Value::Object(fields) => {
+            if let Some(kind) = fields.get_mut("codexErrorInfo")
+                && serde_json::from_value::<Option<types::CodexErrorInfo>>(kind.clone()).is_err()
+            {
+                *kind = Value::from("other");
+            }
+            fields
+                .values_mut()
+                .for_each(read_unknown_error_kinds_as_other);
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+    }
+}
+
 impl Reader {
     async fn dispatch(&self, mut message: Value) {
+        read_unknown_error_kinds_as_other(&mut message);
         let method = message
             .get("method")
             .and_then(Value::as_str)
