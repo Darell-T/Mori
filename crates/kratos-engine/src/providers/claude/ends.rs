@@ -13,22 +13,22 @@ pub(super) enum Stop {
     UsageLimit { resets_at: Option<Timestamp> },
 }
 
-pub(super) enum TurnEndKind {
+enum TurnEndKind {
     Completed { report: Option<serde_json::Value> },
     Interrupted,
     Failed { error: String, stop: Stop },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) enum CompactEnd {
+enum CompactEnd {
     #[default]
     NothingToTell,
     Failed(String),
 }
 
 pub(super) struct TurnEnd {
-    pub kind: TurnEndKind,
-    pub compact: CompactEnd,
+    kind: TurnEndKind,
+    compact: CompactEnd,
     pub context: Option<ContextUsage>,
 }
 

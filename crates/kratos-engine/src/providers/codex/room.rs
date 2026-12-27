@@ -16,7 +16,7 @@ use super::servers::{
 use super::spare::{self, SpareServer};
 use super::threads::ThreadLink;
 
-pub(super) fn backoff_error(wait: Duration) -> ProviderError {
+fn backoff_error(wait: Duration) -> ProviderError {
     ProviderError::Unavailable(format!(
         "Codex keeps failing to start; Kratos tries again in {} s",
         wait.as_secs().max(1)

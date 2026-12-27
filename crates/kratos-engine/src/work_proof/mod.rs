@@ -30,15 +30,13 @@ pub(crate) struct WorkProofs {
     pub(crate) finished: mpsc::UnboundedSender<FinishedWork>,
 }
 
-#[derive(Clone)]
 pub(crate) struct FinishedWork {
     pub(crate) thread_id: ThreadId,
     pub(crate) turn_id: TurnId,
-    pub(crate) files: Vec<String>,
+    pub(crate) file_count: usize,
     pub(crate) snapshots: Option<TurnSnapshots>,
 }
 
-#[derive(Clone)]
 pub(crate) struct TurnSnapshots {
     pub(crate) before: Snapshot,
     pub(crate) at_end: Snapshot,
@@ -178,7 +176,7 @@ impl WorkProofs {
         let work = FinishedWork {
             thread_id: turn.thread.thread.id.clone(),
             turn_id: turn.turn_id.clone(),
-            files: files.clone(),
+            file_count: files.len(),
             snapshots: turn
                 .before
                 .clone()

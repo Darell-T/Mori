@@ -669,11 +669,11 @@ impl Worktrees {
         }
     }
 
-    pub(super) async fn lock_repo(&self, repository: &Path) -> LockGuard<'_, PathBuf> {
+    async fn lock_repo(&self, repository: &Path) -> LockGuard<'_, PathBuf> {
         lock_weak_entry(&self.repositories, repository.to_owned()).await
     }
 
-    pub(super) async fn lock_removal(&self, id: &WorktreeId) -> LockGuard<'_, WorktreeId> {
+    async fn lock_removal(&self, id: &WorktreeId) -> LockGuard<'_, WorktreeId> {
         lock_weak_entry(&self.removals, id.clone()).await
     }
 }
@@ -701,7 +701,7 @@ async fn lock_weak_entry<K: Eq + std::hash::Hash + Clone>(
     }
 }
 
-pub(super) struct LockGuard<'a, K: Eq + std::hash::Hash> {
+struct LockGuard<'a, K: Eq + std::hash::Hash> {
     _guard: tokio::sync::OwnedMutexGuard<()>,
     map: &'a Mutex<HashMap<K, Weak<tokio::sync::Mutex<()>>>>,
     key: K,
@@ -719,7 +719,7 @@ impl<K: Eq + std::hash::Hash> Drop for LockGuard<'_, K> {
     }
 }
 
-pub(super) async fn git_dir_of(folder: &Path) -> Option<PathBuf> {
+async fn git_dir_of(folder: &Path) -> Option<PathBuf> {
     let named = tokio::fs::read_to_string(folder.join(".git")).await.ok()?;
     let git_dir = named.trim().strip_prefix("gitdir:")?.trim();
     Some(folder.join(git_dir))

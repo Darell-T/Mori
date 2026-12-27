@@ -191,7 +191,7 @@ impl SessionWork {
         }
     }
 
-    pub(super) fn in_flight_named(&self, natives: &[String]) -> Vec<MessageId> {
+    fn in_flight_named(&self, natives: &[String]) -> Vec<MessageId> {
         self.in_flight
             .iter()
             .filter(|flight| natives.contains(&flight.native))
@@ -210,7 +210,7 @@ impl SessionWork {
         self.turn.as_ref().map(|turn| &turn.id)
     }
 
-    pub(super) fn runs_background_turn(&self) -> bool {
+    fn runs_background_turn(&self) -> bool {
         self.turn
             .as_ref()
             .is_some_and(|turn| turn.kind == TurnKind::BackgroundReport)

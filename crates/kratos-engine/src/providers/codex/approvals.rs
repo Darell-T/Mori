@@ -24,7 +24,7 @@ pub(super) struct WaitingApproval {
     answer: ApprovalAnswer,
 }
 
-pub(super) enum ApprovalAnswer {
+enum ApprovalAnswer {
     Command,
     FileChange,
     Permissions(types::RequestPermissionProfile),

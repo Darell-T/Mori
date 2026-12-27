@@ -551,7 +551,7 @@ impl Actor {
         }
     }
 
-    pub(super) async fn reconcile_history(
+    async fn reconcile_history(
         &mut self,
         thread_id: &ThreadId,
         turns: &[types::Turn],

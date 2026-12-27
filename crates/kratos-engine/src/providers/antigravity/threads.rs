@@ -72,7 +72,7 @@ fn thought_level(effort: Effort) -> &'static str {
     }
 }
 
-pub(super) type WaitingApprovals = WaitingMap<PermissionAsk, ()>;
+type WaitingApprovals = WaitingMap<PermissionAsk, ()>;
 
 pub(super) struct Reply {
     pub item_id: String,

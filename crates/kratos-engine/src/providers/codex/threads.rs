@@ -310,7 +310,7 @@ impl TurnWork {
     }
 }
 
-pub(super) type CompletedTurns = HashMap<String, types::Turn>;
+type CompletedTurns = HashMap<String, types::Turn>;
 
 pub(super) enum TurnState {
     Idle,

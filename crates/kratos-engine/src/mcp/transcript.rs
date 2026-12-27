@@ -4,7 +4,7 @@ use kratos_protocol::{
 
 use crate::handoff::input_text;
 
-pub(crate) const MAX_TRANSCRIPT_BYTES: usize = 16 * 1024;
+const MAX_TRANSCRIPT_BYTES: usize = 16 * 1024;
 
 pub(crate) fn line(event: &ThreadEventBody) -> Option<String> {
     match event {

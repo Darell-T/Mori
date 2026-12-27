@@ -27,7 +27,7 @@ use crate::usage::{LimitStop, UsageTracker};
 
 const RESTARTED: &str = "Kratos restarted before Claude confirmed it had the message";
 
-pub(super) enum DeliveryTarget {
+enum DeliveryTarget {
     FreshProcess,
     StartedProcess { run: Option<TurnId> },
 }
@@ -47,7 +47,7 @@ impl DeliveryTarget {
 
 pub(super) struct Settling {
     pub sent: Vec<MessageId>,
-    pub target: DeliveryTarget,
+    target: DeliveryTarget,
     pub reason: String,
 }
 
@@ -67,7 +67,7 @@ fn verdict(native: &str, delivered: &DeliveredMessages, began_turn: bool) -> Ver
     }
 }
 
-pub(super) fn settle_messages(
+fn settle_messages(
     write: &mut ThreadWrite<'_>,
     settling: &Settling,
     delivered: &DeliveredMessages,

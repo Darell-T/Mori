@@ -162,7 +162,7 @@ impl ProviderLifecycle {
         matches!(self, Self::Running)
     }
 
-    pub(super) fn is_parked(&self) -> bool {
+    fn is_parked(&self) -> bool {
         matches!(self, Self::Parked { .. })
     }
 }

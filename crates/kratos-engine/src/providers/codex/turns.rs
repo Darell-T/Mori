@@ -32,11 +32,11 @@ pub(super) enum Delivery {
 pub(super) struct StartRequest {
     pub(super) thread_id: ThreadId,
     pub(super) message_id: MessageId,
-    pub(super) params: StartParams,
-    pub(super) attempt: StartTry,
+    params: StartParams,
+    attempt: StartTry,
 }
 
-pub(super) enum StartParams {
+enum StartParams {
     Messages(Box<types::TurnStartParams>),
     Compact(types::ThreadCompactStartParams),
 }
@@ -62,7 +62,7 @@ pub(super) enum StartAnswer {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(super) enum StartTry {
+enum StartTry {
     First,
     Last,
 }
@@ -329,7 +329,7 @@ impl Actor {
         self.dispatch(&thread_id).await;
     }
 
-    pub(super) fn check_delivery(
+    fn check_delivery(
         &self,
         thread_id: &ThreadId,
         message_id: &MessageId,
@@ -524,7 +524,7 @@ impl Actor {
         self.dispatch(thread_id).await;
     }
 
-    pub(super) async fn record_turn_end(
+    async fn record_turn_end(
         &mut self,
         thread_id: &ThreadId,
         turn_id: TurnId,

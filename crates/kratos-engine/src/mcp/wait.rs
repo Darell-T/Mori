@@ -18,7 +18,7 @@ const CANCEL_CHECK: Duration = Duration::from_secs(1);
     rename_all = "camelCase",
     rename_all_fields = "camelCase"
 )]
-pub(crate) enum WaitOutcome {
+pub(super) enum WaitOutcome {
     Idle,
     Archived,
     WaitingForInput {

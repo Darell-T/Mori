@@ -15,8 +15,8 @@ impl Snapshot {
         Snapshot { tree }
     }
 
-    pub(crate) fn into_tree(self) -> String {
-        self.tree
+    pub(crate) fn tree(&self) -> &str {
+        &self.tree
     }
 }
 

@@ -13,7 +13,7 @@ use tokio::task::{AbortHandle, JoinHandle};
 
 use crate::providers::ProviderError;
 
-pub(super) const OLDEST: Version = Version::new(2, 1, 303);
+const OLDEST: Version = Version::new(2, 1, 303);
 
 #[derive(Default)]
 pub(super) struct SupportCheck {

@@ -6,7 +6,7 @@ use kratos_protocol::{
     ThreadId,
 };
 
-pub const BUDGET_CHARS: usize = 8_000;
+const BUDGET_CHARS: usize = 8_000;
 const RECENT_COMMANDS: usize = 5;
 const RECENT_REPLIES: usize = 2;
 const REPLY_CHARS: usize = 1_200;

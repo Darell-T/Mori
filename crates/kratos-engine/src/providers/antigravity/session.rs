@@ -13,6 +13,7 @@ use super::turns::TurnEnd;
 use super::{AntigravitySettings, NAME, PROVIDER};
 use crate::crews::{ThreadKind, thread_kind};
 use crate::providers::commands::{Reply, forward_frames};
+use crate::providers::queue::QueueHost;
 use crate::providers::{ProviderError, load_stored_thread};
 
 struct Opening {
@@ -153,13 +154,9 @@ impl Actor {
             }
             Err(error) => {
                 thread.session = Session::Closed;
-                self.pause_waiting_messages(&thread_id, error).await;
+                self.pause_unavailable_if_waiting(&thread_id, error).await;
             }
         }
-    }
-
-    pub(super) async fn pause_waiting_messages(&mut self, thread_id: &ThreadId, error: String) {
-        crate::providers::queue::pause_unavailable_if_waiting(self, thread_id, error).await;
     }
 
     pub(super) async fn on_event(&mut self, event: AgentEvent) {

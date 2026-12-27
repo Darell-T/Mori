@@ -66,10 +66,9 @@ fn complain(chat: &ThreadId, done: Result<(), ApiError>) {
 
 async fn work_finished(state: &ServerState, work: FinishedWork) -> Result<(), ApiError> {
     let chat = work.thread_id.clone();
-    let recorded = work.clone();
-    state
+    let work = state
         .store
-        .call(move |store| record_work(store, &recorded))
+        .call(move |store| record_work(store, &work).map(|()| work))
         .await?;
     state.test_runs.wait_until_none_runs(&chat).await;
     let next = state
@@ -97,7 +96,7 @@ enum NextReview {
 }
 
 fn record_work(store: &mut Store, work: &FinishedWork) -> Result<(), StoreError> {
-    if work.files.is_empty() {
+    if work.file_count == 0 {
         return Ok(());
     }
     let chat = &work.thread_id;
@@ -117,7 +116,10 @@ fn record_work(store: &mut Store, work: &FinishedWork) -> Result<(), StoreError>
             asked_after: last_change,
             last_turn: work.turn_id.clone(),
             turn_reviewed_or_skipped: None,
-            tree_before: work.snapshots.clone().map(|taken| taken.before.into_tree()),
+            tree_before: work
+                .snapshots
+                .as_ref()
+                .map(|taken| taken.before.tree().to_owned()),
         },
     };
     store.set_task_to_review(chat, &task)
@@ -259,10 +261,9 @@ fn has_unreviewed_change(store: &Store, work: &FinishedWork) -> Result<bool, Sto
     if task.turn_reviewed_or_skipped.is_some() {
         return Ok(false);
     }
-    let tree_at_end = work.snapshots.clone().map(|taken| taken.at_end.into_tree());
-    Ok(match tree_at_end {
-        Some(tree) => task.tree_before.as_ref() != Some(&tree),
-        None => !work.files.is_empty(),
+    Ok(match &work.snapshots {
+        Some(taken) => task.tree_before.as_deref() != Some(taken.at_end.tree()),
+        None => work.file_count != 0,
     })
 }
 

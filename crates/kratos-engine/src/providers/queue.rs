@@ -42,11 +42,16 @@ pub(crate) trait QueueHost {
         .await
     }
 
-    async fn pause_unavailable_if_waiting(&mut self, thread_id: &ThreadId, error: String)
-    where
-        Self: Sized,
-    {
-        pause_unavailable_if_waiting(self, thread_id, error).await;
+    async fn pause_unavailable_if_waiting(&mut self, thread_id: &ThreadId, error: String) {
+        let _ = self
+            .write(thread_id, move |write| {
+                if write.provider_thread()?.lifecycle.pause_reason().is_none() {
+                    fail_queued_compact(write, &error)?;
+                    pause_if_waiting(write, PauseReason::Unavailable { error })?;
+                }
+                Ok(())
+            })
+            .await;
     }
 }
 
@@ -243,7 +248,7 @@ pub(crate) async fn continue_thread<H: QueueHost>(
     .await
 }
 
-pub(crate) async fn lookup_message(
+async fn lookup_message(
     store: &StoreThread,
     thread_id: &ThreadId,
     message_id: &MessageId,
@@ -253,22 +258,6 @@ pub(crate) async fn lookup_message(
         .call(move |store| store.message(&thread, &lookup))
         .await?
         .ok_or_else(|| ProviderError::UnknownMessage(message_id.clone()))
-}
-
-pub(crate) async fn pause_unavailable_if_waiting<H: QueueHost>(
-    host: &mut H,
-    thread_id: &ThreadId,
-    error: String,
-) {
-    let _ = host
-        .write(thread_id, move |write| {
-            if write.provider_thread()?.lifecycle.pause_reason().is_none() {
-                fail_queued_compact(write, &error)?;
-                pause_if_waiting(write, PauseReason::Unavailable { error })?;
-            }
-            Ok(())
-        })
-        .await;
 }
 
 pub(crate) async fn settle_discard<H: QueueHost>(
@@ -296,7 +285,7 @@ pub(crate) fn holds_queue(status: &MessageStatus) -> bool {
     )
 }
 
-pub(crate) fn settling_action(message: &Message) -> Option<String> {
+fn settling_action(message: &Message) -> Option<String> {
     let message_id = &message.id;
     match message.status {
         MessageStatus::Submitting => {
@@ -311,7 +300,7 @@ pub(crate) fn settling_action(message: &Message) -> Option<String> {
     }
 }
 
-pub(crate) fn held_message(write: &ThreadWrite<'_>) -> Result<Option<Message>, StoreError> {
+fn held_message(write: &ThreadWrite<'_>) -> Result<Option<Message>, StoreError> {
     Ok(write
         .pending_messages()?
         .into_iter()
@@ -416,7 +405,7 @@ pub(crate) fn mark_uncertain(
     hold_for(write, &message_id, error, reason)
 }
 
-pub(crate) fn send_again(
+fn send_again(
     write: &mut ThreadWrite<'_>,
     message: &Message,
 ) -> Result<Result<Message, String>, StoreError> {
@@ -434,7 +423,7 @@ pub(crate) fn send_again(
     Ok(Ok(queued))
 }
 
-pub(crate) fn resume_when_settled(write: &mut ThreadWrite<'_>) -> Result<(), StoreError> {
+fn resume_when_settled(write: &mut ThreadWrite<'_>) -> Result<(), StoreError> {
     let held = held_message(write)?.is_some();
     let paused_by_message = matches!(
         write.provider_thread()?.lifecycle.pause_reason(),
@@ -470,7 +459,7 @@ pub(crate) fn settle_from_history(
     }
 }
 
-pub(crate) fn resume_queue(write: &mut ThreadWrite<'_>) -> Result<Result<(), String>, StoreError> {
+fn resume_queue(write: &mut ThreadWrite<'_>) -> Result<Result<(), String>, StoreError> {
     let refusal = write.pending_messages()?.iter().find_map(settling_action);
     if let Some(refusal) = refusal {
         return Ok(Err(format!("{refusal} before resuming")));
@@ -502,7 +491,7 @@ fn blocked_by_pending(pending: &[Message]) -> Option<Continued> {
         .map(Continued::NotYet)
 }
 
-pub(crate) fn continue_write(
+fn continue_write(
     write: &mut ThreadWrite<'_>,
     continuation_id: ContinuationId,
 ) -> Result<Continued, StoreError> {

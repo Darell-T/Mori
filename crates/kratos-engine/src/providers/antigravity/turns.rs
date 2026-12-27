@@ -90,7 +90,7 @@ impl Actor {
             return;
         };
         if let Some(error) = worktree_gone(&self.store, &place).await {
-            self.pause_waiting_messages(thread_id, error).await;
+            self.pause_unavailable_if_waiting(thread_id, error).await;
             return;
         }
         if let Some(wanted) = self.config_for(thread_id, &next).await {
@@ -105,7 +105,7 @@ impl Actor {
     ) -> Option<SessionConfig> {
         let Ok(rules) = self.store.call(|store| store.tool_rules()).await else {
             let error = "Kratos could not read your tool rules".to_owned();
-            self.pause_waiting_messages(thread_id, error).await;
+            self.pause_unavailable_if_waiting(thread_id, error).await;
             return None;
         };
         let settings = &self.threads[thread_id].settings;

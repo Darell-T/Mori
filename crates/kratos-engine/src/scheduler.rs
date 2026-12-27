@@ -149,7 +149,7 @@ fn spent_window(bucket: &UsageBucket) -> Option<UsageWindow> {
     }
 }
 
-pub(crate) fn may_continue(waits_on: &UsageWait, account: Option<&AccountUsage>) -> Readiness {
+fn may_continue(waits_on: &UsageWait, account: Option<&AccountUsage>) -> Readiness {
     let Some(account) = account else {
         return Readiness::Unanswered;
     };
@@ -172,7 +172,7 @@ pub(crate) fn may_continue(waits_on: &UsageWait, account: Option<&AccountUsage>)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Readiness {
+enum Readiness {
     Ready,
     StillSpent,
     Unanswered,

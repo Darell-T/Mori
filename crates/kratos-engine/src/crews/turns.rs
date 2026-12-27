@@ -23,7 +23,7 @@ use crate::crews::usage_limits::{
 use crate::crews::user_requests::{drain_unclosed_user_requests, handle_user_input_event};
 
 #[derive(Clone, Copy)]
-pub(super) enum RoleStarted {
+enum RoleStarted {
     FirstTurn,
     Active,
 }
@@ -32,7 +32,7 @@ pub(super) struct RoleSession {
     pub(super) thread_id: ThreadId,
     pub(super) assignment: RoleAssignment,
     pub(super) last_seq: Seq,
-    pub(super) started: RoleStarted,
+    started: RoleStarted,
     pub(super) seen_ended_sessions: u32,
 }
 
