@@ -10,6 +10,7 @@ use crate::{
     markdown::{self, Passage, Scope},
     motion,
     nearby::{ABOVE_EACH, ABOVE_FIRST, BESIDE},
+    text_size::scaled,
     theme,
     threads::{Entry, Thread},
     turn_marks::turn_marks,
@@ -23,6 +24,7 @@ use gpui::{
 const WIDTH: f32 = 720.;
 const BUBBLE_WIDTH: f32 = 520.;
 const BUBBLE_RADIUS: f32 = 16.;
+const BUBBLE_TEXT: f32 = 14.;
 const JUMP_BUTTON: f32 = 32.;
 const TITLE_LENGTH: usize = 40;
 
@@ -48,10 +50,11 @@ pub(crate) fn thread(
     scope: &Scope,
     jumps: &Jumps,
     left_of_chat: f32,
-    composer: AnyElement,
+    (find_bar, composer): (Option<AnyElement>, AnyElement),
 ) -> impl IntoElement {
     let entries = &thread.entries;
     let transcript = &thread.transcript;
+    let first_unseen = thread.first_unseen();
     let last_turn = entries
         .iter()
         .rposition(|entry| matches!(entry, Entry::Agent(_)));
@@ -63,7 +66,16 @@ pub(crate) fn thread(
                 bubble(text.clone(), files, index, scope).into_any_element()
             }
             Entry::Agent(turn) => {
-                agent::turn(turn, index, last_turn == Some(index), scope).into_any_element()
+                let prompt = match index.checked_sub(1).map(|before| &entries[before]) {
+                    Some(Entry::You { .. }) => agent::Prompt::YourMessage,
+                    Some(Entry::Agent(_)) | None => agent::Prompt::NoMessage,
+                };
+                let position = agent::Position {
+                    entry: index,
+                    is_last: last_turn == Some(index),
+                    prompt,
+                };
+                agent::turn(turn, position, scope).into_any_element()
             }
         };
         let arrived = nearby.arrived(index);
@@ -76,6 +88,9 @@ pub(crate) fn thread(
                 message
                     .opacity(arrived)
                     .top(px(motion::RISE_OFFSET_Y * (1. - arrived)))
+            })
+            .when(first_unseen == Some(index), |message| {
+                message.child(new_since_line())
             })
             .child(shown);
         div()
@@ -131,9 +146,27 @@ pub(crate) fn thread(
         .size_full()
         .flex()
         .flex_col()
+        .children(find_bar.map(above_chat))
         .child(transcript_view)
         .child(composer_place(composer))
 }
+fn above_chat(find_bar: AnyElement) -> impl IntoElement {
+    div()
+        .flex_none()
+        .flex()
+        .justify_center()
+        .pt(px(10.))
+        .px(px(BESIDE))
+        .child(
+            div()
+                .w_full()
+                .max_w(px(WIDTH))
+                .flex()
+                .justify_end()
+                .child(find_bar),
+        )
+}
+
 pub(crate) fn composer_place(composer: AnyElement) -> impl IntoElement {
     div()
         .flex()
@@ -142,6 +175,21 @@ pub(crate) fn composer_place(composer: AnyElement) -> impl IntoElement {
         .pb(px(20.))
         .px(px(24.))
         .child(div().w_full().max_w(px(WIDTH)).child(composer))
+}
+
+fn new_since_line() -> impl IntoElement {
+    let rule = || div().flex_1().h(px(1.)).bg(theme::divider());
+    div()
+        .debug_selector(|| "new-since".to_owned())
+        .pb(px(18.))
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .text_size(px(12.))
+        .text_color(theme::text_muted())
+        .child(rule())
+        .child("New since your last visit")
+        .child(rule())
 }
 
 fn jump_button(jump_to_newest: WindowAction) -> impl IntoElement {
@@ -252,6 +300,7 @@ fn your_words(
         .child(frosted(
             BUBBLE_RADIUS,
             div()
+                .debug_selector(move || format!("words-{}-{}", at.0, at.1))
                 .max_w(px(BUBBLE_WIDTH))
                 .px(px(14.))
                 .py(px(10.))
@@ -259,14 +308,11 @@ fn your_words(
                 .border_1()
                 .border_color(theme::ink(0.1))
                 .bg(theme::glass())
-                .text_size(px(crate::text_size::scaled(14.)))
-                .line_height(px(crate::text_size::scaled(21.)))
-                .child(markdown::as_typed(
-                    text,
-                    crate::text_size::scaled(14.),
-                    at,
-                    scope,
-                )),
+                .text_size(px(scaled(BUBBLE_TEXT)))
+                .line_height(px(scaled(21.)))
+                .child(theme::on_card(|| {
+                    markdown::as_typed(text, scaled(BUBBLE_TEXT), at, scope)
+                })),
         ))
 }
 
@@ -279,6 +325,17 @@ mod tests {
         assert_eq!(
             title_from("Fix the sidebar\nand the tray"),
             "Fix the sidebar"
+        );
+    }
+
+    #[test]
+    fn a_title_never_shows_backticks() {
+        let title = title_from("Fix `main.rs` and `lib.rs`");
+        assert_eq!(
+            Thread::new(0, title, crate::provider::Model::default())
+                .title
+                .as_ref(),
+            "Fix main.rs and lib.rs"
         );
     }
 

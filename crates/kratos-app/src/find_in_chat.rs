@@ -1,5 +1,3 @@
-#![expect(dead_code, reason = "PR 12 connects the find bar to thread_view")]
-
 use std::{ops::Range, rc::Rc};
 
 use gpui::{

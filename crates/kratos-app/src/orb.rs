@@ -15,6 +15,10 @@ use reasoning::{Clock, Dot, Reasoning};
 const FAINTEST_DOT: f32 = 0.01;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(
+    dead_code,
+    reason = "step cards use tool icons while thinking still uses the orb"
+)]
 pub(crate) enum Look {
     Reasoning,
     Working,

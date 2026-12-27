@@ -394,7 +394,7 @@ impl Shell {
             }),
             add_to_chat: Self::action(cx, |shell, window, cx| {
                 if let Some(lines) = shell.panes.view.as_mut().and_then(View::take_picked) {
-                    shell.attachments.push(lines);
+                    shell.attached_files_mut().push(lines);
                     shell
                         .active_input()
                         .update(cx, |input, cx| input.focus(window, cx));

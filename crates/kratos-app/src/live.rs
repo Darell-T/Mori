@@ -1,18 +1,138 @@
+use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime};
 
 use gpui::SharedString;
 use kratos_api_client::Followed;
 use kratos_protocol::{
-    AgentItem, ApprovalDecision, ApprovalId, ApprovalRequest, ItemStatus, LiveUpdate,
-    MessageStatus, PauseReason, ThreadEventBody, TurnId, TurnOutcome,
+    AgentItem, ApprovalDecision, ApprovalId, ApprovalRequest, CommandPurpose, FileChange,
+    ItemStatus, LiveUpdate, MessageStatus, PauseReason, ThreadEventBody, TurnId, TurnOutcome,
 };
 
+use crate::diff::{Diff, Line};
 pub(crate) use crate::trouble::Trouble;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StepState {
+    Running,
+    Done,
+    Failed,
+    Refused,
+}
+
+impl From<ItemStatus> for StepState {
+    fn from(status: ItemStatus) -> Self {
+        match status {
+            ItemStatus::InProgress => Self::Running,
+            ItemStatus::Completed => Self::Done,
+            ItemStatus::Failed => Self::Failed,
+            ItemStatus::Declined => Self::Refused,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Note {
     pub(crate) text: SharedString,
     pub(crate) files: Vec<SharedString>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Lines {
+    #[default]
+    Unknown,
+    Counted {
+        added: usize,
+        removed: usize,
+    },
+}
+
+impl Lines {
+    pub(crate) fn and(self, more: Self) -> Self {
+        match (self, more) {
+            (
+                Self::Counted { added, removed },
+                Self::Counted {
+                    added: more_added,
+                    removed: more_removed,
+                },
+            ) => Self::Counted {
+                added: added + more_added,
+                removed: removed + more_removed,
+            },
+            _ => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Edits {
+    pub(crate) files: Vec<String>,
+    pub(crate) diff: SharedString,
+    pub(crate) lines: Lines,
+}
+
+impl Edits {
+    fn read(changes: &[FileChange]) -> Self {
+        let diffs: Vec<Diff> = changes.iter().map(Diff::of).collect();
+        let is_whole = |change: &FileChange| {
+            change.diff.omitted_bytes == 0 && !change.diff.text.trim().is_empty()
+        };
+        let (added, removed) = diffs.iter().map(Diff::counts).fold(
+            (0, 0),
+            |(added, removed), (more_added, more_removed)| {
+                (added + more_added, removed + more_removed)
+            },
+        );
+        Self {
+            files: changes.iter().map(|change| change.path.clone()).collect(),
+            diff: diffs
+                .iter()
+                .map(shown_diff)
+                .collect::<Vec<_>>()
+                .join("\n…\n")
+                .into(),
+            lines: if changes.iter().all(is_whole) {
+                Lines::Counted { added, removed }
+            } else {
+                Lines::Unknown
+            },
+        }
+    }
+}
+
+fn shown_diff(diff: &Diff) -> String {
+    let hunks = diff.hunks.iter().map(|hunk| {
+        let lines = hunk.lines.iter().map(|line| match line {
+            Line::Same(text) => format!(" {text}"),
+            Line::Removed(text) => format!("-{text}"),
+            Line::Added(text) => format!("+{text}"),
+        });
+        lines.collect::<Vec<_>>().join("\n")
+    });
+    hunks.collect::<Vec<_>>().join("\n…\n")
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum StepTime {
+    #[default]
+    Unknown,
+    Since(SystemTime),
+    Took(Duration),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StepFacts {
+    pub(crate) reason: SharedString,
+    pub(crate) time: StepTime,
+}
+
+impl StepFacts {
+    pub(crate) fn took(&self) -> Option<Duration> {
+        match self.time {
+            StepTime::Took(took) => Some(took),
+            StepTime::Unknown | StepTime::Since(_) => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,14 +144,15 @@ pub(crate) enum Part {
     },
     Command {
         id: String,
-        command: SharedString,
+        command: String,
+        purpose: CommandPurpose,
         output: SharedString,
-        done: bool,
+        state: StepState,
     },
     Changes {
         id: String,
-        files: SharedString,
-        done: bool,
+        edits: Edits,
+        state: StepState,
     },
     Ask {
         approval: ApprovalId,
@@ -42,6 +163,7 @@ pub(crate) enum Part {
     Used {
         id: String,
         tool: SharedString,
+        target: Option<String>,
     },
     Trouble(Trouble),
 }
@@ -70,6 +192,7 @@ pub(crate) fn context_used(followed: &Followed) -> Option<f32> {
 }
 
 pub(crate) struct Live {
+    pub(crate) steps: HashMap<String, StepFacts>,
     pub(crate) started: Instant,
     pub(crate) clock: WorkClock,
     pub(crate) turn: Option<TurnId>,
@@ -80,6 +203,7 @@ pub(crate) struct Live {
 impl Live {
     pub(crate) fn new() -> Self {
         Self {
+            steps: HashMap::new(),
             started: Instant::now(),
             clock: WorkClock::default(),
             turn: None,
@@ -99,6 +223,7 @@ impl Live {
             }
             return false;
         }
+        self.note_step(&followed);
         match followed {
             Followed::Live(update) => self.update(update),
             Followed::Event(event) => {
@@ -130,6 +255,47 @@ impl Live {
         if !is_known {
             self.parts.push(Part::Trouble(trouble));
         }
+    }
+
+    fn note_step(&mut self, followed: &Followed) {
+        let (item, reason, finished, at) = match followed {
+            Followed::Live(LiveUpdate::ItemStarted { item, reason, .. }) => {
+                (item, reason, false, SystemTime::now())
+            }
+            Followed::Event(event) => match &event.event {
+                ThreadEventBody::ItemCompleted { item, reason, .. } => {
+                    (item, reason, true, event.at.instant())
+                }
+                _ => return,
+            },
+            Followed::Live(_) => return,
+        };
+        self.time_step(item, reason.as_deref(), finished, at);
+    }
+
+    fn time_step(
+        &mut self,
+        item: &AgentItem,
+        reason: Option<&str>,
+        finished: bool,
+        at: SystemTime,
+    ) {
+        let (id, has_ended) = match moment_of(item, finished) {
+            Some(StepMove::Began(id)) => (id, false),
+            Some(StepMove::Ended(id)) => (id, true),
+            None => return,
+        };
+        let facts = self.steps.entry(id).or_default();
+        if let Some(reason) = reason {
+            facts.reason = reason.to_owned().into();
+        }
+        facts.time = match (facts.time, has_ended) {
+            (StepTime::Unknown, false) => StepTime::Since(at),
+            (StepTime::Since(began), true) => {
+                StepTime::Took(at.duration_since(began).unwrap_or_default())
+            }
+            (time, _) => time,
+        };
     }
 
     fn output_grew(&mut self, step: &str, more: &str) -> bool {
@@ -273,14 +439,16 @@ impl Live {
             AgentItem::Command {
                 id,
                 command,
+                purpose,
                 status,
                 output,
                 ..
             } => Part::Command {
                 id,
-                command: command.into(),
+                command,
+                purpose,
                 output: output.text.into(),
-                done: finished || status != ItemStatus::InProgress,
+                state: step_state(status, finished),
             },
             AgentItem::FileChanges {
                 id,
@@ -288,23 +456,21 @@ impl Live {
                 changes,
             } => Part::Changes {
                 id,
-                files: changes
-                    .iter()
-                    .map(|change| change.path.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-                    .into(),
-                done: finished || status != ItemStatus::InProgress,
+                edits: Edits::read(&changes),
+                state: step_state(status, finished),
             },
             AgentItem::Other {
-                id, provider_type, ..
+                id,
+                provider_type,
+                target,
             } => Part::Used {
                 id,
                 tool: provider_type
-                    .strip_prefix("tool_use:")
+                    .strip_prefix(ANNOUNCED)
                     .unwrap_or(&provider_type)
                     .to_owned()
                     .into(),
+                target,
             },
         };
         self.put(part);
@@ -382,13 +548,44 @@ impl WorkClock {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn worked(&self) -> Option<Duration> {
         match *self {
             Self::Stopped { worked } => Some(worked),
             Self::Unknown | Self::Running { .. } | Self::Paused { .. } => None,
         }
     }
+}
+
+fn step_state(status: ItemStatus, finished: bool) -> StepState {
+    match status {
+        ItemStatus::InProgress if finished => StepState::Done,
+        status => status.into(),
+    }
+}
+
+const ANNOUNCED: &str = "tool_use:";
+
+enum StepMove {
+    Began(String),
+    Ended(String),
+}
+
+fn moment_of(item: &AgentItem, finished: bool) -> Option<StepMove> {
+    let (id, is_over) = match item {
+        AgentItem::Command { id, .. } | AgentItem::FileChanges { id, .. } => (id, finished),
+        AgentItem::Other {
+            id, provider_type, ..
+        } => (id, finished && !provider_type.starts_with(ANNOUNCED)),
+        AgentItem::Message { .. } | AgentItem::Plan { .. } | AgentItem::Report { .. } => {
+            return None;
+        }
+    };
+    let moves = if is_over {
+        StepMove::Ended
+    } else {
+        StepMove::Began
+    };
+    Some(moves(id.clone()))
 }
 
 fn part_id(part: &Part) -> Option<&str> {

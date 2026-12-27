@@ -340,6 +340,7 @@ pub(crate) fn reply_composer(
                         .pl(px(4.))
                         .text_size(px(crate::text_size::scaled(MESSAGE_FONT_SIZE)))
                         .line_height(px(crate::text_size::scaled(22.)))
+                        .debug_selector(|| "message-text".to_owned())
                         .child(Textarea::new(reply)),
                 )
                 .children(dictation_button(

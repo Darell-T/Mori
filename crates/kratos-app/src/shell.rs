@@ -4,14 +4,19 @@ mod attaching;
 mod conversation;
 mod engine_connection;
 mod engine_watch;
+mod finding;
 mod git_link;
 mod live_link;
 #[cfg(test)]
 mod long_thread;
 mod navigation;
+mod on_screen;
 mod palette;
 mod panes;
+#[cfg(test)]
+mod selecting;
 mod settings;
+mod text_sizing;
 
 use chrono::Local;
 use gpui::prelude::FluentBuilder as _;
@@ -51,7 +56,7 @@ use crate::{
     saved::{Look, Saved, WindowPlace},
     settings_page::{Settings, settings_page},
     sidebar,
-    text_size::{self, SizeStep, TextSize, scaled},
+    text_size::{self, SizeStep, scaled},
     theme, theme_catalog,
     thread_list::ThreadList,
     thread_view::{Jumps, thread},
@@ -128,6 +133,7 @@ pub(crate) struct Shell {
     context_meter: Entity<ContextMeter>,
     environment: Entity<Environment>,
     attachments: Vec<SharedString>,
+    find: finding::Find,
     copied: CopyFeedback,
     tab_scroll: ScrollHandle,
     project_files: ProjectFiles,
@@ -341,6 +347,7 @@ impl Shell {
             context_meter: cx.new(|_| ContextMeter::new()),
             environment,
             attachments: Vec::new(),
+            find: finding::Find::Closed,
             copied: CopyFeedback::None,
             tab_scroll: ScrollHandle::new(),
             project_files: ProjectFiles::Unloaded,
@@ -456,24 +463,6 @@ impl Shell {
                 .update(cx, |shell, cx| handler(shell, first, second, window, cx))
                 .ok();
         })
-    }
-
-    pub(super) fn set_text_size(
-        &mut self,
-        size: TextSize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.appearance.text_size == size {
-            return;
-        }
-        self.appearance.text_size = size;
-        for thread in self.threads.iter() {
-            thread.nearby.changed_from(0);
-        }
-        text_size::set(size);
-        self.apply_theme(window, cx);
-        self.schedule_save(cx);
     }
 
     fn apply_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -682,7 +671,7 @@ impl Shell {
                     &scope,
                     &Self::jumps_in(current.id, cx),
                     left_of_chat,
-                    composer.into_any_element(),
+                    (self.find_bar(id, cx), composer.into_any_element()),
                 )
                 .into_any_element()
             }
@@ -696,24 +685,6 @@ impl Shell {
                 shell.jump_to_turn(id, entry);
                 cx.notify();
             }),
-        }
-    }
-
-    pub(super) fn show_newest(&self) {
-        if let Some(thread) = self.current() {
-            thread.transcript.scroll_to_bottom();
-        }
-    }
-
-    pub(super) fn jump_to_newest(&self, id: ThreadId) {
-        if let Some(thread) = self.thread(id) {
-            thread.transcript.glide_to_end();
-        }
-    }
-
-    pub(super) fn jump_to_turn(&self, id: ThreadId, entry: usize) {
-        if let Some(thread) = self.thread(id) {
-            thread.nearby.glide_to(entry);
         }
     }
 
@@ -750,6 +721,7 @@ impl Shell {
         match command {
             AppCommand::NewThread => self.navigate_to(Place::Home, window, cx),
             AppCommand::OpenPalette => self.open_palette(window, cx),
+            AppCommand::Find => self.open_find(window, cx),
             AppCommand::Settings => self.navigate_to(Place::Settings, window, cx),
             AppCommand::TextSize(step) => {
                 self.set_text_size(self.appearance.text_size.stepped(step), window, cx);
@@ -770,11 +742,12 @@ impl Shell {
     }
 
     fn run_history_step(&mut self, step: HistoryStep, window: &mut Window, cx: &mut Context<Self>) {
+        let left = self.place();
         match step {
             HistoryStep::Back => self.tabs[self.active].back(),
             HistoryStep::Forward => self.tabs[self.active].forward(),
         }
-        self.sync_after_navigation(window, cx);
+        self.sync_after_navigation(left, window, cx);
     }
 
     fn run_pane_command(&mut self, pane: PaneCommand, window: &mut Window, cx: &mut Context<Self>) {
@@ -935,6 +908,7 @@ fn bind_commands(
     on_cmd!(keys::NewThread, AppCommand::NewThread);
     on_cmd!(keys::NewTab, AppCommand::Tab(TabCommand::New));
     on_cmd!(keys::CloseTab, AppCommand::Tab(TabCommand::Close));
+    on_cmd!(keys::FindInThread, AppCommand::Find);
     on_cmd!(keys::OpenPalette, AppCommand::OpenPalette);
     on_cmd!(keys::ToggleSidebar, AppCommand::Pane(PaneCommand::Sidebar));
     on_cmd!(

@@ -342,6 +342,19 @@ impl ChatPicture {
     }
 }
 
+#[cfg(test)]
+impl ChatPicture {
+    pub(crate) fn look(&self) -> (gpui::ImageId, Bounds<Pixels>, f32, f32) {
+        let layer = &self.layer;
+        (
+            layer.image.id,
+            layer.bounds,
+            layer.fade_fraction,
+            self.strength,
+        )
+    }
+}
+
 pub(crate) enum Backdrop {
     Glass,
     Home(WallpaperLayer),

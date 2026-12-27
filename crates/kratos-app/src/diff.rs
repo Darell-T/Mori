@@ -11,6 +11,7 @@ use crate::{
     sheet::PickLine,
     theme,
 };
+use kratos_protocol::{FileChange, FileChangeKind};
 
 const NUMBER_WIDTH: f32 = 38.;
 const SIGN_WIDTH: f32 = 18.;
@@ -37,6 +38,30 @@ pub(crate) enum Line {
 }
 
 impl Diff {
+    pub(crate) fn of(change: &FileChange) -> Self {
+        let text = &change.diff.text;
+        match change.kind {
+            FileChangeKind::Add => Self::added_file(&change.path, text),
+            FileChangeKind::Delete => Self {
+                path: Cow::Owned(change.path.clone()),
+                hunks: Cow::Owned(vec![Hunk {
+                    old_start: 1,
+                    new_start: 1,
+                    lines: text
+                        .lines()
+                        .map(|line| Line::Removed(Cow::Owned(line.to_owned())))
+                        .collect(),
+                }]),
+            },
+            FileChangeKind::Update { .. } => parse(&format!(
+                "diff --git a/{path} b/{path}\n{text}",
+                path = change.path
+            ))
+            .pop()
+            .unwrap_or_else(|| Self::added_file(&change.path, "")),
+        }
+    }
+
     pub(crate) fn counts(&self) -> (usize, usize) {
         let lines = || self.hunks.iter().flat_map(|hunk| hunk.lines.iter());
         (
@@ -375,6 +400,25 @@ pub(crate) fn counts(diff: &Diff) -> Div {
                 .text_color(theme::coral())
                 .child(format!("−{removed}")),
         )
+}
+
+pub(crate) fn line_counts(added: usize, removed: usize) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .gap(px(6.))
+        .font_family(theme::MONO_FONT)
+        .text_size(px(12.))
+        .when(added > 0, |counts| {
+            counts.child(div().text_color(theme::green()).child(format!("+{added}")))
+        })
+        .when(removed > 0, |counts| {
+            counts.child(
+                div()
+                    .text_color(theme::coral())
+                    .child(format!("−{removed}")),
+            )
+        })
 }
 
 pub(crate) fn parse(text: &str) -> Vec<Diff> {

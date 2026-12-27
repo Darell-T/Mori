@@ -205,6 +205,9 @@ impl Shell {
         if thread.status() == Status::Done {
             self.drain_queued(id, cx);
         }
+        if changed {
+            self.find_in_new_words(id, cx);
+        }
     }
 
     fn drain_queued(&mut self, id: ThreadId, cx: &mut Context<Self>) {

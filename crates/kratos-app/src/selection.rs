@@ -108,7 +108,6 @@ impl Drawn {
 enum BringIntoView {
     #[default]
     Done,
-    #[expect(dead_code, reason = "PR 12 connects find in chat to thread_view")]
     Wanted,
     Drawn(Bounds<Pixels>),
 }
@@ -234,7 +233,6 @@ impl TextSelection {
         self.span().is_some_and(|span| span.anchor != span.head)
     }
 
-    #[expect(dead_code, reason = "PR 12 connects find in chat to thread_view")]
     pub(crate) fn mark_matches(&self, query: SharedString, current: Option<Hit>) {
         let into_view = if current.is_some() {
             BringIntoView::Wanted
@@ -248,7 +246,6 @@ impl TextSelection {
         };
     }
 
-    #[expect(dead_code, reason = "PR 12 connects find in chat to thread_view")]
     pub(crate) fn keep_marking(&self, current: Option<Hit>) {
         self.0.borrow_mut().finding.current = current;
     }

@@ -3,9 +3,9 @@ use std::{path::PathBuf, rc::Rc, time::Duration};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Anchor, AnimationExt as _, AnyElement, App, AppContext as _, Context, Div, Entity, FontWeight,
-    InteractiveElement, IntoElement, ParentElement, Render, Rgba, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, Transformation, Window, div, percentage, point, px,
-    transparent_black,
+    InteractiveElement, IntoElement, MouseButton, ParentElement, Render, Rgba, SharedString,
+    Stateful, StatefulInteractiveElement, Styled, Transformation, Window, div, percentage, point,
+    px, transparent_black,
 };
 use gpui_base::{Textarea, input::TextareaState};
 
@@ -558,6 +558,7 @@ fn thread_row(
     let group: SharedString = format!("thread-{id}").into();
     let menu_open = matches!(props.mode, RowMode::Menu(menu_id) if menu_id == id);
     let active = thread.selected == RowSelection::Active;
+    let open_menu = on_action.clone();
     let select = on_action.clone();
     let spinner = match thread.activity {
         RowActivity::Working(color) => Some(grid(color, SPINNER)),
@@ -613,6 +614,13 @@ fn thread_row(
                 })
                 .on_click(move |_, window, cx| {
                     select(SidebarAction::Go(Place::Thread(id)), window, cx)
+                })
+                .on_mouse_down(MouseButton::Right, move |_, window, cx| {
+                    open_menu(
+                        SidebarAction::Thread(ThreadAction::OpenMenu(id)),
+                        window,
+                        cx,
+                    );
                 })
                 .when(!menu_open, |row| {
                     let (title, facts) = (thread.title.clone(), thread.facts.clone());

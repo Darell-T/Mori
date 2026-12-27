@@ -39,24 +39,28 @@ impl Shell {
         if place == Place::PullRequests {
             self.pulls.update(cx, PullsPage::opened);
         }
+        let left = self.place();
         if let Some(index) = self.tabs.iter().position(|tab| tab.place() == place) {
             self.active = index;
         } else {
             self.tabs[self.active].go(place);
         }
-        self.sync_after_navigation(window, cx);
+        self.sync_after_navigation(left, window, cx);
     }
 
-    pub(super) fn sync_after_navigation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn sync_after_navigation(
+        &mut self,
+        left: Place,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.arrive_from(left, window, cx);
         self.tab_scroll.scroll_to_item(self.active);
         if matches!(self.overlay, Overlay::ThreadMenu(_)) {
             self.overlay = Overlay::None;
         }
         if matches!(self.panes.view, Some(View::Diff { .. })) {
             self.panes.view = None;
-        }
-        if let Some(thread) = self.current() {
-            thread.nearby.chat_opened();
         }
         let input = self.active_input().clone();
         input.update(cx, |state, cx| state.focus(window, cx));
@@ -85,8 +89,9 @@ impl Shell {
                 None => self.pull_pages.push(page),
             }
         }
+        let left = self.place();
         match open_in_tabs(&mut self.tabs, &mut self.active, place, opening) {
-            ScreenChange::Changed => self.sync_after_navigation(window, cx),
+            ScreenChange::Changed => self.sync_after_navigation(left, window, cx),
             ScreenChange::Unchanged => cx.notify(),
         }
     }
@@ -111,12 +116,14 @@ impl Shell {
     }
 
     pub(super) fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let left = self.place();
         self.tabs.push(Tab::new(Place::Home));
         self.active = self.tabs.len() - 1;
-        self.sync_after_navigation(window, cx);
+        self.sync_after_navigation(left, window, cx);
     }
 
     pub(super) fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let left = self.place();
         if self.tabs.len() == 1 {
             self.tabs[0] = Tab::new(Place::Home);
         } else if index < self.tabs.len() {
@@ -125,7 +132,7 @@ impl Shell {
                 self.active -= 1;
             }
         }
-        self.sync_after_navigation(window, cx);
+        self.sync_after_navigation(left, window, cx);
     }
 
     fn handle_tab_action(
@@ -137,8 +144,9 @@ impl Shell {
     ) {
         match action {
             TabAction::Select => {
+                let left = self.place();
                 self.active = index.min(self.tabs.len() - 1);
-                self.sync_after_navigation(window, cx);
+                self.sync_after_navigation(left, window, cx);
             }
             TabAction::Close => self.close_tab(index, window, cx),
         }
@@ -304,11 +312,12 @@ impl Shell {
             })
             .detach();
         }
+        let left = self.place();
         self.threads.take(id);
         for tab in &mut self.tabs {
             tab.forget(id);
         }
-        self.sync_after_navigation(window, cx);
+        self.sync_after_navigation(left, window, cx);
     }
 
     fn tab_title_and_icon(&self, place: Place, cx: &App) -> (SharedString, TabIcon) {
@@ -365,16 +374,18 @@ impl Shell {
             new_tab: Self::action(cx, Self::new_tab),
             back: if active_tab.can_go_back() {
                 NavButton::Enabled(Self::action(cx, |shell, window, cx| {
+                    let left = shell.place();
                     shell.tabs[shell.active].back();
-                    shell.sync_after_navigation(window, cx);
+                    shell.sync_after_navigation(left, window, cx);
                 }))
             } else {
                 NavButton::Disabled
             },
             forward: if active_tab.can_go_forward() {
                 NavButton::Enabled(Self::action(cx, |shell, window, cx| {
+                    let left = shell.place();
                     shell.tabs[shell.active].forward();
-                    shell.sync_after_navigation(window, cx);
+                    shell.sync_after_navigation(left, window, cx);
                 }))
             } else {
                 NavButton::Disabled

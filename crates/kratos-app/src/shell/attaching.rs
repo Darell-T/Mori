@@ -13,7 +13,7 @@ impl Shell {
     }
 
     pub(super) fn take_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
-        self.attachments
+        self.attached_files_mut()
             .extend(paths.iter().map(|path| attached::file(path)));
         cx.notify();
     }

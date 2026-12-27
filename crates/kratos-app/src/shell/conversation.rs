@@ -27,11 +27,11 @@ impl Shell {
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let input = self.active_input().clone();
         let text: SharedString = input.read(cx).value().trim().to_owned().into();
-        if text.is_empty() && self.attachments.is_empty() {
+        if text.is_empty() && self.attached_files().is_empty() {
             return;
         }
         input.update(cx, |state, cx| state.clean(window, cx));
-        let files = std::mem::take(&mut self.attachments);
+        let files = std::mem::take(self.attached_files_mut());
         match self.place() {
             Place::Thread(id) => self.send_to_thread(id, text, files, cx),
             Place::Home | Place::Settings | Place::PullRequests | Place::PullRequest(_) => {
@@ -67,7 +67,9 @@ impl Shell {
         if should_send {
             self.send_live(id, cx);
         }
+        let left = self.place();
         self.tabs[self.active].replace(Place::Thread(id));
+        self.arrive_from(left, window, cx);
         self.reply.update(cx, |state, cx| state.focus(window, cx));
     }
 
@@ -123,12 +125,11 @@ impl Shell {
     ) {
         match action {
             Act::OpenLink(link) => self.open_link(link, cx),
-            Act::Open(path) => self.open_file(path, cx),
             Act::CopyText { key, text } => self.copy_text(key, text.to_string(), cx),
             Act::Copy => self.copy_entry(entry_index, cx),
             Act::Edit => self.edit_message(entry_index, window, cx),
             Act::Retry => self.retry_turn(entry_index, cx),
-            Act::Toggle(_) | Act::Fold(..) | Act::Answer(_) => {
+            Act::Toggle(_) | Act::Fold | Act::Answer(_) => {
                 if let Place::Thread(id) = self.place() {
                     self.handle_turn_action(id, entry_index, action, cx);
                 }
@@ -210,7 +211,7 @@ impl Shell {
         };
         match action {
             Act::Toggle(step) => turn.toggle(step),
-            Act::Fold(run, open) => turn.set_open(run, open),
+            Act::Fold => turn.fold_or_unfold(),
             Act::Answer(answer) => {
                 let request = turn.live_request();
                 self.answer_live(request, answer, cx);
@@ -306,7 +307,8 @@ impl Shell {
         cx: &Context<Self>,
     ) -> ComposerControls {
         let input = self.active_input();
-        let has_text = !input.read(cx).value().trim().is_empty() || !self.attachments.is_empty();
+        let has_text =
+            !input.read(cx).value().trim().is_empty() || !self.attached_files().is_empty();
         let working = self.current().is_some_and(Thread::is_busy);
         let button = if has_text {
             SendButton::Send
@@ -316,7 +318,7 @@ impl Shell {
             SendButton::Disabled
         };
         let attachments = self
-            .attachments
+            .attached_files()
             .iter()
             .enumerate()
             .map(|(index, reference)| {
@@ -324,8 +326,8 @@ impl Shell {
                     reference,
                     index,
                     Self::action(cx, move |shell, _, _| {
-                        if index < shell.attachments.len() {
-                            shell.attachments.remove(index);
+                        if index < shell.attached_files().len() {
+                            shell.attached_files_mut().remove(index);
                         }
                     }),
                 )
@@ -430,6 +432,7 @@ pub(super) fn composer_input(
         |shell, _, event: &InputEvent, window, cx| match event {
             InputEvent::PressEnter { shift: false, .. } => shell.send(window, cx),
             InputEvent::Change => {
+                shell.keep_draft(cx);
                 shell.get_agent_ready(cx);
                 cx.notify();
             }

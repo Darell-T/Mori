@@ -185,6 +185,10 @@ impl NearbyEntries {
         self.entry_at(self.glide.reading_line())
     }
 
+    pub(crate) fn first_in_view(&self) -> usize {
+        self.entry_at(-f32::from(self.glide.handle.offset().y))
+    }
+
     fn entry_at(&self, line: f32) -> usize {
         let line = line - ABOVE_FIRST - ABOVE_EACH;
         let state = self.state.borrow();
@@ -202,6 +206,17 @@ impl NearbyEntries {
         if let Some(before) = state.heights.get(..entry) {
             let above: f32 = before.iter().copied().map(Height::value).sum();
             self.glide.glide_to(ABOVE_FIRST + above + ABOVE_EACH);
+        }
+    }
+
+    pub(crate) fn bring_near(&self, entry: usize) {
+        let state = self.state.borrow();
+        if state.drawn.contains(&entry) {
+            return;
+        }
+        if let Some(before) = state.heights.get(..entry) {
+            let above: f32 = before.iter().copied().map(Height::value).sum();
+            self.glide.jump_to(ABOVE_FIRST + above);
         }
     }
 

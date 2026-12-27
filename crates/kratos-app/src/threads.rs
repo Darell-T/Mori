@@ -271,7 +271,28 @@ pub(crate) enum Entry {
     Agent(Turn),
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Draft {
+    pub(crate) text: SharedString,
+    pub(crate) files: Vec<SharedString>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Visit {
+    #[default]
+    NotOpenedYet,
+    OnScreen,
+    OnScreenWithNews {
+        from: usize,
+    },
+    Left {
+        entries: usize,
+    },
+}
+
 pub(crate) struct Thread {
+    visit: Visit,
+    pub(crate) draft: Draft,
     pub(crate) id: ThreadId,
     pub(crate) title: SharedString,
     pub(crate) entries: Vec<Entry>,
@@ -294,6 +315,34 @@ pub(crate) struct Unechoed {
 }
 
 impl Thread {
+    pub(crate) fn arrive(&mut self) {
+        if self.visit == Visit::NotOpenedYet {
+            self.transcript.scroll_to_bottom();
+        }
+        self.visit = match self.visit {
+            Visit::Left { entries } if entries < self.entries.len() => {
+                self.nearby.changed_from(entries);
+                Visit::OnScreenWithNews { from: entries }
+            }
+            Visit::NotOpenedYet | Visit::Left { .. } => Visit::OnScreen,
+            on_screen @ (Visit::OnScreen | Visit::OnScreenWithNews { .. }) => on_screen,
+        };
+        self.nearby.chat_opened();
+    }
+
+    pub(crate) fn leave(&mut self) {
+        self.visit = Visit::Left {
+            entries: self.entries.len(),
+        };
+    }
+
+    pub(crate) fn first_unseen(&self) -> Option<usize> {
+        match self.visit {
+            Visit::OnScreenWithNews { from } => Some(from),
+            Visit::NotOpenedYet | Visit::OnScreen | Visit::Left { .. } => None,
+        }
+    }
+
     pub(crate) fn new(id: ThreadId, title: SharedString, model: Model) -> Self {
         let transcript = Glide::new();
         Self {
@@ -301,6 +350,8 @@ impl Thread {
             transcript,
             id,
             title: crate::markdown::without_backticks(&title),
+            visit: Visit::default(),
+            draft: Draft::default(),
             selection: Default::default(),
             entries: Vec::new(),
             defaults: ThreadDefaults::new(model, Effort::default(), Access::default(), false),
