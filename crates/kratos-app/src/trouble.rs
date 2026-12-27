@@ -1,5 +1,5 @@
 use gpui::{
-    Div, ElementId, InteractiveElement as _, ParentElement as _, SharedString, Stateful,
+    Div, InteractiveElement as _, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, px,
 };
 
@@ -8,26 +8,9 @@ use crate::{
     assets::Icon,
     markdown::{self, Scope},
     selection::TextId,
+    takeover::pill_button,
     theme,
 };
-
-const PILL_BUTTON_HEIGHT: f32 = 26.;
-pub(crate) fn pill_button(id: impl Into<ElementId>, label: SharedString) -> Stateful<Div> {
-    div()
-        .id(id)
-        .h(px(PILL_BUTTON_HEIGHT))
-        .px(px(11.))
-        .ml(px(4.))
-        .flex()
-        .flex_none()
-        .items_center()
-        .rounded_full()
-        .cursor_pointer()
-        .bg(theme::ink(0.1))
-        .text_color(theme::text())
-        .hover(|style| style.bg(theme::ink(0.14)))
-        .child(label)
-}
 
 const LONGEST_LINE: usize = 72;
 const TEXT: f32 = 13.;

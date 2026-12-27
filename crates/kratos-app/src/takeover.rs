@@ -1,13 +1,19 @@
 use gpui::{
-    InteractiveElement as _, IntoElement, ParentElement as _, SharedString, Styled as _, div, px,
+    AnyElement, App, Div, ElementId, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
+    Window, div, px,
 };
 use kratos_protocol::{Provider as EngineProvider, RequiredText};
 
 use crate::{
     engine,
+    frost::{drop_shadow, floating_card},
     provider::{Model, Provider},
     theme,
 };
+
+const PILL_HEIGHT: f32 = 34.;
+const PILL_BUTTON_HEIGHT: f32 = 26.;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AgentName {
@@ -74,6 +80,86 @@ pub(crate) fn takeover_line(takeover: &Takeover) -> impl IntoElement + use<> {
                 .child(takeover.headline()),
         )
         .child(rule())
+}
+
+pub(crate) struct NextAgent {
+    pub(crate) model: Model,
+    pub(crate) when: SharedString,
+    pub(crate) button: SharedString,
+}
+
+pub(crate) fn next_agent_pill(
+    next: NextAgent,
+    on_press: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let maker = next.model.subscription;
+    let button = pill_button("takeover-button", next.button)
+        .debug_selector(|| "takeover-button".to_owned())
+        .on_click(move |_, window, cx| on_press(window, cx));
+    let mark = maker.logo(14.).into_any_element();
+    let words = pill_words(mark, next.model.name.into(), next.when);
+    above_message_box(words.pr(px(4.)).child(button))
+}
+
+fn pill_words(mark: AnyElement, strong: SharedString, rest: SharedString) -> Div {
+    let words = div()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::text())
+                .child(strong),
+        )
+        .children(
+            (!rest.is_empty())
+                .then(|| div().flex_none().text_color(theme::text_soft()).child(rest)),
+        );
+    div()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(px(9.))
+        .child(mark)
+        .child(words)
+}
+
+pub(crate) fn pill_button(id: impl Into<ElementId>, label: SharedString) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(px(PILL_BUTTON_HEIGHT))
+        .px(px(11.))
+        .ml(px(4.))
+        .flex()
+        .flex_none()
+        .items_center()
+        .rounded_full()
+        .cursor_pointer()
+        .bg(theme::ink(0.1))
+        .text_color(theme::text())
+        .hover(|style| style.bg(theme::ink(0.14)))
+        .child(label)
+}
+
+fn above_message_box(words: Div) -> AnyElement {
+    let pill = words
+        .debug_selector(|| "takeover-pill".to_owned())
+        .h(px(PILL_HEIGHT))
+        .pl(px(13.))
+        .text_size(px(13.));
+    div()
+        .flex()
+        .justify_center()
+        .child(floating_card(
+            PILL_HEIGHT / 2.,
+            drop_shadow(6., 18., 0.3),
+            pill,
+        ))
+        .into_any_element()
 }
 
 #[cfg(test)]

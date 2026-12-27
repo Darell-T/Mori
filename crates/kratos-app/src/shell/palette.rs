@@ -92,7 +92,7 @@ impl Shell {
             })
             .collect();
         commands.extend(self.threads.iter().map(|thread| Command {
-            mark: Mark::Provider(thread.defaults.model.subscription),
+            mark: Mark::Provider(thread.in_charge().model.subscription),
             label: thread.title.clone(),
             note: thread.when.into(),
             run: Run::Thread(thread.id),

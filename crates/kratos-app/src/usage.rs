@@ -194,7 +194,6 @@ where
     at.format(format).to_string()
 }
 
-#[cfg(test)]
 pub(crate) fn resume_time<Zone: TimeZone>(at: &DateTime<Zone>, now: &DateTime<Zone>) -> String
 where
     Zone::Offset: std::fmt::Display,

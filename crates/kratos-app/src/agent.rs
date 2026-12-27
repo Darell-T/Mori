@@ -13,6 +13,7 @@ use crate::{
     answers::{AnswerSheet, DecidedAnswer, Decision},
     approval_box, as_shown,
     assets::Icon,
+    compacted::CompactEnd,
     file_link::{FileLink, ProjectFileLinks},
     live::{
         End, Lines, Live, Moment, Note, Part, QuestionStage, StepFacts, StepState, WorkClock,
@@ -146,6 +147,10 @@ enum Shown {
     Trouble {
         step: usize,
         trouble: crate::trouble::Trouble,
+    },
+    Compacted {
+        step: usize,
+        end: CompactEnd,
     },
     Said {
         part: usize,
@@ -424,6 +429,10 @@ impl Turn {
                     markdown::typed_words(&note.text, (entry, index), files)
                 }
                 Shown::Text(text) => markdown::replied(&text, (entry, index), files),
+                Shown::Compacted { step, end } if self.is_step_open(step) => end
+                    .summary()
+                    .map(|summary| markdown::replied(summary, (entry, index), files))
+                    .unwrap_or_default(),
                 Shown::Trouble { step, trouble } => trouble
                     .words(
                         crate::trouble::Fold::of(self.is_step_open(step)),
@@ -518,7 +527,7 @@ fn reason_for(live: &Live, step: usize) -> Option<SharedString> {
 
 fn live_status(live: &Live, stopped: bool) -> Status {
     match &live.end {
-        Some(End::Done | End::Failed) => Status::Done,
+        Some(End::Done | End::Failed | End::NotSent) => Status::Done,
         Some(End::Stopped) => Status::Stopped,
         None if stopped => Status::Stopped,
         None if live.waiting() => Status::Waiting,
@@ -671,6 +680,10 @@ fn part_row(live: &Live, step: usize, part: &Part, folder: &Path) -> Option<Show
         Part::Trouble(trouble) => Shown::Trouble {
             step,
             trouble: trouble.clone(),
+        },
+        Part::Compacted(end) => Shown::Compacted {
+            step,
+            end: end.clone(),
         },
     })
 }

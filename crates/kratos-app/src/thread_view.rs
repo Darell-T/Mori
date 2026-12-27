@@ -62,6 +62,7 @@ pub(crate) fn thread(
     let last_turn = entries
         .iter()
         .rposition(|entry| matches!(entry, Entry::Agent(_)));
+    let unsent = thread.unsent().map(|(entry, _)| entry);
     let nearby = &thread.nearby;
     let message = |index: usize| {
         let entry = &entries[index];
@@ -69,6 +70,7 @@ pub(crate) fn thread(
             Entry::You { text, files } => {
                 bubble(text.clone(), files, index, scope).into_any_element()
             }
+            Entry::Agent(_) if unsent == Some(index) => div().into_any_element(),
             Entry::Agent(turn) => {
                 let prompt = match index.checked_sub(1).map(|before| &entries[before]) {
                     Some(Entry::You { .. }) => agent::Prompt::YourMessage,

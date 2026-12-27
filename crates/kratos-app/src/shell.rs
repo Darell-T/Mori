@@ -2,20 +2,22 @@ use std::{
     collections::{BTreeMap, HashSet},
     path::PathBuf,
     rc::Rc,
-    time::SystemTime,
 };
 
+mod alerts;
 mod approving;
 mod asking;
 mod attaching;
 #[cfg(test)]
 mod checking_off;
+mod compacting;
 mod conversation;
 mod editing;
 mod engine_connection;
 mod engine_watch;
 mod finding;
 mod git_link;
+mod handing_off;
 mod keeping_focus;
 mod live_link;
 #[cfg(test)]
@@ -43,13 +45,12 @@ mod stopping;
 mod text_sizing;
 mod viewing;
 
-use chrono::Local;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnimationExt as _, AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, Render, SharedString, Size, StatefulInteractiveElement as _,
-    StyleRefinement, Styled, Subscription, Task, Window, div, px,
+    ParentElement, Pixels, Render, SharedString, Size, StyleRefinement, Styled, Subscription, Task,
+    Window, div, px,
 };
 use gpui_base::input::TextareaState;
 use kratos_protocol::ApprovalId;
@@ -66,13 +67,12 @@ use self::{
 };
 use crate::{
     access::{AccessPicker, Pick},
-    alert::{AlertWords, alert_row},
     antigravity_models,
     appearance::ThemeSettings,
-    assets::Icon,
     block_row::BlockRow,
     code::CodeStyle,
     composer::{self, AboveReply, PromptSlot, reply_composer},
+    context_panel::{ContextAsk, ContextMeter},
     environment::{Environment, EnvironmentEvent},
     home::home,
     keys::{self, AppCommand, HistoryStep, PaneCommand, TabCommand},
@@ -81,7 +81,6 @@ use crate::{
     motion,
     palette::{self as command_palette, Palette},
     picker::{ChipPlace, ModelPicker, PickerEvent},
-    provider::Provider,
     pulls_page::{OpenPull, PullsPage},
     saved::{Look, Saved, WindowPlace},
     settings_page::{Settings, settings_page},
@@ -98,8 +97,7 @@ use crate::{
     tree::FileTree,
     ui::{self, WindowAction},
     updates::UpdateBanner,
-    usage::{self, Limit, Outage},
-    usage_alerts::{ClosedAlerts, nearly_out, nearly_out_title},
+    usage_alerts::ClosedAlerts,
     viewer::{self, Viewer},
     wallpaper::{Backdrop, Chosen, WallpaperState},
     zed,
@@ -164,6 +162,7 @@ pub(crate) struct Shell {
     appearance: AppearanceState,
     picker: Entity<ModelPicker>,
     access_picker: Entity<AccessPicker>,
+    context_meter: Entity<ContextMeter>,
     blocks: Entity<BlockRow>,
     live_line: Entity<LiveLine>,
     environment: Entity<Environment>,
@@ -181,102 +180,6 @@ pub(crate) struct Shell {
     persistence: Option<Persistence>,
     _intercept: Subscription,
     _appearance_watch: Subscription,
-}
-
-enum Alert {
-    OnlyWorksInAChat { command: &'static str },
-    UsedUp { provider: Provider, reason: String },
-    NearlyOut { provider: Provider, limit: Limit },
-}
-
-impl Shell {
-    pub(super) fn alert_on_new_thread(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        let provider = self.defaults.model.subscription;
-        let kept = self.new_thread.kept_command(cx);
-        kept.map(|command| Alert::OnlyWorksInAChat { command })
-            .or_else(|| plan_used_up(provider, cx))
-            .or_else(|| self.nearly_out(provider, cx))
-            .map(|alert| show(alert, cx))
-    }
-
-    fn nearly_out(&self, provider: Provider, cx: &Context<Self>) -> Option<Alert> {
-        let subscription = usage::subscription(provider, cx)?;
-        let limit = nearly_out(&subscription, &self.closed_alerts, SystemTime::now())?;
-        Some(Alert::NearlyOut {
-            provider,
-            limit: limit.clone(),
-        })
-    }
-
-    fn choose_a_model(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.picker.update(cx, |picker, cx| picker.open(window, cx));
-    }
-}
-
-fn plan_used_up(provider: Provider, cx: &Context<Shell>) -> Option<Alert> {
-    let outage = usage::subscription(provider, cx)?.outage(SystemTime::now())?;
-    Some(Alert::UsedUp {
-        provider,
-        reason: outage.resets(&Local::now()),
-    })
-}
-
-fn show(alert: Alert, cx: &Context<Shell>) -> AnyElement {
-    match alert {
-        Alert::OnlyWorksInAChat { command } => {
-            let reason = SharedString::from("Send a message first.");
-            let words = AlertWords {
-                title: format!("/{command} works once the chat has started").into(),
-                reason: reason.clone(),
-                in_full: reason,
-            };
-            alert_row(Icon::ALERT.render(14., theme::text_muted()), words, None)
-        }
-        Alert::UsedUp { provider, reason } => {
-            let title = format!("{} limit reached", provider.name());
-            about_usage(provider, title, reason, [choose_button(cx)])
-        }
-        Alert::NearlyOut { provider, limit } => {
-            let title = nearly_out_title(provider, &limit);
-            let reason = Outage {
-                resets_at: limit.resets_at,
-            }
-            .resets(&Local::now());
-            let close = ui::icon_button("close-alert", 26., 7.)
-                .debug_selector(|| "close-alert".to_owned())
-                .tooltip(ui::hint("Hide until this limit resets"))
-                .on_click(cx.listener(move |shell, _, _, cx| {
-                    shell.closed_alerts.close(provider, &limit);
-                    shell.save_immediately(cx);
-                    cx.notify();
-                }))
-                .child(Icon::X.render(11., theme::text_muted()))
-                .into_any_element();
-            about_usage(provider, title, reason, [choose_button(cx), close])
-        }
-    }
-}
-
-fn about_usage<const BUTTONS: usize>(
-    provider: Provider,
-    title: String,
-    reason: String,
-    buttons: [AnyElement; BUTTONS],
-) -> AnyElement {
-    let reason = SharedString::from(reason);
-    let words = AlertWords {
-        title: title.into(),
-        reason: reason.clone(),
-        in_full: reason,
-    };
-    alert_row(provider.logo(14.), words, buttons)
-}
-
-fn choose_button(cx: &Context<Shell>) -> AnyElement {
-    ui::quiet_button("choose-a-model", "Choose a model")
-        .debug_selector(|| "choose-a-model".to_owned())
-        .on_click(cx.listener(|shell, _, window, cx| shell.choose_a_model(window, cx)))
-        .into_any_element()
 }
 
 impl Shell {
@@ -358,6 +261,11 @@ impl Shell {
             shell.open_pull(folder, open.pull.clone(), open.opening, window, cx);
         })
         .detach();
+        let context_meter = cx.new(|cx| ContextMeter::new(cx));
+        cx.subscribe(&context_meter, |shell, meter, ask: &ContextAsk, cx| {
+            shell.hear_context_meter(&meter, ask, cx);
+        })
+        .detach();
         let live_line = cx.new(LiveLine::new);
         cx.subscribe(&live_line, |_, _, _: &LoopOver, cx| cx.notify())
             .detach();
@@ -392,6 +300,7 @@ impl Shell {
             appearance,
             picker,
             access_picker,
+            context_meter,
             blocks,
             live_line,
             environment,
@@ -563,6 +472,7 @@ impl Shell {
             .current()
             .map_or(self.defaults, |thread| thread.defaults);
         let in_thread = self.current().is_some();
+        self.sync_context_meter(cx);
         let colors = self.appearance.effort_colors;
         let place = if in_thread {
             ChipPlace::Thread
@@ -719,7 +629,7 @@ impl Shell {
                         self.composer_controls(window, cx),
                         AboveReply {
                             prompt: self.prompt_slot(current, window, cx),
-                            banner: self.thread_banner(current, cx),
+                            banner: self.composer_banner(current, cx),
                         },
                         self.wallpaper.dim_in_chats(),
                     )
@@ -760,7 +670,7 @@ impl Shell {
             thread: crate::approval_box::ThreadRules {
                 folder: &self.panes.folder,
                 access: thread.defaults.access,
-                agent: thread.defaults.model.subscription,
+                agent: thread.in_charge().model.subscription,
             },
             selection: Some(&thread.selection),
         }
@@ -774,17 +684,6 @@ impl Shell {
                 cx.notify();
             }),
         }
-    }
-
-    fn thread_banner(&self, current: &Thread, cx: &Context<Self>) -> Option<AnyElement> {
-        self.composer_banner(current, cx).or_else(|| {
-            let provider = current.defaults.model.subscription;
-            (!current.is_busy())
-                .then(|| plan_used_up(provider, cx))
-                .flatten()
-                .or_else(|| self.nearly_out(provider, cx))
-                .map(|alert| show(alert, cx))
-        })
     }
 
     pub(super) fn focus_typing(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -879,7 +778,9 @@ impl Render for Shell {
         let thread = self.current();
         let step = thread.and_then(|thread| thread.live_step(&self.panes.folder));
         let color = thread.map_or_else(theme::text, |chat| {
-            self.appearance.agent_colors.rgb(chat.defaults.model.maker)
+            self.appearance
+                .agent_colors
+                .rgb(chat.in_charge().model.maker)
         });
         let chat = thread.map(|thread| thread.id);
         let is_asking = thread.is_some_and(|thread| self.asks_at_composer(thread));
@@ -1093,8 +994,7 @@ fn main_panel(
 
 #[cfg(test)]
 mod tests {
-    use gpui::{Modifiers, TestAppContext, VisualTestContext};
-    use kratos_protocol::UsageReport;
+    use gpui::TestAppContext;
 
     use super::*;
     use crate::settings_page::{Change, WallpaperChange};
@@ -1206,71 +1106,6 @@ mod tests {
                 cx,
             )
         })
-    }
-
-    fn click(name: &'static str, cx: &mut VisualTestContext) {
-        let place = cx
-            .debug_bounds(name)
-            .unwrap_or_else(|| panic!("{name} is drawn"));
-        cx.simulate_click(place.center(), Modifiers::none());
-        cx.run_until_parked();
-    }
-
-    fn is_drawn(name: &'static str, cx: &mut VisualTestContext) -> bool {
-        cx.debug_bounds(name).is_some()
-    }
-
-    fn report(used: i32, state: &str) -> UsageReport {
-        serde_json::from_value(serde_json::json!({ "accounts": [
-            { "provider": "claude", "account": null, "plan": "max", "allowance": { "state": state },
-              "buckets": [{ "limitId": "unified", "name": null, "reached": null, "secondary": null,
-                "primary": { "usedPercent": used, "windowMinutes": 300, "resetsAt": null } }],
-              "readAt": "2026-12-12T20:50:11.831Z" }
-        ]}))
-        .expect("a usage report")
-    }
-
-    fn use_up(shell: &Entity<Shell>, used: i32, state: &str, cx: &mut VisualTestContext) {
-        let report = report(used, state);
-        shell.update(cx, |shell, cx| {
-            shell.show_usage(usage::subscriptions(&report), cx);
-        });
-        cx.run_until_parked();
-    }
-
-    #[gpui::test]
-    fn a_used_up_plan_opens_the_model_menu_and_leaves_with_another_company(
-        cx: &mut TestAppContext,
-    ) {
-        let dir = tempfile::tempdir().unwrap();
-        let (shell, cx) = shell_saving_in(dir.path(), cx);
-        use_up(&shell, 100, "blocked", cx);
-        assert!(!is_drawn("close-alert", cx), "it still stops the work");
-        click("choose-a-model", cx);
-        assert!(is_drawn("models", cx));
-        shell.update(cx, |shell, cx| {
-            let other = Provider::OpenAi.default_model();
-            shell.apply_model_choice(crate::picker::Choice::Model(other), cx);
-            cx.notify();
-        });
-        cx.run_until_parked();
-        assert!(!is_drawn("alert", cx));
-    }
-
-    #[gpui::test]
-    fn a_nearly_used_up_plan_warns_once(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        let (shell, cx) = shell_saving_in(dir.path(), cx);
-        use_up(&shell, 89, "allowed", cx);
-        assert!(!is_drawn("alert", cx));
-        use_up(&shell, 90, "allowed", cx);
-        click("close-alert", cx);
-        assert!(!is_drawn("alert", cx));
-        use_up(&shell, 95, "allowed", cx);
-        assert!(!is_drawn("alert", cx));
-        use_up(&shell, 5, "allowed", cx);
-        use_up(&shell, 93, "allowed", cx);
-        assert!(is_drawn("alert", cx), "the limit has reset since");
     }
 
     fn picture(folder: &std::path::Path, name: &str) -> PathBuf {

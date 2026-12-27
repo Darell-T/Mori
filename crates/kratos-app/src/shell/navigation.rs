@@ -448,7 +448,7 @@ impl Shell {
                     None if thread.is_working() => RowActivity::Working(
                         self.appearance
                             .agent_colors
-                            .rgb(thread.defaults.model.maker),
+                            .rgb(thread.in_charge().model.maker),
                     ),
                     None => RowActivity::Idle,
                 };
@@ -509,7 +509,7 @@ fn thread_tab_icon(thread: &Thread) -> TabIcon {
     } else {
         ThreadActivity::Idle
     };
-    TabIcon::Provider(thread.defaults.model.subscription, activity)
+    TabIcon::Provider(thread.in_charge().model.subscription, activity)
 }
 
 #[cfg(test)]

@@ -15,6 +15,7 @@ use kratos_protocol::{
 pub(crate) use crate::trouble::Trouble;
 use crate::{
     answers::{AnswerSheet, AnsweredBy, Decision},
+    compacted::{CompactEnd, ContextSize},
     diff::{Diff, Line},
 };
 
@@ -194,6 +195,7 @@ pub(crate) enum Part {
         target: Option<String>,
     },
     Trouble(Trouble),
+    Compacted(CompactEnd),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -201,9 +203,10 @@ pub(crate) enum End {
     Done,
     Stopped,
     Failed,
+    NotSent,
 }
 
-pub(crate) fn context_used(followed: &Followed) -> Option<f32> {
+pub(crate) fn context_used(followed: &Followed) -> Option<ContextSize> {
     let usage = match followed {
         Followed::Live(LiveUpdate::Context { usage, .. }) => usage,
         Followed::Event(event) => match &event.event {
@@ -215,8 +218,7 @@ pub(crate) fn context_used(followed: &Followed) -> Option<f32> {
         },
         Followed::Live(_) => return None,
     };
-    let window = usage.context_window.filter(|window| *window > 0)?;
-    Some(usage.total_tokens as f32 / window as f32)
+    ContextSize::of(usage)
 }
 
 pub(crate) struct Live {
@@ -297,14 +299,49 @@ impl Live {
         self.end = Some(End::Failed);
     }
 
+    pub(crate) fn not_sent(&mut self, trouble: Trouble) {
+        self.report(trouble);
+        self.end = Some(End::NotSent);
+    }
+
     pub(crate) fn report(&mut self, trouble: Trouble) {
         let is_known = self.parts.iter().any(|part| match part {
             Part::Trouble(known) => *known == trouble,
+            Part::Compacted(CompactEnd::Failed(reason)) => {
+                !reason.is_empty() && *reason == trouble.said
+            }
             _ => false,
         });
         if !is_known {
             self.parts.push(Part::Trouble(trouble));
         }
+    }
+
+    pub(crate) fn compact_ended(&mut self, end: CompactEnd) {
+        if let CompactEnd::Failed(reason) = &end {
+            self.parts
+                .retain(|part| !matches!(part, Part::Trouble(known) if known.said == *reason));
+        }
+        self.parts.push(Part::Compacted(end));
+        if matches!(self.moment, Moment::Compacting | Moment::Starting) {
+            self.moment = Moment::Thinking { heading: None };
+        }
+    }
+
+    pub(crate) fn failed_to_compact(&self, reason: &SharedString) -> bool {
+        self.end.is_some()
+            && self
+                .parts
+                .iter()
+                .all(|part| matches!(part, Part::Trouble(known) if known.said == *reason))
+    }
+
+    pub(crate) fn only_compacted(&self) -> bool {
+        !self.parts.is_empty()
+            && self
+                .parts
+                .iter()
+                .all(|part| matches!(part, Part::Compacted(_)))
     }
 
     fn note_step(&mut self, followed: &Followed) {
@@ -501,10 +538,6 @@ impl Live {
 
     fn event(&mut self, event: ThreadEventBody) -> bool {
         match event {
-            ThreadEventBody::ContextCompacted { .. } | ThreadEventBody::CompactFailed { .. } => {
-                self.moment = Moment::Thinking { heading: None };
-                true
-            }
             ThreadEventBody::ItemCompleted { item, .. } => self.item(item, true),
             ThreadEventBody::TurnCompleted { outcome, .. } => {
                 self.finish(outcome);
@@ -835,7 +868,11 @@ pub(crate) fn part_id(part: &Part) -> Option<&str> {
         | Part::Command { id, .. }
         | Part::Changes { id, .. }
         | Part::Used { id, .. } => Some(id),
-        Part::Said(_) | Part::Ask { .. } | Part::Questions { .. } | Part::Trouble(_) => None,
+        Part::Said(_)
+        | Part::Ask { .. }
+        | Part::Questions { .. }
+        | Part::Trouble(_)
+        | Part::Compacted(_) => None,
     }
 }
 
@@ -925,7 +962,8 @@ mod tests {
             usage: usage(50_000, None),
         });
         assert_eq!(
-            [during, after, no_window, delta("a", "hi")].map(|followed| context_used(&followed)),
+            [during, after, no_window, delta("a", "hi")]
+                .map(|followed| context_used(&followed).map(ContextSize::fraction)),
             [Some(0.25), Some(0.75), None, None]
         );
     }

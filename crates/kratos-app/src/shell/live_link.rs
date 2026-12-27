@@ -12,7 +12,7 @@ use crate::{
     agent::{Answer, Status},
     engine::{self, Engine, Started},
     live::Trouble,
-    threads::{Start, Thread, ThreadId},
+    threads::{CompactAsk, Start, Thread, ThreadId},
 };
 
 const SENT_WHILE_RESTARTING: &str = "The engine is restarting. Send it again in a moment.";
@@ -120,6 +120,7 @@ impl Shell {
             thread.backend.start = Start::OnItsWay;
         }
         thread.sent_to_engine();
+        let sent_before = thread.send_with_picked_model();
         let existing = thread.remote().cloned();
         let title = thread.title.to_string();
         let folder = target_folder(thread.workspace.folder(), &engine);
@@ -136,7 +137,12 @@ impl Shell {
                 })
                 .await;
             shell
-                .update(cx, |shell, cx| shell.sent_live(id, &engine, sent, cx))
+                .update(cx, |shell, cx| {
+                    if sent.is_err() {
+                        shell.keep_agent(id, sent_before);
+                    }
+                    shell.sent_live(id, &engine, sent, cx);
+                })
                 .ok();
         })
         .detach();
@@ -163,7 +169,7 @@ impl Shell {
             Err(error) => {
                 if let Some(thread) = self.thread_mut(id) {
                     thread.backend.start = Start::Over;
-                    thread.send_failed(why_not_sent(&error));
+                    thread.message_not_sent(why_not_sent(&error));
                 }
             }
         }
@@ -204,11 +210,14 @@ impl Shell {
         let Some(thread) = self.thread_mut(id) else {
             return;
         };
+        let was_compacting = thread.backend.compacting != CompactAsk::NotAsked;
         let changed = batch.iter().fold(false, |changed, event| {
             thread.follow(event.clone()) | changed
         });
         thread.backend.history.heard(&batch);
-        let sends_queued = thread.early_stop_is_done() || thread.status() == Status::Done;
+        let compact_ended = was_compacting && thread.backend.compacting == CompactAsk::NotAsked;
+        let sends_queued =
+            thread.early_stop_is_done() || compact_ended || thread.status() == Status::Done;
         if changed && thread.transcript.is_at_end() {
             thread.transcript.scroll_to_bottom();
         }

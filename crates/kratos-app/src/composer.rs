@@ -11,13 +11,14 @@ use gpui_base::input::{InputEditorStyle, Paste, TextareaState};
 use crate::{
     access::AccessPicker,
     assets::Icon,
-    attached, dictation,
+    attached,
+    context_panel::ContextMeter,
+    dictation,
     environment::Environment,
     frost::{drop_shadow, hanging_glass, thick_glass},
     motion,
     picker::ModelPicker,
     picture,
-    ring::context_ring,
     text_box::{Tag, TextBox},
     text_size::scaled,
     theme,
@@ -91,7 +92,7 @@ pub(crate) struct ComposerControls {
     pub(crate) attach: WindowAction,
     pub(crate) picker: Entity<ModelPicker>,
     pub(crate) access: Entity<AccessPicker>,
-    pub(crate) context: f32,
+    pub(crate) context: Entity<ContextMeter>,
     pub(crate) attachments: Vec<AnyElement>,
     pub(crate) mentions: ShownMentions,
     pub(crate) drop: OnDropFiles,
@@ -480,7 +481,7 @@ fn controls_row(controls: &ComposerControls) -> Div {
                 .ml(px(2.))
                 .flex()
                 .flex_none()
-                .child(context_ring(controls.context)),
+                .child(controls.context.clone()),
         )
 }
 

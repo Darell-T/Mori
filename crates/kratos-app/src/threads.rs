@@ -3,8 +3,9 @@ use std::path::{Path, PathBuf};
 use gpui::SharedString;
 use kratos_api_client::Followed;
 use kratos_protocol::{
-    Approval, MessageId, MessageInput, MessageOrigin, MessageStatus, QuestionId, Seq, ThreadEvent,
-    ThreadEventBody, TurnId, TurnOrigin,
+    Approval, ContextLimit, ContinuationState, MessageId, MessageInput, MessageOrigin,
+    MessageStatus, PauseReason, QuestionId, Seq, ThreadEvent, ThreadEventBody, ThreadSettings,
+    Timestamp, TurnId, TurnOrigin,
 };
 
 use crate::{
@@ -12,6 +13,7 @@ use crate::{
     agent::{LiveStep, Status, Turn, WaitingFor},
     answers::{AnswerSheet, SheetPlace},
     attached,
+    compacted::{CompactEnd, ContextSize},
     effort::Effort,
     live::{self, Live, Note, QuestionStage},
     motion::Glide,
@@ -172,15 +174,19 @@ impl WorkspaceTarget {
 pub(crate) enum ContextLevel {
     #[default]
     Unknown,
-    Used(f32),
+    Used(ContextSize),
 }
 
 impl ContextLevel {
-    pub(crate) fn fraction(self) -> Option<f32> {
+    pub(crate) fn size(self) -> Option<ContextSize> {
         match self {
             Self::Unknown => None,
-            Self::Used(used) => Some(used),
+            Self::Used(size) => Some(size),
         }
+    }
+
+    pub(crate) fn fraction(self) -> Option<f32> {
+        self.size().map(ContextSize::fraction)
     }
 }
 
@@ -284,6 +290,103 @@ pub(crate) struct ThreadBackend {
     pub(crate) history: History,
     notes: Vec<NoteOnItsWay>,
     pub(crate) unechoed: Unechoed,
+    pub(crate) last_sent: LastSent,
+    pub(crate) allowance: Allowance,
+    pub(crate) compacting: CompactAsk,
+    pub(crate) own_limit: OwnLimit,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum LastSent {
+    #[default]
+    Nothing,
+    With(ThreadDefaults),
+}
+
+impl LastSent {
+    pub(crate) fn model(self) -> Option<Model> {
+        match self {
+            Self::With(sent) => Some(sent.model),
+            Self::Nothing => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Allowance {
+    #[default]
+    Available,
+    UsedUp {
+        resets_at: Option<Timestamp>,
+        goes_on: GoesOn,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GoesOn {
+    ByItself,
+    WhenYouSend,
+}
+
+impl From<&ContinuationState> for GoesOn {
+    fn from(state: &ContinuationState) -> Self {
+        match state {
+            ContinuationState::Scheduled | ContinuationState::Sent { .. } => Self::ByItself,
+            ContinuationState::AwaitingUser { .. } | ContinuationState::Cancelled { .. } => {
+                Self::WhenYouSend
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum OwnLimit {
+    #[default]
+    NotSet,
+    SetFor {
+        model: String,
+        limit: ContextLimit,
+    },
+}
+
+impl OwnLimit {
+    pub(crate) fn of(settings: &ThreadSettings) -> Self {
+        settings
+            .context_limit_tokens
+            .map_or(Self::NotSet, |limit| Self::SetFor {
+                model: model_named(settings),
+                limit,
+            })
+    }
+
+    pub(crate) fn when_sending(&self, settings: &ThreadSettings) -> Option<ContextLimit> {
+        match self {
+            Self::SetFor { model, limit } if *model == model_named(settings) => Some(*limit),
+            Self::SetFor { .. } | Self::NotSet => None,
+        }
+    }
+
+    pub(crate) fn tokens(&self) -> Option<i64> {
+        match self {
+            Self::SetFor { limit, .. } => Some((*limit).into()),
+            Self::NotSet => None,
+        }
+    }
+}
+
+fn model_named(settings: &ThreadSettings) -> String {
+    settings
+        .model
+        .as_ref()
+        .map(|model| model.as_str().to_owned())
+        .unwrap_or_default()
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CompactAsk {
+    #[default]
+    NotAsked,
+    OnItsWay,
 }
 
 pub(crate) enum Entry {
@@ -396,6 +499,30 @@ impl Thread {
         self.backend.remote = Some(id);
     }
 
+    pub(crate) fn in_charge(&self) -> ThreadDefaults {
+        self.awaiting_takeover().unwrap_or(self.defaults)
+    }
+
+    pub(crate) fn awaiting_takeover(&self) -> Option<ThreadDefaults> {
+        self.remote()?;
+        match self.backend.last_sent {
+            LastSent::With(sent) if sent.model.subscription != self.defaults.model.subscription => {
+                Some(sent)
+            }
+            LastSent::With(_) | LastSent::Nothing => None,
+        }
+    }
+
+    pub(crate) fn send_with_picked_model(&mut self) -> LastSent {
+        std::mem::replace(&mut self.backend.last_sent, LastSent::With(self.defaults))
+    }
+
+    pub(crate) fn stay_with_current_agent(&mut self) {
+        let current = self.in_charge();
+        self.defaults.set_model(current.model);
+        self.defaults.set_effort(current.effort());
+    }
+
     pub(crate) fn sent_to_engine(&mut self) {
         self.backend.unechoed.messages += 1;
         self.backend.unechoed.turns += 1;
@@ -405,6 +532,13 @@ impl Thread {
         self.backend.unechoed = Unechoed::default();
         if let Some(live) = self.running_live() {
             live.fail(reason);
+        }
+    }
+
+    pub(crate) fn message_not_sent(&mut self, trouble: live::Trouble) {
+        self.backend.unechoed = Unechoed::default();
+        if let Some(live) = self.running_live() {
+            live.not_sent(trouble);
         }
     }
 
@@ -435,6 +569,23 @@ impl Thread {
         });
     }
 
+    pub(crate) fn unsent(&self) -> Option<(usize, &live::Trouble)> {
+        let (entry, Entry::Agent(turn)) = self.entries.iter().enumerate().next_back()? else {
+            return None;
+        };
+        if turn.live.end != Some(live::End::NotSent) {
+            return None;
+        }
+        turn.live.parts.iter().find_map(|part| match part {
+            live::Part::Trouble(trouble) => Some((entry, trouble)),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn is_asking(&self) -> bool {
+        self.open_question().is_some() || self.waiting_approvals().is_some()
+    }
+
     pub(crate) fn follow(&mut self, followed: Followed) -> bool {
         if self.follow_takeover(&followed) {
             return true;
@@ -442,11 +593,14 @@ impl Thread {
         if self.follow_answer(&followed) {
             return true;
         }
+        self.follow_allowance(&followed);
         if let Some(used) = live::context_used(&followed) {
             self.context = ContextLevel::Used(used);
         }
         if let Followed::Event(event) = &followed
-            && let Some(changed) = self.follow_message(event)
+            && let Some(changed) = self
+                .follow_compacting(event)
+                .or_else(|| self.follow_message(event))
         {
             return changed;
         }
@@ -475,6 +629,7 @@ impl Thread {
                 let from = AgentName::of(*from, from_model.as_ref());
                 let to = AgentName::of(*to, to_model.as_ref());
                 self.context = ContextLevel::Unknown;
+                self.backend.allowance = Allowance::Available;
                 self.put_before_what_you_sent(Entry::TookOver(Takeover { from, to }));
                 true
             }
@@ -519,6 +674,97 @@ impl Thread {
             sheet.place = SheetPlace::Hidden;
         }
     }
+
+    fn follow_allowance(&mut self, followed: &Followed) {
+        let Followed::Event(event) = followed else {
+            return;
+        };
+        self.backend.allowance = match (&event.event, &self.backend.allowance) {
+            (
+                ThreadEventBody::ThreadPaused {
+                    reason: PauseReason::UsageLimit { resets_at, .. },
+                },
+                _,
+            ) => Allowance::UsedUp {
+                resets_at: resets_at.clone(),
+                goes_on: GoesOn::ByItself,
+            },
+            (
+                ThreadEventBody::ContinuationChanged { continuation },
+                Allowance::UsedUp { resets_at, .. },
+            ) => Allowance::UsedUp {
+                resets_at: continuation.resets_at.clone().or(resets_at.clone()),
+                goes_on: GoesOn::from(&continuation.state),
+            },
+            (ThreadEventBody::ThreadResumed | ThreadEventBody::TurnStarted { .. }, _) => {
+                Allowance::Available
+            }
+            _ => return,
+        };
+    }
+
+    fn follow_compacting(&mut self, event: &ThreadEvent) -> Option<bool> {
+        match &event.event {
+            ThreadEventBody::MessageQueued {
+                origin: MessageOrigin::Compact,
+                ..
+            } => {
+                self.backend.compacting = CompactAsk::OnItsWay;
+                Some(false)
+            }
+            ThreadEventBody::ContextCompacted { compaction } => {
+                self.context = match self.context {
+                    ContextLevel::Used(size) => size
+                        .after(compaction.size)
+                        .map_or(ContextLevel::Unknown, ContextLevel::Used),
+                    ContextLevel::Unknown => ContextLevel::Unknown,
+                };
+                self.compact_ended(CompactEnd::Compacted(compaction.clone()));
+                Some(true)
+            }
+            ThreadEventBody::CompactFailed { error } => {
+                self.compact_failed(error.clone().into());
+                Some(true)
+            }
+            ThreadEventBody::SettingsChanged { settings } => {
+                self.backend.own_limit = OwnLimit::of(settings);
+                Some(true)
+            }
+            ThreadEventBody::MessageStatusChanged {
+                status: MessageStatus::Cancelled | MessageStatus::Draft,
+                ..
+            } => {
+                self.backend.compacting = CompactAsk::NotAsked;
+                self.never_ran();
+                None
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn compact_failed(&mut self, reason: SharedString) {
+        self.backend.compacting = CompactAsk::NotAsked;
+        if self.running_live().is_none()
+            && let Some(Entry::Agent(turn)) = self.entries.last_mut()
+            && turn.live.failed_to_compact(&reason)
+        {
+            turn.live.compact_ended(CompactEnd::Failed(reason));
+            return;
+        }
+        self.compact_ended(CompactEnd::Failed(reason));
+    }
+
+    fn compact_ended(&mut self, end: CompactEnd) {
+        if let Some(live) = self.running_live() {
+            live.compact_ended(end);
+            return;
+        }
+        let mut turn = Turn::live();
+        turn.live.compact_ended(end);
+        turn.live.end = Some(live::End::Done);
+        self.entries.push(Entry::Agent(turn));
+    }
+
     fn follow_message(&mut self, event: &ThreadEvent) -> Option<bool> {
         match &event.event {
             ThreadEventBody::MessageQueued {
@@ -530,18 +776,15 @@ impl Thread {
                 message_id,
                 status: MessageStatus::Accepted { turn_id },
             } => Some(self.place_note(message_id, turn_id)),
-            ThreadEventBody::MessageStatusChanged {
-                status: MessageStatus::Cancelled | MessageStatus::Draft,
-                ..
-            } => {
-                self.never_ran();
-                None
-            }
             ThreadEventBody::TurnStarted {
                 turn_id, origin, ..
             } => {
                 let changed = self.echo_turn(origin);
+                let compacting = std::mem::take(&mut self.backend.compacting);
                 if let Some(live) = self.running_live() {
+                    if compacting == CompactAsk::OnItsWay {
+                        live.moment = live::Moment::Compacting;
+                    }
                     live.clock.start(event.at.instant());
                     live.turn = Some(turn_id.clone());
                 }
@@ -776,7 +1019,9 @@ impl Thread {
     }
 
     pub(crate) fn can_start_turn(&self) -> bool {
-        !self.is_busy() && !self.backend.start.is_being_stopped()
+        !self.is_busy()
+            && self.backend.compacting == CompactAsk::NotAsked
+            && !self.backend.start.is_being_stopped()
     }
 }
 
@@ -931,7 +1176,7 @@ mod tests {
             .map(|entry| match entry {
                 Entry::You { text, .. } => format!("you: {text}"),
                 Entry::Agent(turn) => format!("agent: {}", turn.text()),
-                Entry::TookOver(_) => String::new(),
+                Entry::TookOver(takeover) => takeover.headline().to_string(),
             })
             .collect()
     }
@@ -1056,6 +1301,86 @@ mod tests {
             transcript(&thread).last().map(String::as_str),
             Some("you: from another device")
         );
+    }
+
+    fn handed_off() -> Followed {
+        event(ThreadEventBody::HandedOff {
+            from: kratos_protocol::Provider::Claude,
+            to: kratos_protocol::Provider::Codex,
+            from_model: RequiredText::new("opus"),
+            to_model: RequiredText::new("gpt-6-luna"),
+        })
+    }
+
+    fn summary_and(asked: &[&str]) -> Followed {
+        event(ThreadEventBody::MessageQueued {
+            message_id: MessageId::new("summary".into()),
+            input: std::iter::once(&"The user's task, word for word:\nFix it.\n\nRead the full history with the read_thread tool")
+                .chain(asked)
+                .map(|text| MessageInput::Text {
+                    text: RequiredText::new(text).expect("not blank"),
+                })
+                .collect(),
+            origin: MessageOrigin::Handoff {
+                from: kratos_protocol::Provider::Claude,
+            },
+        })
+    }
+
+    #[test]
+    fn a_reopened_thread_shows_who_took_over_and_never_the_summary_as_your_words() {
+        let mut thread = Thread::new(0, "Live".into(), Model::default());
+        for followed in [
+            queued("fix it"),
+            started(),
+            said("fixed"),
+            completed(),
+            handed_off(),
+            summary_and(&["check it"]),
+            started(),
+            said("checked"),
+            completed(),
+            handed_off(),
+            summary_and(&[]),
+            started(),
+            said("going on"),
+        ] {
+            thread.follow(followed);
+        }
+        assert_eq!(
+            transcript(&thread),
+            [
+                "you: fix it",
+                "agent: fixed",
+                "GPT-6-Luna took over from Opus 5.6",
+                "you: check it",
+                "agent: checked",
+                "GPT-6-Luna took over from Opus 5.6",
+                "agent: going on",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_thread_you_left_still_marks_the_same_entry_as_new_after_a_takeover() {
+        let mut thread = Thread::new(0, "Live".into(), Model::default());
+        for followed in [queued("fix it"), started(), said("fixed"), completed()] {
+            thread.follow(followed);
+        }
+        thread.arrive();
+        thread.entries.push(Entry::You {
+            text: "check it".into(),
+            files: Vec::new(),
+        });
+        thread.entries.push(Entry::Agent(Turn::live()));
+        thread.sent_to_engine();
+        thread.leave();
+        thread.follow(handed_off());
+        thread.follow(summary_and(&["check it"]));
+        assert_eq!(thread.entries.len(), 5, "your message is there once");
+        assert!(matches!(thread.entries[2], Entry::TookOver(_)));
+        thread.arrive();
+        assert_eq!(thread.first_unseen(), None, "you saw it all being sent");
     }
 
     #[test]

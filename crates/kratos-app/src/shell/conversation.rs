@@ -189,7 +189,7 @@ impl Shell {
             Act::CopyText { key, text } => self.copy_text(key, text.to_string(), cx),
             Act::Copy => self.copy_entry(entry_index, cx),
             Act::Edit => self.edit_message(id, entry_index, window, cx),
-            Act::Retry => self.retry_turn(entry_index, cx),
+            Act::Retry => self.retry_turn(id, entry_index, cx),
             Act::TakeBack(question) => self.take_back_answer(id, &question, cx),
             Act::Answer(Answer::Deny) => self.deny_with_note(id, entry_index, window, cx),
             Act::Toggle(_) | Act::Fold | Act::Answer(_) => {
@@ -221,10 +221,7 @@ impl Shell {
         self.copy_text(agent::copy_key(entry_index), text, cx);
     }
 
-    fn retry_turn(&mut self, entry_index: usize, cx: &mut Context<Self>) {
-        let Some(id) = self.current().map(|thread| thread.id) else {
-            return;
-        };
+    pub(super) fn retry_turn(&mut self, id: ThreadId, entry_index: usize, cx: &mut Context<Self>) {
         let Some(runner) = self.thread(id).map(|thread| self.runner(thread)) else {
             return;
         };
@@ -413,10 +410,7 @@ impl Shell {
             attach: Self::action(cx, |shell, _, cx| shell.attach(cx)),
             picker: self.picker.clone(),
             access: self.access_picker.clone(),
-            context: self
-                .current()
-                .and_then(|thread| thread.context.fraction())
-                .unwrap_or(0.),
+            context: self.context_meter.clone(),
             attachments,
             mentions: self.shown_mentions(input, window, cx),
             drop: Rc::new(move |paths: &gpui::ExternalPaths, _, cx| {
@@ -445,10 +439,15 @@ impl Shell {
         } else {
             Some(queued_banner(thread.id, queued, cx))
         };
-        let rows: Vec<AnyElement> = [is_editing.then(|| edit_banner(thread.id, cx)), line]
-            .into_iter()
-            .flatten()
-            .collect();
+        let rows: Vec<AnyElement> = [
+            is_editing.then(|| edit_banner(thread.id, cx)),
+            line,
+            self.takeover_pill(thread, cx),
+            self.alert_in(thread, cx),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
         (!rows.is_empty()).then(|| {
             div()
                 .flex()
@@ -590,8 +589,8 @@ fn push_agent_turn(thread: &mut Thread, runner: Runner) -> bool {
             thread.entries.push(Entry::Agent(turn));
             true
         }
-        Runner::Missing(reason) => {
-            turn.live.fail(reason);
+        Runner::Missing(trouble) => {
+            turn.live.not_sent(trouble);
             thread.entries.push(Entry::Agent(turn));
             false
         }

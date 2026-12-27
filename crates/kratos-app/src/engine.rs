@@ -10,12 +10,12 @@ use std::{
 use gpui::SharedString;
 use kratos_api_client::{Client, ClientError, EventSocket, Followed, Incoming};
 use kratos_protocol::{
-    AnswerQuestion, ApprovalDecision, ApprovalId, ArchiveThread, ClientMessage, CreateThread,
-    CreateWorkspace, DEFAULT_PORT, DecideApproval, Effort as EngineEffort, GetReady, HOME_VAR,
-    HandOffThread, Message, MessageInput, Permission, Place, PlaceRequest,
-    Provider as EngineProvider, QuestionId, RequiredText, SavedToolRule, SendMessage, Seq,
-    ServerMessage, SetToolRule, Thread as EngineThread, ThreadDetails, ThreadId, ThreadSettings,
-    UsageReport, Workspace, engine_home, routes,
+    AnswerQuestion, ApprovalDecision, ApprovalId, ArchiveThread, ClientMessage, ContextLimit,
+    ContextReport, CreateThread, CreateWorkspace, DEFAULT_PORT, DecideApproval,
+    Effort as EngineEffort, GetReady, HOME_VAR, HandOffThread, Message, MessageInput, Permission,
+    Place, PlaceRequest, Provider as EngineProvider, QuestionId, RequiredText, SavedToolRule,
+    SendMessage, Seq, ServerMessage, SetToolRule, Thread as EngineThread, ThreadDetails, ThreadId,
+    ThreadSettings, UsageReport, Workspace, engine_home, routes,
 };
 
 use crate::{
@@ -23,7 +23,9 @@ use crate::{
     antigravity_models,
     effort::Effort,
     provider::{Model, Provider},
-    threads::{self, History, ProjectPlace, Thread, ThreadDefaults, WorkspaceTarget},
+    threads::{
+        self, History, LastSent, OwnLimit, ProjectPlace, Thread, ThreadDefaults, WorkspaceTarget,
+    },
     ui,
 };
 
@@ -305,6 +307,29 @@ impl Engine {
             .map(drop)
     }
 
+    pub(crate) fn compact(&self, thread: &ThreadId) -> Result<(), ClientError> {
+        self.client
+            .post(&routes::thread_compact(thread), &serde_json::json!({}))?
+            .parse::<ThreadDetails>()
+            .map(drop)
+    }
+
+    pub(crate) fn limit_context(
+        &self,
+        thread: &ThreadId,
+        limit: Option<ContextLimit>,
+    ) -> Result<(), ClientError> {
+        let settings = ThreadSettings {
+            context_limit_tokens: limit,
+            ..self.details(thread)?.settings
+        };
+        self.set_settings(thread, &settings)
+    }
+
+    pub(crate) fn context(&self, thread: &ThreadId) -> Result<ContextReport, ClientError> {
+        self.client.get(&routes::thread_context(thread))?.parse()
+    }
+
     pub(crate) fn archive(&self, thread: &ThreadId) -> Result<(), ClientError> {
         self.client
             .post(&routes::thread_archive(thread), &ArchiveThread::default())?
@@ -474,14 +499,18 @@ fn engine_may_come_back(error: &ClientError) -> bool {
 pub(crate) fn order(thread: &Thread) -> Option<Order> {
     let model = thread.defaults.model;
     let provider = EngineProvider::try_from(model.subscription).ok()?;
+    let settings = ThreadSettings {
+        model: model.engine_name.and_then(RequiredText::new),
+        permission: thread.defaults.access.into(),
+        plan_mode: thread.defaults.plan,
+        effort: (!model.efforts.is_empty()).then(|| thread.defaults.effort().into()),
+        ..ThreadSettings::default()
+    };
     Some(Order {
         provider,
         settings: ThreadSettings {
-            model: model.engine_name.and_then(RequiredText::new),
-            permission: thread.defaults.access.into(),
-            plan_mode: thread.defaults.plan,
-            effort: (!model.efforts.is_empty()).then(|| thread.defaults.effort().into()),
-            ..ThreadSettings::default()
+            context_limit_tokens: thread.backend.own_limit.when_sending(&settings),
+            ..settings
         },
         place: (&thread.workspace).into(),
     })
@@ -501,6 +530,8 @@ pub(crate) fn saved_thread(id: threads::ThreadId, saved: Saved) -> Thread {
         details.settings.permission.into(),
         details.settings.plan_mode,
     );
+    thread.backend.last_sent = LastSent::With(thread.defaults);
+    thread.backend.own_limit = OwnLimit::of(&details.settings);
     thread.backend.history = History::up_to(details.last_seq);
     thread.workspace = workspace_from_saved(&saved);
     thread.when = "earlier";
@@ -673,6 +704,24 @@ mod tests {
             order(&thread).unwrap().settings.effort,
             Some(EngineEffort::Ultra)
         );
+    }
+
+    #[test]
+    fn a_compact_mark_is_sent_with_its_own_model_and_no_other() {
+        let [first, other, ..] = Provider::Claude.models() else {
+            panic!("two models");
+        };
+        let mut thread = Thread::new(0, "Check".into(), *first);
+        let limit = ContextLimit::new(400_000);
+        let with_mark = ThreadSettings {
+            context_limit_tokens: limit,
+            ..order(&thread).expect("runs").settings
+        };
+        thread.backend.own_limit = OwnLimit::of(&with_mark);
+        assert_eq!(order(&thread).expect("runs").settings, with_mark);
+        thread.defaults.set_model(*other);
+        let moved = order(&thread).expect("runs").settings;
+        assert_eq!(moved.context_limit_tokens, None);
     }
 
     #[test]

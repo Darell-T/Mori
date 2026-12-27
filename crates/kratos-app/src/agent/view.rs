@@ -3,7 +3,12 @@ use std::time::Duration;
 use gpui::ElementId;
 
 use super::*;
-use crate::{markdown::without_backticks, ui, viewer::Pictures};
+use crate::{
+    compacted::{LineAt, SummaryFold, compacted_line},
+    markdown::without_backticks,
+    ui,
+    viewer::Pictures,
+};
 
 pub(crate) type OpenFile = Rc<dyn Fn(SharedString, &mut Window, &mut App)>;
 
@@ -55,6 +60,7 @@ pub(crate) fn turn(
     let group: SharedString = format!("turn-{entry}").into();
     let parts = steps::rows(turn, shown, entry, scope);
     let over = matches!(status, Status::Done | Status::Stopped);
+    let only_compacted = turn.live.only_compacted();
     let copy_and_retry = [(Icon::COPY, Act::Copy), (Icon::RETRY, Act::Retry)];
     let offered = match prompt {
         Prompt::YourMessage => &copy_and_retry[..],
@@ -69,7 +75,7 @@ pub(crate) fn turn(
         .children(parts)
         .children(steps::work_on_now(turn, entry, scope))
         .when(status == Status::Stopped, |turn| turn.child(stopped()))
-        .when(over, |turn| {
+        .when(over && !only_compacted, |turn| {
             turn.child(actions(entry, offered, is_last, group, scope))
         })
 }
@@ -128,6 +134,15 @@ pub(super) fn part(
             scope,
         )
         .into_any_element(),
+        Shown::Compacted { step, end } => {
+            let fold = SummaryFold::of(turn.is_step_open(step));
+            let at = LineAt {
+                entry,
+                shown: index,
+                step,
+            };
+            compacted_line(&end, fold, at, scope)
+        }
         Shown::Said { part, note } => crate::thread_view::note(&note, (entry, part), index, scope),
         Shown::Text(text) => div()
             .py(px(4.))
