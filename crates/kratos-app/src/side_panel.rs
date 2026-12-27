@@ -10,7 +10,8 @@ use kratos_protocol::HelperId;
 
 use crate::{
     assets::Icon,
-    menu, theme,
+    menu::{self, MenuState},
+    theme,
     ui::{self, WindowAction, hint},
 };
 
@@ -94,18 +95,11 @@ enum FollowAgent {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum ToolsMenu {
-    #[default]
-    Closed,
-    Open,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SidePanel {
     pub(crate) tab: PanelTab,
     pub(crate) views: Views,
     follow: FollowAgent,
-    pub(crate) tools: ToolsMenu,
+    pub(crate) tools: MenuState,
 }
 
 impl SidePanel {
@@ -144,8 +138,8 @@ impl SidePanel {
 
     pub(crate) fn act(&mut self, act: PanelAct) {
         self.tools = match (act, self.tools) {
-            (PanelAct::ToggleTools, ToolsMenu::Closed) => ToolsMenu::Open,
-            _ => ToolsMenu::Closed,
+            (PanelAct::ToggleTools, MenuState::Closed) => MenuState::Open,
+            _ => MenuState::Closed,
         };
         match act {
             PanelAct::ToggleTools | PanelAct::CloseTools => {}
@@ -328,7 +322,7 @@ fn tools_menu(header: &Header, actions: &Actions) -> impl IntoElement {
                 .tooltip(hint("More for this panel"))
                 .on_click(actions.press(PanelAct::ToggleTools)),
         )
-        .when(panel.tools == ToolsMenu::Open, |button| {
+        .when(panel.tools == MenuState::Open, |button| {
             button.child(menu::corner_popover(
                 "panel-tools-menu",
                 Anchor::TopRight,

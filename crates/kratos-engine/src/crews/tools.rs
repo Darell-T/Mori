@@ -12,8 +12,9 @@ use kratos_crews::findings::{
 use kratos_crews::paths::{RepoPath, ScopePattern};
 use kratos_crews::run::Refused;
 use kratos_protocol::crews::{
-    AgentState, CrewFeedKind, CrewRole, CrewRun, CrewRunId, CrewToolOutcome, CrewToolRequest,
-    CrewWork, DecisionQuestion, FindingId, LandingStep, Phase, ProposalId, Round, RunState,
+    AgentState, CrewFeedKind, CrewMember, CrewRole, CrewRun, CrewRunId, CrewToolOutcome,
+    CrewToolRequest, CrewWork, DecisionQuestion, FindingId, LandingStep, Phase, ProposalId, Round,
+    RunState,
 };
 use kratos_protocol::{RequiredText, ThreadId};
 use kratos_store::{
@@ -151,10 +152,7 @@ enum MalformedState {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CrewToolEvent {
-    pub run_id: kratos_protocol::crews::CrewRunId,
-    pub slot_id: kratos_protocol::crews::RosterSlotId,
-    pub role: CrewRole,
-    pub thread_id: ThreadId,
+    pub member: CrewMember,
     pub action: CrewToolAction,
 }
 
@@ -376,10 +374,7 @@ impl CrewToolRouter {
 
     fn emit(&self, member: &CrewMemberRecord, action: CrewToolAction) {
         let event = CrewToolEvent {
-            run_id: member.run_id.clone(),
-            slot_id: member.slot_id.clone(),
-            role: member.role,
-            thread_id: member.thread_id.clone(),
+            member: member.member(),
             action,
         };
         let mut listeners = self
@@ -1320,7 +1315,7 @@ mod tests {
         }
 
         let received = rx_a.try_recv().expect("run-a event must not be dropped");
-        assert_eq!(received.run_id, run_a);
+        assert_eq!(received.member.run_id, run_a);
         assert_eq!(
             received.action,
             CrewToolAction::Ready {

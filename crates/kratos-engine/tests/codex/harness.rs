@@ -11,7 +11,6 @@ use kratos_engine::clock::{Clock, SystemClock};
 use kratos_engine::hub::Hub;
 use kratos_engine::mcp::McpServer;
 use kratos_engine::providers::Providers;
-use kratos_engine::providers::Sent;
 use kratos_engine::providers::codex::{self, CodexProvider, CodexSettings, ProtectedFolders};
 use kratos_engine::scheduler::SchedulerHandle;
 use kratos_engine::store_thread::StoreThread;
@@ -20,6 +19,7 @@ use kratos_protocol::{
     Continuation, Message, MessageOrigin, Seq, ThreadDetails, ThreadEvent, ThreadEventBody,
     ThreadId, ThreadSettings,
 };
+use kratos_store::Enqueued;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -196,11 +196,11 @@ impl Harness {
         self.root.path().join("project")
     }
 
-    pub async fn send(&self, id: &str, text: &str) -> Sent {
+    pub async fn send(&self, id: &str, text: &str) -> Enqueued {
         self.send_as(id, text, MessageOrigin::User).await
     }
 
-    pub async fn send_as(&self, id: &str, text: &str, origin: MessageOrigin) -> Sent {
+    pub async fn send_as(&self, id: &str, text: &str, origin: MessageOrigin) -> Enqueued {
         self.provider
             .send(
                 self.thread_id.clone(),

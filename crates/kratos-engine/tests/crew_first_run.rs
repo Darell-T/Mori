@@ -1508,14 +1508,10 @@ async fn a_role_approval_records_waiting_emits_crew_event_and_resumes_when_answe
 
     let approval_id = wait_for_approval_id(&rig, &run_id).await;
     let requested_event = wait_for_crew_event(&mut crew_events, |body| match body {
-        ThreadEventBody::CrewApprovalRequested {
-            role,
-            thread_id,
-            approval,
-            ..
-        } if *role == CrewRole::Builder
-            && *thread_id == builder_id
-            && approval.id == approval_id =>
+        ThreadEventBody::CrewApprovalRequested { member, approval }
+            if member.role == CrewRole::Builder
+                && member.thread_id == builder_id
+                && approval.id == approval_id =>
         {
             Some(approval.id.clone())
         }
@@ -2150,12 +2146,11 @@ async fn a_role_question_records_waiting_emits_crew_event_and_resumes_when_answe
 
     let q1_id = wait_for_question_id(&rig, &run_id).await;
     let asked_event = wait_for_crew_event(&mut crew_events, |body| match body {
-        ThreadEventBody::CrewQuestionAsked {
-            role,
-            thread_id,
-            question,
-            ..
-        } if *role == CrewRole::Builder && *thread_id == builder_id && question.id == q1_id => {
+        ThreadEventBody::CrewQuestionAsked { member, question }
+            if member.role == CrewRole::Builder
+                && member.thread_id == builder_id
+                && question.id == q1_id =>
+        {
             Some(question.id.clone())
         }
         _ => None,
@@ -2331,14 +2326,10 @@ async fn a_codex_role_approval_records_waiting_emits_crew_event_and_resumes_when
 
     let approval_id = wait_for_approval_id(&rig, &orch.run_id).await;
     let requested_id = wait_for_crew_event(&mut crew_events, |body| match body {
-        ThreadEventBody::CrewApprovalRequested {
-            role,
-            thread_id,
-            approval,
-            ..
-        } if *role == CrewRole::Builder
-            && *thread_id == builder.thread_id
-            && approval.id == approval_id =>
+        ThreadEventBody::CrewApprovalRequested { member, approval }
+            if member.role == CrewRole::Builder
+                && member.thread_id == builder.thread_id
+                && approval.id == approval_id =>
         {
             Some(approval.id.clone())
         }
@@ -2913,12 +2904,10 @@ async fn a_codex_usage_limit_updates_resumes_at_from_continuation_and_resumes() 
         Duration::from_secs(5),
         wait_for_crew_event(&mut crew_events, |body| match body {
             ThreadEventBody::CrewContinuationChanged {
-                role,
-                thread_id,
+                member,
                 continuation,
-                ..
-            } if *role == CrewRole::Builder
-                && *thread_id == builder.thread_id
+            } if member.role == CrewRole::Builder
+                && member.thread_id == builder.thread_id
                 && continuation.state == ContinuationState::Scheduled
                 && continuation.resets_at.as_ref() == Some(&expected_reset) =>
             {
@@ -3079,12 +3068,10 @@ async fn an_awaiting_user_usage_limit_surfaces_on_crew_thread_and_resumes_when_s
         Duration::from_secs(5),
         wait_for_crew_event(&mut crew_events, |body| match body {
             ThreadEventBody::CrewContinuationChanged {
-                role,
-                thread_id,
+                member,
                 continuation,
-                ..
-            } if *role == CrewRole::Builder
-                && *thread_id == builder_id
+            } if member.role == CrewRole::Builder
+                && member.thread_id == builder_id
                 && matches!(continuation.state, ContinuationState::AwaitingUser { .. }) =>
             {
                 Some(continuation.id.clone())
@@ -3951,12 +3938,10 @@ async fn manual_resume_of_usage_limit_does_not_emit_stale_awaiting_user_event() 
         Duration::from_secs(5),
         wait_for_crew_event(&mut crew_events, |body| match body {
             ThreadEventBody::CrewContinuationChanged {
-                role,
-                thread_id,
+                member,
                 continuation,
-                ..
-            } if *role == CrewRole::Builder
-                && *thread_id == builder_id
+            } if member.role == CrewRole::Builder
+                && member.thread_id == builder_id
                 && matches!(continuation.state, ContinuationState::AwaitingUser { .. }) =>
             {
                 Some(continuation.id.clone())

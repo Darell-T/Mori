@@ -10,9 +10,10 @@ use kratos_crews::security_triggers::{
     LookReason, TriggerHit, default_triggers, parse_triggers, security_look,
 };
 use kratos_crews::test_results::LockBreak;
-use kratos_protocol::crews::{CrewRole, FindingId, NonEmpty, RosterSlotId, Round, SecurityLook};
-use kratos_protocol::{Effort, Provider};
+use kratos_protocol::crews::{CrewRole, FindingId, NonEmpty, Round, SecurityLook};
 use serde::{Deserialize, Serialize};
+
+use crate::crews::runner::RoleAssignment;
 
 pub(super) const END_YOUR_TURN: &str = "The next crew member starts only when your turn ends. After handing work over, end your turn at once: do not wait, sleep or check on it. Kratos starts your next turn when you are needed.";
 
@@ -56,15 +57,6 @@ impl RepoRules {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RosterMemberSummary {
-    pub slot_id: RosterSlotId,
-    pub role: CrewRole,
-    pub provider: Provider,
-    pub model: String,
-    pub effort: Effort,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CheckOutcome {
@@ -88,7 +80,7 @@ pub fn opening_instructions(
     prompt: &str,
     rules: &RepoRules,
     plan_path: &Path,
-    roster: &[RosterMemberSummary],
+    roster: &[RoleAssignment],
 ) -> String {
     let mut out = String::new();
     out.push_str(prompt);
@@ -107,7 +99,7 @@ pub fn opening_instructions(
     out
 }
 
-fn format_roster(roster: &[RosterMemberSummary]) -> String {
+fn format_roster(roster: &[RoleAssignment]) -> String {
     let mut out = String::new();
     for member in roster {
         out.push_str(&format!(
@@ -122,7 +114,7 @@ fn format_roster(roster: &[RosterMemberSummary]) -> String {
     out
 }
 
-fn orchestrator_section(plan_path: &Path, roster: &[RosterMemberSummary]) -> String {
+fn orchestrator_section(plan_path: &Path, roster: &[RoleAssignment]) -> String {
     let mut out = String::from(
         "You are the Orchestrator.\n\
          Crew roster:\n",
@@ -391,7 +383,7 @@ pub fn orchestrator_after_review_prompt(
     builder_report: &str,
     review_summary: &str,
     findings: &Findings,
-    roster: &[RosterMemberSummary],
+    roster: &[RoleAssignment],
 ) -> String {
     format!(
         "## Review Completed (Round {})\n\n### Crew Roster\n{}\n### Auto-check Receipt\n{}\n\n### Builder Report\n{}\n\n### Review Summary\n{}\n\n### Open Findings\n{}\n\nOpen blockers: {}\n\nCall `declare_done` if Auto-check passed and open blockers is 0; otherwise call `send_back` with feedback, or `dispute_finding` for a blocker you think is wrong. If a check in the contract is itself wrong, call `propose_contract_change`.\n",
@@ -480,6 +472,8 @@ fn put_back_line(put_back: &[String]) -> String {
 mod tests {
     use super::*;
     use kratos_crews::findings::{FindingReport, Kind, Location, TrackedFinding};
+    use kratos_protocol::crews::RosterSlotId;
+    use kratos_protocol::{Effort, Provider};
 
     #[test]
     fn opening_instructions_pin_prompt_include_rules_and_orchestrator_roster() {
@@ -488,21 +482,21 @@ mod tests {
         fs::write(dir.path().join("CLAUDE.md"), "Follow CLAUDE").unwrap();
         let rules = RepoRules::load(dir.path());
         let roster = vec![
-            RosterMemberSummary {
+            RoleAssignment {
                 slot_id: RosterSlotId::new("orchestrator".to_owned()),
                 role: CrewRole::Orchestrator,
                 provider: Provider::Claude,
                 model: "claude-opus-4-6".to_owned(),
                 effort: Effort::Low,
             },
-            RosterMemberSummary {
+            RoleAssignment {
                 slot_id: RosterSlotId::new("builder".to_owned()),
                 role: CrewRole::Builder,
                 provider: Provider::Claude,
                 model: "claude-sonnet-4-6".to_owned(),
                 effort: Effort::Medium,
             },
-            RosterMemberSummary {
+            RoleAssignment {
                 slot_id: RosterSlotId::new("reviewer".to_owned()),
                 role: CrewRole::Reviewer,
                 provider: Provider::Codex,

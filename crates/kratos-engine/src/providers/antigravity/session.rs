@@ -4,12 +4,11 @@ use kratos_acp_client::{
     Agent, Incoming, Launch, McpServer as AcpMcpServer, RequestError, SessionId, SessionSettings,
     SessionUpdate, connect,
 };
-use kratos_protocol::{CompactedSize, SlashCommand, ThreadId};
+use kratos_protocol::{CompactedSize, SlashCommand, ThreadId, TurnOutcome};
 use tokio::sync::{mpsc, oneshot};
 
 use super::actor::{Actor, AgentEvent, Connected, Done};
 use super::threads::{OpenSession, Session, SessionConfig, ThreadState, Work};
-use super::turns::TurnEnd;
 use super::{AntigravitySettings, NAME, PROVIDER};
 use crate::crews::{ThreadKind, thread_kind};
 use crate::providers::commands::{Reply, forward_frames};
@@ -188,7 +187,8 @@ impl Actor {
     }
 
     async fn on_exit(&mut self, thread_id: &ThreadId, reason: String) {
-        self.end_turn(thread_id, TurnEnd::Failed(reason)).await;
+        self.end_turn(thread_id, TurnOutcome::Failed { error: reason })
+            .await;
         if let Some(thread) = self.threads.get_mut(thread_id) {
             thread.session = Session::Closed;
         }
@@ -240,12 +240,10 @@ impl Opening {
         if let Some(replaced) = replaced {
             replaced.close().await;
         }
-        let launch = Launch {
-            args: self.settings.args.clone(),
-            env_set: self.settings.env_set.clone(),
-            request_timeout: self.settings.request_timeout,
-            ..Launch::new(NAME, self.settings.program.clone(), self.folder.clone())
-        };
+        let mut launch = Launch::new(NAME, self.settings.program.clone(), self.folder.clone());
+        launch.child.args.clone_from(&self.settings.args);
+        launch.child.env_set.clone_from(&self.settings.env_set);
+        launch.request_timeout = self.settings.request_timeout;
         let (agent, incoming, _) = connect(launch).await.map_err(|error| error.to_string())?;
         let (thread_id, epoch) = (self.thread_id.clone(), self.epoch);
         tokio::spawn(forward_frames(

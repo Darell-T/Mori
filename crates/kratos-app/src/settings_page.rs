@@ -28,6 +28,7 @@ use crate::{
     text_size::TextSize,
     theme::{self, Appearance, Glass},
     theme_catalog::Mode,
+    threads::ThreadDefaults,
     tool_rules::{ToolRuleChange, ToolRuleList, tool_rules_section},
     ui::{self, toggle_switch},
     wallpaper::{InChats, WallpaperSettings, WallpaperSlider},
@@ -120,32 +121,33 @@ pub(crate) enum WallpaperChange {
 
 pub(crate) type OnChange = Rc<dyn Fn(Change, &mut Window, &mut App)>;
 
-pub(crate) struct Settings {
+pub(crate) struct SettingsState {
     pub(crate) section: Section,
+    pub(crate) scroll: Glide,
+    pub(crate) tool_rules: ToolRuleList,
+    pub(crate) tool_name: Entity<TextareaState>,
+    pub(crate) helpers: HelperSettings,
+    pub(crate) reviewer: ReviewerSettings,
+    pub(crate) advisor: AdvisorChoices,
+    pub(crate) deleted_chats: DeletedChats,
+    pub(crate) projects: Projects,
+    pub(crate) test_command: Entity<TextareaState>,
+}
+
+pub(crate) struct Settings<'a> {
+    pub(crate) state: &'a SettingsState,
+    pub(crate) defaults: ThreadDefaults,
     pub(crate) notices: NoticeSwitches,
-    pub(crate) model: Model,
-    pub(crate) effort: Effort,
     pub(crate) colors: Colors,
     pub(crate) color_slot: Slot,
     pub(crate) color_hex: Entity<TextareaState>,
-    pub(crate) access: Access,
-    pub(crate) plan: bool,
     pub(crate) agents: Vec<(Provider, Readiness)>,
-    pub(crate) tool_rules: ToolRuleList,
-    pub(crate) tool_name: Entity<TextareaState>,
     pub(crate) wallpaper: Option<SharedString>,
     pub(crate) wallpaper_settings: WallpaperSettings,
     pub(crate) shells: Vec<&'static str>,
     pub(crate) shell: usize,
-    pub(crate) scroll: Glide,
     pub(crate) text_size: TextSize,
     pub(crate) themes: ThemeSettings,
-    pub(crate) deleted: DeletedChats,
-    pub(crate) helpers: HelperSettings,
-    pub(crate) reviewer: ReviewerSettings,
-    pub(crate) advisor: AdvisorChoices,
-    pub(crate) projects: Projects,
-    pub(crate) test_command: Entity<TextareaState>,
 }
 
 pub(crate) fn on_pick(
@@ -161,7 +163,7 @@ pub(crate) fn settings_page(settings: &Settings, on_change: &OnChange) -> Div {
         .id("settings-page")
         .size_full()
         .overflow_y_scroll()
-        .track_scroll(&settings.scroll.handle)
+        .track_scroll(&settings.state.scroll.handle)
         .px(px(28.))
         .pt(px(26.))
         .pb(px(40.))
@@ -176,7 +178,7 @@ pub(crate) fn settings_page(settings: &Settings, on_change: &OnChange) -> Div {
     div()
         .size_full()
         .flex()
-        .child(section_list(settings.section, on_change))
+        .child(section_list(settings.state.section, on_change))
         .child(
             div()
                 .relative()
@@ -184,7 +186,7 @@ pub(crate) fn settings_page(settings: &Settings, on_change: &OnChange) -> Div {
                 .min_w_0()
                 .h_full()
                 .child(page)
-                .child(settings.scroll.wheel()),
+                .child(settings.state.scroll.wheel()),
         )
 }
 
@@ -233,25 +235,25 @@ fn section_list(chosen: Section, on_change: &OnChange) -> Div {
 }
 
 fn chosen_section(settings: &Settings, on_change: &OnChange) -> Vec<Div> {
-    match settings.section {
+    match settings.state.section {
         Section::Agents => vec![
             agents_section(&settings.agents, on_change),
             helpers_section(
-                &settings.helpers,
-                (&settings.reviewer, &settings.advisor),
+                &settings.state.helpers,
+                (&settings.state.reviewer, &settings.state.advisor),
                 on_change,
             ),
         ],
         Section::Projects => vec![projects_section(
-            &settings.projects,
-            &settings.reviewer,
-            &settings.test_command,
+            &settings.state.projects,
+            &settings.state.reviewer,
+            &settings.state.test_command,
             on_change,
         )],
         Section::NewThreads => vec![new_threads_section(settings, on_change)],
         Section::ToolRules => vec![tool_rules_section(
-            &settings.tool_rules,
-            &settings.tool_name,
+            &settings.state.tool_rules,
+            &settings.state.tool_name,
             on_change,
         )],
         Section::Notices => vec![notices_section(&settings.notices, on_change)],
@@ -261,7 +263,7 @@ fn chosen_section(settings: &Settings, on_change: &OnChange) -> Vec<Div> {
             effort_colors_section(settings, on_change),
         ],
         Section::Terminal => vec![terminal_section(settings, on_change)],
-        Section::DeletedThreads => vec![deleted_section(&settings.deleted, on_change)],
+        Section::DeletedThreads => vec![deleted_section(&settings.state.deleted_chats, on_change)],
         Section::Shortcuts => vec![shortcuts_section()],
     }
 }
@@ -304,7 +306,7 @@ fn new_threads_section(settings: &Settings, on_change: &OnChange) -> Div {
     let providers = Provider::ALL.into_iter().map(|provider| {
         option_button(
             ("provider", provider as usize),
-            provider == settings.model.subscription,
+            provider == settings.defaults.model.subscription,
             div()
                 .flex()
                 .items_center()
@@ -315,8 +317,8 @@ fn new_threads_section(settings: &Settings, on_change: &OnChange) -> Div {
         .on_click(on_pick(on_change, Change::Model(provider.default_model())))
         .into_any_element()
     });
-    let offered = settings.model.subscription.models();
-    let kept = (!offered.contains(&settings.model)).then_some(&settings.model);
+    let offered = settings.defaults.model.subscription.models();
+    let kept = (!offered.contains(&settings.defaults.model)).then_some(&settings.defaults.model);
     let models = offered
         .iter()
         .chain(kept)
@@ -325,7 +327,7 @@ fn new_threads_section(settings: &Settings, on_change: &OnChange) -> Div {
             let maker_icon = (model.maker != model.subscription).then(|| model.maker.logo(12.));
             option_button(
                 ("model", index),
-                model == settings.model,
+                model == settings.defaults.model,
                 div()
                     .flex()
                     .items_center()
@@ -336,17 +338,19 @@ fn new_threads_section(settings: &Settings, on_change: &OnChange) -> Div {
             .on_click(on_pick(on_change, Change::Model(model)))
             .into_any_element()
         });
-    let efforts = Effort::offered(settings.model).iter().map(|&effort| {
-        option_button(
-            ("effort", effort as usize),
-            effort == settings.effort,
-            div().child(effort.name()),
-        )
-        .on_click(on_pick(on_change, Change::Effort(effort)))
-        .into_any_element()
-    });
-    let effort =
-        (!settings.model.efforts.is_empty()).then(|| row("Effort", "", segmented(efforts)));
+    let efforts = Effort::offered(settings.defaults.model)
+        .iter()
+        .map(|&effort| {
+            option_button(
+                ("effort", effort as usize),
+                effort == settings.defaults.effort(),
+                div().child(effort.name()),
+            )
+            .on_click(on_pick(on_change, Change::Effort(effort)))
+            .into_any_element()
+        });
+    let effort = (!settings.defaults.model.efforts.is_empty())
+        .then(|| row("Effort", "", segmented(efforts)));
     let agent = [
         row("Agent", "", segmented(providers)),
         row("Model", "", segmented(models)),
@@ -354,17 +358,20 @@ fn new_threads_section(settings: &Settings, on_change: &OnChange) -> Div {
     let rows = agent.into_iter().chain(effort).chain([
         row(
             "Permission",
-            settings.access.detail(settings.model.subscription),
-            permission_options(settings.access, on_change),
+            settings
+                .defaults
+                .access
+                .detail(settings.defaults.model.subscription),
+            permission_options(settings.defaults.access, on_change),
         ),
         row(
             "Plan first",
             access::PLAN_DETAIL,
             switch_button(
                 "plan",
-                settings.plan,
+                settings.defaults.plan,
                 on_change,
-                Change::Plan(!settings.plan),
+                Change::Plan(!settings.defaults.plan),
             ),
         ),
     ]);

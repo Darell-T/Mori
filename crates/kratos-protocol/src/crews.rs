@@ -7,7 +7,7 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::{ApprovalId, ContinuationId, QuestionId, Timestamp};
+use crate::{ApprovalId, ContinuationId, QuestionId, ThreadId, Timestamp};
 
 string_id!(
     #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -341,6 +341,15 @@ pub enum CrewRole {
     Orchestrator,
     Builder,
     Reviewer,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CrewMember {
+    pub run_id: CrewRunId,
+    pub role: CrewRole,
+    pub slot_id: RosterSlotId,
+    pub thread_id: ThreadId,
 }
 
 impl CrewRole {

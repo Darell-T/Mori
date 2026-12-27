@@ -29,17 +29,11 @@ use crate::{
         ago, button, checks_mark, checks_note, notice, now, outcome_mark, running_color, size,
         state_mark, state_name,
     },
-    refresh::Refresh,
+    refresh::{Reading, Refresh},
     theme, ui,
 };
 
 const BAR: f32 = 46.;
-
-enum Reading<T> {
-    Loading,
-    Failed(SharedString),
-    Read(T),
-}
 
 struct LoadedDetails {
     details: Details,
@@ -81,8 +75,8 @@ enum Prompt {
     ConfirmDelete(String),
 }
 
-impl<T> From<Result<T, CommandError>> for Reading<T> {
-    fn from(read: Result<T, CommandError>) -> Self {
+impl From<Result<Vec<Diff>, CommandError>> for Reading<Vec<Diff>> {
+    fn from(read: Result<Vec<Diff>, CommandError>) -> Self {
         match read {
             Ok(value) => Self::Read(value),
             Err(error) => Self::Failed(pulls::explain(&error).into()),

@@ -223,29 +223,28 @@ pub(crate) enum SaidKind {
     Review(Verdict),
 }
 
+impl SaidKind {
+    pub(crate) fn verdict(&self) -> Option<Verdict> {
+        match self {
+            Self::Review(verdict) => Some(*verdict),
+            Self::Comment { .. } => None,
+        }
+    }
+
+    pub(crate) fn delete_id(&self) -> Option<&str> {
+        match self {
+            Self::Comment { delete_id } => delete_id.as_deref(),
+            Self::Review(_) => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Said {
     pub(crate) author: String,
     pub(crate) body: String,
     pub(crate) when: String,
     pub(crate) kind: SaidKind,
-}
-
-impl Said {
-    pub(crate) fn verdict(&self) -> Option<Verdict> {
-        match self.kind {
-            SaidKind::Review(verdict) => Some(verdict),
-            SaidKind::Comment { .. } => None,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn delete_id(&self) -> Option<&str> {
-        match &self.kind {
-            SaidKind::Comment { delete_id } => delete_id.as_deref(),
-            SaidKind::Review(_) => None,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -852,7 +851,7 @@ mod tests {
         let said: Vec<(&str, Option<Verdict>)> = details
             .said
             .iter()
-            .map(|said| (said.body.as_str(), said.verdict()))
+            .map(|said| (said.body.as_str(), said.kind.verdict()))
             .collect();
         assert_eq!(
             said,
@@ -942,7 +941,11 @@ mod tests {
             ]
         }"#;
         let details = parse_details(json).expect("the pull request reads");
-        let ids: Vec<Option<&str>> = details.said.iter().map(Said::delete_id).collect();
+        let ids: Vec<Option<&str>> = details
+            .said
+            .iter()
+            .map(|said| said.kind.delete_id())
+            .collect();
         assert_eq!(
             ids,
             [Some("IC_mine"), None, None],

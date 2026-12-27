@@ -30,6 +30,7 @@ pub(super) struct Unfinished {
 
 const FRAMES: usize = 256;
 
+#[derive(Clone)]
 pub(super) struct EndingTurn {
     pub id: TurnId,
     pub stopped: bool,
@@ -37,6 +38,7 @@ pub(super) struct EndingTurn {
     pub context: Option<ContextUsage>,
 }
 
+#[derive(Clone)]
 pub(super) struct RecordedTurnEnd {
     pub turn: EndingTurn,
     pub outcome: TurnOutcome,
@@ -161,7 +163,7 @@ fn unfinished_codex_work(store: &mut Store) -> Result<BTreeMap<ThreadId, Unfinis
     let raw = unfinished_threads(store, Provider::Codex)?;
     let mut unfinished = BTreeMap::new();
     for (thread_id, recovery) in raw {
-        let running_turn = match recovery.running_turn {
+        let running_turn = match recovery.work.running_turn {
             Some(turn_id) => {
                 let changes = recorded_changes(store, &thread_id, &turn_id)?;
                 Some(SettlingTurn::InProgress(EndingTurn {
@@ -177,8 +179,8 @@ fn unfinished_codex_work(store: &mut Store) -> Result<BTreeMap<ThreadId, Unfinis
             thread_id,
             Unfinished {
                 running_turn,
-                sending: recovery.sending,
-                requests: recovery.requests,
+                sending: recovery.work.sending,
+                requests: recovery.work.requests,
             },
         );
     }

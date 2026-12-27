@@ -1,11 +1,11 @@
 use std::num::NonZeroU8;
 
 use kratos_crews::run::{
-    AgentState, AutoCheckEvent, AutoCheckStatus, BaseBranchCheck, BaseBranchEvent, BlockerStatus,
-    BoardPostId, BreakerTrip, BuilderQuestion, CrewMembers, CrewRules, CrewRun, CrewWork,
-    DecisionEvent, DecisionQuestion, EndEvent, EndReason, FindingId, LandingEvent, LandingStep,
-    NonEmpty, PartEvent, PartId, PartRun, PartState, Phase, PhaseEvent, PhaseSnapshot, PlanAnswer,
-    PlanEvent, PlanQuestion, PrNumber, ProposalId, Refused, RestartEvent, ReviewEvent,
+    AgentState, AgentWaitEvent, AutoCheckEvent, AutoCheckStatus, BaseBranchCheck, BaseBranchEvent,
+    BlockerStatus, BoardPostId, BreakerTrip, BuilderQuestion, CrewMembers, CrewRules, CrewRun,
+    CrewWork, DecisionEvent, DecisionQuestion, EndEvent, EndReason, FindingId, LandingEvent,
+    LandingStep, NonEmpty, PartEvent, PartId, PartRun, PartState, Phase, PhaseEvent, PhaseSnapshot,
+    PlanAnswer, PlanEvent, PlanQuestion, PrNumber, ProposalId, Refused, RestartEvent, ReviewEvent,
     ReviewerNeverAsks, RosterSlotId, Round, RoundLimit, RunEvent, RunState, UserRequestId, apply,
 };
 use kratos_protocol::{ApprovalId, QuestionId, Timestamp};
@@ -635,9 +635,11 @@ fn waiting_for_user_transitions_and_resolves_across_phases() {
     let plan = CrewRun::start(CrewMembers::OrchestratorBuilderAndReviewer, one());
     let plan_waiting = apply(
         &plan,
-        RunEvent::Phase(PhaseEvent::Plan(PlanEvent::UserInputRequested {
-            request: approval.clone(),
-        })),
+        RunEvent::Phase(PhaseEvent::Plan(PlanEvent::Wait(
+            AgentWaitEvent::UserInputRequested {
+                request: approval.clone(),
+            },
+        ))),
     )
     .unwrap();
     assert_eq!(
@@ -655,9 +657,11 @@ fn waiting_for_user_transitions_and_resolves_across_phases() {
     );
     let plan_both = apply(
         &plan_waiting,
-        RunEvent::Phase(PhaseEvent::Plan(PlanEvent::UserInputRequested {
-            request: question.clone(),
-        })),
+        RunEvent::Phase(PhaseEvent::Plan(PlanEvent::Wait(
+            AgentWaitEvent::UserInputRequested {
+                request: question.clone(),
+            },
+        ))),
     )
     .unwrap();
     assert_eq!(
@@ -670,17 +674,19 @@ fn waiting_for_user_transitions_and_resolves_across_phases() {
     assert_eq!(
         apply(
             &plan_both,
-            RunEvent::Phase(PhaseEvent::Plan(PlanEvent::UserInputResolved {
-                request: unknown
-            }))
+            RunEvent::Phase(PhaseEvent::Plan(PlanEvent::Wait(
+                AgentWaitEvent::UserInputResolved { request: unknown }
+            )))
         ),
         Err(Refused::InvalidTransition)
     );
     let plan_only_question = apply(
         &plan_both,
-        RunEvent::Phase(PhaseEvent::Plan(PlanEvent::UserInputResolved {
-            request: approval.clone(),
-        })),
+        RunEvent::Phase(PhaseEvent::Plan(PlanEvent::Wait(
+            AgentWaitEvent::UserInputResolved {
+                request: approval.clone(),
+            },
+        ))),
     )
     .unwrap();
     assert_eq!(
@@ -691,9 +697,9 @@ fn waiting_for_user_transitions_and_resolves_across_phases() {
     );
     let plan_running = apply(
         &plan_only_question,
-        RunEvent::Phase(PhaseEvent::Plan(PlanEvent::UserInputResolved {
-            request: question,
-        })),
+        RunEvent::Phase(PhaseEvent::Plan(PlanEvent::Wait(
+            AgentWaitEvent::UserInputResolved { request: question },
+        ))),
     )
     .unwrap();
     assert_eq!(plan_running, plan);
@@ -711,9 +717,9 @@ fn waiting_for_user_transitions_and_resolves_across_phases() {
         &building,
         RunEvent::Phase(PhaseEvent::Part {
             part_id: PartId::new("p1".to_owned()),
-            event: PartEvent::UserInputRequested {
+            event: PartEvent::Wait(AgentWaitEvent::UserInputRequested {
                 request: approval.clone(),
-            },
+            }),
         }),
     )
     .unwrap();
@@ -721,9 +727,9 @@ fn waiting_for_user_transitions_and_resolves_across_phases() {
         &builder_waiting,
         RunEvent::Phase(PhaseEvent::Part {
             part_id: PartId::new("p1".to_owned()),
-            event: PartEvent::UserInputResolved {
+            event: PartEvent::Wait(AgentWaitEvent::UserInputResolved {
                 request: approval.clone(),
-            },
+            }),
         }),
     )
     .unwrap();
@@ -739,16 +745,20 @@ fn waiting_for_user_transitions_and_resolves_across_phases() {
     );
     let reviewer_waiting = apply(
         &reviewing,
-        RunEvent::Phase(PhaseEvent::Review(ReviewEvent::UserInputRequested {
-            request: approval.clone(),
-        })),
+        RunEvent::Phase(PhaseEvent::Review(ReviewEvent::Wait(
+            AgentWaitEvent::UserInputRequested {
+                request: approval.clone(),
+            },
+        ))),
     )
     .unwrap();
     let reviewer_back = apply(
         &reviewer_waiting,
-        RunEvent::Phase(PhaseEvent::Review(ReviewEvent::UserInputResolved {
-            request: approval.clone(),
-        })),
+        RunEvent::Phase(PhaseEvent::Review(ReviewEvent::Wait(
+            AgentWaitEvent::UserInputResolved {
+                request: approval.clone(),
+            },
+        ))),
     )
     .unwrap();
     assert_eq!(reviewer_back, reviewing);
@@ -756,16 +766,20 @@ fn waiting_for_user_transitions_and_resolves_across_phases() {
     let deciding = run_deciding_round(1);
     let deciding_waiting = apply(
         &deciding,
-        RunEvent::Phase(PhaseEvent::Decision(DecisionEvent::UserInputRequested {
-            request: approval.clone(),
-        })),
+        RunEvent::Phase(PhaseEvent::Decision(DecisionEvent::Wait(
+            AgentWaitEvent::UserInputRequested {
+                request: approval.clone(),
+            },
+        ))),
     )
     .unwrap();
     let deciding_back = apply(
         &deciding_waiting,
-        RunEvent::Phase(PhaseEvent::Decision(DecisionEvent::UserInputResolved {
-            request: approval.clone(),
-        })),
+        RunEvent::Phase(PhaseEvent::Decision(DecisionEvent::Wait(
+            AgentWaitEvent::UserInputResolved {
+                request: approval.clone(),
+            },
+        ))),
     )
     .unwrap();
     assert_eq!(deciding_back, deciding);
@@ -777,16 +791,18 @@ fn waiting_for_user_transitions_and_resolves_across_phases() {
     );
     let landing_waiting = apply(
         &landing,
-        RunEvent::Phase(PhaseEvent::Landing(LandingEvent::UserInputRequested {
-            request: approval.clone(),
-        })),
+        RunEvent::Phase(PhaseEvent::Landing(LandingEvent::Wait(
+            AgentWaitEvent::UserInputRequested {
+                request: approval.clone(),
+            },
+        ))),
     )
     .unwrap();
     let landing_back = apply(
         &landing_waiting,
-        RunEvent::Phase(PhaseEvent::Landing(LandingEvent::UserInputResolved {
-            request: approval,
-        })),
+        RunEvent::Phase(PhaseEvent::Landing(LandingEvent::Wait(
+            AgentWaitEvent::UserInputResolved { request: approval },
+        ))),
     )
     .unwrap();
     assert_eq!(landing_back, landing);
@@ -1184,9 +1200,11 @@ fn paused_for_usage_limit_tracks_resume_mode_and_refuses_user_requests() {
     let run = CrewRun::start(CrewMembers::OrchestratorBuilderAndReviewer, one());
     let waiting = apply(
         &run,
-        RunEvent::Phase(PhaseEvent::Plan(PlanEvent::UsageLimitHit {
-            resume: UsageLimitResume::ResetTimeUnknown,
-        })),
+        RunEvent::Phase(PhaseEvent::Plan(PlanEvent::Wait(
+            AgentWaitEvent::UsageLimitHit {
+                resume: UsageLimitResume::ResetTimeUnknown,
+            },
+        ))),
     )
     .unwrap();
     assert_eq!(
@@ -1199,9 +1217,11 @@ fn paused_for_usage_limit_tracks_resume_mode_and_refuses_user_requests() {
     );
     let at_ts = apply(
         &waiting,
-        RunEvent::Phase(PhaseEvent::Plan(PlanEvent::UsageLimitHit {
-            resume: UsageLimitResume::At(ts()),
-        })),
+        RunEvent::Phase(PhaseEvent::Plan(PlanEvent::Wait(
+            AgentWaitEvent::UsageLimitHit {
+                resume: UsageLimitResume::At(ts()),
+            },
+        ))),
     )
     .unwrap();
     assert_eq!(
@@ -1215,9 +1235,11 @@ fn paused_for_usage_limit_tracks_resume_mode_and_refuses_user_requests() {
     let cont = ContinuationId::new("c-1".to_owned());
     let needs_you = apply(
         &at_ts,
-        RunEvent::Phase(PhaseEvent::Plan(PlanEvent::UsageLimitHit {
-            resume: UsageLimitResume::NeedsYou(cont.clone()),
-        })),
+        RunEvent::Phase(PhaseEvent::Plan(PlanEvent::Wait(
+            AgentWaitEvent::UsageLimitHit {
+                resume: UsageLimitResume::NeedsYou(cont.clone()),
+            },
+        ))),
     )
     .unwrap();
     assert_eq!(
@@ -1230,14 +1252,18 @@ fn paused_for_usage_limit_tracks_resume_mode_and_refuses_user_requests() {
     );
     let refused = apply(
         &needs_you,
-        RunEvent::Phase(PhaseEvent::Plan(PlanEvent::UserInputRequested {
-            request: UserRequestId::Approval(ApprovalId::new("a-1".to_owned())),
-        })),
+        RunEvent::Phase(PhaseEvent::Plan(PlanEvent::Wait(
+            AgentWaitEvent::UserInputRequested {
+                request: UserRequestId::Approval(ApprovalId::new("a-1".to_owned())),
+            },
+        ))),
     );
     assert_eq!(refused, Err(Refused::InvalidTransition));
     let resumed = apply(
         &needs_you,
-        RunEvent::Phase(PhaseEvent::Plan(PlanEvent::UsageLimitResumed)),
+        RunEvent::Phase(PhaseEvent::Plan(PlanEvent::Wait(
+            AgentWaitEvent::UsageLimitResumed,
+        ))),
     )
     .unwrap();
     assert_eq!(

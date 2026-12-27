@@ -31,29 +31,30 @@ fn waiting_line(event: &ThreadEventBody) -> Option<String> {
         ThreadEventBody::ApprovalRequested { approval } => {
             Some(format!("waiting for approval {}", approval.id))
         }
-        ThreadEventBody::CrewApprovalRequested { role, approval, .. } => Some(format!(
+        ThreadEventBody::CrewApprovalRequested { member, approval } => Some(format!(
             "crew {} waiting for approval {}",
-            role.as_str(),
+            member.role.as_str(),
             approval.id
         )),
         ThreadEventBody::QuestionAsked { question } => {
             Some(format!("waiting for an answer to question {}", question.id))
         }
-        ThreadEventBody::CrewQuestionAsked { role, question, .. } => Some(format!(
+        ThreadEventBody::CrewQuestionAsked { member, question } => Some(format!(
             "crew {} waiting for an answer to question {}",
-            role.as_str(),
+            member.role.as_str(),
             question.id
         )),
         ThreadEventBody::CrewContinuationChanged {
-            role, continuation, ..
+            member,
+            continuation,
         } => match &continuation.state {
             kratos_protocol::ContinuationState::AwaitingUser { why } => Some(format!(
                 "crew {} usage limit needs user: {why}",
-                role.as_str()
+                member.role.as_str()
             )),
             kratos_protocol::ContinuationState::Cancelled { reason } => Some(format!(
                 "crew {} usage limit continuation cancelled: {reason}",
-                role.as_str()
+                member.role.as_str()
             )),
             kratos_protocol::ContinuationState::Scheduled
             | kratos_protocol::ContinuationState::Sent { .. } => None,
@@ -216,14 +217,14 @@ mod tests {
             line(&paused).as_deref(),
             Some("paused: usage limit until 2026-10-30T12:00:00.000Z")
         );
-        let run_id = kratos_protocol::crews::CrewRunId::new("run-1".to_owned());
-        let slot_id = kratos_protocol::crews::RosterSlotId::new("builder".to_owned());
-        let thread_id = kratos_protocol::ThreadId::new("t-1".to_owned());
-        let crew_approval = ThreadEventBody::CrewApprovalRequested {
-            run_id: run_id.clone(),
+        let member = kratos_protocol::crews::CrewMember {
+            run_id: kratos_protocol::crews::CrewRunId::new("run-1".to_owned()),
             role: kratos_protocol::crews::CrewRole::Builder,
-            slot_id: slot_id.clone(),
-            thread_id: thread_id.clone(),
+            slot_id: kratos_protocol::crews::RosterSlotId::new("builder".to_owned()),
+            thread_id: kratos_protocol::ThreadId::new("t-1".to_owned()),
+        };
+        let crew_approval = ThreadEventBody::CrewApprovalRequested {
+            member: member.clone(),
             approval: Box::new(kratos_protocol::Approval {
                 id: kratos_protocol::ApprovalId::new("a-1".to_owned()),
                 turn_id: TurnId::new("turn".to_owned()),
@@ -240,10 +241,7 @@ mod tests {
             Some("crew builder waiting for approval a-1")
         );
         let crew_question = ThreadEventBody::CrewQuestionAsked {
-            run_id,
-            role: kratos_protocol::crews::CrewRole::Builder,
-            slot_id,
-            thread_id,
+            member,
             question: Box::new(kratos_protocol::Question {
                 id: kratos_protocol::QuestionId::new("q-1".to_owned()),
                 turn_id: TurnId::new("turn".to_owned()),

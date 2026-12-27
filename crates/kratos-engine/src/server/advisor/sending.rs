@@ -1,13 +1,14 @@
 use kratos_protocol::{
     AdviceWeight, Message, MessageId, MessageInput, MessageOrigin, RequiredText, ThreadId, TurnId,
 };
+use kratos_store::Enqueued;
 use uuid::Uuid;
 
 use super::super::helper_threads::helper_threads;
 use super::super::{ApiError, ServerState};
 use super::advice::{Advice, as_message};
 use crate::helper_threads::WorkGiver;
-use crate::providers::{ProviderError, Sent};
+use crate::providers::ProviderError;
 
 pub(super) async fn send(
     state: &ServerState,
@@ -28,8 +29,8 @@ pub(super) async fn send(
         )
         .await?;
     match sent {
-        Sent::Queued(_) | Sent::Existing(_) => Ok(message_id),
-        Sent::Full { .. } => Err(ApiError::conflict("Too many messages wait in this chat")),
+        Enqueued::Added(_) | Enqueued::Existing(_) => Ok(message_id),
+        Enqueued::Full { .. } => Err(ApiError::conflict("Too many messages wait in this chat")),
     }
 }
 

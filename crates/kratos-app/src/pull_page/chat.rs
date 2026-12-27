@@ -23,33 +23,11 @@ const BUBBLE_RADIUS: f32 = 16.;
 const TUCKED_RADIUS: f32 = 5.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MessageKind<'a> {
-    Comment { delete_id: Option<&'a str> },
-    Review(Verdict),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Message<'a> {
     author: &'a str,
     body: &'a str,
     when: &'a str,
-    kind: MessageKind<'a>,
-}
-
-impl<'a> Message<'a> {
-    fn verdict(self) -> Option<Verdict> {
-        match self.kind {
-            MessageKind::Review(verdict) => Some(verdict),
-            MessageKind::Comment { .. } => None,
-        }
-    }
-
-    fn delete_id(self) -> Option<&'a str> {
-        match self.kind {
-            MessageKind::Comment { delete_id } => delete_id,
-            MessageKind::Review(_) => None,
-        }
-    }
+    kind: &'a SaidKind,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,12 +76,7 @@ fn timeline<'a>(
                     author: &said.author,
                     body: &said.body,
                     when,
-                    kind: match kind {
-                        SaidKind::Comment { delete_id } => MessageKind::Comment {
-                            delete_id: delete_id.as_deref(),
-                        },
-                        SaidKind::Review(verdict) => MessageKind::Review(*verdict),
-                    },
+                    kind,
                 }),
             ),
         }
@@ -128,13 +101,13 @@ fn entries<'a>(pull: &'a PullRequest, details: &'a Details) -> Vec<Entry<'a>> {
         author: &pull.author,
         body: &details.description,
         when: &details.opened,
-        kind: MessageKind::Comment { delete_id: None },
+        kind: &SaidKind::Comment { delete_id: None },
     };
     let mut entries = vec![Entry::Run(vec![opening])];
     for (_, moment) in timeline(pull, details) {
         match (moment, entries.last_mut()) {
             (Ok(message), Some(Entry::Run(run)))
-                if matches!(message.kind, MessageKind::Comment { .. })
+                if matches!(message.kind, SaidKind::Comment { .. })
                     && run[0].author == message.author =>
             {
                 run.push(message);
@@ -226,7 +199,7 @@ impl PullPage {
         cx: &mut Context<Self>,
     ) -> Div {
         let head = run[0];
-        let verdict = head.verdict().map(verdict_words);
+        let verdict = head.kind.verdict().map(verdict_words);
         let mine = sender == Sender::Mine;
         let header = div()
             .flex()
@@ -264,6 +237,7 @@ impl PullPage {
                 markdown::render(message.body, (first + index, 0), scope)
             };
             let delete = message
+                .kind
                 .delete_id()
                 .map(|id| self.delete_control(id, first + index, cx));
             div()
@@ -635,7 +609,7 @@ mod tests {
         let Entry::Run(review) = &entries[3] else {
             panic!("the review is a run of its own");
         };
-        assert_eq!(review[0].verdict(), Some(Verdict::ChangesRequested));
+        assert_eq!(review[0].kind.verdict(), Some(Verdict::ChangesRequested));
     }
 
     #[test]

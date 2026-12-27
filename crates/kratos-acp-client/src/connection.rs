@@ -1,18 +1,15 @@
 use std::collections::HashMap;
-use std::ffi::OsString;
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
-use std::process::Stdio;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use kratos_process::output::Line;
-use kratos_process::{OwnedChild, StdoutReader, Transport, TransportLease, WriteQueue};
+use kratos_process::{ChildLaunch, StdoutReader, Transport, TransportLease, WriteQueue};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::PROTOCOL_VERSION;
@@ -29,11 +26,7 @@ const INTERNAL_ERROR: i64 = -32603;
 #[derive(Clone, Debug)]
 pub struct Launch {
     pub agent_name: String,
-    pub program: PathBuf,
-    pub args: Vec<OsString>,
-    pub cwd: PathBuf,
-    pub env_remove: Vec<OsString>,
-    pub env_set: Vec<(OsString, OsString)>,
+    pub child: ChildLaunch,
     pub request_timeout: Duration,
     pub close_timeout: Duration,
     pub max_line_bytes: usize,
@@ -44,11 +37,13 @@ impl Launch {
     pub fn new(agent_name: &str, program: PathBuf, cwd: PathBuf) -> Self {
         Self {
             agent_name: agent_name.to_owned(),
-            program,
-            cwd,
-            args: Vec::new(),
-            env_remove: Vec::new(),
-            env_set: Vec::new(),
+            child: ChildLaunch {
+                program,
+                args: Vec::new(),
+                cwd,
+                env_remove: Vec::new(),
+                env_set: Vec::new(),
+            },
             request_timeout: Duration::from_secs(30),
             close_timeout: Duration::from_secs(5),
             max_line_bytes: kratos_process::MAX_LINE_BYTES,
@@ -271,10 +266,10 @@ pub async fn connect(
     launch: Launch,
 ) -> Result<(Agent, mpsc::Receiver<Incoming>, Initialized), ConnectError> {
     let cannot_start = |source| ConnectError::Spawn {
-        program: launch.program.clone(),
+        program: launch.child.program.clone(),
         source,
     };
-    let child = spawn(&launch).map_err(cannot_start)?;
+    let child = launch.child.spawn().map_err(cannot_start)?;
     let (writer, writes) = mpsc::unbounded_channel();
     let (incoming_sender, incoming) = mpsc::channel(INCOMING_CAPACITY);
     let (transport, starter) = Transport::prepare();
@@ -320,23 +315,6 @@ pub async fn connect(
             Err(error)
         }
     }
-}
-
-fn spawn(launch: &Launch) -> io::Result<OwnedChild> {
-    let mut command = Command::new(&launch.program);
-    command
-        .args(&launch.args)
-        .current_dir(&launch.cwd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    for name in &launch.env_remove {
-        command.env_remove(name);
-    }
-    for (name, value) in &launch.env_set {
-        command.env(name, value);
-    }
-    OwnedChild::spawn(command)
 }
 
 impl Agent {

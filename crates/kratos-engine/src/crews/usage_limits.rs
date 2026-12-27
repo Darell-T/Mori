@@ -1,19 +1,24 @@
-use kratos_crews::run::{DecisionEvent, PartEvent, PhaseEvent, PlanEvent, ReviewEvent, RunEvent};
-use kratos_protocol::crews::{CrewFeedKind, PartId, UsageLimitResume};
+use kratos_crews::run::AgentWaitEvent;
+use kratos_protocol::crews::{CrewFeedKind, UsageLimitResume};
 use kratos_protocol::{
     Continuation, ContinuationState, PauseReason, ThreadEventBody, ThreadId, Timestamp,
 };
 
-use crate::crews::agent_waits::{ActiveAgentWait, SINGLE_PART_ID, current_agent_wait};
+use crate::crews::agent_waits::{ActiveAgentWait, current_agent_wait, wait_event};
 use crate::crews::runner::{CrewRunContext, CrewRunnerError, append_feed_entry, transition};
-use crate::crews::turns::{RoleSession, TurnContext, TurnPhase};
+use crate::crews::turns::{RoleSession, TurnContext};
 
 pub(super) async fn resume_after_limit_if_needed(
     turn: &TurnContext<'_>,
 ) -> Result<(), CrewRunnerError> {
     let wait = current_agent_wait(turn).await?;
     if matches!(wait, ActiveAgentWait::PausedForUsageLimit(_)) {
-        transition(turn.ctx, turn.run_id, limit_resumed_event(turn.phase)).await?;
+        transition(
+            turn.ctx,
+            turn.run_id,
+            wait_event(turn.phase, AgentWaitEvent::UsageLimitResumed),
+        )
+        .await?;
     }
     Ok(())
 }
@@ -37,9 +42,11 @@ async fn apply_continuation_state(
             transition(
                 turn.ctx,
                 turn.run_id,
-                limit_hit_event(
+                wait_event(
                     turn.phase,
-                    UsageLimitResume::from_reset_time(continuation.resets_at.clone()),
+                    AgentWaitEvent::UsageLimitHit {
+                        resume: UsageLimitResume::from_reset_time(continuation.resets_at.clone()),
+                    },
                 ),
             )
             .await?;
@@ -64,7 +71,12 @@ async fn record_continuation_awaiting_user(
     transition(
         turn.ctx,
         turn.run_id,
-        limit_hit_event(turn.phase, UsageLimitResume::NeedsYou(continuation_id)),
+        wait_event(
+            turn.phase,
+            AgentWaitEvent::UsageLimitHit {
+                resume: UsageLimitResume::NeedsYou(continuation_id),
+            },
+        ),
     )
     .await?;
     append_feed_entry(
@@ -92,7 +104,12 @@ async fn record_continuation_cancelled(
         ActiveAgentWait::PausedForUsageLimit(UsageLimitResume::NeedsYou(ref id))
             if id == continuation_id
     ) {
-        transition(turn.ctx, turn.run_id, limit_resumed_event(turn.phase)).await?;
+        transition(
+            turn.ctx,
+            turn.run_id,
+            wait_event(turn.phase, AgentWaitEvent::UsageLimitResumed),
+        )
+        .await?;
     }
     append_feed_entry(
         turn.ctx,
@@ -117,10 +134,7 @@ async fn surface_continuation_on_crew(
         return Ok(());
     }
     let event = ThreadEventBody::CrewContinuationChanged {
-        run_id: turn.run_id.clone(),
-        role: session.assignment.role,
-        slot_id: session.assignment.slot_id.clone(),
-        thread_id: session.thread_id.clone(),
+        member: session.member(turn.run_id),
         continuation: Box::new(continuation),
     };
     turn.ctx
@@ -143,7 +157,12 @@ pub(super) async fn handle_thread_paused(
         transition(
             turn.ctx,
             turn.run_id,
-            limit_hit_event(turn.phase, UsageLimitResume::from_reset_time(resets_at)),
+            wait_event(
+                turn.phase,
+                AgentWaitEvent::UsageLimitHit {
+                    resume: UsageLimitResume::from_reset_time(resets_at),
+                },
+            ),
         )
         .await?;
     }
@@ -180,32 +199,6 @@ pub(super) async fn paused_for_usage_limit(
     }
 }
 
-pub(super) fn limit_hit_event(phase: TurnPhase, resume: UsageLimitResume) -> RunEvent {
-    let phase_event = match phase {
-        TurnPhase::Plan => PhaseEvent::Plan(PlanEvent::UsageLimitHit { resume }),
-        TurnPhase::Builder => PhaseEvent::Part {
-            part_id: PartId::new(SINGLE_PART_ID.to_owned()),
-            event: PartEvent::UsageLimitHit { resume },
-        },
-        TurnPhase::Review => PhaseEvent::Review(ReviewEvent::UsageLimitHit { resume }),
-        TurnPhase::Decision => PhaseEvent::Decision(DecisionEvent::UsageLimitHit { resume }),
-    };
-    RunEvent::Phase(phase_event)
-}
-
-pub(super) fn limit_resumed_event(phase: TurnPhase) -> RunEvent {
-    let phase_event = match phase {
-        TurnPhase::Plan => PhaseEvent::Plan(PlanEvent::UsageLimitResumed),
-        TurnPhase::Builder => PhaseEvent::Part {
-            part_id: PartId::new(SINGLE_PART_ID.to_owned()),
-            event: PartEvent::UsageLimitResumed,
-        },
-        TurnPhase::Review => PhaseEvent::Review(ReviewEvent::UsageLimitResumed),
-        TurnPhase::Decision => PhaseEvent::Decision(DecisionEvent::UsageLimitResumed),
-    };
-    RunEvent::Phase(phase_event)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -216,7 +209,7 @@ mod tests {
     use crate::crews::agent_waits::active_agent_wait;
     use crate::crews::prompts::RepoRules;
     use crate::crews::test_support::{create_test_thread, sample_role, seed_run, test_context};
-    use crate::crews::turns::{ResumeContext, handle_turn_completed};
+    use crate::crews::turns::{ResumeContext, TurnPhase, handle_turn_completed};
 
     #[tokio::test]
     async fn turn_completed_after_paused_for_usage_limit_keeps_waiting_without_error() {

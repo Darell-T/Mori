@@ -16,7 +16,7 @@ use crate::crews::contract_change::wait_for_contract_answer;
 use crate::crews::decide_step::run_decide_step;
 use crate::crews::folders::{BuilderWorktree, CrewFolderError, CrewFolders, RunFolder};
 use crate::crews::plan_step::run_plan_step;
-use crate::crews::prompts::{RepoRules, RosterMemberSummary};
+use crate::crews::prompts::RepoRules;
 use crate::crews::review_step::run_review_step;
 use crate::crews::setup::prepare_run;
 use crate::crews::steps::{CrewStep, StepStart, saved_step};
@@ -124,7 +124,7 @@ pub(super) struct CrewSetup {
     pub(super) builder_worktree: BuilderWorktree,
     pub(super) folders: CrewFolders,
     pub(super) rules: RepoRules,
-    pub(super) roster: Vec<RosterMemberSummary>,
+    pub(super) roster: Vec<RoleAssignment>,
     pub(super) members: CrewMembersRuntime,
 }
 

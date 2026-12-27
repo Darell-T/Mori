@@ -574,7 +574,7 @@ async fn a_malformed_submit_review_gets_one_retry_then_fails() {
     assert_eq!(second.0["retriesRemaining"], 0);
 
     let event = events.recv().await.unwrap();
-    assert_eq!(event.role, CrewRole::Reviewer);
+    assert_eq!(event.member.role, CrewRole::Reviewer);
     assert!(matches!(
         event.action,
         CrewToolAction::MalformedFailed { ref tool, .. } if tool == "submit_review"

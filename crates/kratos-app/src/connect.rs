@@ -9,7 +9,7 @@ use gpui::{
 
 use crate::{
     agent_check::{Connection, Readiness, Step, offered},
-    menu,
+    menu::{self, MenuState},
     motion::Presence,
     provider::Provider,
     shell::RunMode,
@@ -103,12 +103,6 @@ impl Agent {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum List {
-    Closed,
-    Open,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum Pointer {
     Away,
     OverCards,
@@ -118,7 +112,7 @@ pub(crate) struct ConnectAgents {
     agents: Vec<Agent>,
     look: Look,
     picked: Provider,
-    list: List,
+    list: MenuState,
     pointer: Pointer,
     spread: Presence,
     cards: FocusHandle,
@@ -139,7 +133,7 @@ impl ConnectAgents {
             agents: Vec::new(),
             look,
             picked: Provider::default(),
-            list: List::Closed,
+            list: MenuState::Closed,
             pointer: Pointer::Away,
             spread: Presence::new(false),
             cards: cx.focus_handle().tab_index(0).tab_stop(true),
@@ -221,7 +215,7 @@ impl ConnectAgents {
     }
 
     pub(crate) fn start(&mut self, provider: Provider, cx: &mut Context<Self>) {
-        self.list = List::Closed;
+        self.list = MenuState::Closed;
         let set_up = self
             .agents
             .iter()
@@ -296,14 +290,14 @@ impl ConnectAgents {
             [] => {}
             [agent] => self.start(agent.connection.provider, cx),
             _ => {
-                self.list = List::Open;
+                self.list = MenuState::Open;
                 cx.notify();
             }
         }
     }
 
     fn close(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.list = List::Closed;
+        self.list = MenuState::Closed;
         let by_keyboard = event.click_count == 0;
         if by_keyboard {
             window.focus(&self.cards, cx);
@@ -313,7 +307,7 @@ impl ConnectAgents {
 
     fn spread(&mut self, window: &mut Window, cx: &App) -> f32 {
         let focused = self.cards.is_focused(window) && window.last_input_was_keyboard();
-        let fanned = focused || self.pointer == Pointer::OverCards || self.list == List::Open;
+        let fanned = focused || self.pointer == Pointer::OverCards || self.list == MenuState::Open;
         self.spread.set_visible(fanned);
         match (cx.reduce_motion(), fanned) {
             (true, true) => 1.,
@@ -363,7 +357,7 @@ impl Render for ConnectAgents {
             .map(|agent| agent.connection.provider)
             .collect();
         if shown.is_empty() {
-            self.list = List::Closed;
+            self.list = MenuState::Closed;
             self.pointer = Pointer::Away;
             return div().into_any_element();
         }
@@ -411,7 +405,7 @@ impl Render for ConnectAgents {
                                 })),
                                 _ => menu::opens_menu(
                                     cards,
-                                    self.list == List::Open,
+                                    self.list == MenuState::Open,
                                     &self.rows,
                                     open,
                                 ),
@@ -423,7 +417,7 @@ impl Render for ConnectAgents {
                                     .child(card(*provider, tilt(index)))
                             })),
                     )
-                    .when(self.list == List::Open, |cards| {
+                    .when(self.list == MenuState::Open, |cards| {
                         cards.child(self.list(width, cx))
                     }),
             )

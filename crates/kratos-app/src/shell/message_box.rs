@@ -9,11 +9,10 @@ use super::{
 use crate::{
     access::Access,
     agent::Turn,
-    environment::WorktreeChoice,
     git::RepoState,
     side_panel::PanelTab,
     terminal_panel::TerminalEvent,
-    threads::{Entry, Place},
+    threads::{Entry, Place, ProjectPlace},
 };
 
 const LONG: &str = "Write a very short plan to add a docstring to the module and ask questions first, \
@@ -325,7 +324,7 @@ fn sending_turns_the_blocks_into_the_working_icon(cx: &mut TestAppContext) {
                 worktrees: Vec::new(),
             };
             let folder = "C:/work/temp-checker".into();
-            environment.show_repo(folder, repo, WorktreeChoice::NewWorktree, cx);
+            environment.show_repo(folder, repo, ProjectPlace::NewWorktree, cx);
         });
     });
     type_and_see("Fix it", &shell, cx);

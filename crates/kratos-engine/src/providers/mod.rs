@@ -23,8 +23,8 @@ pub use agent::{AgentSearch, FindSettings, Providers};
 pub use paths::ProtectedFolders;
 
 use kratos_protocol::{
-    AccessLimit, AgentItem, ApprovalId, ContextUsage, LiveUpdate, Message, MessageId,
-    MessageOrigin, Permission, Place, Provider, QuestionId, ThreadId, TurnId,
+    AccessLimit, AgentItem, ApprovalId, ContextUsage, LiveUpdate, MessageId, MessageOrigin,
+    Permission, Place, Provider, QuestionId, ThreadId, TurnId,
 };
 use kratos_store::{ProviderThread, StoreError};
 
@@ -113,13 +113,6 @@ pub(crate) enum Continued {
     NotOpen,
     NotYet(String),
     NeedsUser(String),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Sent {
-    Queued(Message),
-    Existing(Message),
-    Full { pending: usize },
 }
 
 #[derive(Debug, thiserror::Error)]

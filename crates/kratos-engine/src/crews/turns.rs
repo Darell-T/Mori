@@ -1,24 +1,25 @@
 use std::path::Path;
 
 use futures_util::StreamExt;
-use kratos_protocol::crews::{CrewRole, CrewRunId, UsageLimitResume};
+use kratos_crews::run::AgentWaitEvent;
+use kratos_protocol::crews::{CrewMember, CrewRole, CrewRunId, UsageLimitResume};
 use kratos_protocol::{
     Effort, MessageId, MessageInput, MessageOrigin, Provider, RequiredText, Seq, ThreadEventBody,
     ThreadId, TurnOutcome,
 };
 use kratos_store::StoreError;
 
-use crate::crews::agent_waits::{ActiveAgentWait, current_agent_wait};
+use crate::crews::agent_waits::{ActiveAgentWait, current_agent_wait, wait_event};
 use crate::crews::prompts;
-use crate::crews::prompts::{RepoRules, RosterMemberSummary};
+use crate::crews::prompts::RepoRules;
 use crate::crews::runner::{
     CrewRunContext, CrewRunnerError, RoleAssignment, StepResult, stop_run_on_error, transition,
 };
 use crate::crews::steps::RoleReport;
 use crate::crews::tools::{CrewToolAction, RunToolReceiver};
 use crate::crews::usage_limits::{
-    LimitPause, handle_continuation_changed, handle_thread_paused, limit_hit_event,
-    limit_resumed_event, paused_for_usage_limit, resume_after_limit_if_needed,
+    LimitPause, handle_continuation_changed, handle_thread_paused, paused_for_usage_limit,
+    resume_after_limit_if_needed,
 };
 use crate::crews::user_requests::{drain_unclosed_user_requests, handle_user_input_event};
 
@@ -47,6 +48,15 @@ impl RoleSession {
         }
     }
 
+    pub(super) fn member(&self, run_id: &CrewRunId) -> CrewMember {
+        CrewMember {
+            run_id: run_id.clone(),
+            role: self.assignment.role,
+            slot_id: self.assignment.slot_id.clone(),
+            thread_id: self.thread_id.clone(),
+        }
+    }
+
     fn mark_active(&mut self) -> RoleStarted {
         let previous = self.started;
         self.started = RoleStarted::Active;
@@ -58,7 +68,7 @@ pub(super) struct ResumeContext<'a> {
     pub(super) user_prompt: &'a str,
     pub(super) rules: &'a RepoRules,
     pub(super) plan_path: &'a Path,
-    pub(super) roster: &'a [RosterMemberSummary],
+    pub(super) roster: &'a [RoleAssignment],
     pub(super) round_prompt: &'a str,
 }
 
@@ -245,7 +255,12 @@ async fn handle_thread_resumed(
     }
     sync_role_session(turn.ctx, session).await?;
     if matches!(wait, ActiveAgentWait::PausedForUsageLimit(_)) {
-        transition(turn.ctx, turn.run_id, limit_resumed_event(turn.phase)).await?;
+        transition(
+            turn.ctx,
+            turn.run_id,
+            wait_event(turn.phase, AgentWaitEvent::UsageLimitResumed),
+        )
+        .await?;
     }
     let text = build_resume_text(turn, session).await?;
     send_role_message(turn.ctx, session, &text).await
@@ -310,7 +325,12 @@ pub(super) async fn handle_turn_completed(
         transition(
             turn.ctx,
             turn.run_id,
-            limit_hit_event(turn.phase, UsageLimitResume::from_reset_time(resets_at)),
+            wait_event(
+                turn.phase,
+                AgentWaitEvent::UsageLimitHit {
+                    resume: UsageLimitResume::from_reset_time(resets_at),
+                },
+            ),
         )
         .await?;
         return Ok(None);
@@ -324,7 +344,7 @@ fn drain_tool_events(
     actions: &mut Vec<CrewToolAction>,
 ) {
     while let Ok(event) = receiver.try_recv() {
-        if event.thread_id == *thread_id {
+        if event.member.thread_id == *thread_id {
             actions.push(event.action);
         }
     }
@@ -371,7 +391,7 @@ pub(super) async fn sync_role_session(
 pub(super) async fn refresh_roster(
     ctx: &CrewRunContext,
     run_id: &CrewRunId,
-    roster: &mut [RosterMemberSummary],
+    roster: &mut [RoleAssignment],
 ) -> Result<(), CrewRunnerError> {
     let lookup = run_id.clone();
     let members = ctx
@@ -410,7 +430,7 @@ pub(super) fn role_turn_text(
     prompt: &str,
     rules: &RepoRules,
     plan_path: &Path,
-    roster: &[RosterMemberSummary],
+    roster: &[RoleAssignment],
     round_prompt: String,
 ) -> String {
     match session.mark_active() {
@@ -451,7 +471,6 @@ mod tests {
     use kratos_protocol::crews::RosterSlotId;
     use kratos_store::NewCrewMember;
 
-    use crate::crews::setup::roster_summary;
     use crate::crews::test_support::{create_test_thread, sample_role, seed_run, test_context};
 
     #[tokio::test]
@@ -517,7 +536,7 @@ mod tests {
                 effort: Effort::Low,
             },
         );
-        let mut roster = vec![roster_summary(&session.assignment)];
+        let mut roster = vec![session.assignment.clone()];
 
         sync_role_session(&ctx, &mut session).await.unwrap();
         refresh_roster(&ctx, &run_id, &mut roster).await.unwrap();

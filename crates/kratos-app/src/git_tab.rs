@@ -16,7 +16,7 @@ use crate::{
     motion::Glide,
     open_in::OpenIn,
     pulls,
-    refresh::Refresh,
+    refresh::{Reading, Refresh},
     ui,
 };
 
@@ -47,7 +47,7 @@ pub(crate) struct GitTab {
 
 struct ProjectChanges {
     folder: PathBuf,
-    read: Reading,
+    read: Reading<Snapshot>,
     reading: Refresh,
     open: Option<OpenChange>,
     unfinished: Unfinished,
@@ -122,12 +122,6 @@ impl CommitForm {
             }
         });
     }
-}
-
-enum Reading {
-    Loading,
-    Failed(SharedString),
-    Read(Snapshot),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

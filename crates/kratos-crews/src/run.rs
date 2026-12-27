@@ -24,11 +24,16 @@ pub enum PlanAnswer {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PlanEvent {
+pub enum AgentWaitEvent {
     UsageLimitHit { resume: UsageLimitResume },
     UsageLimitResumed,
     UserInputRequested { request: UserRequestId },
     UserInputResolved { request: UserRequestId },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlanEvent {
+    Wait(AgentWaitEvent),
     AskQuestion(PlanQuestion),
     AnswerQuestion(PlanAnswer),
     Ready,
@@ -46,10 +51,7 @@ pub enum BaseBranchEvent {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PartEvent {
     Started,
-    UsageLimitHit { resume: UsageLimitResume },
-    UsageLimitResumed,
-    UserInputRequested { request: UserRequestId },
-    UserInputResolved { request: UserRequestId },
+    Wait(AgentWaitEvent),
     AskQuestion(BuilderQuestion),
     AnswerQuestion,
     ReadyForMergeCheck,
@@ -66,25 +68,13 @@ pub enum AutoCheckEvent {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReviewEvent {
-    UsageLimitHit { resume: UsageLimitResume },
-    UsageLimitResumed,
-    UserInputRequested { request: UserRequestId },
-    UserInputResolved { request: UserRequestId },
+    Wait(AgentWaitEvent),
     Submitted,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DecisionEvent {
-    UsageLimitHit {
-        resume: UsageLimitResume,
-    },
-    UsageLimitResumed,
-    UserInputRequested {
-        request: UserRequestId,
-    },
-    UserInputResolved {
-        request: UserRequestId,
-    },
+    Wait(AgentWaitEvent),
     AskQuestion(DecisionQuestion),
     AnswerQuestion,
     AskReviewer,
@@ -102,10 +92,7 @@ pub enum LandingEvent {
     MainUpdateConflict,
     MainUpdateNeedsKeepTestAnswer,
     MainUpdateReady,
-    UsageLimitHit { resume: UsageLimitResume },
-    UsageLimitResumed,
-    UserInputRequested { request: UserRequestId },
-    UserInputResolved { request: UserRequestId },
+    Wait(AgentWaitEvent),
     AskQuestion(BuilderQuestion),
     AnswerQuestion,
     ConflictResolved,
@@ -618,35 +605,12 @@ fn apply_writing_plan(
     event: PlanEvent,
 ) -> Result<CrewWork, Refused> {
     let phase = match event {
-        PlanEvent::UsageLimitHit { resume } => Phase::WritingPlan(pause_agent(agent, resume)?),
-        PlanEvent::UsageLimitResumed => Phase::WritingPlan(resume_agent(agent)?),
-        PlanEvent::UserInputRequested { request } => {
-            Phase::WritingPlan(wait_for_user(agent, request)?)
-        }
-        PlanEvent::UserInputResolved { request } => {
-            Phase::WritingPlan(resolve_user_input(agent, &request)?)
-        }
-        other @ (PlanEvent::AskQuestion(_) | PlanEvent::AnswerQuestion(_) | PlanEvent::Ready) => {
-            apply_plan_step(members, agent, other)?
-        }
+        PlanEvent::Wait(wait) => Phase::WritingPlan(apply_wait(agent, wait)?),
+        PlanEvent::AskQuestion(question) => apply_plan_question(members, agent, question)?,
+        PlanEvent::AnswerQuestion(answer) => apply_plan_answer(agent, answer)?,
+        PlanEvent::Ready => apply_plan_ready(members, agent)?,
     };
     Ok(CrewWork::InPhase(phase))
-}
-
-fn apply_plan_step(
-    members: CrewMembers,
-    agent: &AgentState<PlanQuestion>,
-    event: PlanEvent,
-) -> Result<Phase, Refused> {
-    match event {
-        PlanEvent::AskQuestion(question) => apply_plan_question(members, agent, question),
-        PlanEvent::AnswerQuestion(answer) => apply_plan_answer(agent, answer),
-        PlanEvent::Ready => apply_plan_ready(members, agent),
-        PlanEvent::UsageLimitHit { .. }
-        | PlanEvent::UsageLimitResumed
-        | PlanEvent::UserInputRequested { .. }
-        | PlanEvent::UserInputResolved { .. } => Err(Refused::InvalidTransition),
-    }
 }
 
 fn apply_plan_question(
@@ -800,10 +764,7 @@ fn apply_part_state(state: &PartState, event: PartEvent) -> Result<PartState, Re
             | PartState::CheckingBeforeMerge
             | PartState::MergedIntoCrewBranch,
             PartEvent::Started
-            | PartEvent::UsageLimitHit { .. }
-            | PartEvent::UsageLimitResumed
-            | PartEvent::UserInputRequested { .. }
-            | PartEvent::UserInputResolved { .. }
+            | PartEvent::Wait(_)
             | PartEvent::AskQuestion(_)
             | PartEvent::AnswerQuestion
             | PartEvent::ReadyForMergeCheck
@@ -819,10 +780,7 @@ fn apply_builder_agent_part(
     event: PartEvent,
 ) -> Result<AgentState<BuilderQuestion>, Refused> {
     match event {
-        PartEvent::UsageLimitHit { resume } => pause_agent(agent, resume),
-        PartEvent::UsageLimitResumed => resume_agent(agent),
-        PartEvent::UserInputRequested { request } => wait_for_user(agent, request),
-        PartEvent::UserInputResolved { request } => resolve_user_input(agent, &request),
+        PartEvent::Wait(wait) => apply_wait(agent, wait),
         PartEvent::AskQuestion(question) => ask_agent(agent, question),
         PartEvent::AnswerQuestion => answer_agent(agent),
         PartEvent::Started
@@ -936,28 +894,12 @@ fn apply_reviewing(
             }
         }
         ReviewEvent::Submitted => return Err(Refused::InvalidTransition),
-        other @ (ReviewEvent::UsageLimitHit { .. }
-        | ReviewEvent::UsageLimitResumed
-        | ReviewEvent::UserInputRequested { .. }
-        | ReviewEvent::UserInputResolved { .. }) => Phase::Reviewing {
+        ReviewEvent::Wait(wait) => Phase::Reviewing {
             round,
-            reviewer: apply_reviewer_wait(reviewer, other)?,
+            reviewer: apply_wait(reviewer, wait)?,
         },
     };
     Ok(CrewWork::InPhase(phase))
-}
-
-fn apply_reviewer_wait(
-    reviewer: &AgentState<ReviewerNeverAsks>,
-    event: ReviewEvent,
-) -> Result<AgentState<ReviewerNeverAsks>, Refused> {
-    match event {
-        ReviewEvent::UsageLimitHit { resume } => pause_agent(reviewer, resume),
-        ReviewEvent::UsageLimitResumed => resume_agent(reviewer),
-        ReviewEvent::UserInputRequested { request } => wait_for_user(reviewer, request),
-        ReviewEvent::UserInputResolved { request } => resolve_user_input(reviewer, &request),
-        ReviewEvent::Submitted => Err(Refused::InvalidTransition),
-    }
 }
 
 fn apply_deciding(
@@ -981,10 +923,7 @@ fn apply_deciding(
                 reviewer: AgentState::Running,
             }))
         }
-        other @ (DecisionEvent::UsageLimitHit { .. }
-        | DecisionEvent::UsageLimitResumed
-        | DecisionEvent::UserInputRequested { .. }
-        | DecisionEvent::UserInputResolved { .. }
+        other @ (DecisionEvent::Wait(_)
         | DecisionEvent::AskReviewer
         | DecisionEvent::AnswerQuestion) => Ok(CrewWork::InPhase(Phase::DecidingAfterReview {
             round,
@@ -998,10 +937,7 @@ fn apply_decision_agent(
     event: DecisionEvent,
 ) -> Result<AgentState<DecisionQuestion>, Refused> {
     match event {
-        DecisionEvent::UsageLimitHit { resume } => pause_agent(decider, resume),
-        DecisionEvent::UsageLimitResumed => resume_agent(decider),
-        DecisionEvent::UserInputRequested { request } => wait_for_user(decider, request),
-        DecisionEvent::UserInputResolved { request } => resolve_user_input(decider, &request),
+        DecisionEvent::Wait(wait) => apply_wait(decider, wait),
         DecisionEvent::AnswerQuestion => answer_agent(decider),
         DecisionEvent::AskQuestion(_)
         | DecisionEvent::AskReviewer
@@ -1095,10 +1031,7 @@ fn apply_updating_from_main(event: LandingEvent) -> Result<CrewWork, Refused> {
             LandingStep::AskingWhetherToKeepFinishLineTest,
         ))),
         LandingEvent::MainUpdateReady => Ok(CrewWork::Finished),
-        LandingEvent::UsageLimitHit { .. }
-        | LandingEvent::UsageLimitResumed
-        | LandingEvent::UserInputRequested { .. }
-        | LandingEvent::UserInputResolved { .. }
+        LandingEvent::Wait(_)
         | LandingEvent::AskQuestion(_)
         | LandingEvent::AnswerQuestion
         | LandingEvent::ConflictResolved
@@ -1119,10 +1052,7 @@ fn apply_fixing_conflict(
         other @ (LandingEvent::MainUpdateConflict
         | LandingEvent::MainUpdateNeedsKeepTestAnswer
         | LandingEvent::MainUpdateReady
-        | LandingEvent::UsageLimitHit { .. }
-        | LandingEvent::UsageLimitResumed
-        | LandingEvent::UserInputRequested { .. }
-        | LandingEvent::UserInputResolved { .. }
+        | LandingEvent::Wait(_)
         | LandingEvent::AskQuestion(_)
         | LandingEvent::AnswerQuestion
         | LandingEvent::ConflictResolved
@@ -1144,10 +1074,7 @@ fn apply_keep_test_answer(event: LandingEvent) -> Result<CrewWork, Refused> {
         LandingEvent::MainUpdateConflict
         | LandingEvent::MainUpdateNeedsKeepTestAnswer
         | LandingEvent::MainUpdateReady
-        | LandingEvent::UsageLimitHit { .. }
-        | LandingEvent::UsageLimitResumed
-        | LandingEvent::UserInputRequested { .. }
-        | LandingEvent::UserInputResolved { .. }
+        | LandingEvent::Wait(_)
         | LandingEvent::AskQuestion(_)
         | LandingEvent::AnswerQuestion
         | LandingEvent::ConflictResolved
@@ -1166,10 +1093,7 @@ fn apply_fitting_test(
         other @ (LandingEvent::MainUpdateConflict
         | LandingEvent::MainUpdateNeedsKeepTestAnswer
         | LandingEvent::MainUpdateReady
-        | LandingEvent::UsageLimitHit { .. }
-        | LandingEvent::UsageLimitResumed
-        | LandingEvent::UserInputRequested { .. }
-        | LandingEvent::UserInputResolved { .. }
+        | LandingEvent::Wait(_)
         | LandingEvent::AskQuestion(_)
         | LandingEvent::AnswerQuestion
         | LandingEvent::ConflictResolved
@@ -1186,10 +1110,7 @@ fn apply_builder_agent_landing(
     event: LandingEvent,
 ) -> Result<AgentState<BuilderQuestion>, Refused> {
     match event {
-        LandingEvent::UsageLimitHit { resume } => pause_agent(agent, resume),
-        LandingEvent::UsageLimitResumed => resume_agent(agent),
-        LandingEvent::UserInputRequested { request } => wait_for_user(agent, request),
-        LandingEvent::UserInputResolved { request } => resolve_user_input(agent, &request),
+        LandingEvent::Wait(wait) => apply_wait(agent, wait),
         LandingEvent::AskQuestion(question) => ask_agent(agent, question),
         LandingEvent::AnswerQuestion => answer_agent(agent),
         LandingEvent::MainUpdateConflict
@@ -1199,6 +1120,18 @@ fn apply_builder_agent_landing(
         | LandingEvent::KeepFinishLineTest
         | LandingEvent::DropFinishLineTest
         | LandingEvent::FinishLineTestFitted => Err(Refused::InvalidTransition),
+    }
+}
+
+fn apply_wait<Q: Clone>(
+    agent: &AgentState<Q>,
+    event: AgentWaitEvent,
+) -> Result<AgentState<Q>, Refused> {
+    match event {
+        AgentWaitEvent::UsageLimitHit { resume } => pause_agent(agent, resume),
+        AgentWaitEvent::UsageLimitResumed => resume_agent(agent),
+        AgentWaitEvent::UserInputRequested { request } => wait_for_user(agent, request),
+        AgentWaitEvent::UserInputResolved { request } => resolve_user_input(agent, &request),
     }
 }
 

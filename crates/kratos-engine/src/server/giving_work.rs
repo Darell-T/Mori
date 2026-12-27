@@ -1,10 +1,11 @@
 use kratos_protocol::ThreadId;
+use kratos_store::Enqueued;
 
 use super::acting::RequestActor;
 use super::chat_stops::StopsBegun;
 use super::helper_threads::helper_threads;
 use super::{ApiError, ServerState};
-use crate::providers::{Agent, ProviderError, Sent};
+use crate::providers::{Agent, ProviderError};
 
 pub(super) struct ChatGivingWork {
     chat: ThreadId,
@@ -63,12 +64,12 @@ impl ChatGivingWork {
         state: &ServerState,
         agent: &Agent<'_>,
         target: &ThreadId,
-        sent: Sent,
-    ) -> Result<Sent, ApiError> {
+        sent: Enqueued,
+    ) -> Result<Enqueued, ApiError> {
         let Err(stopped) = self.refuse_if_stopped_since(state) else {
             return Ok(sent);
         };
-        let Sent::Queued(message) = &sent else {
+        let Enqueued::Added(message) = &sent else {
             return Ok(sent);
         };
         let removed = agent.remove(target.clone(), message.id.clone()).await;

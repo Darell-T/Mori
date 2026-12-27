@@ -176,7 +176,7 @@ async fn a_request_kratos_does_not_serve_is_refused() {
 #[tokio::test]
 async fn an_agent_with_another_protocol_version_is_refused() {
     let mut launch = launch();
-    launch.args.push("--newer-version".into());
+    launch.child.args.push("--newer-version".into());
     let refused = connect(launch).await.unwrap_err();
     assert!(matches!(refused, ConnectError::Version { offered: 2, .. }));
 }

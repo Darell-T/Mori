@@ -477,9 +477,10 @@ mod tests {
         answers::sample_item,
         engine::fake::FakeEngine,
         live::Part,
+        menu::MenuState,
         plan::{PlanStage, Proposal},
         shell::long_thread::{open_threads, settle},
-        side_panel::{self, ToolsMenu, Views},
+        side_panel::{self, Views},
         threads::Entry,
         title_bar::Waiting,
     };
@@ -608,7 +609,7 @@ mod tests {
         click("split-panel", cx);
         shell.read_with(cx, |shell, _| {
             assert_eq!(shell.panes.panel.views, Views::Two);
-            assert_eq!(shell.panes.panel.tools, ToolsMenu::Closed);
+            assert_eq!(shell.panes.panel.tools, MenuState::Closed);
         });
     }
 

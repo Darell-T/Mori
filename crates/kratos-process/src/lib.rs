@@ -6,11 +6,11 @@ pub use output::MAX_LINE_BYTES;
 pub use search_path::search_path;
 pub use transport::{ChildExit, StdoutReader, Transport, TransportLease, WriteQueue};
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::future::Future;
 use std::io;
-use std::path::Path;
-use std::process::ExitStatus;
+use std::path::{Path, PathBuf};
+use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
@@ -33,6 +33,34 @@ pub fn command_without_window(program: impl AsRef<OsStr>) -> Command {
     #[cfg(windows)]
     let command = windows::without_window(command);
     command
+}
+
+#[derive(Clone, Debug)]
+pub struct ChildLaunch {
+    pub program: PathBuf,
+    pub args: Vec<OsString>,
+    pub cwd: PathBuf,
+    pub env_remove: Vec<OsString>,
+    pub env_set: Vec<(OsString, OsString)>,
+}
+
+impl ChildLaunch {
+    pub fn spawn(&self) -> io::Result<OwnedChild> {
+        let mut command = Command::new(&self.program);
+        command
+            .args(&self.args)
+            .current_dir(&self.cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for name in &self.env_remove {
+            command.env_remove(name);
+        }
+        for (name, value) in &self.env_set {
+            command.env(name, value);
+        }
+        OwnedChild::spawn(command)
+    }
 }
 
 #[derive(Debug)]

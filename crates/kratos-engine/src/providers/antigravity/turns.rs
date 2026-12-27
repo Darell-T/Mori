@@ -25,46 +25,31 @@ use crate::providers::{publish_context, sender_label, worktree_gone};
 
 const NOT_CONFIRMED: &str = "The turn ended before Antigravity confirmed this message";
 
-pub(super) enum TurnEnd {
-    Completed,
-    Interrupted,
-    Failed(String),
+fn outcome_of(ended: Result<StopReason, RequestError>) -> TurnOutcome {
+    let why = match ended {
+        Ok(StopReason::EndTurn) => return TurnOutcome::Completed,
+        Ok(StopReason::Cancelled) => return TurnOutcome::Interrupted,
+        Ok(StopReason::MaxTokens) => "ran out of room for its answer".to_owned(),
+        Ok(StopReason::MaxTurnRequests) => "reached its limit of steps for one turn".to_owned(),
+        Ok(StopReason::Refusal) => "declined to continue".to_owned(),
+        Ok(StopReason::Unknown) => "stopped without a reason Kratos knows".to_owned(),
+        Err(error) => format!("reported a problem: {error}"),
+    };
+    TurnOutcome::Failed {
+        error: format!("{NAME} {why}"),
+    }
 }
 
-impl TurnEnd {
-    fn of(outcome: Result<StopReason, RequestError>) -> Self {
-        let why = match outcome {
-            Ok(StopReason::EndTurn) => return Self::Completed,
-            Ok(StopReason::Cancelled) => return Self::Interrupted,
-            Ok(StopReason::MaxTokens) => "ran out of room for its answer".to_owned(),
-            Ok(StopReason::MaxTurnRequests) => "reached its limit of steps for one turn".to_owned(),
-            Ok(StopReason::Refusal) => "declined to continue".to_owned(),
-            Ok(StopReason::Unknown) => "stopped without a reason Kratos knows".to_owned(),
-            Err(error) => format!("reported a problem: {error}"),
-        };
-        Self::Failed(format!("{NAME} {why}"))
-    }
-
-    fn into_outcome(self, turn_id: &TurnId, purpose: TurnPurpose) -> (TurnOutcome, TurnPause) {
-        match self {
-            Self::Failed(error) if purpose != TurnPurpose::Messages => (
-                TurnOutcome::Failed {
-                    error: error.clone(),
-                },
-                TurnPause::TellCompactFailed(error),
-            ),
-            Self::Completed => (TurnOutcome::Completed, TurnPause::Continue),
-            Self::Interrupted => (TurnOutcome::Interrupted, TurnPause::Continue),
-            Self::Failed(error) => (
-                TurnOutcome::Failed {
-                    error: error.clone(),
-                },
-                TurnPause::PauseIfWaiting(PauseReason::TurnFailed {
-                    turn_id: turn_id.clone(),
-                    error,
-                }),
-            ),
+fn pause_after(outcome: &TurnOutcome, turn_id: &TurnId, purpose: TurnPurpose) -> TurnPause {
+    match outcome {
+        TurnOutcome::Completed | TurnOutcome::Interrupted => TurnPause::Continue,
+        TurnOutcome::Failed { error } if purpose != TurnPurpose::Messages => {
+            TurnPause::TellCompactFailed(error.clone())
         }
+        TurnOutcome::Failed { error } => TurnPause::PauseIfWaiting(PauseReason::TurnFailed {
+            turn_id: turn_id.clone(),
+            error: error.clone(),
+        }),
     }
 }
 
@@ -74,7 +59,7 @@ struct FinishedTurn {
     steps: Vec<Step>,
     changes: TurnChanges,
     context: Option<ContextUsage>,
-    end: TurnEnd,
+    outcome: TurnOutcome,
 }
 
 impl Actor {
@@ -391,13 +376,17 @@ impl Actor {
         thread_id: &ThreadId,
         outcome: Result<StopReason, RequestError>,
     ) {
-        if let Some(turn_id) = self.end_turn(thread_id, TurnEnd::of(outcome)).await {
+        if let Some(turn_id) = self.end_turn(thread_id, outcome_of(outcome)).await {
             build_finished_plan(self, thread_id, &turn_id).await;
         }
         self.dispatch(thread_id).await;
     }
 
-    pub(super) async fn end_turn(&mut self, thread_id: &ThreadId, end: TurnEnd) -> Option<TurnId> {
+    pub(super) async fn end_turn(
+        &mut self,
+        thread_id: &ThreadId,
+        outcome: TurnOutcome,
+    ) -> Option<TurnId> {
         let _ = self
             .close_requests(thread_id, &format!("{NAME}'s turn ended"))
             .await;
@@ -408,14 +397,14 @@ impl Actor {
         let Work::Running(mut turn) = std::mem::replace(&mut open.work, Work::idle()) else {
             return None;
         };
-        let end = if turn.stop.is_requested() {
-            TurnEnd::Interrupted
+        let outcome = if turn.stop.is_requested() {
+            TurnOutcome::Interrupted
         } else {
-            end
+            outcome
         };
         let waiters = turn.stop.take_waiters();
         let unconfirmed = turn.unconfirmed_steer.take();
-        let finished = finish(*turn, end);
+        let finished = finish(*turn, outcome);
         thread.size_before_compacting = finished.size_after(thread.size_before_compacting);
         let turn_id = finished.id.clone();
         let recorded = self
@@ -492,7 +481,7 @@ impl Actor {
         if !still_stopping {
             return;
         }
-        self.end_turn(thread_id, TurnEnd::Interrupted).await;
+        self.end_turn(thread_id, TurnOutcome::Interrupted).await;
         if let Some(thread) = self.threads.get_mut(thread_id)
             && let Session::Open(open) = std::mem::replace(&mut thread.session, Session::Closed)
         {
@@ -536,15 +525,15 @@ fn take_reply(turn: &mut Turn) -> Option<AgentItem> {
 
 impl FinishedTurn {
     fn size_after(&self, last_known: CompactedSize) -> CompactedSize {
-        match (&self.context, self.purpose, &self.end) {
+        match (&self.context, self.purpose, &self.outcome) {
             (Some(context), ..) => CompactedSize::of(Some(context.total_tokens), None),
-            (None, TurnPurpose::Compact(_), TurnEnd::Completed) => CompactedSize::Unreported,
+            (None, TurnPurpose::Compact(_), TurnOutcome::Completed) => CompactedSize::Unreported,
             (None, ..) => last_known,
         }
     }
 }
 
-fn finish(mut turn: Turn, end: TurnEnd) -> FinishedTurn {
+fn finish(mut turn: Turn, outcome: TurnOutcome) -> FinishedTurn {
     let mut steps: Vec<Step> = take_reply(&mut turn)
         .map(Step::without_reason)
         .into_iter()
@@ -560,7 +549,7 @@ fn finish(mut turn: Turn, end: TurnEnd) -> FinishedTurn {
         steps,
         changes: turn.changes.finish(),
         context: turn.context,
-        end,
+        outcome,
     }
 }
 
@@ -581,7 +570,7 @@ fn record_steps(
 
 fn write_end(write: &mut ThreadWrite<'_>, turn: FinishedTurn) -> Result<(), StoreError> {
     record_steps(write, &turn.id, turn.steps)?;
-    if let (TurnPurpose::Compact(size), TurnEnd::Completed) = (turn.purpose, &turn.end) {
+    if let (TurnPurpose::Compact(size), TurnOutcome::Completed) = (turn.purpose, &turn.outcome) {
         write.append(ThreadEventBody::ContextCompacted {
             compaction: Compaction {
                 started: CompactStart::Asked,
@@ -590,11 +579,11 @@ fn write_end(write: &mut ThreadWrite<'_>, turn: FinishedTurn) -> Result<(), Stor
             },
         })?;
     }
-    let (outcome, after) = turn.end.into_outcome(&turn.id, turn.purpose);
+    let after = pause_after(&turn.outcome, &turn.id, turn.purpose);
     write_completed_turn(
         write,
         turn.id,
-        outcome,
+        turn.outcome,
         None,
         turn.changes,
         turn.context,

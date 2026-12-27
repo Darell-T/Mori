@@ -1,8 +1,8 @@
 use std::num::NonZeroU32;
 
 use kratos_protocol::crews::{
-    BoardPostId, CrewBoardKind, CrewFeedKind, CrewRole, CrewRun, CrewRunId, CrewWork, FindingId,
-    RosterSlotId, Round, RunState,
+    BoardPostId, CrewBoardKind, CrewFeedKind, CrewMember, CrewRole, CrewRun, CrewRunId, CrewWork,
+    FindingId, RosterSlotId, Round, RunState,
 };
 use kratos_protocol::{Seq, ThreadId, Timestamp, WorkspaceId};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
@@ -64,6 +64,17 @@ pub struct CrewMemberRecord {
     pub role: CrewRole,
     pub thread_id: ThreadId,
     pub created_at: Timestamp,
+}
+
+impl CrewMemberRecord {
+    pub fn member(&self) -> CrewMember {
+        CrewMember {
+            run_id: self.run_id.clone(),
+            role: self.role,
+            slot_id: self.slot_id.clone(),
+            thread_id: self.thread_id.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

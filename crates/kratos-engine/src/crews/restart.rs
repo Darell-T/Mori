@@ -23,7 +23,6 @@ use crate::crews::runner::{
     CrewLaunchConfig, CrewMembersRuntime, CrewRunContext, CrewRunnerError, CrewSetup,
     RoleAssignment, SavedPlan, drive, role_for_error, transition_with_feed,
 };
-use crate::crews::setup::roster_summary;
 use crate::crews::steps::StepStart;
 use crate::crews::turns::{RoleSession, role_runtime_from_thread};
 use crate::crews::user_requests::resolved_request_event;
@@ -180,10 +179,7 @@ async fn show_cancelled_wait(
         return Ok(());
     }
     let event = ThreadEventBody::CrewContinuationChanged {
-        run_id: member.run_id.clone(),
-        role: member.role,
-        slot_id: member.slot_id.clone(),
-        thread_id: member.thread_id.clone(),
+        member: member.member(),
         continuation: Box::new(continuation),
     };
     ctx.hub.append(crew_thread.clone(), event).await?;
@@ -206,8 +202,7 @@ async fn close_crew_requests(
         return Ok(());
     }
     for request in requests_waiting_on_user(&stored.run) {
-        let event =
-            resolved_request_event(&stored.id, role, &asker.slot_id, &asker.thread_id, request);
+        let event = resolved_request_event(asker.member(), request);
         ctx.hub.append(crew_thread.clone(), event).await?;
     }
     Ok(())
@@ -366,9 +361,9 @@ async fn restore_run(
         folders,
         rules: RepoRules::load(&project),
         roster: vec![
-            roster_summary(&config.orchestrator),
-            roster_summary(&config.builder),
-            roster_summary(&config.reviewer),
+            config.orchestrator.clone(),
+            config.builder.clone(),
+            config.reviewer.clone(),
         ],
         members: runtime,
     };

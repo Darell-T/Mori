@@ -69,7 +69,7 @@ fn faint(text: &'static str) -> Div {
 fn reviewers(pull: &PullRequest, details: &Details) -> Vec<Reviewer> {
     let mut reviewers: Vec<Reviewer> = Vec::new();
     for said in &details.said {
-        let Some(verdict) = said.verdict() else {
+        let Some(verdict) = said.kind.verdict() else {
             continue;
         };
         match reviewers.iter_mut().find(|each| each.name == said.author) {

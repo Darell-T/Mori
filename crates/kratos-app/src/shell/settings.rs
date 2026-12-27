@@ -17,12 +17,11 @@ use crate::{
     deleted::DeletedChats,
     desktop,
     effort::{self, Colors, Slot},
-    helper_models::HelperSettings,
     motion::Glide,
     projects::Projects,
     reviewer_settings::ReviewerSettings,
     saved::{self, Layout, Saved},
-    settings_page::{Change, Section, ThemeChange, WallpaperChange},
+    settings_page::{Change, Section, SettingsState, ThemeChange, WallpaperChange},
     text_size::TextSize,
     theme,
     theme_catalog::{self, Theme, ThemeChoice},
@@ -106,19 +105,6 @@ impl AppearanceState {
     pub(super) fn showing(&self) -> theme::Appearance {
         self.theme_choice.appearance(self.system_appearance)
     }
-}
-
-pub(super) struct SettingsState {
-    pub(super) section: Section,
-    pub(super) scroll: Glide,
-    pub(super) tool_rules: ToolRuleList,
-    pub(super) tool_name: Entity<TextareaState>,
-    pub(super) helpers: HelperSettings,
-    pub(super) reviewer: ReviewerSettings,
-    pub(super) advisor: AdvisorChoices,
-    pub(super) deleted_chats: DeletedChats,
-    pub(super) projects: Projects,
-    pub(super) test_command: Entity<TextareaState>,
 }
 
 impl SettingsState {

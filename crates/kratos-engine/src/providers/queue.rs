@@ -6,7 +6,7 @@ use kratos_protocol::{
 use kratos_store::{ContinuationNotSendable, Enqueued, QueuePlace, StoreError, ThreadWrite};
 use uuid::Uuid;
 
-use super::{Continued, MAX_PENDING_MESSAGES, ProviderError, Sent};
+use super::{Continued, MAX_PENDING_MESSAGES, ProviderError};
 use crate::store_thread::StoreThread;
 
 const CONTINUATION_TEXT: &str = "Continue the task you were working on. You stopped earlier because the usage limit was reached.";
@@ -151,29 +151,22 @@ pub(crate) async fn send<H: QueueHost>(
     message_id: MessageId,
     input: Vec<MessageInput>,
     origin: MessageOrigin,
-) -> Result<Sent, ProviderError> {
+) -> Result<Enqueued, ProviderError> {
     host.prepare_thread(thread_id).await?;
     let written_by_user = matches!(origin, MessageOrigin::User | MessageOrigin::SideChat { .. });
     let max_pending = match origin {
         MessageOrigin::HelperReport { .. } | MessageOrigin::Advisor { .. } => usize::MAX,
         _ => MAX_PENDING_MESSAGES,
     };
-    let enqueued = host
-        .write(thread_id, move |write| {
-            let enqueued =
-                write.enqueue_message(&message_id, input, origin, QueuePlace::Back, max_pending)?;
-            if written_by_user && matches!(enqueued, Enqueued::Added(_)) {
-                write
-                    .close_questions_asked_in_replies("A message was sent instead of an answer")?;
-            }
-            Ok(enqueued)
-        })
-        .await?;
-    Ok(match enqueued {
-        Enqueued::Added(message) => Sent::Queued(message),
-        Enqueued::Existing(message) => Sent::Existing(message),
-        Enqueued::Full { pending } => Sent::Full { pending },
+    host.write(thread_id, move |write| {
+        let enqueued =
+            write.enqueue_message(&message_id, input, origin, QueuePlace::Back, max_pending)?;
+        if written_by_user && matches!(enqueued, Enqueued::Added(_)) {
+            write.close_questions_asked_in_replies("A message was sent instead of an answer")?;
+        }
+        Ok(enqueued)
     })
+    .await
 }
 
 pub(crate) async fn compact<H: QueueHost>(

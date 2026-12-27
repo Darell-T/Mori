@@ -1,14 +1,12 @@
-use kratos_crews::run::{DecisionEvent, PartEvent, PhaseEvent, PlanEvent, ReviewEvent, RunEvent};
-use kratos_protocol::crews::{
-    CrewFeedKind, CrewRole, CrewRunId, NonEmpty, PartId, RosterSlotId, UserRequestId,
-};
+use kratos_crews::run::AgentWaitEvent;
+use kratos_protocol::crews::{CrewFeedKind, CrewMember, NonEmpty, UserRequestId};
 use kratos_protocol::{
-    Approval, ApprovalId, ApprovalRequest, Question, QuestionId, ThreadEventBody, ThreadId,
+    Approval, ApprovalId, ApprovalRequest, Question, QuestionId, ThreadEventBody,
 };
 
-use crate::crews::agent_waits::{SINGLE_PART_ID, current_agent_wait, has_pending_request};
+use crate::crews::agent_waits::{current_agent_wait, has_pending_request, wait_event};
 use crate::crews::runner::{CrewRunnerError, append_feed_entry, transition};
-use crate::crews::turns::{RoleSession, TurnContext, TurnPhase};
+use crate::crews::turns::{RoleSession, TurnContext};
 
 pub(super) async fn handle_user_input_event(
     turn: &TurnContext<'_>,
@@ -104,10 +102,7 @@ async fn handle_approval_requested(
         requested_action(&approval.request)
     );
     let event = ThreadEventBody::CrewApprovalRequested {
-        run_id: turn.run_id.clone(),
-        role: session.assignment.role,
-        slot_id: session.assignment.slot_id.clone(),
-        thread_id: session.thread_id.clone(),
+        member: session.member(turn.run_id),
         approval: Box::new(approval),
     };
     record_user_input_requested(
@@ -132,10 +127,7 @@ async fn handle_approval_resolved(
         session.assignment.role.as_str()
     );
     let event = ThreadEventBody::CrewApprovalResolved {
-        run_id: turn.run_id.clone(),
-        role: session.assignment.role,
-        slot_id: session.assignment.slot_id.clone(),
-        thread_id: session.thread_id.clone(),
+        member: session.member(turn.run_id),
         approval_id,
     };
     record_user_input_resolved(
@@ -167,10 +159,7 @@ async fn handle_question_asked(
             .join(" ")
     );
     let event = ThreadEventBody::CrewQuestionAsked {
-        run_id: turn.run_id.clone(),
-        role: session.assignment.role,
-        slot_id: session.assignment.slot_id.clone(),
-        thread_id: session.thread_id.clone(),
+        member: session.member(turn.run_id),
         question: Box::new(question),
     };
     record_user_input_requested(
@@ -195,10 +184,7 @@ async fn handle_question_resolved(
         session.assignment.role.as_str()
     );
     let event = ThreadEventBody::CrewQuestionResolved {
-        run_id: turn.run_id.clone(),
-        role: session.assignment.role,
-        slot_id: session.assignment.slot_id.clone(),
-        thread_id: session.thread_id.clone(),
+        member: session.member(turn.run_id),
         question_id,
     };
     record_user_input_resolved(
@@ -223,7 +209,7 @@ async fn record_user_input_requested(
     transition(
         turn.ctx,
         turn.run_id,
-        user_input_requested_event(turn.phase, request),
+        wait_event(turn.phase, AgentWaitEvent::UserInputRequested { request }),
     )
     .await?;
     append_feed_entry(
@@ -256,7 +242,7 @@ async fn record_user_input_resolved(
         transition(
             turn.ctx,
             turn.run_id,
-            user_input_resolved_event(turn.phase, request),
+            wait_event(turn.phase, AgentWaitEvent::UserInputResolved { request }),
         )
         .await?;
     }
@@ -287,7 +273,12 @@ pub(super) async fn drain_unclosed_user_requests(
         transition(
             turn.ctx,
             turn.run_id,
-            user_input_resolved_event(turn.phase, request.clone()),
+            wait_event(
+                turn.phase,
+                AgentWaitEvent::UserInputResolved {
+                    request: request.clone(),
+                },
+            ),
         )
         .await?;
         emit_resolved_request_on_crew(turn, session, request).await?;
@@ -303,13 +294,7 @@ async fn emit_resolved_request_on_crew(
     if session.thread_id == *turn.crew_thread_id {
         return Ok(());
     }
-    let event = resolved_request_event(
-        turn.run_id,
-        session.assignment.role,
-        &session.assignment.slot_id,
-        &session.thread_id,
-        request,
-    );
+    let event = resolved_request_event(session.member(turn.run_id), request);
     turn.ctx
         .hub
         .append(turn.crew_thread_id.clone(), event)
@@ -318,69 +303,34 @@ async fn emit_resolved_request_on_crew(
 }
 
 pub(super) fn resolved_request_event(
-    run_id: &CrewRunId,
-    role: CrewRole,
-    slot_id: &RosterSlotId,
-    thread_id: &ThreadId,
+    member: CrewMember,
     request: UserRequestId,
 ) -> ThreadEventBody {
     match request {
         UserRequestId::Approval(approval_id) => ThreadEventBody::CrewApprovalResolved {
-            run_id: run_id.clone(),
-            role,
-            slot_id: slot_id.clone(),
-            thread_id: thread_id.clone(),
+            member,
             approval_id,
         },
         UserRequestId::Question(question_id) => ThreadEventBody::CrewQuestionResolved {
-            run_id: run_id.clone(),
-            role,
-            slot_id: slot_id.clone(),
-            thread_id: thread_id.clone(),
+            member,
             question_id,
         },
     }
-}
-
-fn user_input_requested_event(phase: TurnPhase, request: UserRequestId) -> RunEvent {
-    let phase_event = match phase {
-        TurnPhase::Plan => PhaseEvent::Plan(PlanEvent::UserInputRequested { request }),
-        TurnPhase::Builder => PhaseEvent::Part {
-            part_id: PartId::new(SINGLE_PART_ID.to_owned()),
-            event: PartEvent::UserInputRequested { request },
-        },
-        TurnPhase::Review => PhaseEvent::Review(ReviewEvent::UserInputRequested { request }),
-        TurnPhase::Decision => PhaseEvent::Decision(DecisionEvent::UserInputRequested { request }),
-    };
-    RunEvent::Phase(phase_event)
-}
-
-fn user_input_resolved_event(phase: TurnPhase, request: UserRequestId) -> RunEvent {
-    let phase_event = match phase {
-        TurnPhase::Plan => PhaseEvent::Plan(PlanEvent::UserInputResolved { request }),
-        TurnPhase::Builder => PhaseEvent::Part {
-            part_id: PartId::new(SINGLE_PART_ID.to_owned()),
-            event: PartEvent::UserInputResolved { request },
-        },
-        TurnPhase::Review => PhaseEvent::Review(ReviewEvent::UserInputResolved { request }),
-        TurnPhase::Decision => PhaseEvent::Decision(DecisionEvent::UserInputResolved { request }),
-    };
-    RunEvent::Phase(phase_event)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    use kratos_crews::run::BaseBranchEvent;
-    use kratos_protocol::crews::PartState;
+    use kratos_crews::run::{BaseBranchEvent, PartEvent, PhaseEvent, PlanEvent, RunEvent};
+    use kratos_protocol::crews::{CrewRole, PartId, PartState, RosterSlotId};
     use kratos_protocol::{Provider, Seq, TurnOutcome};
 
-    use crate::crews::agent_waits::{ActiveAgentWait, active_agent_wait};
+    use crate::crews::agent_waits::{ActiveAgentWait, SINGLE_PART_ID, active_agent_wait};
     use crate::crews::build_step::single_part;
     use crate::crews::prompts::RepoRules;
     use crate::crews::test_support::{create_test_thread, sample_role, seed_run, test_context};
-    use crate::crews::turns::{ResumeContext, handle_turn_completed};
+    use crate::crews::turns::{ResumeContext, TurnPhase, handle_turn_completed};
 
     #[test]
     fn an_approval_is_described_by_what_the_agent_wants_to_do() {

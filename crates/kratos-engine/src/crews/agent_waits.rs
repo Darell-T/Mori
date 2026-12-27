@@ -1,6 +1,9 @@
+use kratos_crews::run::{
+    AgentWaitEvent, DecisionEvent, PartEvent, PhaseEvent, PlanEvent, ReviewEvent, RunEvent,
+};
 use kratos_protocol::crews::{
-    AgentState, CrewRun, CrewWork, NonEmpty, PartRun, PartState, Phase, RunState, UsageLimitResume,
-    UserRequestId,
+    AgentState, CrewRun, CrewWork, NonEmpty, PartId, PartRun, PartState, Phase, RunState,
+    UsageLimitResume, UserRequestId,
 };
 
 use crate::crews::runner::CrewRunnerError;
@@ -13,6 +16,18 @@ pub(super) enum ActiveAgentWait {
     Running,
     PausedForUsageLimit(UsageLimitResume),
     WaitingForUser(NonEmpty<UserRequestId>),
+}
+
+pub(super) fn wait_event(phase: TurnPhase, wait: AgentWaitEvent) -> RunEvent {
+    RunEvent::Phase(match phase {
+        TurnPhase::Plan => PhaseEvent::Plan(PlanEvent::Wait(wait)),
+        TurnPhase::Builder => PhaseEvent::Part {
+            part_id: PartId::new(SINGLE_PART_ID.to_owned()),
+            event: PartEvent::Wait(wait),
+        },
+        TurnPhase::Review => PhaseEvent::Review(ReviewEvent::Wait(wait)),
+        TurnPhase::Decision => PhaseEvent::Decision(DecisionEvent::Wait(wait)),
+    })
 }
 
 pub(super) fn requests_waiting_on_user(run: &CrewRun) -> Vec<UserRequestId> {

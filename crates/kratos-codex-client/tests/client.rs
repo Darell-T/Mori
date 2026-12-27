@@ -11,6 +11,7 @@ use kratos_codex_client::{
     Codex, ConnectError, Incoming, Launch, Notification, RequestError, ServerRequest,
     ServerResponse, connect, methods,
 };
+use kratos_process::ChildLaunch;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
@@ -20,11 +21,13 @@ fn launch(args: &[&str]) -> Launch {
     #[cfg(windows)]
     kratos_process::contain_current_process().unwrap();
     Launch {
-        program: fake_agents::executable("fake-codex"),
-        args: args.iter().map(OsString::from).collect(),
-        cwd: std::env::temp_dir(),
-        env_remove: Vec::new(),
-        env_set: Vec::new(),
+        child: ChildLaunch {
+            program: fake_agents::executable("fake-codex"),
+            args: args.iter().map(OsString::from).collect(),
+            cwd: std::env::temp_dir(),
+            env_remove: Vec::new(),
+            env_set: Vec::new(),
+        },
         client_info: ClientInfo {
             name: "kratos-test".to_owned(),
             title: Some("Kratos test".to_owned()),
@@ -196,8 +199,8 @@ async fn bounds_a_stalled_handshake_and_ends_the_process() {
 async fn passes_the_working_folder_and_codex_home_to_the_process() {
     let folder = tempfile::tempdir().unwrap();
     let mut with_home = launch(&[]);
-    with_home.cwd = folder.path().to_path_buf();
-    with_home.env_set = vec![("CODEX_HOME".into(), "C:\\somewhere\\.codex".into())];
+    with_home.child.cwd = folder.path().to_path_buf();
+    with_home.child.env_set = vec![("CODEX_HOME".into(), "C:\\somewhere\\.codex".into())];
     let (codex, _incoming) = connect(with_home, capabilities()).await.unwrap();
 
     let environment = control(&codex, "test/environment", json!({})).await;
@@ -214,7 +217,7 @@ async fn passes_the_working_folder_and_codex_home_to_the_process() {
 #[tokio::test]
 async fn names_codex_exe_and_the_install_command_when_the_program_is_missing() {
     let mut missing = launch(&[]);
-    missing.program = PathBuf::from("kratos-no-such-codex");
+    missing.child.program = PathBuf::from("kratos-no-such-codex");
 
     let error = connect(missing, capabilities()).await.unwrap_err();
 

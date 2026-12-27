@@ -11,7 +11,6 @@ use super::{
 };
 use crate::{
     access::Access,
-    environment::WorktreeChoice,
     git::RepoState,
     keys,
     threads::{Place, ProjectPlace, WorkspaceTarget},
@@ -70,7 +69,7 @@ fn show_repo(shell: &Entity<Shell>, cx: &mut VisualTestContext) {
                     branch: "main".into(),
                     worktrees: Vec::new(),
                 },
-                WorktreeChoice::NewWorktree,
+                ProjectPlace::NewWorktree,
                 cx,
             );
         });
@@ -160,7 +159,7 @@ fn picking_a_worktree_returns_to_the_message(cx: &mut TestAppContext) {
         press(key, cx);
     }
     let choice = shell.read_with(cx, |shell, cx| shell.environment.read(cx).choice.clone());
-    assert_eq!(choice, WorktreeChoice::LocalCheckout);
+    assert_eq!(choice, ProjectPlace::LocalCheckout);
     assert!(is_typing(&shell, cx));
 
     click("env-folder", cx);
@@ -247,7 +246,7 @@ fn long_folder_and_worktree_names_share_a_narrow_box(cx: &mut TestAppContext) {
     let long = "keep-every-pane-column-sheet-and-terminal-in-its-own-place";
     shell.update(cx, |shell, cx| {
         shell.environment.update(cx, |environment, cx| {
-            let choice = WorktreeChoice::Existing {
+            let choice = ProjectPlace::ExistingWorktree {
                 path: long.into(),
                 label: long.into(),
             };
@@ -276,7 +275,7 @@ fn a_message_sent_while_a_project_is_looked_at_waits_and_goes_to_that_project(
     let before = shell.read_with(cx, |shell, _| shell.threads.len());
     shell.update_in(cx, |shell, window, cx| {
         shell.environment.update(cx, |environment, cx| {
-            environment.choice = WorktreeChoice::Existing {
+            environment.choice = ProjectPlace::ExistingWorktree {
                 path: "C:/work/other-worktree".into(),
                 label: "other-worktree".into(),
             };

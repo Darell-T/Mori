@@ -6,7 +6,7 @@ use kratos_protocol::{CreateThread, Provider, RequiredText, ThreadId, ThreadSett
 use kratos_store::{NewCrewMember, NewCrewRun, NewFeedEntry, NewPlace, StoreError, StoredCrewRun};
 
 use crate::crews::folders::{BuilderWorktree, CrewFolders, copies_root, validate_segment};
-use crate::crews::prompts::{RepoRules, RosterMemberSummary};
+use crate::crews::prompts::RepoRules;
 use crate::crews::runner::{
     CODEX_MCP_WARNING, CrewLaunchConfig, CrewMembersRuntime, CrewRunContext, CrewRunnerError,
     CrewSetup, RoleAssignment, SavedPlan,
@@ -129,9 +129,9 @@ pub(super) async fn prepare_run(
     )
     .await?;
     let roster = vec![
-        roster_summary(&config.orchestrator),
-        roster_summary(&config.builder),
-        roster_summary(&config.reviewer),
+        config.orchestrator.clone(),
+        config.builder.clone(),
+        config.reviewer.clone(),
     ];
     Ok(CrewSetup {
         run_id: stored_run.id,
@@ -393,16 +393,6 @@ async fn record_codex_warning_if_needed(
         })
         .await?;
     Ok(())
-}
-
-pub(super) fn roster_summary(assignment: &RoleAssignment) -> RosterMemberSummary {
-    RosterMemberSummary {
-        slot_id: assignment.slot_id.clone(),
-        role: assignment.role,
-        provider: assignment.provider,
-        model: assignment.model.clone(),
-        effort: assignment.effort,
-    }
 }
 
 #[cfg(test)]

@@ -64,16 +64,14 @@ impl Closed {
 
 pub(crate) struct ThreadRecovery {
     pub thread: ProviderThread,
-    pub running_turn: Option<TurnId>,
-    pub sending: Vec<MessageId>,
-    pub requests: Closed,
+    pub work: UnfinishedEntry,
 }
 
 #[derive(Default)]
-struct UnfinishedEntry {
-    running_turn: Option<TurnId>,
-    sending: Vec<MessageId>,
-    requests: Closed,
+pub(crate) struct UnfinishedEntry {
+    pub running_turn: Option<TurnId>,
+    pub sending: Vec<MessageId>,
+    pub requests: Closed,
 }
 
 pub(crate) fn settle_closed(
@@ -134,18 +132,10 @@ pub(crate) fn unfinished_threads(
     provider: Provider,
 ) -> Result<BTreeMap<ThreadId, ThreadRecovery>, StoreError> {
     let mut matching = BTreeMap::new();
-    for (thread_id, entry) in collect_entries(store)? {
+    for (thread_id, work) in collect_entries(store)? {
         let thread = store.provider_thread(&thread_id)?;
         if thread.thread.provider == provider {
-            matching.insert(
-                thread_id,
-                ThreadRecovery {
-                    thread,
-                    running_turn: entry.running_turn,
-                    sending: entry.sending,
-                    requests: entry.requests,
-                },
-            );
+            matching.insert(thread_id, ThreadRecovery { thread, work });
         }
     }
     Ok(matching)

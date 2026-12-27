@@ -1,3 +1,4 @@
+use kratos_store::Enqueued;
 use std::collections::BTreeMap;
 
 use kratos_protocol::{
@@ -7,7 +8,7 @@ use kratos_protocol::{
 use tokio::sync::{mpsc, oneshot};
 
 use super::queue::{self, QueueHost};
-use super::{Continued, ProviderError, Sent, reply_questions};
+use super::{Continued, ProviderError, reply_questions};
 
 pub(crate) type Reply<T> = oneshot::Sender<Result<T, ProviderError>>;
 
@@ -17,7 +18,7 @@ pub(crate) enum QueueCommand {
         message_id: MessageId,
         input: Vec<MessageInput>,
         origin: MessageOrigin,
-        reply: Reply<Sent>,
+        reply: Reply<Enqueued>,
     },
     Steer {
         thread_id: ThreadId,
@@ -130,7 +131,7 @@ macro_rules! forward_common_methods {
             message_id: kratos_protocol::MessageId,
             input: Vec<kratos_protocol::MessageInput>,
             origin: kratos_protocol::MessageOrigin,
-        ) -> Result<crate::providers::Sent, ProviderError> {
+        ) -> Result<kratos_store::Enqueued, ProviderError> {
             self.commands
                 .send(thread_id, message_id, input, origin)
                 .await
@@ -285,7 +286,7 @@ where
         message_id: MessageId,
         input: Vec<MessageInput>,
         origin: MessageOrigin,
-    ) -> Result<Sent, ProviderError> {
+    ) -> Result<Enqueued, ProviderError> {
         self.ask(|reply| {
             QueueCommand::Send {
                 thread_id,

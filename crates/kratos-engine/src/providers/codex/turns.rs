@@ -575,17 +575,7 @@ impl Actor {
         closing: crate::providers::recovery::Closed,
         recorded: &RecordedTurnEnd,
     ) -> Result<(), ProviderError> {
-        let saved = RecordedTurnEnd {
-            turn: super::recovery::EndingTurn {
-                id: recorded.turn.id.clone(),
-                stopped: recorded.turn.stopped,
-                changes: recorded.turn.changes.clone(),
-                context: recorded.turn.context.clone(),
-            },
-            outcome: recorded.outcome.clone(),
-            report: recorded.report.clone(),
-            after: recorded.after.clone(),
-        };
+        let saved = recorded.clone();
         self.write(thread_id, move |write| {
             settle_closed(write, &closing, "The turn ended")?;
             settle_recorded_turn(write, saved)

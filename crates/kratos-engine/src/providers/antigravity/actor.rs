@@ -16,7 +16,7 @@ use crate::providers::ProviderError;
 use crate::providers::changes::ChangesRecorder;
 use crate::providers::commands::{CommonCommand, QueueCommand, Reply, ThreadCommand};
 use crate::providers::queue::{mark_uncertain, pause_if_waiting};
-use crate::providers::recovery::{ThreadRecovery, settle_closed, unfinished_threads};
+use crate::providers::recovery::{UnfinishedEntry, settle_closed, unfinished_threads};
 use crate::providers::stops::{StopId, fail_stops};
 use crate::store_thread::StoreThread;
 
@@ -105,9 +105,11 @@ impl Actor {
         let unfinished = store
             .call(|store| unfinished_threads(store, PROVIDER))
             .await?;
-        for (thread_id, work) in unfinished {
-            hub.write(thread_id, move |write| settle_recovery(write, work))
-                .await?;
+        for (thread_id, recovery) in unfinished {
+            hub.write(thread_id, move |write| {
+                settle_recovery(write, recovery.work)
+            })
+            .await?;
         }
         let (events, incoming) = mpsc::channel(QUEUED_EVENTS);
         let (done, completions) = mpsc::unbounded_channel();
@@ -266,7 +268,7 @@ impl Actor {
     }
 }
 
-fn settle_recovery(write: &mut ThreadWrite<'_>, work: ThreadRecovery) -> Result<(), StoreError> {
+fn settle_recovery(write: &mut ThreadWrite<'_>, work: UnfinishedEntry) -> Result<(), StoreError> {
     settle_closed(write, &work.requests, "Kratos restarted")?;
     if let Some(turn_id) = work.running_turn {
         interrupt_unfinished(write, turn_id)?;

@@ -1,3 +1,4 @@
+use kratos_store::Enqueued;
 use std::time::Duration;
 
 use axum::body::Body;
@@ -23,7 +24,7 @@ use super::{ApiError, MessagePath, ServerState, ThreadPath, json_reply, path};
 use crate::handoff::input_text;
 use crate::helper_threads::WorkGiver;
 use crate::providers::claude::ClaudeProvider;
-use crate::providers::{Agent, MAX_PENDING_MESSAGES, Sent};
+use crate::providers::{Agent, MAX_PENDING_MESSAGES};
 use crate::scheduler::SchedulerHandle;
 use crate::test_runs::with_test_news;
 
@@ -85,7 +86,7 @@ async fn send_and_follow(
     thread_id: &ThreadId,
     message: SendMessage,
     origin: MessageOrigin,
-) -> Result<Sent, ApiError> {
+) -> Result<Enqueued, ApiError> {
     let SendMessage { message_id, input } = message;
     let message_id = message_id.unwrap_or_else(new_message_id);
     let before = helper_threads(state).last_seq(thread_id).await?;
@@ -93,7 +94,7 @@ async fn send_and_follow(
     let sent = agent
         .send(thread_id.clone(), message_id, input, origin)
         .await?;
-    if matches!(sent, Sent::Queued(_)) {
+    if matches!(sent, Enqueued::Added(_)) {
         helper_threads(state)
             .follow_if_helper_works(thread_id, before, from)
             .await?;
@@ -115,11 +116,11 @@ fn giver(origin: &MessageOrigin, input: &[MessageInput]) -> WorkGiver {
     }
 }
 
-fn sent_reply(sent: Sent) -> Response {
+fn sent_reply(sent: Enqueued) -> Response {
     match sent {
-        Sent::Queued(message) => json_reply(StatusCode::CREATED, &message),
-        Sent::Existing(message) => json_reply(StatusCode::OK, &message),
-        Sent::Full { pending } => json_reply(
+        Enqueued::Added(message) => json_reply(StatusCode::CREATED, &message),
+        Enqueued::Existing(message) => json_reply(StatusCode::OK, &message),
+        Enqueued::Full { pending } => json_reply(
             StatusCode::TOO_MANY_REQUESTS,
             &QueueFull {
                 error: format!(

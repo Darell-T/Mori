@@ -303,12 +303,15 @@ fn approval_and_question_events_keep_their_stored_shape() {
         },
         r#"{"kind":"approval.closed","approvalId":"a-1","reason":"The turn ended"}"#,
     );
+    let crew_member = kratos_protocol::crews::CrewMember {
+        run_id: kratos_protocol::crews::CrewRunId::new("run-1".into()),
+        role: kratos_protocol::crews::CrewRole::Builder,
+        slot_id: kratos_protocol::crews::RosterSlotId::new("builder".into()),
+        thread_id: kratos_protocol::ThreadId::new("t-1".into()),
+    };
     assert_wire(
         ThreadEventBody::CrewApprovalRequested {
-            run_id: kratos_protocol::crews::CrewRunId::new("run-1".into()),
-            role: kratos_protocol::crews::CrewRole::Builder,
-            slot_id: kratos_protocol::crews::RosterSlotId::new("builder".into()),
-            thread_id: kratos_protocol::ThreadId::new("t-1".into()),
+            member: crew_member.clone(),
             approval: Box::new(Approval {
                 id: ApprovalId::new("a-9".into()),
                 turn_id: turn(),
@@ -324,10 +327,7 @@ fn approval_and_question_events_keep_their_stored_shape() {
     );
     assert_wire(
         ThreadEventBody::CrewApprovalResolved {
-            run_id: kratos_protocol::crews::CrewRunId::new("run-1".into()),
-            role: kratos_protocol::crews::CrewRole::Builder,
-            slot_id: kratos_protocol::crews::RosterSlotId::new("builder".into()),
-            thread_id: kratos_protocol::ThreadId::new("t-1".into()),
+            member: crew_member.clone(),
             approval_id: ApprovalId::new("a-9".into()),
         },
         r#"{"kind":"crew.approvalResolved","runId":"run-1","role":"builder","slotId":"builder","threadId":"t-1","approvalId":"a-9"}"#,
@@ -351,30 +351,21 @@ fn approval_and_question_events_keep_their_stored_shape() {
     };
     assert_wire(
         ThreadEventBody::CrewQuestionAsked {
-            run_id: kratos_protocol::crews::CrewRunId::new("run-1".into()),
-            role: kratos_protocol::crews::CrewRole::Builder,
-            slot_id: kratos_protocol::crews::RosterSlotId::new("builder".into()),
-            thread_id: kratos_protocol::ThreadId::new("t-1".into()),
+            member: crew_member.clone(),
             question: Box::new(crew_question),
         },
         r#"{"kind":"crew.questionAsked","runId":"run-1","role":"builder","slotId":"builder","threadId":"t-1","question":{"id":"q-9","turnId":"turn-1","items":[{"id":"db","header":"Database","question":"Which database?","options":[{"label":"SQLite","description":"One file"}],"allowsOther":true,"secret":false}],"blocking":true}}"#,
     );
     assert_wire(
         ThreadEventBody::CrewQuestionResolved {
-            run_id: kratos_protocol::crews::CrewRunId::new("run-1".into()),
-            role: kratos_protocol::crews::CrewRole::Builder,
-            slot_id: kratos_protocol::crews::RosterSlotId::new("builder".into()),
-            thread_id: kratos_protocol::ThreadId::new("t-1".into()),
+            member: crew_member.clone(),
             question_id: QuestionId::new("q-9".into()),
         },
         r#"{"kind":"crew.questionResolved","runId":"run-1","role":"builder","slotId":"builder","threadId":"t-1","questionId":"q-9"}"#,
     );
     assert_wire(
         ThreadEventBody::CrewContinuationChanged {
-            run_id: kratos_protocol::crews::CrewRunId::new("run-1".into()),
-            role: kratos_protocol::crews::CrewRole::Builder,
-            slot_id: kratos_protocol::crews::RosterSlotId::new("builder".into()),
-            thread_id: kratos_protocol::ThreadId::new("t-1".into()),
+            member: crew_member,
             continuation: Box::new(Continuation {
                 id: ContinuationId::new("c-9".into()),
                 turn_id: turn(),

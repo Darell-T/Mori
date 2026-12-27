@@ -27,13 +27,6 @@ enum MenuSection {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum WorktreeChoice {
-    NewWorktree,
-    LocalCheckout,
-    Existing { path: PathBuf, label: String },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum EnvironmentEvent {
     ProjectChanged,
     ProjectChecked,
@@ -81,7 +74,7 @@ impl Project {
 
 pub(crate) struct Environment {
     project: Project,
-    pub(crate) choice: WorktreeChoice,
+    pub(crate) choice: ProjectPlace,
     known_projects: Vec<PathBuf>,
     worktree_on: Presence,
     open_menu: Option<MenuSection>,
@@ -97,7 +90,7 @@ impl Environment {
     ) -> Self {
         let mut this = Self {
             project: Project::None,
-            choice: WorktreeChoice::NewWorktree,
+            choice: ProjectPlace::NewWorktree,
             known_projects: Vec::new(),
             worktree_on: Presence::new(false),
             open_menu: None,
@@ -114,8 +107,8 @@ impl Environment {
 
     pub(crate) fn set_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
         self.remember_projects([folder.clone()]);
-        if matches!(self.choice, WorktreeChoice::Existing { .. }) {
-            self.choice = WorktreeChoice::NewWorktree;
+        if matches!(self.choice, ProjectPlace::ExistingWorktree { .. }) {
+            self.choice = ProjectPlace::NewWorktree;
         }
         self.project = if folder.as_os_str().is_empty() {
             Project::None
@@ -140,24 +133,13 @@ impl Environment {
             Project::None => return Some(WorkspaceTarget::NoProject),
             Project::Checking { .. } => return None,
             Project::WithoutGit { folder } => (folder, ProjectPlace::LocalCheckout),
-            Project::Git { folder, .. } => (folder, self.chosen_place()),
+            Project::Git { folder, .. } => (folder, self.choice.clone()),
         };
         Some(WorkspaceTarget::Project {
             name: file_name(folder),
             folder: folder.clone(),
             place,
         })
-    }
-
-    fn chosen_place(&self) -> ProjectPlace {
-        match &self.choice {
-            WorktreeChoice::NewWorktree => ProjectPlace::NewWorktree,
-            WorktreeChoice::LocalCheckout => ProjectPlace::LocalCheckout,
-            WorktreeChoice::Existing { path, label } => ProjectPlace::ExistingWorktree {
-                path: path.clone(),
-                label: label.clone().into(),
-            },
-        }
     }
 
     fn check(folder: PathBuf, cx: &mut Context<Self>) -> Project {
@@ -186,7 +168,7 @@ impl Environment {
         &mut self,
         folder: PathBuf,
         repo: RepoState,
-        choice: WorktreeChoice,
+        choice: ProjectPlace,
         cx: &mut Context<Self>,
     ) {
         self.project = Project::checked(folder, repo);
@@ -199,17 +181,12 @@ impl Environment {
         let active = matches!(self.project, Project::Git { .. })
             && matches!(
                 self.choice,
-                WorktreeChoice::NewWorktree | WorktreeChoice::Existing { .. }
+                ProjectPlace::NewWorktree | ProjectPlace::ExistingWorktree { .. }
             );
         self.worktree_on.set_visible(active);
     }
 
-    fn pick_worktree(
-        &mut self,
-        choice: WorktreeChoice,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn pick_worktree(&mut self, choice: ProjectPlace, window: &mut Window, cx: &mut Context<Self>) {
         back_to_typing(window, cx);
         self.choice = choice;
         self.open_menu = None;
@@ -344,20 +321,20 @@ impl Environment {
                 "new-worktree",
                 Some((Icon::BRANCH, theme::text_muted())),
                 "New worktree",
-                self.choice == WorktreeChoice::NewWorktree,
+                self.choice == ProjectPlace::NewWorktree,
             )
             .on_click(cx.listener(|this, _, window, cx| {
-                this.pick_worktree(WorktreeChoice::NewWorktree, window, cx);
+                this.pick_worktree(ProjectPlace::NewWorktree, window, cx);
             }))
             .into_any_element(),
             menu::choice(
                 "local-checkout",
                 Some((Icon::FOLDER, theme::text_muted())),
                 format!("Local checkout ({branch})"),
-                self.choice == WorktreeChoice::LocalCheckout,
+                self.choice == ProjectPlace::LocalCheckout,
             )
             .on_click(cx.listener(|this, _, window, cx| {
-                this.pick_worktree(WorktreeChoice::LocalCheckout, window, cx);
+                this.pick_worktree(ProjectPlace::LocalCheckout, window, cx);
             }))
             .into_any_element(),
         ];
@@ -369,11 +346,11 @@ impl Environment {
             for (index, entry) in linked.into_iter().enumerate() {
                 let selected = matches!(
                     &self.choice,
-                    WorktreeChoice::Existing { path, .. } if *path == entry.path
+                    ProjectPlace::ExistingWorktree { path, .. } if *path == entry.path
                 );
-                let target = WorktreeChoice::Existing {
+                let target = ProjectPlace::ExistingWorktree {
                     path: entry.path.clone(),
-                    label: entry.label.clone(),
+                    label: entry.label.clone().into(),
                 };
                 list_items.push(
                     menu::choice(
@@ -409,9 +386,9 @@ impl Environment {
             Project::Checking { .. } => "Looking…".into(),
             Project::WithoutGit { .. } => "Local checkout".into(),
             Project::Git { branch, .. } => match &self.choice {
-                WorktreeChoice::NewWorktree => "New worktree".into(),
-                WorktreeChoice::LocalCheckout => branch.clone().into(),
-                WorktreeChoice::Existing { label, .. } => label.clone().into(),
+                ProjectPlace::NewWorktree => "New worktree".into(),
+                ProjectPlace::LocalCheckout => branch.clone().into(),
+                ProjectPlace::ExistingWorktree { label, .. } => label.clone(),
             },
         }
     }

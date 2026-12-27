@@ -175,14 +175,16 @@ pub(super) fn launch(settings: &CodexSettings, crew_access: Option<&CrewSandboxA
         crew_access,
     ));
     Launch {
-        program: settings.program.clone(),
-        args,
-        cwd: settings.server_folder.clone(),
-        env_remove: std::env::vars_os()
-            .map(|(name, _)| name)
-            .filter(|name| is_kratos_variable(name))
-            .collect(),
-        env_set: settings.env_set.clone(),
+        child: kratos_process::ChildLaunch {
+            program: settings.program.clone(),
+            args,
+            cwd: settings.server_folder.clone(),
+            env_remove: std::env::vars_os()
+                .map(|(name, _)| name)
+                .filter(|name| is_kratos_variable(name))
+                .collect(),
+            env_set: settings.env_set.clone(),
+        },
         client_info: types::ClientInfo {
             name: "kratos".to_owned(),
             title: Some("Kratos".to_owned()),
@@ -712,7 +714,7 @@ pub(super) async fn connect_ready(
     capabilities: types::InitializeCapabilities,
 ) -> Result<(Codex, mpsc::Receiver<Incoming>), StartError> {
     #[cfg(windows)]
-    let cwd = launch.cwd.clone();
+    let cwd = launch.child.cwd.clone();
     let (codex, incoming) = connect(launch, capabilities).await?;
     #[cfg(windows)]
     {
@@ -958,11 +960,12 @@ mod tests {
         let launched = launch(&settings, None);
         assert!(
             launched
+                .child
                 .env_set
                 .iter()
                 .all(|(name, _)| !name.eq_ignore_ascii_case("npm_config_cache")),
             "launch must not set npm_config_cache: {:?}",
-            launched.env_set
+            launched.child.env_set
         );
     }
 

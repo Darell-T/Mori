@@ -104,16 +104,10 @@ impl HelperPanel {
             .pl(px(8.))
             .font_weight(FontWeight::MEDIUM)
             .child("Helpers");
-        let groups = [
-            ("Failed", Group::Failed),
-            ("Working", Group::Working),
-            ("Done", Group::Done),
-            ("Stopped", Group::Stopped),
-        ];
-        let groups = groups.into_iter().filter_map(|(heading, group)| {
+        let groups = HEADINGS.into_iter().filter_map(|heading| {
             let rows: Vec<Stateful<Div>> = tiles
                 .iter()
-                .filter(|tile| Group::of(&tile.run) == group)
+                .filter(|tile| heading_for(&tile.run) == heading)
                 .map(|tile| {
                     let id = tile.id.clone();
                     row(tile, pulse, now).on_click(
@@ -155,22 +149,18 @@ impl HelperPanel {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Group {
-    Failed,
-    Working,
-    Done,
-    Stopped,
-}
+const FAILED: &str = "Failed";
+const WORKING: &str = "Working";
+const DONE: &str = "Done";
+const STOPPED: &str = "Stopped";
+const HEADINGS: [&str; 4] = [FAILED, WORKING, DONE, STOPPED];
 
-impl Group {
-    fn of(run: &Run) -> Self {
-        match run {
-            Run::Failed { .. } => Self::Failed,
-            Run::Working => Self::Working,
-            Run::Done => Self::Done,
-            Run::Stopped => Self::Stopped,
-        }
+fn heading_for(run: &Run) -> &'static str {
+    match run {
+        Run::Failed { .. } => FAILED,
+        Run::Working => WORKING,
+        Run::Done => DONE,
+        Run::Stopped => STOPPED,
     }
 }
 

@@ -6,13 +6,13 @@ use kratos_protocol::{
     HelperEnd, Message, MessageId, MessageInput, MessageOrigin, OfferedModel, Provider, QuestionId,
     QuestionOutcome, ThreadId, ThreadSettings, ThreadSkills,
 };
-use kratos_store::{EndHelperThread, StoreError};
+use kratos_store::{EndHelperThread, Enqueued, StoreError};
 use tokio::sync::{Mutex, mpsc};
 
 use super::antigravity::{self, AntigravityProvider, AntigravitySettings};
 use super::claude::{self, ClaudeProvider, ClaudeSettings};
 use super::codex::{self, CodexProvider, CodexSettings};
-use super::{Continued, ProviderError, Sent};
+use super::{Continued, ProviderError};
 use crate::hub::Hub;
 use crate::store_thread::StoreThread;
 use crate::usage::{LimitStop, UsageTracker};
@@ -303,7 +303,7 @@ impl Agent<'_> {
         pub(crate) async fn continue_thread(thread_id: ThreadId, continuation_id: ContinuationId) -> Result<Continued, ProviderError>;
         pub(crate) async fn decide(id: ApprovalId, decision: ApprovalDecision) -> Result<ApprovalOutcome, ProviderError>;
         pub(crate) async fn answer(id: QuestionId, answers: BTreeMap<String, Vec<String>>, limit: Option<AccessLimit>) -> Result<QuestionOutcome, ProviderError>;
-        pub(crate) async fn send(thread_id: ThreadId, message_id: MessageId, input: Vec<MessageInput>, origin: MessageOrigin) -> Result<Sent, ProviderError>;
+        pub(crate) async fn send(thread_id: ThreadId, message_id: MessageId, input: Vec<MessageInput>, origin: MessageOrigin) -> Result<Enqueued, ProviderError>;
         pub(crate) async fn steer(thread_id: ThreadId, message_id: MessageId) -> Result<Message, ProviderError>;
         pub(crate) async fn remove(thread_id: ThreadId, message_id: MessageId) -> Result<Message, ProviderError>;
         pub(crate) async fn retry(thread_id: ThreadId, message_id: MessageId) -> Result<Message, ProviderError>;

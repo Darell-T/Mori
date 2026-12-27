@@ -14,8 +14,8 @@ use super::asking::{self, Asked, ReviewRound};
 use super::{FIRST_ROUND, save};
 use crate::handoff::input_text;
 use crate::helper_threads::WorkGiver;
-use crate::providers::Sent;
 use crate::worktrees::Snapshot;
+use kratos_store::Enqueued;
 
 const LONGEST_REVIEW_FILE: usize = 64 * 1024;
 const REVIEWER_NAME: &str = "Reviewer";
@@ -366,7 +366,7 @@ async fn send(
         )
         .await?;
     match sent {
-        Sent::Queued(_) | Sent::Existing(_) => Ok(()),
-        Sent::Full { .. } => Err(ApiError::conflict("Too many messages wait in this chat")),
+        Enqueued::Added(_) | Enqueued::Existing(_) => Ok(()),
+        Enqueued::Full { .. } => Err(ApiError::conflict("Too many messages wait in this chat")),
     }
 }
