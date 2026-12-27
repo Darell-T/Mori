@@ -1,4 +1,17 @@
-use kratos_protocol::{AgentItem, EditActivity, FileChangeKind, ItemStatus, TurnChanges};
+use kratos_protocol::{
+    AgentItem, CappedText, EditActivity, FileChangeKind, ItemStatus, TestReport, TurnChanges,
+};
+
+pub(crate) const OUTPUT_BYTES: usize = 16 * 1024;
+pub(super) const DIFF_BYTES: usize = 32 * 1024;
+
+pub(super) fn kept_output(output: &str) -> CappedText {
+    CappedText::keeping_both_ends(output, OUTPUT_BYTES)
+}
+
+pub(super) fn tests_in(_: &str, _: &str) -> Option<TestReport> {
+    None
+}
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ChangesRecorder {

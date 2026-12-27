@@ -8,6 +8,7 @@ use kratos_protocol::{
 use kratos_store::StoreError;
 use tokio::sync::mpsc;
 
+use super::antigravity::{self, AntigravityProvider, AntigravitySettings};
 use super::claude::{self, ClaudeProvider, ClaudeSettings};
 use super::codex::{self, CodexProvider, CodexSettings};
 use super::{Continued, ProviderError, Sent};
@@ -20,16 +21,21 @@ const NO_CODEX_SLASH_COMMANDS: &str =
 
 const CLAUDE_COMMANDS_FROM_USER_SETTINGS: &str = "Kratos loads only your Claude settings, so a project's own slash commands and skills are not listed";
 
+const ANTIGRAVITY_COMMANDS_AFTER_FIRST_MESSAGE: &str =
+    "Antigravity lists its slash commands once the chat's first message has started it";
+
 #[derive(Clone)]
 pub struct Providers {
     pub codex: Result<CodexProvider, String>,
     pub claude: Result<ClaudeProvider, String>,
+    pub antigravity: Result<AntigravityProvider, String>,
 }
 
 impl Providers {
     pub async fn start_all(
         codex_settings: Result<CodexSettings, String>,
         claude_settings: Result<ClaudeSettings, String>,
+        antigravity_settings: Result<AntigravitySettings, String>,
         hub: &Hub,
         store: &StoreThread,
         usage: &UsageTracker,
@@ -63,10 +69,26 @@ impl Providers {
                 Err(missing)
             }
         };
-        Ok(Providers { codex, claude })
+        let antigravity = match antigravity_settings {
+            Ok(settings) => {
+                Ok(antigravity::start(settings, hub.clone(), store.clone(), usage.clone()).await?)
+            }
+            Err(missing) => {
+                eprintln!("Antigravity threads are unavailable: {missing}");
+                Err(missing)
+            }
+        };
+        Ok(Providers {
+            codex,
+            claude,
+            antigravity,
+        })
     }
 
     pub async fn shutdown(&self) {
+        if let Ok(antigravity) = self.antigravity.as_ref() {
+            antigravity.shutdown().await;
+        }
         if let Ok(claude) = &self.claude {
             claude.shutdown().await;
         }
@@ -77,7 +99,7 @@ impl Providers {
 
     pub(crate) fn agent(&self, provider: Provider) -> Result<Agent<'_>, String> {
         match provider {
-            Provider::Antigravity => return Err("Antigravity is not supported".into()),
+            Provider::Antigravity => self.antigravity.as_ref().map(Agent::Antigravity),
             Provider::Codex => self.codex.as_ref().map(Agent::Codex),
             Provider::Claude => self.claude.as_ref().map(Agent::Claude),
         }
@@ -85,13 +107,14 @@ impl Providers {
     }
 
     pub fn none_running(&self) -> bool {
-        self.codex.is_err() && self.claude.is_err()
+        self.codex.is_err() && self.claude.is_err() && self.antigravity.is_err()
     }
 }
 
 pub(crate) enum Agent<'a> {
     Codex(&'a CodexProvider),
     Claude(&'a ClaudeProvider),
+    Antigravity(&'a AntigravityProvider),
 }
 
 macro_rules! delegate_methods {
@@ -101,6 +124,7 @@ macro_rules! delegate_methods {
                 match self {
                     Agent::Codex(provider) => provider.$method($($arg),*).await,
                     Agent::Claude(provider) => provider.$method($($arg),*).await,
+                    Agent::Antigravity(provider) => provider.$method($($arg),*).await,
                 }
             }
         )*
@@ -112,6 +136,7 @@ impl Agent<'_> {
         match self {
             Agent::Codex(codex) => codex.refresh_usage().await,
             Agent::Claude(claude) => claude.refresh_usage(thread_id.clone()).await,
+            Agent::Antigravity(antigravity) => antigravity.refresh_usage().await,
         }
     }
 
@@ -127,6 +152,11 @@ impl Agent<'_> {
                 slash_commands: claude.slash_commands(thread_id).await?,
                 slash_commands_gap: Some(CLAUDE_COMMANDS_FROM_USER_SETTINGS.to_owned()),
             },
+            Agent::Antigravity(antigravity) => ThreadSkills {
+                skills: Vec::new(),
+                slash_commands: antigravity.slash_commands(thread_id).await?,
+                slash_commands_gap: Some(ANTIGRAVITY_COMMANDS_AFTER_FIRST_MESSAGE.to_owned()),
+            },
         })
     }
 
@@ -137,6 +167,9 @@ impl Agent<'_> {
         let running = match self {
             Agent::Codex(provider) => provider.runs_background_work(thread_id.clone()).await?,
             Agent::Claude(provider) => provider.runs_background_work(thread_id.clone()).await?,
+            Agent::Antigravity(provider) => {
+                provider.runs_background_work(thread_id.clone()).await?
+            }
         };
         if running {
             return Err(ProviderError::Conflict(format!(

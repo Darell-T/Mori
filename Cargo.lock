@@ -3332,6 +3332,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
+name = "kratos-acp-client"
+version = "0.1.0"
+dependencies = [
+ "fake-agents",
+ "kratos-process",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "kratos-api-client"
 version = "0.1.0"
 dependencies = [
@@ -3450,6 +3462,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.3",
  "hmac",
+ "kratos-acp-client",
  "kratos-api-client",
  "kratos-claude-client",
  "kratos-client",

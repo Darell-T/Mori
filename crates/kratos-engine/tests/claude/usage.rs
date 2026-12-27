@@ -708,6 +708,7 @@ async fn a_provider_that_is_not_running_keeps_the_box_checked_and_checking() {
     let providers = kratos_engine::providers::Providers {
         codex: Err("Codex is not installed".to_owned()),
         claude: Err("Claude Code is not installed".to_owned()),
+        antigravity: Err("Antigravity is not running in this test".to_owned()),
     };
     restarted.start_scheduler_with(providers).await;
     clock.advance_to(at(RESET));

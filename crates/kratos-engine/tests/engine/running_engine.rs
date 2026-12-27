@@ -43,6 +43,8 @@ const FAKE_CODEX_CONTROL: &str = "fake-codex-control";
 
 const FAKE_CLAUDE_LOG: &str = "fake-claude.log";
 
+const FAKE_ACP_LOG: &str = "fake-acp.log";
+
 const FAKE_GH_LOG: &str = "fake-gh.log";
 
 #[derive(Clone, Copy)]
@@ -150,6 +152,8 @@ impl RunningEngine {
             .env("CODEX_EXE", fake_agents::executable("fake-codex"))
             .env("FAKE_CODEX_CONTROL_FILE", home.join(FAKE_CODEX_CONTROL))
             .env("CLAUDE_EXE", fake_agents::executable("fake-claude"))
+            .env("AGY_EXE", fake_agents::executable("fake-acp"))
+            .env("FAKE_ACP_LOG", home.join(FAKE_ACP_LOG))
             .env("FAKE_CLAUDE_LOG", home.join(FAKE_CLAUDE_LOG))
             .env("FAKE_CLAUDE_SILENT", "1")
             .creation_flags(CREATE_NO_WINDOW)
@@ -455,6 +459,8 @@ fn command(home: &Path, port: &str) -> Command {
         .env("CODEX_EXE", fake_agents::executable("fake-codex"))
         .env("FAKE_CODEX_CONTROL_FILE", home.join(FAKE_CODEX_CONTROL))
         .env("CLAUDE_EXE", fake_agents::executable("fake-claude"))
+        .env("AGY_EXE", fake_agents::executable("fake-acp"))
+        .env("FAKE_ACP_LOG", home.join(FAKE_ACP_LOG))
         .env("FAKE_CLAUDE_LOG", home.join(FAKE_CLAUDE_LOG))
         .env("FAKE_CLAUDE_SILENT", "1")
         .env("GH_EXE", fake_agents::executable("fake-gh"))

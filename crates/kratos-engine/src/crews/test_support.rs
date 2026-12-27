@@ -79,6 +79,7 @@ pub(super) fn test_context(dir: &Path) -> (CrewRunContext, std::thread::JoinHand
     let providers = Providers {
         codex: Err("disabled".to_owned()),
         claude: Err("disabled".to_owned()),
+        antigravity: Err("Antigravity is not running in this test".to_owned()),
     };
     let worktrees = Arc::new(Worktrees::open(dir, "gh".into()).unwrap());
     let crew_tools = Arc::new(CrewToolRouter::new());

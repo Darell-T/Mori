@@ -47,6 +47,23 @@ pub struct McpServer {
 }
 
 impl McpServer {
+    pub(crate) fn acp_server(&self, thread_id: &ThreadId) -> kratos_acp_client::McpServer {
+        let variable = |name: &str, value: String| kratos_acp_client::EnvVariable {
+            name: name.to_owned(),
+            value,
+        };
+        kratos_acp_client::McpServer::started_by_agent(
+            "kratos",
+            self.program.clone(),
+            vec![SUBCOMMAND.to_owned()],
+            vec![
+                variable(PORT_VAR, self.port.to_string()),
+                variable(THREAD_ID_VAR, thread_id.as_str().to_owned()),
+                variable(AGENT_KEY_VAR, self.token.agent_key(thread_id)),
+            ],
+        )
+    }
+
     pub fn codex_config(&self, thread_id: &ThreadId) -> Value {
         self.launch(thread_id, &self.token.agent_key(thread_id))
     }

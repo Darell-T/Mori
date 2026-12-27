@@ -1,6 +1,7 @@
 use kratos_protocol::{
     ContinuationId, ContinuationState, Message, MessageId, MessageInput, MessageOrigin,
-    MessageStatus, PauseReason, Place, RequiredText, ThreadId, ThreadSettings, TurnId,
+    MessageStatus, PauseReason, Place, RequiredText, ThreadEventBody, ThreadId, ThreadSettings,
+    TurnId,
 };
 use kratos_store::{ContinuationNotSendable, Enqueued, QueuePlace, StoreError, ThreadWrite};
 use uuid::Uuid;
@@ -165,6 +166,16 @@ pub(crate) async fn send<H: QueueHost>(
     })
 }
 
+pub(crate) async fn compact<H: QueueHost>(
+    host: &mut H,
+    thread_id: &ThreadId,
+) -> Result<(), ProviderError> {
+    host.prepare_thread(thread_id).await?;
+    let message_id = MessageId::new(Uuid::new_v4().to_string());
+    host.write(thread_id, move |write| write.enqueue_compact(&message_id))
+        .await
+}
+
 pub(crate) async fn remove<H: QueueHost>(
     host: &mut H,
     thread_id: &ThreadId,
@@ -247,6 +258,7 @@ pub(crate) async fn pause_unavailable_if_waiting<H: QueueHost>(
     let _ = host
         .write(thread_id, move |write| {
             if write.provider_thread()?.lifecycle.pause_reason().is_none() {
+                fail_queued_compact(write, &error)?;
                 pause_if_waiting(write, PauseReason::Unavailable { error })?;
             }
             Ok(())
@@ -322,8 +334,48 @@ pub(crate) fn mark_refused(
             error: error.clone(),
         },
     )?;
-    write.pause(PauseReason::Refused { message_id, error })?;
-    Ok(())
+    let reason = PauseReason::Refused {
+        message_id: message_id.clone(),
+        error: error.clone(),
+    };
+    hold_for(write, &message_id, error, reason)
+}
+
+fn hold_for(
+    write: &mut ThreadWrite<'_>,
+    message_id: &MessageId,
+    error: String,
+    reason: PauseReason,
+) -> Result<(), StoreError> {
+    if !is_compact_request(write, message_id)? {
+        return write.pause(reason).map(drop);
+    }
+    write.set_message_status(message_id, MessageStatus::Cancelled)?;
+    write
+        .append(ThreadEventBody::CompactFailed { error })
+        .map(drop)
+}
+
+fn fail_queued_compact(write: &mut ThreadWrite<'_>, error: &str) -> Result<(), StoreError> {
+    let queued = write.pending_messages()?.into_iter().find(|message| {
+        message.origin == MessageOrigin::Compact && message.status == MessageStatus::Queued
+    });
+    let Some(compact) = queued else {
+        return Ok(());
+    };
+    write.set_message_status(&compact.id, MessageStatus::Cancelled)?;
+    write
+        .append(ThreadEventBody::CompactFailed {
+            error: error.to_owned(),
+        })
+        .map(drop)
+}
+
+fn is_compact_request(write: &ThreadWrite<'_>, message_id: &MessageId) -> Result<bool, StoreError> {
+    let pending = write.pending_messages()?;
+    Ok(pending
+        .iter()
+        .any(|message| message.id == *message_id && message.origin == MessageOrigin::Compact))
 }
 
 pub(crate) fn mark_uncertain(
@@ -337,8 +389,11 @@ pub(crate) fn mark_uncertain(
             error: error.clone(),
         },
     )?;
-    write.pause(PauseReason::DeliveryUncertain { message_id, error })?;
-    Ok(())
+    let reason = PauseReason::DeliveryUncertain {
+        message_id: message_id.clone(),
+        error: error.clone(),
+    };
+    hold_for(write, &message_id, error, reason)
 }
 
 pub(crate) fn send_again(

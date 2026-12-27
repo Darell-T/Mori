@@ -289,7 +289,7 @@ pub async fn start(
 
 async fn collect_unplanned_stops(store: &StoreThread) -> Result<Vec<LimitStop>, StoreError> {
     let mut unplanned = Vec::new();
-    for provider in [Provider::Codex, Provider::Claude] {
+    for provider in Provider::ALL {
         let stops = store
             .call(move |store| store.unplanned_usage_stops(provider))
             .await?;

@@ -187,6 +187,7 @@ impl RealRig {
         let providers = Providers::start_all(
             codex_settings,
             Ok(claude_settings),
+            Err("Antigravity is not running in this test".to_owned()),
             &hub,
             &store,
             &usage,

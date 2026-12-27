@@ -1,10 +1,13 @@
 mod agent;
+pub mod antigravity;
 mod changes;
 pub mod claude;
 pub mod codex;
 mod commands;
 mod danger;
+mod hunks;
 mod paths;
+mod plans;
 pub(crate) mod queue;
 mod recovery;
 mod requests;

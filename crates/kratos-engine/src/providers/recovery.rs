@@ -14,6 +14,7 @@ pub(crate) enum TurnPause {
     Continue,
     PauseIfWaiting(PauseReason),
     Pause(PauseReason),
+    TellCompactFailed(String),
 }
 
 impl TurnPause {
@@ -22,6 +23,9 @@ impl TurnPause {
             Self::Continue => Ok(()),
             Self::PauseIfWaiting(reason) => pause_if_waiting(write, reason),
             Self::Pause(reason) => write.pause(reason).map(drop),
+            Self::TellCompactFailed(error) => write
+                .append(ThreadEventBody::CompactFailed { error })
+                .map(drop),
         }
     }
 }

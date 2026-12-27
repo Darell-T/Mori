@@ -13,6 +13,7 @@ rust-version = "1.99.1"
 # One version of each dependency for the whole workspace. Each crate opts in with `workspace = true`.
 [workspace.dependencies]
 fake-agents = { path = "tools/fake-agents" }
+kratos-acp-client = { path = "crates/kratos-acp-client" }
 kratos-api-client = { path = "crates/kratos-api-client" }
 kratos-client = { path = "tools/kratos-client" }
 kratos-claude-client = { path = "crates/kratos-claude-client" }

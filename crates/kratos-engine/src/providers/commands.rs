@@ -47,6 +47,10 @@ pub(crate) enum QueueCommand {
         thread_id: ThreadId,
         reply: Reply<()>,
     },
+    Compact {
+        thread_id: ThreadId,
+        reply: Reply<()>,
+    },
 }
 
 pub(crate) enum ThreadCommand {
@@ -161,6 +165,13 @@ macro_rules! forward_common_methods {
             thread_id: kratos_protocol::ThreadId,
         ) -> Result<(), ProviderError> {
             self.commands.stop(thread_id).await
+        }
+
+        pub async fn compact(
+            &self,
+            thread_id: kratos_protocol::ThreadId,
+        ) -> Result<(), ProviderError> {
+            self.commands.compact(thread_id).await
         }
 
         pub async fn resume(
@@ -341,6 +352,11 @@ where
             .await
     }
 
+    pub(crate) async fn compact(&self, thread_id: ThreadId) -> Result<(), ProviderError> {
+        self.ask(|reply| QueueCommand::Compact { thread_id, reply }.into())
+            .await
+    }
+
     pub(crate) async fn resume(&self, thread_id: ThreadId) -> Result<(), ProviderError> {
         self.ask(|reply| QueueCommand::Resume { thread_id, reply }.into())
             .await
@@ -456,7 +472,7 @@ pub(crate) trait CommonActor: QueueHost {
     fn check_settings(&self, settings: &ThreadSettings) -> Result<(), ProviderError>;
     async fn access(&mut self, thread_id: &ThreadId) -> Result<AccessLimit, ProviderError>;
     fn runs_background_work(&mut self, thread_id: &ThreadId, reply: Reply<bool>);
-    fn close_thread(&mut self, thread_id: &ThreadId, reply: Reply<()>);
+    async fn close_thread(&mut self, thread_id: &ThreadId, reply: Reply<()>);
     async fn decide(
         &mut self,
         approval_id: ApprovalId,
@@ -530,6 +546,10 @@ async fn handle_queue<A: CommonActor>(actor: &mut A, command: QueueCommand) {
             let _ = reply.send(resumed);
             actor.dispatch(&thread_id).await;
         }
+        QueueCommand::Compact { thread_id, reply } => {
+            let _ = reply.send(queue::compact(actor, &thread_id).await);
+            actor.dispatch(&thread_id).await;
+        }
         QueueCommand::Stop { thread_id, reply } => actor.stop(&thread_id, reply).await,
     }
 }
@@ -552,7 +572,9 @@ async fn handle_thread<A: CommonActor>(actor: &mut A, command: ThreadCommand) {
         ThreadCommand::RunsBackgroundWork { thread_id, reply } => {
             actor.runs_background_work(&thread_id, reply);
         }
-        ThreadCommand::Close { thread_id, reply } => actor.close_thread(&thread_id, reply),
+        ThreadCommand::Close { thread_id, reply } => {
+            actor.close_thread(&thread_id, reply).await;
+        }
         ThreadCommand::Decide {
             approval_id,
             decision,

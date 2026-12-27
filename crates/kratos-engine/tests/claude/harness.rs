@@ -248,6 +248,7 @@ impl Harness {
         let providers = Providers {
             codex: Err("Codex is not running in this test".to_owned()),
             claude: Ok(self.provider.clone()),
+            antigravity: Err("Antigravity is not running in this test".to_owned()),
         };
         self.start_scheduler_with(providers).await
     }

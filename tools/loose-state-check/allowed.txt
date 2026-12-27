@@ -14,6 +14,8 @@ crates/kratos-app/src/terminal_panel.rs::TerminalPanel: shell menu, startup erro
 crates/kratos-app/src/updates.rs::UpdateBanner: startup version-check task and user-triggered install queue task run independently
 crates/kratos-claude-client/src/connection.rs::Exit: the OS exit code and the reason Kratos ended the session are separate facts, and every pair happens
 crates/kratos-claude-client/src/launch.rs::Launch: the model and the effort are separate CLI flags, and a launch may pass either, both, or neither
+crates/kratos-engine/src/providers/antigravity/threads.rs::SessionConfig: the model and the effort are separate agy options, and a chat may set either, both, or neither
+crates/kratos-engine/src/providers/antigravity/threads.rs::Turn: the reply being written and the last context report arrive separately, and either may be missing
 crates/kratos-engine/src/providers/claude/actor.rs::UsageDone::Read: the account's plan name and an optional manual refresh reply waiter arrive independently
 crates/kratos-engine/src/providers/claude/threads.rs::OpenSession: the account's plan and a due report are unrelated
 crates/kratos-engine/src/providers/claude/threads.rs::SessionConfig: the model and the report format are separate launch options

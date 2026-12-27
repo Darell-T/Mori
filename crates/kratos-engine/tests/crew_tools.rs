@@ -54,6 +54,7 @@ impl TestServer {
             providers: Providers {
                 codex: Err("codex not started in crew_tools test".to_owned()),
                 claude: Err("claude not started in crew_tools test".to_owned()),
+                antigravity: Err("Antigravity is not running in this test".to_owned()),
             },
             worktrees,
             crew_tools: crew_tools.clone(),

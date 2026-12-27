@@ -22,7 +22,7 @@ pub struct LimitStop {
 
 #[derive(Clone)]
 pub struct UsageTracker {
-    accounts: Arc<Mutex<[Tracked; 3]>>,
+    accounts: Arc<Mutex<[Tracked; Provider::ALL.len()]>>,
     changes: watch::Sender<u64>,
     clock: Arc<dyn Clock>,
 }
@@ -172,7 +172,7 @@ impl UsageTracker {
         self.changes.send_modify(|count| *count += 1);
     }
 
-    fn accounts(&self) -> MutexGuard<'_, [Tracked; 3]> {
+    fn accounts(&self) -> MutexGuard<'_, [Tracked; Provider::ALL.len()]> {
         self.accounts.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }

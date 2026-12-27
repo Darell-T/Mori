@@ -234,7 +234,12 @@ pub(super) async fn usage(State(state): State<ServerState>) -> Response {
             let _ = tokio::time::timeout(USAGE_REFRESH_WAIT, claude.refresh_account_usage()).await;
         }
     };
-    tokio::join!(codex, claude);
+    let antigravity = async {
+        if let Ok(antigravity) = state.providers.antigravity.as_ref() {
+            let _ = tokio::time::timeout(USAGE_REFRESH_WAIT, antigravity.refresh_usage()).await;
+        }
+    };
+    tokio::join!(codex, claude, antigravity);
     json_reply(StatusCode::OK, &state.usage.report())
 }
 

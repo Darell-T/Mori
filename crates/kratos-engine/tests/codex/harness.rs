@@ -105,6 +105,7 @@ pub fn codex_only(codex: CodexProvider) -> Providers {
     Providers {
         codex: Ok(codex),
         claude: Err("Claude is not running in this test".to_owned()),
+        antigravity: Err("Antigravity is not running in this test".to_owned()),
     }
 }
 

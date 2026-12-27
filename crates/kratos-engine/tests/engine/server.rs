@@ -302,7 +302,7 @@ fn rejects_invalid_bodies_with_400() {
         (
             "/api/threads",
             json!({ "workspaceId": "w", "title": "t", "provider": "gemini" }),
-            "provider: unknown variant `gemini`, expected `codex` or `claude`",
+            "provider: unknown variant `gemini`, expected one of `codex`, `claude`, `antigravity`",
         ),
         (
             "/api/threads",

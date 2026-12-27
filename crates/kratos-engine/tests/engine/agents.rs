@@ -282,6 +282,15 @@ fn an_agent_cannot_answer_an_approval_the_user_s_own_rule_asked_for() {
     assert_eq!(by_user.status, 200, "{}", by_user.body);
 }
 
+fn account_of<'a>(usage: &'a Value, provider: &str) -> &'a Value {
+    usage["accounts"]
+        .as_array()
+        .expect("usage accounts")
+        .iter()
+        .find(|account| account["provider"] == provider)
+        .unwrap_or_else(|| panic!("{provider} is not in {usage}"))
+}
+
 #[test]
 fn usage_reports_the_account_s_windows_with_their_resets() {
     let home = tempfile::tempdir().unwrap();
@@ -299,11 +308,9 @@ fn usage_reports_the_account_s_windows_with_their_resets() {
     let usage = client.get("/api/usage").unwrap();
 
     assert_eq!(usage.status, 200);
-    let bucket = &usage.body["accounts"][0]["buckets"][0];
-    assert_eq!(
-        usage.body["accounts"][0]["allowance"],
-        json!({ "state": "allowed" })
-    );
+    let codex = account_of(&usage.body, "codex");
+    let bucket = &codex["buckets"][0];
+    assert_eq!(codex["allowance"], json!({ "state": "allowed" }));
     assert_eq!(bucket["primary"]["windowMinutes"], 300);
     assert_eq!(bucket["secondary"]["windowMinutes"], 10080);
     assert!(
@@ -596,7 +603,7 @@ fn usage_lists_the_claude_account_s_two_windows_beside_codex_s() {
             .iter()
             .map(|account| account["provider"].as_str().unwrap())
             .collect();
-        if providers == ["claude", "codex"] {
+        if providers == ["antigravity", "claude", "codex"] {
             break usage;
         }
         assert!(
@@ -606,7 +613,7 @@ fn usage_lists_the_claude_account_s_two_windows_beside_codex_s() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
 
-    let claude = &usage.body["accounts"][0];
+    let claude = account_of(&usage.body, "claude");
     assert_eq!(claude["allowance"], json!({ "state": "allowed" }));
     assert_eq!(claude["account"], Value::Null, "no account id and no email");
     assert_eq!(claude["plan"], "Claude Pro");
@@ -618,7 +625,7 @@ fn usage_lists_the_claude_account_s_two_windows_beside_codex_s() {
     assert_eq!(unified["secondary"]["windowMinutes"], 10080);
     assert_eq!(unified["primary"]["resetsAt"], "2030-01-01T05:00:00.123Z");
     assert_eq!(
-        usage.body["accounts"][1]["buckets"][0]["primary"]["usedPercent"],
+        account_of(&usage.body, "codex")["buckets"][0]["primary"]["usedPercent"],
         20
     );
 }

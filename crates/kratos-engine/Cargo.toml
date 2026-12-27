@@ -13,6 +13,7 @@ chrono.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
 hmac.workspace = true
+kratos-acp-client.workspace = true
 kratos-api-client.workspace = true
 kratos-claude-client.workspace = true
 kratos-codex-client.workspace = true

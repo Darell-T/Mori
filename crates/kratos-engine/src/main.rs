@@ -16,6 +16,7 @@ use kratos_store::{
     BackupId, InvalidBackupId, KratosWorktree, OpenError, RestoreError, Store, StoreError,
 };
 
+use kratos_acp_client::locate_agy;
 use kratos_engine::config::{
     ConfigError, agent_key_from_env, codex_home_from_env, home_from_env, mcp_thread_from_env,
     non_empty_var, port_from_env,
@@ -24,6 +25,7 @@ use kratos_engine::crews::{CrewRunContext, CrewRuns, CrewToolRouter};
 use kratos_engine::hub::Hub;
 use kratos_engine::mcp::{self, McpServer};
 use kratos_engine::providers::Providers;
+use kratos_engine::providers::antigravity::AntigravitySettings;
 use kratos_engine::providers::claude::ClaudeSettings;
 use kratos_engine::providers::codex::{CodexSettings, ProtectedFolders};
 use kratos_engine::scheduler;
@@ -31,7 +33,9 @@ use kratos_engine::server::{self, ClientToken, ServerState};
 use kratos_engine::store_thread::{self, StoreThread};
 use kratos_engine::usage::UsageTracker;
 use kratos_engine::worktrees::Worktrees;
+use kratos_process::search_path;
 
+const AGY_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const CLAUDE_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 const CODEX_INTERRUPT_GRACE: Duration = Duration::from_secs(4);
@@ -148,6 +152,7 @@ fn run_server(
                 .map_err(|error| error.to_string()),
             claude_settings(port, token.clone(), user_home, protected)
                 .map_err(|error| error.to_string()),
+            antigravity_settings(port, token.clone()),
             &hub,
             &store,
             &usage,
@@ -369,4 +374,27 @@ enum StartError {
     McpThread,
     #[error("kratos-engine mcp needs KRATOS_AGENT_KEY, the key the engine gave that agent")]
     McpAgentKey,
+}
+
+fn antigravity_settings(port: u16, token: ClientToken) -> Result<AntigravitySettings, String> {
+    let agy_exe = std::env::var_os("AGY_EXE");
+    let program =
+        locate_agy(agy_exe.as_deref(), Some(&search_path())).map_err(|error| error.to_string())?;
+    let engine = std::env::current_exe()
+        .map_err(|error| format!("Kratos could not locate its own executable: {error}"))?;
+    Ok(AntigravitySettings {
+        program,
+        args: vec!["acp".into()],
+        usage_args: vec!["usage".into(), "--json".into()],
+        models_args: vec!["models".into()],
+        env_set: Vec::new(),
+        request_timeout: REQUEST_TIMEOUT,
+        stop_timeout: AGY_STOP_TIMEOUT,
+        idle_close: SESSION_IDLE_CLOSE,
+        mcp: Some(McpServer {
+            program: engine,
+            port,
+            token,
+        }),
+    })
 }
