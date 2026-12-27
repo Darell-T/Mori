@@ -150,7 +150,7 @@ pub(crate) async fn send<H: QueueHost>(
     host.prepare_thread(thread_id).await?;
     let written_by_user = matches!(origin, MessageOrigin::User | MessageOrigin::SideChat { .. });
     let max_pending = match origin {
-        MessageOrigin::HelperReport { .. } => usize::MAX,
+        MessageOrigin::HelperReport { .. } | MessageOrigin::Advisor { .. } => usize::MAX,
         _ => MAX_PENDING_MESSAGES,
     };
     let enqueued = host

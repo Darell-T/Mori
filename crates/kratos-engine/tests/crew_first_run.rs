@@ -3669,6 +3669,19 @@ async fn crew_handoff_without_model_and_settings_without_effort_return_conflict(
         handoff_http(&rig, &builder_id, json!({ "provider": "codex" })).await;
     assert_eq!(handoff_status, 409, "{handoff_body}");
 
+    let (with_message, refusal) = handoff_http(
+        &rig,
+        &builder_id,
+        json!({ "provider": "codex", "model": "gpt-6-luna",
+                "input": [{ "type": "text", "text": "Also fix the docs." }] }),
+    )
+    .await;
+    assert_eq!(with_message, 409, "{refusal}");
+    assert!(
+        refusal["error"].as_str().unwrap().contains("a model only"),
+        "{refusal}"
+    );
+
     let lookup = builder_id.clone();
     let stored = rig
         .ctx

@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
+pub(crate) use transcript::line as transcript_line;
 
 use kratos_api_client::Client;
 use kratos_codex_client::RequestId;

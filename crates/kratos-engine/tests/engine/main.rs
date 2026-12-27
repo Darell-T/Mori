@@ -3,6 +3,7 @@
     reason = "test code may stop with unreachable! on a variant it already ruled out"
 )]
 
+mod advisor;
 mod agents;
 mod archive;
 mod caller_errors;

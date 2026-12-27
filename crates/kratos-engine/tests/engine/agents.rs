@@ -285,7 +285,7 @@ fn an_agent_cannot_answer_an_approval_the_user_s_own_rule_asked_for() {
 fn account_of<'a>(usage: &'a Value, provider: &str) -> &'a Value {
     usage["accounts"]
         .as_array()
-        .expect("usage accounts")
+        .unwrap()
         .iter()
         .find(|account| account["provider"] == provider)
         .unwrap_or_else(|| panic!("{provider} is not in {usage}"))

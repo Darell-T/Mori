@@ -123,7 +123,7 @@ fn writer(origin: &MessageOrigin) -> String {
             format!("the user, in a side chat about thread {parent}")
         }
         MessageOrigin::HelperReport { helper } => format!("Kratos, with news of helper {helper}"),
-        MessageOrigin::Advisor { .. } => "Kratos".to_owned(),
+        MessageOrigin::Advisor { .. } => "the advisor".to_owned(),
         MessageOrigin::Review { .. } => "Kratos, with what its reviewer found".to_owned(),
         MessageOrigin::FinishedPlan => "Kratos, starting the finished plan".to_owned(),
         MessageOrigin::Compact => "the user, asking to compact the chat".to_owned(),
