@@ -54,6 +54,8 @@ mod open_in;
 mod palette;
 mod picker;
 mod picture;
+mod plan;
+mod plan_tab;
 mod project_search;
 mod provider;
 mod pull_page;

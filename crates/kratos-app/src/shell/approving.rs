@@ -63,7 +63,7 @@ impl Shell {
             return false;
         };
         let has_files = self.place() == Place::Thread(id) && !self.attached_files().is_empty();
-        if has_files || !self.reply.read(cx).value().trim().is_empty() {
+        if has_files || !self.input_of(id).read(cx).value().trim().is_empty() {
             self.deny_with_note(id, entry, window, cx);
         }
         true

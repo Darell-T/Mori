@@ -87,6 +87,7 @@ impl Shell {
             state.set_selected_range(end..end, cx);
         });
         self.keep_draft(cx);
+        self.keep_side_chat_draft(cx);
         true
     }
 
@@ -95,8 +96,14 @@ impl Shell {
         window: &Window,
         cx: &Context<Self>,
     ) -> Option<(Entity<TextareaState>, ThreadId)> {
-        let focused = self.reply.focus_handle(cx).is_focused(window);
-        let chat = focused.then(|| self.current()).flatten()?;
+        let focused = |input: &Entity<TextareaState>| input.focus_handle(cx).is_focused(window);
+        let chat = if focused(&self.reply) {
+            self.current()
+        } else if focused(&self.side_reply) {
+            self.chat_in_panel()
+        } else {
+            None
+        }?;
         let answers_a_question = chat.open_question().is_some();
         (!answers_a_question).then(|| (self.input_of(chat.id).clone(), chat.id))
     }

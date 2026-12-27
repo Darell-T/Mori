@@ -40,7 +40,11 @@ impl Shell {
     }
 
     fn is_in_front_of_you(&self, id: ThreadId, window: &Window) -> bool {
-        self.place() == Place::Thread(id) && !self.is_chat_covered(window)
+        let is_open_chat = self.place() == Place::Thread(id) && !self.is_chat_covered(window);
+        let is_in_panel = self
+            .chat_on_panel_screen()
+            .is_some_and(|thread| thread.id == id);
+        is_open_chat || is_in_panel
     }
 
     fn jump_to_waiting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -58,8 +62,13 @@ impl Shell {
         let Some(id) = next else {
             return;
         };
-        self.navigate_to(Place::Thread(id), window, cx);
-        self.show_newest();
+        if let Some(parent) = self.threads.parent_of(id).map(|parent| parent.id) {
+            self.navigate_to(Place::Thread(parent), window, cx);
+            self.open_side_chat(window, cx);
+        } else {
+            self.navigate_to(Place::Thread(id), window, cx);
+            self.show_newest();
+        }
     }
 
     pub(super) fn sync_after_navigation(
@@ -298,6 +307,15 @@ impl Shell {
         ) {
             self.overlay = Overlay::None;
         }
+        let left = self.place();
+        if let Some(side_chat) = self.threads.side_chat_about(id).map(|thread| thread.id) {
+            self.archive(side_chat, cx);
+        }
+        self.archive(id, cx);
+        self.sync_after_navigation(left, window, cx);
+    }
+
+    pub(super) fn archive(&mut self, id: ThreadId, cx: &mut Context<Self>) {
         self.engine.stop_following(id);
         let remote = self.thread(id).and_then(|thread| thread.remote().cloned());
         if let (Some(engine), Some(remote)) = (self.engine.connected().cloned(), remote) {
@@ -310,10 +328,8 @@ impl Shell {
             })
             .detach();
         }
-        let left = self.place();
         self.threads.take(id);
         self.tabs.forget(id);
-        self.sync_after_navigation(left, window, cx);
     }
 
     fn tab_title_and_icon(&self, place: Place, cx: &App) -> (SharedString, TabIcon) {
@@ -344,9 +360,11 @@ impl Shell {
     }
 
     fn waiting_elsewhere(&self, window: &Window, cx: &Context<Self>) -> Waiting {
+        let shown_in_sidebar =
+            |thread: &Thread| self.sidebar_open() && self.threads.is_listed(thread);
         let waiting = self.threads.iter().filter(|thread| {
             thread.needs_you()
-                && !self.sidebar_open()
+                && !shown_in_sidebar(thread)
                 && !self.is_in_front_of_you(thread.id, window)
         });
         match waiting.count() {
@@ -439,11 +457,14 @@ impl Shell {
         let active_id = self.current().map(|thread| thread.id);
         let rows = self
             .threads
-            .iter()
+            .listed()
             .map(|thread| {
                 let activity = match thread.waiting_for() {
                     Some(WaitingFor::Permission(text) | WaitingFor::Answer(text)) => {
                         RowActivity::Waiting(text)
+                    }
+                    Some(WaitingFor::PlanApproval) => {
+                        RowActivity::Waiting("The plan is ready to read".into())
                     }
                     None if thread.is_working() => RowActivity::Working(
                         self.appearance

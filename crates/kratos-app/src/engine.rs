@@ -14,8 +14,8 @@ use kratos_protocol::{
     ContextReport, CreateThread, CreateWorkspace, DEFAULT_PORT, DecideApproval,
     Effort as EngineEffort, GetReady, HOME_VAR, HandOffThread, Message, MessageInput, Permission,
     Place, PlaceRequest, Provider as EngineProvider, QuestionId, RequiredText, SavedToolRule,
-    SendMessage, Seq, ServerMessage, SetToolRule, Thread as EngineThread, ThreadDetails, ThreadId,
-    ThreadSettings, UsageReport, Workspace, engine_home, routes,
+    SendMessage, Seq, ServerMessage, SetToolRule, StartSideChat, Thread as EngineThread,
+    ThreadDetails, ThreadId, ThreadSettings, UsageReport, Workspace, engine_home, routes,
 };
 
 use crate::{
@@ -24,7 +24,8 @@ use crate::{
     effort::Effort,
     provider::{Model, Provider},
     threads::{
-        self, History, LastSent, OwnLimit, ProjectPlace, Thread, ThreadDefaults, WorkspaceTarget,
+        self, History, LastSent, OwnLimit, ProjectPlace, Thread, ThreadDefaults, ThreadKind,
+        WorkspaceTarget,
     },
     ui,
 };
@@ -160,6 +161,35 @@ impl Engine {
     pub(crate) fn get_ready(&self, ready: &GetReady) -> Result<(), ClientError> {
         self.client
             .post(routes::AGENTS_GET_READY, ready)?
+            .parse::<serde_json::Value>()
+            .map(drop)
+    }
+
+    pub(crate) fn start_side_chat(
+        &self,
+        parent: &ThreadId,
+        title: &str,
+        text: &str,
+    ) -> Result<Started, ClientError> {
+        let request = StartSideChat {
+            title: required(title, "Side chat"),
+            input: vec![MessageInput::Text {
+                text: required(text, "Continue"),
+            }],
+        };
+        let details: ThreadDetails = self
+            .client
+            .post(&routes::thread_side_chats(parent), &request)?
+            .parse()?;
+        Ok(Started {
+            place: (&details.place).into(),
+            thread: details.thread.id,
+        })
+    }
+
+    pub(crate) fn promote(&self, side_chat: &ThreadId) -> Result<(), ClientError> {
+        self.client
+            .post(&routes::thread_promote(side_chat), &serde_json::json!({}))?
             .parse::<serde_json::Value>()
             .map(drop)
     }
@@ -536,6 +566,7 @@ pub(crate) fn saved_thread(id: threads::ThreadId, saved: Saved) -> Thread {
     thread.workspace = workspace_from_saved(&saved);
     thread.when = "earlier";
     thread.set_remote(details.thread.id.clone());
+    thread.kind = ThreadKind::of(details);
     thread
 }
 

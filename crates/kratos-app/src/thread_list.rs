@@ -1,4 +1,4 @@
-use crate::threads::{Thread, ThreadId};
+use crate::threads::{Thread, ThreadId, ThreadKind};
 
 #[derive(Default)]
 pub(crate) struct ThreadList {
@@ -57,6 +57,28 @@ impl ThreadList {
 
     pub(crate) fn take(&mut self, id: ThreadId) -> Option<Thread> {
         self.row_of(id).map(|row| self.threads.remove(row))
+    }
+
+    pub(crate) fn parent_of(&self, id: ThreadId) -> Option<&Thread> {
+        let parent = self.get(id)?.kind.parent()?;
+        self.threads
+            .iter()
+            .find(|thread| thread.remote() == Some(parent))
+    }
+
+    pub(crate) fn side_chat_about(&self, id: ThreadId) -> Option<&Thread> {
+        let parent = self.get(id)?.remote()?;
+        self.threads
+            .iter()
+            .find(|thread| matches!(&thread.kind, ThreadKind::SideChatOf(of) if of == parent))
+    }
+
+    pub(crate) fn is_listed(&self, thread: &Thread) -> bool {
+        self.parent_of(thread.id).is_none()
+    }
+
+    pub(crate) fn listed(&self) -> impl Iterator<Item = &Thread> {
+        self.threads.iter().filter(|thread| self.is_listed(thread))
     }
 }
 #[cfg(test)]

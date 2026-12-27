@@ -9,13 +9,13 @@ use crate::{
     engine,
     provider::Model,
     takeover::{NextAgent, next_agent_pill},
-    threads::{Allowance, Entry, GoesOn, LastSent, Thread, ThreadId},
+    threads::{Allowance, Entry, GoesOn, LastSent, Thread, ThreadId, ThreadKind},
     usage::Outage,
 };
 
 impl Shell {
     pub(super) fn takeover_pill(&self, thread: &Thread, cx: &Context<Self>) -> Option<AnyElement> {
-        if thread.is_asking() {
+        if thread.is_asking() || thread.kind != ThreadKind::OnItsOwn {
             return None;
         }
         let current = thread.awaiting_takeover()?;

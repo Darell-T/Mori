@@ -121,9 +121,7 @@ impl Shell {
     }
 
     fn commands(&self) -> Option<Vec<Choice>> {
-        self.current()
-            .is_some_and(|thread| thread.remote().is_some())
-            .then(|| vec![Choice::Aside])
+        self.can_ask_aside().then(|| vec![Choice::Aside])
     }
 
     pub(super) fn find_skills(&mut self, cx: &mut Context<Self>) {

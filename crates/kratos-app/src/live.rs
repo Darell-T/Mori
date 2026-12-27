@@ -8,8 +8,8 @@ use gpui::SharedString;
 use kratos_api_client::Followed;
 use kratos_protocol::{
     AgentItem, Approval, ApprovalDecision, ApprovalId, AskedIn, CommandPurpose, FileChange,
-    ItemStatus, LiveUpdate, MessageStatus, PauseReason, QuestionId, ThreadEventBody, Todo, TurnId,
-    TurnOutcome,
+    ItemStatus, LiveUpdate, MessageStatus, PauseReason, QuestionId, ThreadEvent, ThreadEventBody,
+    Todo, TurnId, TurnOutcome,
 };
 
 pub(crate) use crate::trouble::Trouble;
@@ -17,6 +17,7 @@ use crate::{
     answers::{AnswerSheet, AnsweredBy, Decision},
     compacted::{CompactEnd, ContextSize},
     diff::{Diff, Line},
+    plan::{PlanStage, Proposal},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -194,6 +195,11 @@ pub(crate) enum Part {
         tool: SharedString,
         target: Option<String>,
     },
+    Plan {
+        id: String,
+        plan: Box<Proposal>,
+        stage: PlanStage,
+    },
     Trouble(Trouble),
     Compacted(CompactEnd),
 }
@@ -247,6 +253,45 @@ pub(crate) fn edited_file(followed: &Followed) -> Option<&str> {
             ..
         } => changes.last().map(|change| change.path.as_str()),
         _ => None,
+    }
+}
+
+pub(crate) fn finishes_a_plan(followed: &Followed) -> bool {
+    matches!(
+        followed,
+        Followed::Event(event) if matches!(
+            event.event,
+            ThreadEventBody::ItemCompleted {
+                item: AgentItem::Plan { .. },
+                ..
+            }
+        )
+    )
+}
+
+pub(crate) fn plan_as_reply(followed: Followed) -> Followed {
+    match followed {
+        Followed::Event(ThreadEvent {
+            event:
+                ThreadEventBody::ItemCompleted {
+                    turn_id,
+                    item: AgentItem::Plan { id, text },
+                    ..
+                },
+            thread_id,
+            seq,
+            at,
+        }) => Followed::Event(ThreadEvent {
+            event: ThreadEventBody::ItemCompleted {
+                turn_id,
+                item: AgentItem::Message { id, text },
+                reason: None,
+            },
+            thread_id,
+            seq,
+            at,
+        }),
+        other => other,
     }
 }
 
@@ -475,6 +520,23 @@ impl Live {
         })
     }
 
+    pub(crate) fn plan(&self) -> Option<(&Proposal, PlanStage)> {
+        self.parts.iter().rev().find_map(|part| match part {
+            Part::Plan { plan, stage, .. } => Some((plan.as_ref(), *stage)),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn settle_open_plan(&mut self, settled: PlanStage) {
+        for part in &mut self.parts {
+            if let Part::Plan { stage, .. } = part
+                && *stage == PlanStage::Proposed
+            {
+                *stage = settled;
+            }
+        }
+    }
+
     pub(crate) fn open_sheet_mut(&mut self) -> Option<&mut AnswerSheet> {
         let ended = self.end.is_some();
         self.parts.iter_mut().find_map(|part| match part {
@@ -685,10 +747,26 @@ impl Live {
 
     fn item(&mut self, item: AgentItem, finished: bool) -> bool {
         let moves_to = moment_of(&item, finished);
+        if !self.put_item(item, finished) {
+            return false;
+        }
+        match moves_to {
+            Some(StepMove::Began(id)) => self.step_began(id),
+            Some(StepMove::Ended(id)) => self.step_ended(&id),
+            None => {}
+        }
+        true
+    }
+
+    fn put_item(&mut self, item: AgentItem, finished: bool) -> bool {
         let part = match item {
-            AgentItem::Message { id, text } | AgentItem::Plan { id, text } => {
-                Part::Reply { id, text }
-            }
+            AgentItem::Message { id, text } => Part::Reply { id, text },
+            AgentItem::Plan { .. } if !finished => return false,
+            AgentItem::Plan { id, text } => Part::Plan {
+                id,
+                plan: Box::new(Proposal::read(text)),
+                stage: PlanStage::Proposed,
+            },
             AgentItem::Report { id, report } => Part::Reply {
                 id,
                 text: format!("```json\n{report:#}\n```"),
@@ -731,11 +809,6 @@ impl Live {
             },
         };
         self.put(part);
-        match moves_to {
-            Some(StepMove::Began(id)) => self.step_began(id),
-            Some(StepMove::Ended(id)) => self.step_ended(&id),
-            None => {}
-        }
         true
     }
 
@@ -867,7 +940,8 @@ pub(crate) fn part_id(part: &Part) -> Option<&str> {
         Part::Reply { id, .. }
         | Part::Command { id, .. }
         | Part::Changes { id, .. }
-        | Part::Used { id, .. } => Some(id),
+        | Part::Used { id, .. }
+        | Part::Plan { id, .. } => Some(id),
         Part::Said(_)
         | Part::Ask { .. }
         | Part::Questions { .. }

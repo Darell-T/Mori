@@ -70,12 +70,15 @@ impl QuestionBox {
 
 impl Shell {
     fn asker(&self) -> Option<&Thread> {
-        self.current().filter(|thread| {
-            thread.waiting_approvals().is_none()
-                && thread
-                    .asked()
-                    .is_some_and(|(_, sheet)| sheet.place == SheetPlace::AtComposer)
-        })
+        [self.current(), self.chat_on_panel_screen()]
+            .into_iter()
+            .flatten()
+            .find(|thread| {
+                thread.waiting_approvals().is_none()
+                    && thread
+                        .asked()
+                        .is_some_and(|(_, sheet)| sheet.place == SheetPlace::AtComposer)
+            })
     }
 
     fn asker_mut(&mut self) -> Option<&mut Thread> {
@@ -127,7 +130,7 @@ impl Shell {
             .as_ref()
             .or(self.question_box.showing.as_ref())
             .map(|(id, ..)| *id);
-        let input = self.reply.clone();
+        let input = asker.map_or(&self.reply, |id| self.input_of(id)).clone();
         let was_typing = input.focus_handle(cx).is_focused(window)
             || self.question_box.focus.contains_focused(window, cx);
         self.question_box.showing = wanted;
@@ -149,7 +152,7 @@ impl Shell {
         let Some((id, _, sheet)) = self.sheet_at_composer() else {
             return;
         };
-        let draft = self.reply.read(cx).value();
+        let draft = self.input_of(id).read(cx).value();
         if sheet.is_answered_in_the_message_box()
             && draft != sheet.own_answer()
             && !draft.trim().is_empty()
@@ -177,24 +180,24 @@ impl Shell {
     }
 
     fn give_back_drafts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let on_screen = [self.current(), self.chat_in_panel()]
+            .into_iter()
+            .flatten()
+            .map(|thread| thread.id);
         let asking = self.asker().map(|thread| thread.id);
-        let Some(id) = self
-            .current()
-            .map(|thread| thread.id)
-            .filter(|id| Some(*id) != asking)
-        else {
-            return;
-        };
-        if !self.reply.read(cx).value().trim().is_empty() {
-            return;
-        }
-        if let Some(draft) = self.question_box.set_aside.remove(&id) {
-            self.write_in_box(id, draft, window, cx);
+        let waiting: Vec<ThreadId> = on_screen.filter(|id| Some(*id) != asking).collect();
+        for id in waiting {
+            if !self.input_of(id).read(cx).value().trim().is_empty() {
+                continue;
+            }
+            if let Some(draft) = self.question_box.set_aside.remove(&id) {
+                self.write_in_box(id, draft, window, cx);
+            }
         }
     }
 
     pub(super) fn write_own_answer(&mut self, id: ThreadId, cx: &Context<Self>) {
-        let text = self.reply.read(cx).value();
+        let text = self.input_of(id).read(cx).value();
         let is_settled = self.question_on_show() == self.question_box.showing;
         if is_settled
             && self.takes_answer_from_message_box(id)
@@ -210,14 +213,14 @@ impl Shell {
     }
 
     fn question_focus(&self, cx: &Context<Self>) -> Option<FocusHandle> {
-        let (_, _, sheet) = self.sheet_at_composer()?;
+        let (id, _, sheet) = self.sheet_at_composer()?;
         let has_choices = sheet.item().is_some_and(|item| !item.options.is_empty());
         Some(if has_choices {
             self.question_box.focus.clone()
         } else if sheet.asks_for_a_secret() {
             self.question_box.secret.focus_handle(cx)
         } else {
-            self.reply.focus_handle(cx)
+            self.input_of(id).focus_handle(cx)
         })
     }
 
@@ -290,6 +293,9 @@ impl Shell {
     ) {
         if let BoxAct::Type(letter) = act {
             self.type_own_answer(letter, window, cx);
+        } else if self.is_changing_a_decision() && matches!(act, BoxAct::Hide | BoxAct::Skip) {
+            self.empty_own_answer(window, cx);
+            self.close_decision();
         } else if self.answer_step(act) == Advance::Finished {
             self.empty_own_answer(window, cx);
             self.finish_question(cx);
@@ -309,7 +315,7 @@ impl Shell {
     }
 
     fn type_own_answer(&mut self, letter: char, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((_, _, sheet)) = self.sheet_at_composer() else {
+        let Some((id, _, sheet)) = self.sheet_at_composer() else {
             return;
         };
         if sheet.asks_for_a_secret() {
@@ -318,7 +324,7 @@ impl Shell {
                 secret.insert(letter.to_string(), window, cx);
             });
         } else if sheet.is_answered_in_the_message_box() {
-            self.reply.update(cx, |input, cx| {
+            self.input_of(id).clone().update(cx, |input, cx| {
                 input.focus(window, cx);
                 input.insert(letter.to_string(), window, cx);
             });
@@ -326,7 +332,9 @@ impl Shell {
     }
 
     fn finish_question(&mut self, cx: &mut Context<Self>) {
-        if let Some(id) = self.asker().map(|thread| thread.id) {
+        if self.is_changing_a_decision() {
+            self.send_changed_decision(cx);
+        } else if let Some(id) = self.asker().map(|thread| thread.id) {
             self.send_answers_soon(id, cx);
         }
     }
@@ -355,7 +363,7 @@ impl Shell {
     }
 
     fn show_question(&mut self, id: ThreadId, cx: &Context<Self>) {
-        let draft = self.reply.read(cx).value();
+        let draft = self.input_of(id).read(cx).value();
         if let Some(asker) = self.asker_mut().and_then(Thread::asked_sheet_mut) {
             asker.place = SheetPlace::Hidden;
         }
@@ -365,6 +373,12 @@ impl Shell {
                 sheet.write(&draft);
             }
         }
+    }
+
+    fn is_changing_a_decision(&self) -> bool {
+        self.asker()
+            .and_then(Thread::asked)
+            .is_some_and(|(asked, _)| matches!(asked, Asked::AboutDecision(_)))
     }
 
     pub(super) fn send_answers_soon(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
@@ -575,11 +589,11 @@ impl Shell {
         ) else {
             return;
         };
-        let note = self
-            .current()
-            .is_some_and(|thread| thread.id == id)
-            .then(|| self.take_message(window, cx))
-            .flatten();
+        let note = if self.current().is_some_and(|thread| thread.id == id) {
+            self.take_message(window, cx)
+        } else {
+            self.take_side_chat_text(window, cx)
+        };
         cx.background_spawn(async move {
             if let Err(error) = engine.decide(&approval, ApprovalDecision::Decline) {
                 eprintln!("kratos: the answer did not reach the engine: {error}");

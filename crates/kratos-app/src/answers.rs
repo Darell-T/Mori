@@ -34,7 +34,6 @@ pub(crate) struct Decision {
 }
 
 impl Decision {
-    #[expect(dead_code, reason = "plan tab shows decision topics next")]
     pub(crate) fn topic(&self) -> SharedString {
         let words = if self.item.header.trim().is_empty() {
             &self.item.question
@@ -141,7 +140,6 @@ impl AnswerSheet {
         self.choices.iter().all(|choice| *choice == Choice::Skipped)
     }
 
-    #[expect(dead_code, reason = "plan tab reopens decisions next")]
     pub(crate) fn reopen(decision: &Decision) -> Self {
         let mut sheet = Self::new(vec![decision.item.clone()]);
         if let DecidedAnswer::Given(answer) = &decision.answer {

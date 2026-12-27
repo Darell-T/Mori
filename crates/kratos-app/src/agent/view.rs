@@ -5,6 +5,7 @@ use gpui::ElementId;
 use super::*;
 use crate::{
     compacted::{LineAt, SummaryFold, compacted_line},
+    file_icon::FileIcon,
     markdown::without_backticks,
     ui,
     viewer::Pictures,
@@ -20,6 +21,7 @@ pub(crate) enum Act {
     Fold,
     Answer(Answer),
     TakeBack(QuestionId),
+    OpenPlan,
     Copy,
     CopyText {
         key: SharedString,
@@ -108,8 +110,6 @@ pub(super) fn part(
             .text_color(theme::text_muted())
             .child(format!("Thought for {seconds}s"))
             .into_any_element(),
-        Shown::Thinking { done: false, .. } => div().into_any_element(),
-        Shown::Call(_) => div().into_any_element(),
         Shown::Answered { summary, answer } => answered(summary, answer),
         Shown::Decided {
             step,
@@ -127,6 +127,18 @@ pub(super) fn part(
             .text_color(theme::text_muted())
             .child("The question closed without an answer")
             .into_any_element(),
+        Shown::Said { part, note } => crate::thread_view::note(&note, (entry, part), index, scope),
+        Shown::Plan { plan, stage } => plan_row(&plan, stage, entry, scope),
+        Shown::Text(text) => div()
+            .py(px(4.))
+            .child(markdown::render(&text, (entry, index), scope))
+            .into_any_element(),
+        shown => can_open(shown, index, turn, entry, scope),
+    }
+}
+
+fn can_open(shown: Shown, index: usize, turn: &Turn, entry: usize, scope: &Scope) -> AnyElement {
+    match shown {
         Shown::Trouble { step, trouble } => crate::trouble::trouble_pill(
             &trouble,
             crate::trouble::Fold::of(turn.is_step_open(step)),
@@ -143,11 +155,7 @@ pub(super) fn part(
             };
             compacted_line(&end, fold, at, scope)
         }
-        Shown::Said { part, note } => crate::thread_view::note(&note, (entry, part), index, scope),
-        Shown::Text(text) => div()
-            .py(px(4.))
-            .child(markdown::render(&text, (entry, index), scope))
-            .into_any_element(),
+        _ => div().into_any_element(),
     }
 }
 
@@ -268,6 +276,62 @@ fn answered(summary: SharedString, answer: Answer) -> AnyElement {
 
 const TREE_INSET: f32 = ICON_COLUMN / 2. - 0.5;
 const BRANCH_REACH: f32 = 22.;
+
+fn plan_row(plan: &Proposal, stage: PlanStage, entry: usize, scope: &Scope) -> AnyElement {
+    let line = plan_line(plan, entry, scope);
+    if stage != PlanStage::Started(StartedBy::ThreadPermission) {
+        return line;
+    }
+    let started = status_row(Icon::PLAN.render(12., theme::text_muted()))
+        .id(("plan-started", entry))
+        .text_color(theme::text_muted())
+        .tooltip(ui::hint(
+            "This thread's permission lets the agent go ahead without asking you first",
+        ))
+        .child("Started building the plan");
+    div()
+        .flex()
+        .flex_col()
+        .child(line)
+        .child(started)
+        .into_any_element()
+}
+
+fn plan_line(plan: &Proposal, entry: usize, scope: &Scope) -> AnyElement {
+    let act = scope.act.clone();
+    let explained = plan.size().map_or_else(
+        || "Open the plan".into(),
+        |size| SharedString::from(format!("Open the plan · {size}")),
+    );
+    let link = div()
+        .id(("plan-link", entry))
+        .debug_selector(|| "plan-link".to_owned())
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .rounded(px(4.))
+        .cursor_pointer()
+        .hover(|style| style.bg(theme::hover()))
+        .tooltip(ui::hint(explained))
+        .on_click(move |_, window, cx| act(entry, Act::OpenPlan, window, cx))
+        .child(FileIcon::file("plan.md").render(scope.text_size * 0.9))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .underline()
+                .text_decoration_color(theme::ink(0.3))
+                .child(plan.title.clone()),
+        );
+    div()
+        .py(px(4.))
+        .flex()
+        .text_size(px(scope.text_size))
+        .line_height(px(scaled(23.)))
+        .child(link)
+        .into_any_element()
+}
 
 fn one_line(text: &str) -> SharedString {
     text.lines().next().unwrap_or_default().to_owned().into()
@@ -564,5 +628,22 @@ mod tests {
         ] {
             assert_eq!(worked_for(Duration::from_secs(seconds)), said);
         }
+    }
+
+    #[gpui::test]
+    fn a_plan_is_linked_by_its_own_title(cx: &mut TestAppContext) {
+        let mut width = |title: &str| {
+            let plan = Part::Plan {
+                id: "p".into(),
+                plan: Box::new(Proposal::read(format!("# {title}\n\n1. Do it"))),
+                stage: PlanStage::Proposed,
+            };
+            let mut turn = Turn::live();
+            turn.live.parts = vec![plan];
+            turn.live.end = Some(End::Done);
+            let (_, cx) = cx.add_window_view(|_, _| TurnView(turn, 600.));
+            cx.debug_bounds("plan-link").expect("a link").size.width
+        };
+        assert!(width("Keep each pane's width apart") > width("Panes") * 2.);
     }
 }

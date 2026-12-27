@@ -91,7 +91,7 @@ impl Shell {
                 run: entry.run,
             })
             .collect();
-        commands.extend(self.threads.iter().map(|thread| Command {
+        commands.extend(self.threads.listed().map(|thread| Command {
             mark: Mark::Provider(thread.in_charge().model.subscription),
             label: thread.title.clone(),
             note: thread.when.into(),

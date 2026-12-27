@@ -17,34 +17,54 @@ pub(crate) const NARROWEST: f32 = 340.;
 pub(crate) const NARROWEST_WITH_TWO_VIEWS: f32 = 600.;
 const HEADER: f32 = 38.;
 const HEADER_BUTTON: f32 = 26.;
+const PLAN_TAB_WIDTH: f32 = 56.;
+const SIDE_CHAT_TAB_WIDTH: f32 = 84.;
 const FOLLOW_HINT: &str = "Show each file as the agent edits it";
 const SPLIT_HINT: &str = "Show two tabs next to each other";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PanelTab {
+    Plan,
     Changes,
     Files,
+    SideChat,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SideChatTab {
+    Hidden,
+    InUse,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ThreadPlan {
+    None,
+    Written,
 }
 
 impl PanelTab {
     fn label(self) -> &'static str {
         match self {
+            Self::Plan => "Plan",
             Self::Changes => "Changes",
             Self::Files => "Files",
+            Self::SideChat => "Side chat",
         }
     }
 
     fn id(self) -> &'static str {
         match self {
+            Self::Plan => "panel-plan",
             Self::Changes => "panel-changes",
             Self::Files => "panel-files",
+            Self::SideChat => "panel-side-chat",
         }
     }
 
     fn companion(self) -> Self {
         match self {
             Self::Changes => Self::Files,
-            Self::Files => Self::Changes,
+            Self::Plan | Self::Files | Self::SideChat => Self::Changes,
         }
     }
 }
@@ -108,7 +128,19 @@ impl SidePanel {
     }
 
     pub(crate) fn follows_agent(self) -> bool {
-        self.follow == FollowAgent::On
+        self.follow == FollowAgent::On && !self.shows(PanelTab::SideChat)
+    }
+
+    pub(crate) fn leave_side_chat(&mut self) {
+        if self.tab == PanelTab::SideChat {
+            self.tab = PanelTab::Changes;
+        }
+    }
+
+    pub(crate) fn keep_to(&mut self, plan: ThreadPlan) {
+        if self.tab == PanelTab::Plan && plan == ThreadPlan::None {
+            self.tab = PanelTab::Changes;
+        }
     }
 
     pub(crate) fn act(&mut self, act: PanelAct) {
@@ -146,6 +178,8 @@ pub(crate) enum PanelAct {
 
 pub(crate) struct Header {
     pub(crate) panel: SidePanel,
+    pub(crate) plan: ThreadPlan,
+    pub(crate) side_chat: SideChatTab,
     pub(crate) changed: usize,
     pub(crate) size: PanelSize,
     pub(crate) width: f32,
@@ -167,7 +201,15 @@ pub(crate) struct Actions {
 
 impl Header {
     fn has_room_for_words(&self) -> bool {
-        self.width >= NARROWEST
+        let plan = match self.plan {
+            ThreadPlan::Written => PLAN_TAB_WIDTH,
+            ThreadPlan::None => 0.,
+        };
+        let side_chat = match self.side_chat {
+            SideChatTab::InUse => SIDE_CHAT_TAB_WIDTH,
+            SideChatTab::Hidden => 0.,
+        };
+        self.width >= NARROWEST + plan + side_chat
     }
 }
 
@@ -185,8 +227,14 @@ pub(crate) fn header(header: &Header, actions: Actions) -> impl IntoElement {
         .flex_none()
         .items_center()
         .when(has_words, |tabs| tabs.gap(px(4.)))
+        .when(header.plan == ThreadPlan::Written, |tabs| {
+            tabs.child(tab(PanelTab::Plan, 0))
+        })
         .child(tab(PanelTab::Changes, header.changed))
-        .child(tab(PanelTab::Files, 0));
+        .child(tab(PanelTab::Files, 0))
+        .when(header.side_chat == SideChatTab::InUse, |tabs| {
+            tabs.child(tab(PanelTab::SideChat, 0))
+        });
     let close = actions.close.clone();
     div()
         .h(px(HEADER))
@@ -384,6 +432,8 @@ mod tests {
             PanelAct::Show(PanelTab::Files),
             PanelAct::ToggleSplit,
             PanelAct::Show(PanelTab::Changes),
+            PanelAct::Show(PanelTab::Plan),
+            PanelAct::Show(PanelTab::SideChat),
             PanelAct::ToggleFollow,
             PanelAct::Show(PanelTab::Files),
             PanelAct::ToggleSplit,
@@ -391,7 +441,12 @@ mod tests {
         let mut panel = SidePanel::default();
         for act in every_act {
             panel.act(act);
-            let tabs = [PanelTab::Changes, PanelTab::Files];
+            let tabs = [
+                PanelTab::Plan,
+                PanelTab::Changes,
+                PanelTab::Files,
+                PanelTab::SideChat,
+            ];
             let shown = tabs.into_iter().filter(|tab| panel.shows(*tab)).count();
             let expected = match panel.views {
                 Views::One => 1,
@@ -400,6 +455,15 @@ mod tests {
             assert_eq!(shown, expected, "after {act:?}");
             assert_ne!(panel.second(), Some(panel.tab), "one tab never shows twice");
         }
+    }
+
+    #[test]
+    fn split_puts_the_changes_beside_the_plan() {
+        let mut panel = SidePanel::default();
+        panel.act(PanelAct::Show(PanelTab::Plan));
+        panel.act(PanelAct::ToggleSplit);
+        assert_eq!(panel.tab, PanelTab::Plan);
+        assert_eq!(panel.second(), Some(PanelTab::Changes));
     }
 
     #[test]

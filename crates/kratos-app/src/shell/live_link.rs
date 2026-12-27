@@ -124,14 +124,20 @@ impl Shell {
         let existing = thread.remote().cloned();
         let title = thread.title.to_string();
         let folder = target_folder(thread.workspace.folder(), &engine);
+        let parent = thread.kind.parent().cloned();
         cx.spawn(async move |shell, cx| {
             let sent = cx
                 .background_spawn({
                     let engine = engine.clone();
                     async move {
-                        match existing {
-                            Some(thread) => engine.send_with(&thread, &order, &text).map(|()| None),
-                            None => engine.start(&folder, &title, order, &text).map(Some),
+                        match (existing, parent) {
+                            (Some(thread), _) => {
+                                engine.send_with(&thread, &order, &text).map(|()| None)
+                            }
+                            (None, Some(parent)) => {
+                                engine.start_side_chat(&parent, &title, &text).map(Some)
+                            }
+                            (None, None) => engine.start(&folder, &title, order, &text).map(Some),
                         }
                     }
                 })
@@ -207,6 +213,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.follow_edits(id, &batch, cx);
+        self.follow_plan(id, &batch);
         let Some(thread) = self.thread_mut(id) else {
             return;
         };

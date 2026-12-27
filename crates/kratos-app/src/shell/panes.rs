@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, AppContext, Context, Div, Entity, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, ParentElement, Pixels, Point, SharedString, Size, Styled, Window,
-    div, px, size,
+    MouseButton, MouseDownEvent, ParentElement, Pixels, Point, ScrollHandle, SharedString, Size,
+    Styled, Window, div, px, size,
 };
 
 use gpui_base::input::Position;
@@ -188,6 +188,7 @@ pub(super) struct PaneState {
     pub(super) open_in: Entity<OpenIn>,
     pub(super) search: Entity<ProjectSearch>,
     pub(super) file_scroll: Glide,
+    pub(super) plan_scroll: ScrollHandle,
     card_motion: Presence,
     column_motion: Presence,
     last_column: ColumnContent,
@@ -263,6 +264,7 @@ impl PaneState {
             open_in: cx.new(|_| OpenIn::new()),
             search,
             file_scroll: Glide::new(),
+            plan_scroll: ScrollHandle::new(),
             card_motion: Presence::new(false),
             column_motion: Presence::new(false),
             last_column: ColumnContent::Panel(PanelSize::Beside),
@@ -467,8 +469,20 @@ impl Shell {
         })
     }
 
-    fn panel_view(&self, tab: PanelTab, width: f32, cx: &Context<Self>) -> AnyElement {
+    fn panel_view(
+        &self,
+        tab: PanelTab,
+        width: f32,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         match tab {
+            PanelTab::Plan => self
+                .plan_view(cx)
+                .unwrap_or_else(|| div().into_any_element()),
+            PanelTab::SideChat => self
+                .side_chat_view(window, cx)
+                .unwrap_or_else(|| div().into_any_element()),
             PanelTab::Changes => self.panes.git.clone().into_any_element(),
             PanelTab::Files => {
                 let git = self.panes.git.read(cx);
@@ -490,12 +504,20 @@ impl Shell {
         }
     }
 
-    fn side_panel(&self, width: f32, content: ColumnContent, cx: &Context<Self>) -> Div {
+    fn side_panel(
+        &self,
+        width: f32,
+        content: ColumnContent,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
         let panel = self.panes.panel;
         let second = panel.second();
         let view_width = if second.is_some() { width / 2. } else { width };
         let header = side_panel::Header {
             panel,
+            plan: self.thread_plan(),
+            side_chat: self.side_chat_tab(),
             changed: self.panes.git.read(cx).count().unwrap_or(0),
             size: if content.is_full_panel() {
                 PanelSize::Full
@@ -523,8 +545,8 @@ impl Shell {
             .flex_col()
             .child(side_panel::header(&header, actions))
             .child(side_panel::body(
-                self.panel_view(panel.tab, view_width, cx),
-                second.map(|tab| self.panel_view(tab, view_width, cx)),
+                self.panel_view(panel.tab, view_width, window, cx),
+                second.map(|tab| self.panel_view(tab, view_width, window, cx)),
             ))
     }
 
@@ -567,6 +589,7 @@ impl Shell {
         width: f32,
         progress: f32,
         content: ColumnContent,
+        window: &Window,
         cx: &Context<Self>,
     ) -> Div {
         let frame = div()
@@ -579,7 +602,7 @@ impl Shell {
             .bg(theme::surface(1.))
             .overflow_hidden()
             .when(content.has_panel(), |frame| {
-                frame.child(self.side_panel(width, content, cx))
+                frame.child(self.side_panel(width, content, window, cx))
             })
             .when(content.has_terminal(), |frame| {
                 frame.child(self.terminal(content, cx))
@@ -632,10 +655,10 @@ impl Shell {
             return;
         }
         self.panes.chat_widths = widths;
-        if let Some(thread) = self.current()
-            && thread.transcript.is_at_end()
-        {
-            thread.transcript.scroll_to_bottom();
+        for thread in [self.current(), self.chat_in_panel()].into_iter().flatten() {
+            if thread.transcript.is_at_end() {
+                thread.transcript.scroll_to_bottom();
+            }
         }
     }
 
@@ -705,6 +728,7 @@ impl Shell {
         &mut self,
         content: AnyElement,
         layout: &PaneLayout,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Column {
@@ -732,7 +756,7 @@ impl Shell {
                 container.child(self.session_card(layout.card_shown, &changes, cx))
             })
             .when(*progress > 0., |container| {
-                container.child(self.right_column(*width, *progress, *shows, cx))
+                container.child(self.right_column(*width, *progress, *shows, window, cx))
             })
             .into_any_element()
     }

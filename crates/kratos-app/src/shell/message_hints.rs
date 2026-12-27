@@ -1,10 +1,11 @@
 use gpui::{Context, Entity, SharedString, Window};
 use gpui_base::input::TextareaState;
 
-use super::{Shell, approving::DENY_HINT, conversation::REPLY_HINT};
-use crate::threads::Thread;
+use super::{Shell, approving::DENY_HINT, conversation::REPLY_HINT, side_chat};
+use crate::{plan::PlanWork, threads::Thread};
 
 const MESSAGE_HINT: &str = "Ask anything";
+const PLAN_HINT: &str = "Say what to change in the plan";
 
 fn show_hint(
     message_box: &Entity<TextareaState>,
@@ -21,10 +22,21 @@ impl Shell {
     pub(super) fn show_message_hints(&self, window: &mut Window, cx: &mut Context<Self>) {
         show_hint(&self.new_thread.message, MESSAGE_HINT.into(), window, cx);
         show_hint(&self.reply, self.reply_hint().into(), window, cx);
+        show_hint(&self.side_reply, self.side_hint().into(), window, cx);
     }
 
     fn reply_hint(&self) -> &'static str {
-        self.hint_while_asked(self.current()).unwrap_or(REPLY_HINT)
+        let thread = self.current();
+        let usual = match thread.and_then(Thread::plan_work) {
+            Some(PlanWork::WaitsForYou) => PLAN_HINT,
+            _ => REPLY_HINT,
+        };
+        self.hint_while_asked(thread).unwrap_or(usual)
+    }
+
+    fn side_hint(&self) -> &'static str {
+        self.hint_while_asked(self.chat_in_panel())
+            .unwrap_or(side_chat::HINT)
     }
 
     fn hint_while_asked(&self, thread: Option<&Thread>) -> Option<&'static str> {

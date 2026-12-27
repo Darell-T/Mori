@@ -15,7 +15,7 @@ use crate::{
     context_panel::ContextMeter,
     dictation,
     environment::Environment,
-    frost::{drop_shadow, hanging_glass, thick_glass},
+    frost::{drop_shadow, floating_shadow, frosted, hanging_glass, thick_glass},
     motion,
     picker::ModelPicker,
     picture,
@@ -26,6 +26,8 @@ use crate::{
 };
 
 pub(crate) const ROWS: (usize, usize) = (2, 8);
+const REPLY_HEIGHT: f32 = 46.;
+const REPLY_BUTTON: f32 = 32.;
 const SHELF_HEIGHT: f32 = 36.;
 const SHELF_INSET: f32 = 16.;
 const SHELF_RADIUS: f32 = 14.;
@@ -35,6 +37,7 @@ const CARD_PADDING: f32 = 8.;
 const TEXT_INSET: f32 = 8.;
 const MESSAGE_FONT_SIZE: f32 = 16.;
 const LINE_HEIGHT: f32 = 24.;
+const REPLY_FONT_SIZE: f32 = 15.;
 const BACKDROP_DIM_BLUR: f32 = 120.;
 const CONTROL_SIZE: f32 = 30.;
 const ACTION_SIZE: f32 = 34.;
@@ -78,6 +81,11 @@ impl SendButton {
     }
 }
 
+pub(crate) enum Attaching {
+    Files(WindowAction),
+    Nothing,
+}
+
 pub(crate) struct ShownMentions {
     pub(crate) tags: Vec<Tag>,
     pub(crate) menu: Option<AnyElement>,
@@ -89,7 +97,7 @@ pub(crate) struct ComposerControls {
     pub(crate) send: WindowAction,
     pub(crate) stop: WindowAction,
     pub(crate) agent: Rgba,
-    pub(crate) attach: WindowAction,
+    pub(crate) attaching: Attaching,
     pub(crate) picker: Entity<ModelPicker>,
     pub(crate) access: Entity<AccessPicker>,
     pub(crate) context: Entity<ContextMeter>,
@@ -276,7 +284,7 @@ fn composer_body(message: &Entity<TextareaState>, controls: ComposerControls) ->
                 .items_center()
                 .gap(px(CONTROL_GAP))
                 .text_size(px(13.5))
-                .child(attach_button("attach", CONTROL_SIZE, controls.attach))
+                .children(attach_button("attach", CONTROL_SIZE, controls.attaching))
                 .child(div().min_w_0().child(controls.picker))
                 .child(div().flex_1())
                 .children(actions(
@@ -305,10 +313,19 @@ fn circle_icon_button(id: &'static str, size: f32, icon: Icon) -> Stateful<Div> 
     icon_button(id, size, size / 2.).child(icon.render(size / 2., theme::text_soft()))
 }
 
-fn attach_button(id: &'static str, size: f32, attach: WindowAction) -> impl IntoElement + use<> {
-    circle_icon_button(id, size, Icon::PLUS)
-        .tooltip(hint("Attach a file"))
-        .on_click(move |_, window, cx| attach(window, cx))
+fn attach_button(
+    id: &'static str,
+    size: f32,
+    attaching: Attaching,
+) -> Option<impl IntoElement + use<>> {
+    match attaching {
+        Attaching::Files(attach) => Some(
+            circle_icon_button(id, size, Icon::PLUS)
+                .tooltip(hint("Attach a file"))
+                .on_click(move |_, window, cx| attach(window, cx)),
+        ),
+        Attaching::Nothing => None,
+    }
 }
 
 fn dictation_button(size: f32, message: Entity<TextareaState>) -> Stateful<Div> {
@@ -471,6 +488,20 @@ pub(crate) fn reply_composer(
     )
 }
 
+pub(crate) fn side_reply_composer(
+    reply: &Entity<TextareaState>,
+    controls: ComposerControls,
+    above: AboveReply,
+) -> impl IntoElement {
+    above_the_box(above).child(frosted(
+        REPLY_HEIGHT / 2.,
+        reply_field(reply, controls)
+            .w_full()
+            .bg(theme::composer_surface())
+            .shadow(vec![floating_shadow()]),
+    ))
+}
+
 fn controls_row(controls: &ComposerControls) -> Div {
     shelf("reply-tray")
         .child(div().flex_1())
@@ -498,6 +529,53 @@ fn above_the_box(above: AboveReply) -> Div {
         .gap(px(6.))
         .children(prompt)
         .children(above.banner.map(|banner| inset().child(banner)))
+}
+
+fn reply_field(reply: &Entity<TextareaState>, controls: ComposerControls) -> Div {
+    let ComposerControls {
+        focused,
+        button,
+        send,
+        stop,
+        attaching,
+        mentions,
+        drop,
+        paste,
+        ..
+    } = controls;
+    with_file_drop_and_paste(div(), drop, paste)
+        .debug_selector(|| "reply-field".to_owned())
+        .relative()
+        .children(
+            mentions
+                .menu
+                .map(|menu| div().absolute().top_0().left_0().child(menu)),
+        )
+        .min_h(px(REPLY_HEIGHT))
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .py(px(6.))
+        .pl(px(7.))
+        .pr(px(7.))
+        .rounded(px(REPLY_HEIGHT / 2.))
+        .border_1()
+        .border_color(border_color(focused))
+        .children(
+            attach_button("attach-reply", REPLY_BUTTON, attaching)
+                .map(|button| div().rounded_full().bg(theme::on_glass()).child(button)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .pl(px(4.))
+                .text_size(px(scaled(REPLY_FONT_SIZE)))
+                .line_height(px(scaled(22.)))
+                .debug_selector(|| "message-text".to_owned())
+                .child(TextBox::new(reply).tags(mentions.tags)),
+        )
+        .children(actions(REPLY_BUTTON, reply, (button, send, stop)))
 }
 
 fn with_file_drop_and_paste(surface: Div, drop: OnDropFiles, paste: OnPasteFiles) -> Div {

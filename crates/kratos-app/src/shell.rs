@@ -35,12 +35,14 @@ mod new_thread_box;
 mod on_screen;
 mod palette;
 mod panes;
+mod planning;
 mod pull_requests;
 mod queueing;
 mod recalling;
 #[cfg(test)]
 mod selecting;
 mod settings;
+mod side_chat;
 mod stopping;
 mod text_sizing;
 mod viewing;
@@ -88,7 +90,8 @@ use crate::{
     sidebar,
     tabs::Tabs,
     text_size::{self, SizeStep, scaled},
-    theme, theme_catalog,
+    theme::{self, Backing},
+    theme_catalog,
     thread_list::ThreadList,
     thread_view::{Jumps, thread},
     threads::{Place, Thread, ThreadDefaults, ThreadId},
@@ -118,14 +121,18 @@ pub(super) enum Overlay {
 
 pub(super) enum CopyFeedback {
     None,
-    Copied { key: SharedString, _clear: Task<()> },
+    Copied {
+        thread: ThreadId,
+        key: SharedString,
+        _clear: Task<()>,
+    },
 }
 
 impl CopyFeedback {
-    fn key(&self) -> Option<&SharedString> {
+    fn key_in(&self, id: ThreadId) -> Option<&SharedString> {
         match self {
-            Self::None => None,
-            Self::Copied { key, .. } => Some(key),
+            Self::Copied { thread, key, .. } if *thread == id => Some(key),
+            Self::None | Self::Copied { .. } => None,
         }
     }
 }
@@ -147,6 +154,7 @@ pub(crate) struct Shell {
     new_thread: NewThread,
     reply: Entity<TextareaState>,
     folded_approvals: HashSet<ApprovalId>,
+    side_reply: Entity<TextareaState>,
     question_box: QuestionBox,
     closed_alerts: ClosedAlerts,
     updates: Entity<UpdateBanner>,
@@ -165,6 +173,7 @@ pub(crate) struct Shell {
     context_meter: Entity<ContextMeter>,
     blocks: Entity<BlockRow>,
     live_line: Entity<LiveLine>,
+    side_live_line: Entity<LiveLine>,
     environment: Entity<Environment>,
     find: finding::Find,
     copied: CopyFeedback,
@@ -200,6 +209,7 @@ impl Shell {
         }
         let message = composer_input(composer::ROWS, "Ask anything", window, cx);
         let reply = composer_input(composer::ROWS, conversation::REPLY_HINT, window, cx);
+        let side_reply = side_chat::composer_input(window, cx);
         message.update(cx, |state, cx| state.focus(window, cx));
         let system_appearance = map_window_appearance(window.appearance());
         text_size::set(saved.text_size);
@@ -266,9 +276,12 @@ impl Shell {
             shell.hear_context_meter(&meter, ask, cx);
         })
         .detach();
-        let live_line = cx.new(LiveLine::new);
-        cx.subscribe(&live_line, |_, _, _: &LoopOver, cx| cx.notify())
-            .detach();
+        let live_lines = [(); 2].map(|()| cx.new(LiveLine::new));
+        for line in &live_lines {
+            cx.subscribe(line, |_, _, _: &LoopOver, cx| cx.notify())
+                .detach();
+        }
+        let [live_line, side_live_line] = live_lines;
         let icon_feet = live_line.read(cx).icon_feet();
         let blocks = cx.new(|_| BlockRow::new(icon_feet));
         let mut shell = Self {
@@ -278,6 +291,7 @@ impl Shell {
             new_thread: NewThread::new(message),
             reply,
             folded_approvals: HashSet::new(),
+            side_reply,
             question_box: QuestionBox::new(window, cx),
             closed_alerts: saved.closed_alerts.clone(),
             updates: cx.new(UpdateBanner::new),
@@ -303,6 +317,7 @@ impl Shell {
             context_meter,
             blocks,
             live_line,
+            side_live_line,
             environment,
             find: finding::Find::Closed,
             copied: CopyFeedback::None,
@@ -359,17 +374,6 @@ impl Shell {
     pub(super) fn project_folder(&self, cx: &App) -> PathBuf {
         let folder = self.environment.read(cx).folder();
         folder.map(Into::into).unwrap_or_default()
-    }
-
-    pub(super) fn input_of(&self, _id: ThreadId) -> &Entity<TextareaState> {
-        &self.reply
-    }
-
-    pub(super) fn keep_draft_of(&mut self, id: ThreadId, cx: &Context<Self>) {
-        let text = self.input_of(id).read(cx).value();
-        if let Some(thread) = self.thread_mut(id) {
-            thread.draft.text = text;
-        }
     }
 
     fn thread(&self, id: ThreadId) -> Option<&Thread> {
@@ -535,6 +539,34 @@ impl Shell {
         cx.notify();
     }
 
+    fn agent_color(&self, thread: &Thread) -> gpui::Rgba {
+        self.appearance
+            .agent_colors
+            .rgb(thread.in_charge().model.maker)
+    }
+
+    fn sync_live_lines(&self, behind_chat: Backing, cx: &mut Context<Self>) {
+        for (line, thread, backing) in [
+            (&self.live_line, self.current(), behind_chat),
+            (&self.side_live_line, self.chat_in_panel(), Backing::Glass),
+        ] {
+            let step = thread.and_then(|thread| thread.live_step(&self.panes.folder));
+            let color = thread.map_or_else(theme::text, |thread| self.agent_color(thread));
+            let chat = thread.map(|thread| thread.id);
+            let is_asking = thread.is_some_and(|thread| self.asks_at_composer(thread));
+            line.update(cx, |line, cx| {
+                line.show(chat, step, (color, backing), cx);
+                if is_asking {
+                    line.close_checklist(cx);
+                }
+            });
+        }
+        if self.chat_on_panel_screen().is_none() {
+            self.side_live_line
+                .update(cx, |line, cx| line.close_checklist(cx));
+        }
+    }
+
     fn backdrop(&mut self, window: &mut Window) -> Backdrop {
         let left = self.sidebar_open();
         let (panel, origin) = (panel_size(window, left), panel_origin(left));
@@ -621,16 +653,15 @@ impl Shell {
                 let Some(current) = self.thread(id) else {
                     return div().into_any_element();
                 };
-                let on_action = Self::callback2(cx, Self::handle_entry_action);
+                let on_action = Self::callback2(cx, move |shell, entry, act, window, cx| {
+                    shell.act_in_thread(id, (entry, act), window, cx);
+                });
                 let scope = self.scope_of(current, &on_action);
                 let composer = theme::on_card(|| {
                     reply_composer(
                         &self.reply,
                         self.composer_controls(window, cx),
-                        AboveReply {
-                            prompt: self.prompt_slot(current, window, cx),
-                            banner: self.composer_banner(current, cx),
-                        },
+                        self.above_reply(current, &self.live_line, window, cx),
                         self.wallpaper.dim_in_chats(),
                     )
                 });
@@ -646,16 +677,26 @@ impl Shell {
         }
     }
 
-    fn prompt_slot(&self, thread: &Thread, window: &Window, cx: &Context<Self>) -> PromptSlot {
+    fn above_reply(
+        &self,
+        thread: &Thread,
+        live_line: &Entity<LiveLine>,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> AboveReply {
         let ask = self
             .approval_at_composer(thread.id, cx)
             .or_else(|| self.question_at_composer(thread.id, window, cx));
-        match ask {
+        let prompt = match ask {
             Some(ask) => PromptSlot::Request(ask),
-            None if self.live_line.read(cx).is_shown() => {
-                PromptSlot::WorkingLine(self.live_line.clone().into_any_element())
+            None if live_line.read(cx).is_shown() => {
+                PromptSlot::WorkingLine(live_line.clone().into_any_element())
             }
             None => PromptSlot::Empty,
+        };
+        AboveReply {
+            prompt,
+            banner: self.composer_banner(thread, cx),
         }
     }
 
@@ -663,7 +704,7 @@ impl Shell {
         Scope {
             style: &self.code_style,
             act,
-            copied: self.copied.key(),
+            copied: self.copied.key_in(thread.id),
             code: InlineCode::Tinted,
             text_size: scaled(crate::markdown::TEXT_SIZE),
             files: &self.panes.file_links,
@@ -767,6 +808,7 @@ impl Focusable for Shell {
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_panes_folder(window, cx);
+        self.panes.panel.keep_to(self.thread_plan());
         self.show_message_hints(window, cx);
         self.settle_question_box(window, cx);
         self.sync_pickers(cx);
@@ -775,21 +817,7 @@ impl Render for Shell {
         self.watch_branch_pull(cx);
         let backdrop = self.backdrop(window);
         self.sync_blocks(cx);
-        let thread = self.current();
-        let step = thread.and_then(|thread| thread.live_step(&self.panes.folder));
-        let color = thread.map_or_else(theme::text, |chat| {
-            self.appearance
-                .agent_colors
-                .rgb(chat.in_charge().model.maker)
-        });
-        let chat = thread.map(|thread| thread.id);
-        let is_asking = thread.is_some_and(|thread| self.asks_at_composer(thread));
-        self.live_line.update(cx, |line, cx| {
-            line.show(chat, step, (color, backdrop.behind_chat()), cx);
-            if is_asking {
-                line.close_checklist(cx);
-            }
-        });
+        self.sync_live_lines(backdrop.behind_chat(), cx);
         let sidebar_progress = self.sidebar_motion.progress(window);
         let layout = self.lay_out_panes(window, cx);
         let content = div()
@@ -812,7 +840,7 @@ impl Render for Shell {
                 },
             )
             .into_any_element();
-        let content = self.wrap_with_panes(content, &layout, cx);
+        let content = self.wrap_with_panes(content, &layout, window, cx);
         let overlay = match &self.overlay {
             Overlay::Palette(palette) => Some(
                 command_palette::render(

@@ -14,10 +14,11 @@ use crate::{
     assets::Icon,
     attached,
     block_row::MessageBox,
-    composer::{ComposerControls, SendButton, attachment},
+    composer::{Attaching, ComposerControls, SendButton, attachment},
     live_line::WorkingIcon,
     mention,
     picker::Choice,
+    side_panel::PanelTab,
     theme,
     thread_view::title_from,
     threads::{Entry, Place, QueuedMessage, Thread, ThreadId, WorkspaceTarget},
@@ -30,6 +31,10 @@ const COPIED_FEEDBACK_DURATION: Duration = Duration::from_millis(1500);
 
 impl Shell {
     pub(super) fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(question) = self.asked_aside(cx) {
+            self.ask_from_composer(question, window, cx);
+            return;
+        }
         if let Some(id) = self.current().map(|thread| thread.id)
             && self.deny_with_message(id, window, cx)
         {
@@ -186,13 +191,13 @@ impl Shell {
         match action {
             Act::OpenLink(link) => self.open_link(link, cx),
             Act::SeePictures(pictures) => self.see_pictures(pictures, window, cx),
-            Act::CopyText { key, text } => self.copy_text(key, text.to_string(), cx),
-            Act::Copy => self.copy_entry(entry_index, cx),
+            Act::CopyText { key, text } => self.copy_text(id, key, text.to_string(), cx),
+            Act::Copy => self.copy_entry(id, entry_index, cx),
             Act::Edit => self.edit_message(id, entry_index, window, cx),
             Act::Retry => self.retry_turn(id, entry_index, cx),
             Act::TakeBack(question) => self.take_back_answer(id, &question, cx),
             Act::Answer(Answer::Deny) => self.deny_with_note(id, entry_index, window, cx),
-            Act::Toggle(_) | Act::Fold | Act::Answer(_) => {
+            Act::OpenPlan | Act::Toggle(_) | Act::Fold | Act::Answer(_) => {
                 self.handle_turn_action(id, entry_index, action, cx);
             }
         }
@@ -200,7 +205,11 @@ impl Shell {
     }
 
     pub(super) fn copy_selection(&self, cx: &mut Context<Self>) -> bool {
-        let Some(thread) = self.current().filter(|thread| thread.selection.has_text()) else {
+        let Some(thread) = [self.current(), self.chat_on_panel_screen()]
+            .into_iter()
+            .flatten()
+            .find(|thread| thread.selection.has_text())
+        else {
             return false;
         };
         let passages = crate::thread_view::passages(thread, &self.panes.file_links);
@@ -209,16 +218,16 @@ impl Shell {
         true
     }
 
-    fn copy_entry(&mut self, entry_index: usize, cx: &mut Context<Self>) {
+    fn copy_entry(&mut self, id: ThreadId, entry_index: usize, cx: &mut Context<Self>) {
         let text = match self
-            .current()
+            .thread(id)
             .and_then(|thread| thread.entries.get(entry_index))
         {
             Some(Entry::You { text, .. }) => text.to_string(),
             Some(Entry::Agent(turn)) => turn.text(),
             Some(Entry::TookOver(_)) | None => return,
         };
-        self.copy_text(agent::copy_key(entry_index), text, cx);
+        self.copy_text(id, agent::copy_key(entry_index), text, cx);
     }
 
     pub(super) fn retry_turn(&mut self, id: ThreadId, entry_index: usize, cx: &mut Context<Self>) {
@@ -263,6 +272,9 @@ impl Shell {
         action: Act,
         cx: &mut Context<Self>,
     ) {
+        if action == Act::OpenPlan {
+            return self.show_tab(PanelTab::Plan);
+        }
         let Some(thread) = self.thread_mut(id) else {
             return;
         };
@@ -280,7 +292,13 @@ impl Shell {
         }
     }
 
-    fn copy_text(&mut self, key: SharedString, text: String, cx: &mut Context<Self>) {
+    fn copy_text(
+        &mut self,
+        thread: ThreadId,
+        key: SharedString,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         let clear = cx.spawn(async move |shell, cx| {
             cx.background_executor()
@@ -293,7 +311,11 @@ impl Shell {
                 })
                 .ok();
         });
-        self.copied = CopyFeedback::Copied { key, _clear: clear };
+        self.copied = CopyFeedback::Copied {
+            thread,
+            key,
+            _clear: clear,
+        };
     }
 
     pub(super) fn apply_model_choice(&mut self, choice: Choice, cx: &mut Context<Self>) {
@@ -407,7 +429,7 @@ impl Shell {
                     shell.stop_turn(id, cx);
                 }
             }),
-            attach: Self::action(cx, |shell, _, cx| shell.attach(cx)),
+            attaching: Attaching::Files(Self::action(cx, |shell, _, cx| shell.attach(cx))),
             picker: self.picker.clone(),
             access: self.access_picker.clone(),
             context: self.context_meter.clone(),
@@ -578,6 +600,7 @@ pub(super) fn append_message(
         return false;
     }
     thread.when = "now";
+    thread.start_plan_outside_plan_mode();
     thread.entries.push(Entry::You { text, files });
     push_agent_turn(thread, runner)
 }

@@ -1,8 +1,9 @@
 use std::{path::PathBuf, time::Duration};
 
 use gpui::{
-    Context, Entity, Modifiers, MouseButton, Pixels, Point, ScrollDelta, ScrollWheelEvent,
-    TestAppContext, VisualTestContext, Window, point, px, size,
+    Context, Entity, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    PlatformInput, Point, ScrollDelta, ScrollWheelEvent, TestAppContext, VisualTestContext, Window,
+    point, px, size,
 };
 use kratos_api_client::Followed;
 use kratos_protocol::{LiveUpdate, TurnId};
@@ -608,4 +609,78 @@ fn a_panel_over_the_whole_chat_leaves_none_of_it_showing(cx: &mut TestAppContext
     settle(cx);
     settle(cx);
     assert!(cx.debug_bounds("entry-11").is_some());
+}
+
+fn click_within_one_frame(selector: &'static str, cx: &mut VisualTestContext) {
+    let line = cx.debug_bounds(selector).expect("it is drawn");
+    let position = line.origin + point(px(40.), line.size.height / 2.);
+    let modifiers = Modifiers::default();
+    cx.update(|window, cx| {
+        let moves = MouseMoveEvent {
+            position,
+            pressed_button: None,
+            modifiers,
+        };
+        window.dispatch_event(PlatformInput::MouseMove(moves), cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let down = MouseDownEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers,
+            click_count: 1,
+            first_mouse: false,
+        };
+        let up = MouseUpEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers,
+            click_count: 1,
+        };
+        window.dispatch_event(PlatformInput::MouseDown(down), cx);
+        window.dispatch_event(PlatformInput::MouseUp(up), cx);
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn links_answer_a_press_and_release_within_one_frame(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().expect("a temp folder");
+    std::fs::write(folder.path().join("notes.md"), "line\n".repeat(40)).expect("a file");
+    let (shell, cx) = open_threads(cx, [2]);
+    shell.update_in(cx, |shell, window, cx| {
+        shell.thread_mut(0).expect("the thread").workspace = WorkspaceTarget::Project {
+            name: "Kratos".into(),
+            folder: folder.path().to_path_buf(),
+            place: ProjectPlace::LocalCheckout,
+        };
+        shell.sync_panes_folder(window, cx);
+    });
+    let reply = |text: &str| Part::Reply {
+        id: "r".into(),
+        text: text.into(),
+    };
+
+    say(&shell, reply("[the whole site](https://example.com/)"), cx);
+    click_within_one_frame("links", cx);
+    assert_eq!(cx.opened_url().as_deref(), Some("https://example.com/"));
+
+    say(&shell, reply("[the notes](notes.md:30)"), cx);
+    click_within_one_frame("links", cx);
+    let line = shell.read_with(cx, |shell, _| shell.panes.file.as_ref().map(FileView::line));
+    assert_eq!(line, Some(30));
+
+    let plan = Part::Plan {
+        id: "p".into(),
+        plan: Box::new(crate::plan::Proposal::read(
+            "# Keep widths\n\n1. Do it".into(),
+        )),
+        stage: crate::plan::PlanStage::Proposed,
+    };
+    say(&shell, plan, cx);
+    click_within_one_frame("plan-link", cx);
+    shell.read_with(cx, |shell, _| {
+        assert!(shell.panes.panel.shows(PanelTab::Plan));
+    });
 }

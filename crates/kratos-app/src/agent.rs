@@ -21,6 +21,7 @@ use crate::{
     },
     markdown::{self, Passage, Scope},
     motion,
+    plan::{PlanStage, Proposal, StartedBy},
     text_size::scaled,
     theme,
 };
@@ -99,6 +100,7 @@ pub(crate) enum Answer {
 pub(crate) enum WaitingFor {
     Permission(SharedString),
     Answer(SharedString),
+    PlanApproval,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,6 +146,10 @@ enum Shown {
         undo: Undo,
     },
     Unanswered,
+    Plan {
+        plan: Box<Proposal>,
+        stage: PlanStage,
+    },
     Trouble {
         step: usize,
         trouble: crate::trouble::Trouble,
@@ -319,7 +325,9 @@ impl Turn {
     fn waiting_line(&self, folder: &Path) -> Now {
         let words = match self.waiting_for(folder) {
             Some(WaitingFor::Permission(_)) => "Waiting for your approval",
-            Some(WaitingFor::Answer(_)) | None => "Waiting for your answer",
+            Some(WaitingFor::Answer(_) | WaitingFor::PlanApproval) | None => {
+                "Waiting for your answer"
+            }
         };
         Now {
             words: words.into(),
@@ -454,6 +462,7 @@ impl Turn {
             .filter_map(|shown| match shown {
                 Shown::Text(text) => Some(text),
                 Shown::Trouble { trouble, .. } => Some(trouble.in_full()),
+                Shown::Plan { plan, .. } => Some(plan.text.into()),
                 _ => None,
             })
             .collect();
@@ -677,6 +686,10 @@ fn part_row(live: &Live, step: usize, part: &Part, folder: &Path) -> Option<Show
         }
         Part::Ask { approval, decided } => return ask_row(live, approval, *decided, folder),
         Part::Questions { id, stage } => return question_row(step, id, stage),
+        Part::Plan { plan, stage, .. } => Shown::Plan {
+            plan: plan.clone(),
+            stage: *stage,
+        },
         Part::Trouble(trouble) => Shown::Trouble {
             step,
             trouble: trouble.clone(),

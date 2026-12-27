@@ -3,21 +3,22 @@ use std::path::{Path, PathBuf};
 use gpui::SharedString;
 use kratos_api_client::Followed;
 use kratos_protocol::{
-    Approval, ContextLimit, ContinuationState, MessageId, MessageInput, MessageOrigin,
-    MessageStatus, PauseReason, QuestionId, Seq, ThreadEvent, ThreadEventBody, ThreadSettings,
-    Timestamp, TurnId, TurnOrigin,
+    AgentItem, Approval, ContextLimit, ContinuationState, MessageId, MessageInput, MessageOrigin,
+    MessageStatus, PauseReason, QuestionId, Seq, ThreadDetails, ThreadEvent, ThreadEventBody,
+    ThreadSettings, Timestamp, TurnId, TurnOrigin,
 };
 
 use crate::{
     access::Access,
     agent::{LiveStep, Status, Turn, WaitingFor},
-    answers::{AnswerSheet, SheetPlace},
+    answers::{AnswerSheet, DecidedAnswer, Decision, SheetPlace},
     attached,
     compacted::{CompactEnd, ContextSize},
     effort::Effort,
-    live::{self, Live, Note, QuestionStage},
+    live::{self, Live, Note, Part, QuestionStage},
     motion::Glide,
     nearby::NearbyEntries,
+    plan::{self, PlanStage, PlanWork, Proposal, StartedBy},
     provider::Model,
     takeover::{AgentName, Takeover},
 };
@@ -404,6 +405,16 @@ pub(crate) struct Draft {
     pub(crate) files: Vec<SharedString>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DecisionChange {
+    #[default]
+    Closed,
+    Open {
+        decision: Decision,
+        sheet: AnswerSheet,
+    },
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Visit {
     #[default]
@@ -433,6 +444,38 @@ pub(crate) struct Thread {
     pub(crate) when: &'static str,
     pub(crate) reply_mode: ReplyMode,
     pub(crate) backend: ThreadBackend,
+    pub(crate) decision_change: DecisionChange,
+    pub(crate) kind: ThreadKind,
+    pub(crate) unsent_side_chat: SharedString,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ThreadKind {
+    OnItsOwn,
+    SideChatOf(kratos_protocol::ThreadId),
+}
+
+impl ThreadKind {
+    pub(crate) fn of(details: &ThreadDetails) -> Self {
+        match &details.side_chat_of {
+            Some(parent) => Self::SideChatOf(parent.clone()),
+            None => Self::OnItsOwn,
+        }
+    }
+
+    pub(crate) fn parent(&self) -> Option<&kratos_protocol::ThreadId> {
+        match self {
+            Self::OnItsOwn => None,
+            Self::SideChatOf(parent) => Some(parent),
+        }
+    }
+
+    fn reads(&self, followed: Followed) -> Followed {
+        match self {
+            Self::OnItsOwn => followed,
+            Self::SideChatOf(_) => live::plan_as_reply(followed),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -488,6 +531,9 @@ impl Thread {
             when: "now",
             reply_mode: ReplyMode::default(),
             backend: ThreadBackend::default(),
+            decision_change: DecisionChange::default(),
+            kind: ThreadKind::OnItsOwn,
+            unsent_side_chat: SharedString::default(),
         }
     }
 
@@ -586,11 +632,40 @@ impl Thread {
         self.open_question().is_some() || self.waiting_approvals().is_some()
     }
 
-    pub(crate) fn follow(&mut self, followed: Followed) -> bool {
-        if self.follow_takeover(&followed) {
-            return true;
+    fn follow_plan(&mut self, followed: &Followed) -> bool {
+        let Followed::Event(event) = followed else {
+            return false;
+        };
+        match &event.event {
+            ThreadEventBody::MessageQueued {
+                origin: MessageOrigin::FinishedPlan,
+                ..
+            } => {
+                self.settle_open_plan(PlanStage::Started(StartedBy::ThreadPermission));
+                return true;
+            }
+            ThreadEventBody::SettingsChanged { settings } => {
+                self.defaults.plan = settings.plan_mode;
+                self.backend.own_limit = OwnLimit::of(settings);
+                return true;
+            }
+            ThreadEventBody::ItemCompleted {
+                item: AgentItem::Plan { .. },
+                ..
+            } => self.settle_open_plan(PlanStage::Replaced),
+            _ => {}
         }
-        if self.follow_answer(&followed) {
+        false
+    }
+
+    pub(crate) fn follow(&mut self, followed: Followed) -> bool {
+        let followed = self.kind.reads(followed);
+        let follows: [fn(&mut Self, &Followed) -> bool; 3] = [
+            Self::follow_plan,
+            Self::follow_answer,
+            Self::follow_takeover,
+        ];
+        if follows.iter().any(|follow| follow(self, &followed)) {
             return true;
         }
         self.follow_allowance(&followed);
@@ -726,10 +801,6 @@ impl Thread {
                 self.compact_failed(error.clone().into());
                 Some(true)
             }
-            ThreadEventBody::SettingsChanged { settings } => {
-                self.backend.own_limit = OwnLimit::of(settings);
-                Some(true)
-            }
             ThreadEventBody::MessageStatusChanged {
                 status: MessageStatus::Cancelled | MessageStatus::Draft,
                 ..
@@ -795,6 +866,7 @@ impl Thread {
     }
 
     fn echo_message(&mut self, id: &MessageId, input: &[MessageInput]) -> bool {
+        self.start_plan_outside_plan_mode();
         if self.backend.unechoed.messages > 0 {
             self.backend.unechoed.messages -= 1;
             return false;
@@ -880,6 +952,119 @@ impl Thread {
         })
     }
 
+    fn latest_plan(&self) -> Option<(usize, &Proposal, PlanStage)> {
+        self.entries
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(index, entry)| match entry {
+                Entry::Agent(turn) => turn.live.plan().map(|(plan, stage)| (index, plan, stage)),
+                Entry::You { .. } | Entry::TookOver(_) => None,
+            })
+    }
+
+    pub(crate) fn plan(&self) -> Option<&Proposal> {
+        self.latest_plan().map(|(_, plan, _)| plan)
+    }
+
+    pub(crate) fn plan_work(&self) -> Option<PlanWork> {
+        let (written_in, _, stage) = self.latest_plan()?;
+        Some(match (stage, self.is_busy()) {
+            (PlanStage::Proposed | PlanStage::Replaced, true) => PlanWork::BeingWritten,
+            (PlanStage::Proposed | PlanStage::Replaced, false) => PlanWork::WaitsForYou,
+            (PlanStage::Started(_), true) => PlanWork::Building,
+            (PlanStage::Started(_), false) if self.every_build_failed(written_in) => {
+                PlanWork::BuildFailed
+            }
+            (PlanStage::Started(_), false) => PlanWork::Started,
+        })
+    }
+
+    fn every_build_failed(&self, plan_written_in: usize) -> bool {
+        let mut builds = self
+            .entries
+            .iter()
+            .skip(plan_written_in + 1)
+            .filter_map(|entry| match entry {
+                Entry::Agent(turn) => Some(turn),
+                Entry::You { .. } | Entry::TookOver(_) => None,
+            })
+            .peekable();
+        builds.peek().is_some()
+            && builds
+                .all(|build| matches!(build.live.end, Some(live::End::Failed | live::End::NotSent)))
+    }
+
+    fn settle_open_plan(&mut self, stage: PlanStage) {
+        for entry in &mut self.entries {
+            if let Entry::Agent(turn) = entry {
+                turn.live.settle_open_plan(stage);
+            }
+        }
+    }
+
+    pub(crate) fn start_plan_outside_plan_mode(&mut self) {
+        if !self.defaults.plan {
+            self.settle_open_plan(PlanStage::Started(StartedBy::You));
+        }
+    }
+
+    pub(crate) fn decisions(&self) -> Vec<Decision> {
+        let mut decisions: Vec<Decision> = Vec::new();
+        let mut in_plan = 0;
+        let mut last_stage = PlanStage::Proposed;
+        for entry in &self.entries {
+            match entry {
+                Entry::Agent(turn) => {
+                    for part in &turn.live.parts {
+                        match part {
+                            Part::Questions {
+                                stage:
+                                    QuestionStage::Answered(answered)
+                                    | QuestionStage::AnsweredInMessage(answered),
+                                ..
+                            } => decisions.extend(answered.iter().cloned()),
+                            Part::Plan { stage, .. } => {
+                                if matches!(last_stage, PlanStage::Started(_)) {
+                                    decisions.drain(..in_plan);
+                                }
+                                in_plan = decisions.len();
+                                last_stage = *stage;
+                            }
+                            Part::Said(note) => change_decision(&mut decisions, &note.text),
+                            _ => {}
+                        }
+                    }
+                }
+                Entry::You { text, .. } => change_decision(&mut decisions, text),
+                Entry::TookOver(_) => {}
+            }
+        }
+        decisions.truncate(in_plan);
+        decisions
+    }
+
+    pub(crate) fn asked(&self) -> Option<(Asked, &AnswerSheet)> {
+        match (self.open_question(), &self.decision_change) {
+            (Some((id, sheet)), _) => Some((Asked::ByAgent(id.clone()), sheet)),
+            (None, DecisionChange::Open { decision, sheet }) => Some((
+                Asked::AboutDecision(decision.item.question.clone().into()),
+                sheet,
+            )),
+            (None, DecisionChange::Closed) => None,
+        }
+    }
+
+    pub(crate) fn asked_sheet_mut(&mut self) -> Option<&mut AnswerSheet> {
+        if self.open_question().is_some() {
+            return self.open_sheet_mut();
+        }
+        match &mut self.decision_change {
+            DecisionChange::Open { sheet, .. } => Some(sheet),
+            DecisionChange::Closed => None,
+        }
+    }
+
     pub(crate) fn turns(&self) -> impl Iterator<Item = &Turn> {
         self.entries.iter().filter_map(|entry| match entry {
             Entry::Agent(turn) => Some(turn),
@@ -911,16 +1096,9 @@ impl Thread {
     }
 
     pub(crate) fn needs_you(&self) -> bool {
-        self.status() == Status::Waiting || self.open_question().is_some()
-    }
-
-    pub(crate) fn asked(&self) -> Option<(Asked, &AnswerSheet)> {
-        self.open_question()
-            .map(|(id, sheet)| (Asked::ByAgent(id.clone()), sheet))
-    }
-
-    pub(crate) fn asked_sheet_mut(&mut self) -> Option<&mut AnswerSheet> {
-        self.open_sheet_mut()
+        self.status() == Status::Waiting
+            || self.open_question().is_some()
+            || self.plan_work() == Some(PlanWork::WaitsForYou)
     }
 
     pub(crate) fn waiting_approvals(&self) -> Option<(usize, Vec<&Approval>)> {
@@ -947,7 +1125,9 @@ impl Thread {
             self.open_question()
                 .map(|(_, sheet)| WaitingFor::Answer(sheet.headline()))
         };
-        turn_waits.or_else(question)
+        turn_waits.or_else(question).or_else(|| {
+            (self.plan_work() == Some(PlanWork::WaitsForYou)).then_some(WaitingFor::PlanApproval)
+        })
     }
 
     pub(crate) fn sent_words(&self) -> Vec<SharedString> {
@@ -1028,6 +1208,18 @@ impl Thread {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Asked {
     ByAgent(QuestionId),
+    AboutDecision(SharedString),
+}
+
+fn change_decision(decisions: &mut [Decision], message: &str) {
+    let Some((question, answer)) = plan::changed_decision(message) else {
+        return;
+    };
+    for decision in decisions {
+        if decision.item.question == question {
+            decision.answer = DecidedAnswer::Given(answer.to_owned().into());
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1121,7 +1313,6 @@ mod tests {
     };
 
     use super::*;
-    use crate::live::Part;
 
     fn event(body: ThreadEventBody) -> Followed {
         Followed::Event(ThreadEvent {

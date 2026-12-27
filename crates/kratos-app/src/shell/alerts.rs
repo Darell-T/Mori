@@ -12,7 +12,7 @@ use crate::{
     assets::Icon,
     provider::Provider,
     theme,
-    threads::{GoesOn, Thread, ThreadId},
+    threads::{GoesOn, Thread, ThreadId, ThreadKind},
     trouble::Trouble,
     ui,
     usage::{self, Limit, Outage, resume_time},
@@ -49,15 +49,21 @@ impl Shell {
         if thread.is_asking() {
             return None;
         }
-        let provider = thread.defaults.model.subscription;
         self.not_sent(thread)
-            .or_else(|| chat_used_up(thread))
             .or_else(|| {
-                (!thread.is_busy())
-                    .then(|| plan_used_up(provider, cx))
+                let provider = thread.defaults.model.subscription;
+                (thread.kind == ThreadKind::OnItsOwn)
+                    .then(|| {
+                        chat_used_up(thread)
+                            .or_else(|| {
+                                (!thread.is_busy())
+                                    .then(|| plan_used_up(provider, cx))
+                                    .flatten()
+                            })
+                            .or_else(|| self.nearly_out(provider, cx))
+                    })
                     .flatten()
             })
-            .or_else(|| self.nearly_out(provider, cx))
             .map(|alert| show(alert, cx))
     }
 

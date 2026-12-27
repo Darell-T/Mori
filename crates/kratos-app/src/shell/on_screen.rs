@@ -22,6 +22,7 @@ impl Shell {
         }
         self.new_thread.stop_waiting();
         self.close_find();
+        self.settle_side_chat(window, cx);
         if let Some(thread) = self.current_mut() {
             thread.arrive();
             let draft = thread.draft.text.clone();
