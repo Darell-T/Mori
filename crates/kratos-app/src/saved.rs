@@ -13,8 +13,9 @@ use crate::{
     effort::{self, Colors, Effort},
     provider::{AgentColors, Model, Provider},
     session, sheet, terminal_panel,
+    text_size::TextSize,
     theme::Glass,
-    themes::{Mode, ThemeChoice},
+    theme_catalog::{Mode, ThemeChoice},
     threads::ThreadDefaults,
     wallpaper::WallpaperSettings,
 };
@@ -43,6 +44,7 @@ pub(crate) struct Saved {
     pub(crate) layout: Layout,
     #[serde(flatten)]
     pub(crate) theme: ThemeChoice,
+    pub(crate) text_size: TextSize,
     pub(crate) window: Option<WindowPlace>,
     #[serde(rename = "threads")]
     pub(crate) looks: BTreeMap<String, Look>,
@@ -426,6 +428,7 @@ fn find_by_name<T: Copy>(items: &[T], name: &str, label_of: fn(T) -> &'static st
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wallpaper::InChats;
 
     fn sample_saved() -> Saved {
         let mut colors = Colors::default();
@@ -447,6 +450,8 @@ mod tests {
             ],
             wallpaper: Some(PathBuf::from("pictures/wall.jpg")),
             wallpaper_settings: WallpaperSettings {
+                in_chats: InChats::Shown,
+                shows_in_chat: 65,
                 dither: false,
                 brightness: 80,
                 blur: 6,
@@ -461,6 +466,7 @@ mod tests {
                 terminal_width: 444.,
                 terminal_height: 222.,
             },
+            text_size: TextSize::Large,
             theme: ThemeChoice {
                 mode: Mode::System,
                 light: "GitHub Light".into(),
@@ -564,6 +570,8 @@ mod tests {
         assert_eq!(
             saved.wallpaper_settings,
             WallpaperSettings {
+                in_chats: InChats::Hidden,
+                shows_in_chat: 40,
                 dither: true,
                 brightness: 50,
                 blur: 20,

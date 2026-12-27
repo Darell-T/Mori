@@ -110,6 +110,13 @@ const LIGHT: Colors = Colors {
 };
 
 impl CodeStyle {
+    pub(crate) fn scaled(self) -> Self {
+        Self {
+            size: crate::text_size::scaled(self.size),
+            ..self
+        }
+    }
+
     pub(crate) fn kratos(appearance: Appearance) -> Self {
         let colors = match appearance {
             Appearance::Dark => &DARK,

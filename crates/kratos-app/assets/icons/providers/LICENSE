@@ -1,4 +1,6 @@
-Provider marks from Zeron (https://github.com/zeronsh/zeron, crates/ui/assets/icons/*-mark.svg), unchanged.
+Provider marks from Zeron (https://github.com/zeronsh/zeron, crates/ui/assets/icons/*-mark.svg), unchanged,
+except antigravity-color.svg, whose shape is from Lobe Icons (https://github.com/lobehub/lobe-icons, MIT, Copyright (c) 2023 LobeHub),
+with gradients matched to the colors of Antigravity's own icon.
 The marks are trademarks of their companies and only label which provider a model belongs to.
 
 MIT License

@@ -17,11 +17,12 @@ use crate::{
     motion::Glide,
     provider::{AgentColors, Model, Provider, SWATCHES},
     slider::stepped_slider,
+    text_size::TextSize,
     theme::{self, Appearance, Glass},
-    themes::Mode,
+    theme_catalog::Mode,
     tool_rules::{ToolRuleChange, ToolRuleList, tool_rules_section},
     ui::{self, toggle_switch},
-    wallpaper::{WallpaperSettings, WallpaperSlider},
+    wallpaper::{InChats, WallpaperSettings, WallpaperSlider},
     working::{Mark, working},
 };
 
@@ -39,6 +40,7 @@ pub(crate) enum Change {
     ColorSlot(Slot),
     AgentColor(Provider, u32),
     Theme(ThemeChange),
+    TextSize(TextSize),
     ToolRule(ToolRuleChange),
 }
 
@@ -77,6 +79,7 @@ pub(crate) struct Settings {
     pub(crate) shell: usize,
     pub(crate) scroll: Glide,
     pub(crate) themes: ThemeSettings,
+    pub(crate) text_size: TextSize,
 }
 
 pub(crate) fn on_pick(
@@ -166,7 +169,7 @@ pub(crate) fn settings_page(settings: &Settings, on_change: &OnChange) -> Div {
                         .font_weight(FontWeight::SEMIBOLD)
                         .child("Settings"),
                 )
-                .child(appearance_section(&settings.themes, on_change))
+                .child(appearance_section(&settings.themes, settings.text_size, on_change))
                 .child(section(
                     "New threads",
                     "What a thread starts with. You can change each thread on its own from its composer.",
@@ -269,7 +272,20 @@ fn permission_cards(current: Access, on_change: &OnChange) -> Div {
     div().flex().flex_wrap().gap(px(8.)).children(cards)
 }
 
-fn appearance_section(themes: &ThemeSettings, on_change: &OnChange) -> Div {
+fn text_sizes(current: TextSize, on_change: &OnChange) -> Div {
+    segmented(TextSize::ALL.into_iter().map(|size| {
+        option_button(
+            ("text-size", size as usize),
+            size == current,
+            div().child(size.name()),
+        )
+        .debug_selector(|| format!("text-size-{}", size.name()))
+        .on_click(on_pick(on_change, Change::TextSize(size)))
+        .into_any_element()
+    }))
+}
+
+fn appearance_section(themes: &ThemeSettings, text_size: TextSize, on_change: &OnChange) -> Div {
     let modes = Mode::ALL.into_iter().map(|mode| {
         option_button(
             ("theme-mode", mode as usize),
@@ -312,6 +328,13 @@ fn appearance_section(themes: &ThemeSettings, on_change: &OnChange) -> Div {
         vec![
             field("Mode", with_description(segmented(modes), mode_detail)),
             field(theme_label, theme_dropdown(themes, on_change)),
+            field(
+                "Text size",
+                with_description(
+                    text_sizes(text_size, on_change),
+                    "Messages, code and the message box.",
+                ),
+            ),
             field(
                 "Window",
                 with_description(segmented(glass_options), glass_detail),
@@ -514,6 +537,23 @@ fn agent_color_row(
         .into_any_element()
 }
 
+fn switch_button(
+    id: &'static str,
+    is_on: bool,
+    on_change: &OnChange,
+    change: Change,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .debug_selector(move || id.to_owned())
+        .tab_index(0)
+        .p(px(6.))
+        .rounded(px(8.))
+        .cursor_pointer()
+        .on_click(on_pick(on_change, change))
+        .child(toggle_switch(is_on))
+}
+
 fn wallpaper_section(settings: &Settings, on_change: &OnChange) -> Div {
     let wallpaper_settings = settings.wallpaper_settings;
     let picture_row = field(
@@ -537,13 +577,28 @@ fn wallpaper_section(settings: &Settings, on_change: &OnChange) -> Div {
             )
             .when(settings.wallpaper.is_some(), |row| {
                 row.child(
-                    ui::pill_button("remove-wallpaper", None, "Remove").on_click(on_pick(
+                    ui::text_button("remove-wallpaper", "Remove").on_click(on_pick(
                         on_change,
                         Change::Wallpaper(WallpaperChange::Remove),
                     )),
                 )
             }),
     );
+    let switched = |settings| Change::Wallpaper(WallpaperChange::Settings(settings));
+    let in_chats_row = settings.wallpaper.as_ref().map(|_| {
+        field(
+            "Show in chats",
+            switch_button(
+                "wallpaper-in-chats",
+                wallpaper_settings.in_chats == InChats::Shown,
+                on_change,
+                switched(WallpaperSettings {
+                    in_chats: wallpaper_settings.in_chats.toggled(),
+                    ..wallpaper_settings
+                }),
+            ),
+        )
+    });
     let toggled_settings = WallpaperSettings {
         dither: !wallpaper_settings.dither,
         ..wallpaper_settings
@@ -562,30 +617,36 @@ fn wallpaper_section(settings: &Settings, on_change: &OnChange) -> Div {
                 "Draw the picture as a fine pattern of dots. Off, it shows as it is.",
             )),
     );
-    let sliders = WallpaperSlider::ALL.map(|slider| {
-        let on_change = on_change.clone();
-        stepped_slider(
-            slider.label(),
-            slider.value(wallpaper_settings),
-            slider.range(),
-            move |next_value, window, cx| {
-                on_change(
-                    Change::Wallpaper(WallpaperChange::Settings(
-                        slider.apply(wallpaper_settings, next_value),
-                    )),
-                    window,
-                    cx,
-                );
-            },
-        )
-    });
-    let rows: Vec<AnyElement> = [picture_row, dither_row]
+    let shows_in_chats =
+        settings.wallpaper.is_some() && wallpaper_settings.in_chats == InChats::Shown;
+    let sliders = WallpaperSlider::ALL
         .into_iter()
+        .filter(|slider| *slider != WallpaperSlider::ShowsInChat || shows_in_chats)
+        .map(|slider| {
+            let on_change = on_change.clone();
+            stepped_slider(
+                slider.label(),
+                slider.value(wallpaper_settings),
+                slider.range(),
+                move |next_value, window, cx| {
+                    on_change(
+                        Change::Wallpaper(WallpaperChange::Settings(
+                            slider.apply(wallpaper_settings, next_value),
+                        )),
+                        window,
+                        cx,
+                    );
+                },
+            )
+        });
+    let rows: Vec<AnyElement> = [Some(picture_row), in_chats_row, Some(dither_row)]
+        .into_iter()
+        .flatten()
         .chain(sliders)
         .collect();
     section(
         "Wallpaper",
-        "The picture behind the new-thread composer. Threads sit on frosted glass instead.",
+        "Shows behind the box on the new thread page.",
         rows,
     )
 }
@@ -736,7 +797,7 @@ mod tests {
     use super::*;
     use crate::{
         theme::Palette,
-        themes::{Source, Theme, ThemeChoice},
+        theme_catalog::{Source, Theme, ThemeChoice},
     };
 
     struct SettingsPreview(fn(&OnChange) -> Div);
@@ -778,7 +839,7 @@ mod tests {
             open: false,
             scroll: ScrollHandle::new(),
         };
-        appearance_section(&themes, on_change)
+        appearance_section(&themes, TextSize::Normal, on_change)
     }
 
     #[gpui::test]

@@ -133,8 +133,8 @@ fn bubble(
                 .border_1()
                 .border_color(theme::ink(0.1))
                 .bg(theme::glass())
-                .text_size(px(14.))
-                .line_height(px(21.))
+                .text_size(px(crate::text_size::scaled(14.)))
+                .line_height(px(crate::text_size::scaled(21.)))
                 .child(text),
         ))
         .child(agent::actions(

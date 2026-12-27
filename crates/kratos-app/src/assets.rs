@@ -5,11 +5,11 @@ use gpui::{App, AssetSource, Result, Rgba, SharedString, Styled, Svg, px, svg};
 use crate::file_icon::FileIcon;
 
 const FONTS: [&[u8]; 5] = [
-    include_bytes!("../assets/fonts/GoogleSansFlex-Regular.ttf"),
-    include_bytes!("../assets/fonts/GoogleSansFlex-Medium.ttf"),
-    include_bytes!("../assets/fonts/GoogleSansFlex-SemiBold.ttf"),
-    include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf"),
-    include_bytes!("../assets/fonts/JetBrainsMono-Medium.ttf"),
+    include_bytes!("../assets/fonts/Geist-Regular.ttf"),
+    include_bytes!("../assets/fonts/Geist-Medium.ttf"),
+    include_bytes!("../assets/fonts/Geist-SemiBold.ttf"),
+    include_bytes!("../assets/fonts/IoskeleyMonoTerm-Regular.ttf"),
+    include_bytes!("../assets/fonts/IoskeleyMonoTerm-Medium.ttf"),
 ];
 
 pub(crate) fn load_fonts(cx: &App) {
@@ -54,9 +54,13 @@ impl Icon {
         path: "icons/folder.svg",
         bytes: include_bytes!("../assets/icons/folder.svg"),
     };
-    pub(crate) const UNLOCK: Self = Self {
-        path: "icons/unlock.svg",
-        bytes: include_bytes!("../assets/icons/unlock.svg"),
+    pub(crate) const LOCK: Self = Self {
+        path: "icons/lock.svg",
+        bytes: include_bytes!("../assets/icons/lock.svg"),
+    };
+    pub(crate) const SHIELD_OFF: Self = Self {
+        path: "icons/shield-off.svg",
+        bytes: include_bytes!("../assets/icons/shield-off.svg"),
     };
     pub(crate) const THOUGHT: Self = Self {
         path: "icons/thought.svg",
@@ -254,7 +258,7 @@ impl Icon {
         bytes: include_bytes!("../assets/icons/providers/openai.svg"),
     };
 
-    const ALL: [Self; 56] = [
+    const ALL: [Self; 57] = [
         Self::ARROW_UP,
         Self::BRANCH,
         Self::CHEVRON_DOWN,
@@ -262,7 +266,8 @@ impl Icon {
         Self::CHEVRON_RIGHT,
         Self::FILE,
         Self::FOLDER,
-        Self::UNLOCK,
+        Self::LOCK,
+        Self::SHIELD_OFF,
         Self::MIC,
         Self::THOUGHT,
         Self::MONITOR,
@@ -322,6 +327,11 @@ impl Icon {
     }
 }
 
+const ANTIGRAVITY_LOGO: (&str, &[u8]) = (
+    "icons/providers/antigravity-color.svg",
+    include_bytes!("../assets/icons/providers/antigravity-color.svg"),
+);
+
 pub(crate) struct Assets;
 
 impl AssetSource for Assets {
@@ -332,6 +342,7 @@ impl AssetSource for Assets {
             .map(|icon| (icon.path, icon.bytes));
         Ok(icons
             .chain(files)
+            .chain([ANTIGRAVITY_LOGO])
             .find(|&(each, _)| each == path)
             .map(|(_, bytes)| Cow::Borrowed(bytes)))
     }
@@ -365,5 +376,15 @@ mod tests {
             assert!(bytes.starts_with(b"<svg"), "{icon:?} is not an SVG");
         }
         assert!(Assets.load("icons/missing.svg").unwrap().is_none());
+    }
+
+    #[test]
+    fn the_antigravity_logo_loads_in_color() {
+        let bytes = Assets
+            .load(ANTIGRAVITY_LOGO.0)
+            .unwrap()
+            .expect("it is served");
+        let logo = std::str::from_utf8(&bytes).unwrap();
+        assert!(logo.contains("radialGradient") && !logo.contains("currentColor"));
     }
 }

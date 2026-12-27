@@ -20,15 +20,15 @@ use crate::{
     code::{CodeStyle, Columns},
     diff::{self, Diff, Hooks, UndoHunk},
     editors::{self, Editor},
+    empty_state::{notice, notice_button},
     file_icon::FileIcon,
     frost::frosted,
     git_tab::GitTab,
     motion::Glide,
-    notice::{notice, notice_button},
     search::Results,
     theme,
     tree::{Row, RowKind},
-    ui::{self, WindowAction},
+    ui::{self, WindowAction, list_row, name, note},
 };
 
 mod open_in;
@@ -462,49 +462,6 @@ fn found(results: &Results, actions: &Actions) -> Vec<AnyElement> {
     rows
 }
 
-pub(crate) fn list_row(id: impl Into<gpui::ElementId>, selected: bool) -> Stateful<Div> {
-    div()
-        .id(id)
-        .h(px(26.))
-        .flex_none()
-        .pr(px(10.))
-        .flex()
-        .items_center()
-        .gap(px(7.))
-        .rounded(px(6.))
-        .text_size(px(12.5))
-        .text_color(if selected {
-            theme::text()
-        } else {
-            theme::text_soft()
-        })
-        .when(selected, |row| row.bg(theme::hover()))
-        .hover(|style| style.bg(theme::hover()))
-        .cursor_pointer()
-}
-
-pub(crate) fn name(text: SharedString) -> Div {
-    div()
-        .flex_1()
-        .min_w_0()
-        .overflow_hidden()
-        .whitespace_nowrap()
-        .text_ellipsis_middle()
-        .child(text)
-}
-
-pub(crate) fn note(text: &'static str) -> Div {
-    div()
-        .h(px(26.))
-        .mt(px(4.))
-        .px(px(10.))
-        .flex()
-        .items_center()
-        .text_size(px(11.5))
-        .text_color(theme::text_muted())
-        .child(text)
-}
-
 fn empty() -> AnyElement {
     notice(
         "No file open",
@@ -611,33 +568,13 @@ fn header(
 
 fn title(view: &View, open_in: Entity<OpenIn>, actions: &Actions) -> Div {
     let path = view.path();
-    let (folder, file) = path.rsplit_once('/').unwrap_or(("", &path));
-    let (folder, file) = (folder.to_owned(), file.to_owned());
     div()
         .flex_1()
         .min_w_0()
         .flex()
         .items_center()
         .gap(px(8.))
-        .child(FileIcon::file(&file).render(15.))
-        .child(
-            div()
-                .flex()
-                .min_w_0()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .when(!folder.is_empty(), |name| {
-                    name.child(
-                        div()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .text_ellipsis_start()
-                            .text_color(theme::text_muted())
-                            .child(format!("{folder}/")),
-                    )
-                })
-                .child(div().flex_none().text_color(theme::text()).child(file)),
-        )
+        .child(ui::file_path(&path))
         .map(|title| match view {
             View::Diff { diff, .. } => title.child(diff::counts(diff)),
             View::File { .. } => title.child(

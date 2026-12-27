@@ -13,12 +13,11 @@ use crate::{
     cli::CommandError,
     composer,
     diff::{self, Diff},
+    empty_state::notice,
     file_icon::FileIcon,
     git::{self, Branch, Change, ChangedFile, Head, Scope, Snapshot},
-    notice::notice,
-    pulls,
-    sheet::{list_row, name, note},
-    theme,
+    pulls, theme,
+    ui::{list_row, name, note},
 };
 
 #[cfg(test)]

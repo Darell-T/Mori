@@ -2,12 +2,12 @@ use std::{path::Path, rc::Rc};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, Context, Div, ElementId, Entity, InteractiveElement, ParentElement, SharedString,
-    Stateful, Styled, Window, div, px,
+    AnyView, App, AppContext as _, Context, Div, ElementId, Entity, InteractiveElement,
+    IntoElement, ParentElement, Render, SharedString, Stateful, Styled, Window, div, px,
 };
 use gpui_base::{Textarea, input::TextareaState};
 
-use crate::{access, assets::Icon, composer, theme};
+use crate::{access, assets::Icon, composer, file_icon::FileIcon, theme};
 
 pub(crate) type WindowAction = Rc<dyn Fn(&mut Window, &mut App)>;
 
@@ -22,6 +22,38 @@ pub(crate) fn textarea(
         .placeholder(placeholder);
     state.set_editor_style(composer::editor_style());
     state
+}
+
+struct Hint(SharedString);
+
+impl Render for Hint {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let text = self.0.clone();
+        hint_card()
+            .debug_selector(move || format!("hint-{text}"))
+            .child(self.0.clone())
+    }
+}
+
+pub(crate) fn hint_card() -> Div {
+    div()
+        .max_w(px(360.))
+        .px(px(8.))
+        .py(px(5.))
+        .rounded(px(7.))
+        .bg(theme::floating())
+        .border_1()
+        .border_color(theme::glass_rim())
+        .font_family(theme::UI_FONT)
+        .text_size(px(12.))
+        .text_color(theme::text_soft())
+}
+
+pub(crate) fn hint(
+    text: impl Into<SharedString>,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let text = text.into();
+    move |_, cx| cx.new(|_| Hint(text.clone())).into()
 }
 
 pub(crate) fn icon_button(id: impl Into<ElementId>, size: f32, radius: f32) -> Stateful<Div> {
@@ -94,6 +126,61 @@ pub(crate) fn pill_button(
         .child(label)
 }
 
+pub(crate) fn primary_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+) -> Stateful<Div> {
+    small_button(id, label)
+        .bg(theme::text())
+        .text_color(theme::window())
+        .hover(|style| style.bg(theme::text_soft()))
+}
+
+pub(crate) fn wide_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+) -> Stateful<Div> {
+    small_button(id, label)
+        .flex_1()
+        .justify_center()
+        .bg(theme::on_glass())
+        .text_color(theme::text_soft())
+        .hover(|style| style.bg(theme::hover()).text_color(theme::text()))
+}
+
+pub(crate) fn button_row() -> Div {
+    div()
+        .flex_none()
+        .px(px(10.))
+        .py(px(10.))
+        .flex()
+        .items_center()
+        .gap(px(6.))
+}
+
+pub(crate) fn text_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+) -> Stateful<Div> {
+    small_button(id, label)
+        .text_color(theme::text_muted())
+        .hover(|style| style.bg(theme::hover()).text_color(theme::text()))
+}
+
+fn small_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(px(28.))
+        .px(px(11.))
+        .flex()
+        .flex_none()
+        .items_center()
+        .rounded(px(8.))
+        .cursor_pointer()
+        .text_size(px(12.5))
+        .child(label.into())
+}
+
 pub(crate) fn key_chip(keys: &'static str) -> Div {
     if keys.is_empty() {
         return div();
@@ -135,4 +222,80 @@ pub(crate) fn toggle_item<T: PartialEq>(items: &mut Vec<T>, item: T) {
         }
         None => items.push(item),
     }
+}
+
+pub(crate) fn list_row(id: impl Into<ElementId>, selected: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(px(26.))
+        .flex_none()
+        .pr(px(10.))
+        .flex()
+        .items_center()
+        .gap(px(7.))
+        .rounded(px(6.))
+        .text_size(px(12.5))
+        .text_color(if selected {
+            theme::text()
+        } else {
+            theme::text_soft()
+        })
+        .when(selected, |row| row.bg(theme::hover()))
+        .hover(|style| style.bg(theme::hover()))
+        .cursor_pointer()
+}
+
+pub(crate) fn name(text: SharedString) -> Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_ellipsis_middle()
+        .child(text)
+}
+
+pub(crate) fn note(text: &'static str) -> Div {
+    div()
+        .h(px(26.))
+        .mt(px(4.))
+        .px(px(10.))
+        .flex()
+        .items_center()
+        .text_size(px(11.5))
+        .text_color(theme::text_muted())
+        .child(text)
+}
+
+pub(crate) fn file_path(path: &str) -> Div {
+    let (folder, file) = path.rsplit_once('/').unwrap_or(("", path));
+    div()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(px(7.))
+        .child(FileIcon::file(file).render(14.))
+        .child(
+            div()
+                .flex()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .when(!folder.is_empty(), |name| {
+                    name.child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_ellipsis_start()
+                            .text_color(theme::text_muted())
+                            .child(format!("{folder}/")),
+                    )
+                })
+                .child(
+                    div()
+                        .flex_none()
+                        .text_color(theme::text())
+                        .child(file.to_owned()),
+                ),
+        )
 }

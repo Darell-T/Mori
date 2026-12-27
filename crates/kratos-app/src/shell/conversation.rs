@@ -311,7 +311,7 @@ impl Shell {
             .enumerate()
             .map(|(index, reference)| {
                 attachment(
-                    attached::label(reference),
+                    reference,
                     index,
                     Self::action(cx, move |shell, _, _| {
                         if index < shell.attachments.len() {

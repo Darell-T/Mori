@@ -1,26 +1,55 @@
 use std::{
+    ffi::OsString,
     fs, io,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use gpui::{
-    Bounds, ImageSource, IntoElement, ParentElement, Pixels, Point, RenderImage, Size, Styled,
-    Window, div, img, point, px, size,
+    Bounds, ImageSource, InteractiveElement, IntoElement, ParentElement, Pixels, Point,
+    RenderImage, Rgba, Size, Styled, Task, Window, div, img, point, px, size,
 };
 use image::{Frame, ImageResult, RgbaImage, imageops::FilterType};
 use serde::{Deserialize, Serialize};
 
-use crate::{effort::BAYER, home::wallpaper_focus, slider::SliderRange, theme};
+use crate::{
+    home::wallpaper_focus,
+    slider::SliderRange,
+    theme::{self, Appearance, Backing},
+};
 
+const BAYER: [[u8; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
 const DITHER_CELL_SIZE: u32 = 2;
 const DITHER_LEVELS: u8 = 8;
 const BLUR_REFERENCE_HEIGHT: f32 = 650.;
 const FOCUS_POINT: (f32, f32) = (0.5, 0.4);
+const COPYING: &str = ".copying-";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum InChats {
+    #[default]
+    Hidden,
+    Shown,
+}
+
+impl InChats {
+    pub(crate) fn toggled(self) -> Self {
+        match self {
+            Self::Hidden => Self::Shown,
+            Self::Shown => Self::Hidden,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct WallpaperSettings {
+    pub(crate) in_chats: InChats,
+    pub(crate) shows_in_chat: u8,
     pub(crate) dither: bool,
     pub(crate) brightness: u8,
     pub(crate) blur: u8,
@@ -31,6 +60,8 @@ pub(crate) struct WallpaperSettings {
 impl Default for WallpaperSettings {
     fn default() -> Self {
         Self {
+            in_chats: InChats::Hidden,
+            shows_in_chat: 40,
             dither: true,
             brightness: 100,
             blur: 0,
@@ -41,6 +72,14 @@ impl Default for WallpaperSettings {
 }
 
 impl WallpaperSettings {
+    fn strength_in_chats(self, appearance: Appearance) -> f32 {
+        let chosen = f32::from(self.shows_in_chat) / 100.;
+        match appearance {
+            Appearance::Dark => chosen,
+            Appearance::Light => chosen / 2.,
+        }
+    }
+
     pub(crate) fn clamped(self) -> Self {
         WallpaperSlider::ALL
             .into_iter()
@@ -52,6 +91,7 @@ impl WallpaperSettings {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WallpaperSlider {
+    ShowsInChat,
     Brightness,
     Blur,
     Fade,
@@ -59,10 +99,17 @@ pub(crate) enum WallpaperSlider {
 }
 
 impl WallpaperSlider {
-    pub(crate) const ALL: [Self; 4] = [Self::Brightness, Self::Blur, Self::Fade, Self::Dim];
+    pub(crate) const ALL: [Self; 5] = [
+        Self::ShowsInChat,
+        Self::Brightness,
+        Self::Blur,
+        Self::Fade,
+        Self::Dim,
+    ];
 
     pub(crate) fn label(self) -> &'static str {
         match self {
+            Self::ShowsInChat => "Shows in chat",
             Self::Brightness => "Brightness",
             Self::Blur => "Blur",
             Self::Fade => "Fade at the bottom",
@@ -72,6 +119,11 @@ impl WallpaperSlider {
 
     pub(crate) fn range(self) -> SliderRange {
         match self {
+            Self::ShowsInChat => SliderRange {
+                min: 0,
+                max: 100,
+                step: 5,
+            },
             Self::Brightness => SliderRange {
                 min: 50,
                 max: 150,
@@ -92,6 +144,7 @@ impl WallpaperSlider {
 
     pub(crate) fn value(self, settings: WallpaperSettings) -> u8 {
         match self {
+            Self::ShowsInChat => settings.shows_in_chat,
             Self::Brightness => settings.brightness,
             Self::Blur => settings.blur,
             Self::Fade => settings.fade,
@@ -103,6 +156,7 @@ impl WallpaperSlider {
         let range = self.range();
         let clamped = value.clamp(range.min, range.max);
         match self {
+            Self::ShowsInChat => settings.shows_in_chat = clamped,
             Self::Brightness => settings.brightness = clamped,
             Self::Blur => settings.blur = clamped,
             Self::Fade => settings.fade = clamped,
@@ -120,9 +174,14 @@ struct RenderKey {
     blur: u8,
 }
 
+struct Rendered {
+    key: RenderKey,
+    image: Arc<RenderImage>,
+}
+
 pub(crate) struct Wallpaper {
     source: RgbaImage,
-    cached: Option<(RenderKey, Arc<RenderImage>)>,
+    cached: Option<Box<Rendered>>,
 }
 
 #[derive(Default)]
@@ -153,22 +212,46 @@ impl Chosen {
     }
 }
 
+#[derive(Default)]
+enum NextPicture {
+    #[default]
+    None,
+    Loading {
+        _task: Task<()>,
+    },
+}
+
 pub(crate) struct WallpaperState {
     chosen: Chosen,
+    next: NextPicture,
     pub(crate) settings: WallpaperSettings,
 }
 
 impl WallpaperState {
     pub(crate) fn new(chosen: Chosen, settings: WallpaperSettings) -> Self {
-        Self { chosen, settings }
+        Self {
+            chosen,
+            next: NextPicture::None,
+            settings,
+        }
     }
 
     pub(crate) fn set_image(&mut self, image: Wallpaper, path: PathBuf) {
         self.chosen = Chosen::Loaded { path, image };
+        self.next = NextPicture::None;
     }
 
     pub(crate) fn clear(&mut self) {
         self.chosen = Chosen::None;
+        self.next = NextPicture::None;
+    }
+
+    pub(crate) fn wait_for(&mut self, loading: Task<()>) {
+        self.next = NextPicture::Loading { _task: loading };
+    }
+
+    pub(crate) fn stop_waiting(&mut self) {
+        self.next = NextPicture::None;
     }
 
     pub(crate) fn path(&self) -> Option<&Path> {
@@ -177,6 +260,28 @@ impl WallpaperState {
 
     pub(crate) fn dim_fraction(&self) -> f32 {
         f32::from(self.settings.dim) / 100.
+    }
+
+    pub(crate) fn dim_in_chats(&self) -> f32 {
+        match (&self.chosen, self.settings.in_chats) {
+            (Chosen::Loaded { .. }, InChats::Shown) => self.dim_fraction(),
+            _ => 0.,
+        }
+    }
+
+    pub(crate) fn behind_chat(
+        &mut self,
+        window: &mut Window,
+        panel: Size<Pixels>,
+        panel_origin: Point<Pixels>,
+    ) -> Option<ChatPicture> {
+        if self.settings.in_chats == InChats::Hidden {
+            return None;
+        }
+        Some(ChatPicture {
+            layer: self.prepare_layer(window, panel, panel_origin)?,
+            strength: self.settings.strength_in_chats(theme::current().appearance),
+        })
     }
 
     pub(crate) fn prepare_layer(
@@ -213,6 +318,45 @@ impl WallpaperState {
     }
 }
 
+pub(crate) struct ChatPicture {
+    layer: WallpaperLayer,
+    strength: f32,
+}
+
+impl ChatPicture {
+    pub(crate) fn render(self) -> impl IntoElement {
+        let panel = theme::current().panel;
+        div()
+            .debug_selector(|| "chat-picture".to_owned())
+            .absolute()
+            .size_full()
+            .bg(panel)
+            .child(
+                div()
+                    .absolute()
+                    .size_full()
+                    .opacity(self.strength)
+                    .child(self.layer.picture()),
+            )
+            .child(bottom_fade_overlay(self.layer.fade_fraction, panel))
+    }
+}
+
+pub(crate) enum Backdrop {
+    Glass,
+    Home(WallpaperLayer),
+    Chat(ChatPicture),
+}
+
+impl Backdrop {
+    pub(crate) fn behind_chat(&self) -> Backing {
+        match self {
+            Self::Chat(_) => Backing::Picture,
+            Self::Glass | Self::Home(_) => Backing::Glass,
+        }
+    }
+}
+
 pub(crate) struct WallpaperLayer {
     image: Arc<RenderImage>,
     bounds: Bounds<Pixels>,
@@ -220,25 +364,29 @@ pub(crate) struct WallpaperLayer {
 }
 
 impl WallpaperLayer {
+    fn picture(&self) -> impl IntoElement + use<> {
+        img(ImageSource::Render(self.image.clone()))
+            .absolute()
+            .left(self.bounds.origin.x)
+            .top(self.bounds.origin.y)
+            .w(self.bounds.size.width)
+            .h(self.bounds.size.height)
+    }
+
     pub(crate) fn render(self) -> impl IntoElement {
         div()
             .absolute()
             .size_full()
             .bg(theme::wallpaper_backing())
-            .child(
-                img(ImageSource::Render(self.image.clone()))
-                    .absolute()
-                    .left(self.bounds.origin.x)
-                    .top(self.bounds.origin.y)
-                    .w(self.bounds.size.width)
-                    .h(self.bounds.size.height),
-            )
-            .child(bottom_fade_overlay(self.fade_fraction))
+            .child(self.picture())
+            .child(bottom_fade_overlay(
+                self.fade_fraction,
+                theme::current().background,
+            ))
     }
 }
 
-fn bottom_fade_overlay(height_fraction: f32) -> impl IntoElement {
-    let background = theme::current().background;
+fn bottom_fade_overlay(height_fraction: f32, into: Rgba) -> impl IntoElement {
     div()
         .absolute()
         .left_0()
@@ -247,8 +395,8 @@ fn bottom_fade_overlay(height_fraction: f32) -> impl IntoElement {
         .h(gpui::relative(height_fraction))
         .bg(gpui::linear_gradient(
             180.,
-            gpui::linear_color_stop(theme::with_alpha(background, 0.), 0.),
-            gpui::linear_color_stop(theme::with_alpha(background, 0.9), 1.),
+            gpui::linear_color_stop(theme::with_alpha(into, 0.), 0.),
+            gpui::linear_color_stop(theme::with_alpha(into, 0.9), 1.),
         ))
 }
 
@@ -260,6 +408,11 @@ fn same_file(first: &Path, second: &Path) -> bool {
         )
 }
 
+fn is_being_copied(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.to_string_lossy().starts_with(COPYING))
+}
+
 fn remove_stale(folder: &Path, kept: &Path) {
     let Ok(entries) = fs::read_dir(folder) else {
         return;
@@ -267,24 +420,60 @@ fn remove_stale(folder: &Path, kept: &Path) {
     for entry in entries.flatten() {
         let old = entry.path();
         let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
-        if !is_dir && !same_file(&old, kept) {
+        if !is_dir && !is_being_copied(&old) && !same_file(&old, kept) {
             let _ = fs::remove_file(old);
         }
     }
 }
 
-pub(crate) fn keep(picked: &Path, folder: &Path) -> io::Result<PathBuf> {
+pub(crate) enum OwnCopy {
+    AlreadyKept(PathBuf),
+    New(NewCopy),
+}
+
+pub(crate) struct NewCopy {
+    copying: PathBuf,
+    folder: PathBuf,
+    name: OsString,
+}
+
+impl Drop for NewCopy {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.copying);
+    }
+}
+
+pub(crate) fn copy_in(picked: &Path, folder: &Path) -> io::Result<OwnCopy> {
+    static COPIES: AtomicU64 = AtomicU64::new(0);
     let name = picked
         .file_name()
         .ok_or_else(|| io::Error::other("the picture has no file name"))?;
     let kept = folder.join(name);
     if same_file(picked, &kept) {
-        return Ok(kept);
+        return Ok(OwnCopy::AlreadyKept(kept));
     }
     fs::create_dir_all(folder)?;
-    fs::copy(picked, &kept)?;
-    remove_stale(folder, &kept);
-    Ok(kept)
+    let number = COPIES.fetch_add(1, Ordering::Relaxed);
+    let copy = NewCopy {
+        copying: folder.join(format!("{COPYING}{number}")),
+        folder: folder.to_owned(),
+        name: name.to_owned(),
+    };
+    fs::copy(picked, &copy.copying)?;
+    Ok(OwnCopy::New(copy))
+}
+
+impl OwnCopy {
+    pub(crate) fn keep(self) -> io::Result<PathBuf> {
+        let copy = match self {
+            Self::AlreadyKept(kept) => return Ok(kept),
+            Self::New(copy) => copy,
+        };
+        let kept = copy.folder.join(&copy.name);
+        fs::rename(&copy.copying, &kept)?;
+        remove_stale(&copy.folder, &kept);
+        Ok(kept)
+    }
 }
 
 pub(crate) fn load(path: &Path) -> ImageResult<Wallpaper> {
@@ -311,10 +500,10 @@ impl Wallpaper {
             brightness: settings.brightness,
             blur: settings.blur,
         };
-        if let Some((cached_key, image)) = &self.cached
-            && *cached_key == key
+        if let Some(cached) = &self.cached
+            && cached.key == key
         {
-            return image.clone();
+            return cached.image.clone();
         }
         let mut rendered = image::imageops::resize(
             &self.source,
@@ -332,12 +521,13 @@ impl Wallpaper {
         if settings.dither {
             rendered = apply_dither(&rendered);
         }
-        for pixel in rendered.pixels_mut() {
-            pixel.0.swap(0, 2);
-        }
-        let image = Arc::new(RenderImage::new([Frame::new(rendered)]));
-        if let Some((_, previous)) = self.cached.replace((key, image.clone())) {
-            window.drop_image(previous).ok();
+        let image = drawable(rendered);
+        let now = Rendered {
+            key,
+            image: image.clone(),
+        };
+        if let Some(previous) = self.cached.replace(Box::new(now)) {
+            window.drop_image(previous.image).ok();
         }
         image
     }
@@ -367,6 +557,13 @@ impl Wallpaper {
             size(px(image_size.width * scale), px(image_size.height * scale)),
         )
     }
+}
+
+fn drawable(mut picture: RgbaImage) -> Arc<RenderImage> {
+    for pixel in picture.pixels_mut() {
+        pixel.0.swap(0, 2);
+    }
+    Arc::new(RenderImage::new([Frame::new(picture)]))
 }
 
 fn adjust_brightness(mut image: RgbaImage, factor: f32) -> RgbaImage {
@@ -399,6 +596,20 @@ fn apply_dither(source: &RgbaImage) -> RgbaImage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn keep(picked: &Path, folder: &Path) -> io::Result<PathBuf> {
+        copy_in(picked, folder)?.keep()
+    }
+
+    #[test]
+    fn a_copy_nobody_keeps_is_removed() {
+        let home = tempfile::tempdir().expect("a temp folder");
+        let folder = home.path().join("wallpaper");
+        let picked = home.path().join("dunes.png");
+        fs::write(&picked, b"pixels").expect("write the picture");
+        drop(copy_in(&picked, &folder).expect("copy the picture"));
+        assert_eq!(fs::read_dir(&folder).expect("list the folder").count(), 0);
+    }
 
     #[test]
     fn a_chosen_picture_is_copied_in_and_replaces_the_last_one() {
@@ -516,6 +727,8 @@ mod tests {
     #[test]
     fn clamped_settings_enforce_slider_bounds() {
         let above_max = WallpaperSettings {
+            in_chats: InChats::Hidden,
+            shows_in_chat: 130,
             dither: false,
             brightness: 255,
             blur: 90,
@@ -525,6 +738,8 @@ mod tests {
         assert_eq!(
             above_max.clamped(),
             WallpaperSettings {
+                in_chats: InChats::Hidden,
+                shows_in_chat: 100,
                 dither: false,
                 brightness: 150,
                 blur: 20,
@@ -533,6 +748,8 @@ mod tests {
             }
         );
         let below_min = WallpaperSettings {
+            in_chats: InChats::Hidden,
+            shows_in_chat: 0,
             dither: true,
             brightness: 0,
             blur: 0,
@@ -560,6 +777,14 @@ mod tests {
             adjust_brightness(RgbaImage::from_pixel(1, 1, Rgba([200, 100, 50, 255])), 0.6);
         let [r, g, b, _] = adjusted.get_pixel(0, 0).0.map(f32::from);
         assert!((g / r - 0.5).abs() < 0.01 && (b / r - 0.25).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_dark_chat_shows_what_the_slider_says_and_a_light_one_half_of_it() {
+        let settings = WallpaperSettings::default();
+        let strength =
+            [Appearance::Dark, Appearance::Light].map(|theme| settings.strength_in_chats(theme));
+        assert_eq!(strength, [0.4, 0.2]);
     }
 
     fn blank_wallpaper(width: u32, height: u32) -> Wallpaper {

@@ -17,11 +17,13 @@ use crate::{
     provider::{AgentColors, Provider},
     saved::{self, Layout, Saved},
     settings_page::{Change, ThemeChange, WallpaperChange},
+    text_size::TextSize,
     theme,
-    themes::{self, Theme, ThemeChoice},
+    theme_catalog::{self, Theme, ThemeChoice},
     tool_rules::ToolRuleChange,
     tree::FileTree,
-    ui, wallpaper,
+    ui,
+    wallpaper::{self, OwnCopy},
 };
 
 #[derive(Clone, Copy)]
@@ -67,6 +69,7 @@ pub(super) struct AppearanceState {
     pub(super) theme_list_scroll: ScrollHandle,
     pub(super) theme_menu_open: bool,
     pub(super) themes: Rc<Vec<Theme>>,
+    pub(super) text_size: TextSize,
     pub(super) theme_choice: ThemeChoice,
     pub(super) system_appearance: theme::Appearance,
 }
@@ -103,8 +106,9 @@ impl AppearanceState {
             settings_scroll: Glide::new(),
             theme_list_scroll: ScrollHandle::new(),
             theme_menu_open: false,
-            themes: Rc::new(themes::all()),
+            themes: Rc::new(theme_catalog::all()),
             theme_choice: saved.theme.clone(),
+            text_size: saved.text_size,
             system_appearance: map_window_appearance(window.appearance()),
         }
     }
@@ -201,51 +205,54 @@ impl Shell {
         );
     }
 
-    fn choose_wallpaper(&mut self, cx: &mut Context<Self>) {
-        let folder = self
-            .persistence
-            .as_ref()
-            .and_then(|persistence| persistence.path.parent())
-            .map(|home| home.join("wallpaper"));
+    fn choose_wallpaper(&self, cx: &mut Context<Self>) {
         self.pick_paths(
             "Choose picture",
             PathPick::File,
             cx,
-            move |_, mut paths, cx| {
-                let Some(path) = paths.pop() else {
-                    return;
-                };
-                cx.spawn(async move |shell, cx| {
-                    let loaded = cx.background_executor().spawn(async move {
-                        let image = wallpaper::load(&path)?;
-                        let kept = folder
-                            .and_then(|folder| {
-                                wallpaper::keep(&path, &folder)
-                                    .inspect_err(|error| {
-                                        eprintln!(
-                                            "kratos: wallpaper not copied to {}: {error}",
-                                            folder.display()
-                                        )
-                                    })
-                                    .ok()
-                            })
-                            .unwrap_or(path);
-                        image::ImageResult::Ok((image, kept))
-                    });
-                    let Ok((image, path)) = loaded.await else {
-                        return;
-                    };
-                    shell
-                        .update(cx, |shell, cx| {
-                            shell.wallpaper.set_image(image, path);
-                            shell.save_immediately(cx);
-                            cx.notify();
-                        })
-                        .ok();
-                })
-                .detach();
+            |shell, mut paths, cx| {
+                if let Some(path) = paths.pop() {
+                    shell.load_wallpaper(path, cx);
+                }
             },
         );
+    }
+
+    pub(super) fn load_wallpaper(&mut self, picked: PathBuf, cx: &mut Context<Self>) {
+        let persistence = self.persistence.as_ref();
+        let home = persistence.and_then(|persistence| persistence.path.parent());
+        let folder = home.map(|home| home.join("wallpaper"));
+        let loading = cx.spawn(async move |shell, cx| {
+            let path = picked.clone();
+            let loaded = cx
+                .background_spawn(async move {
+                    let image = wallpaper::load(&path)?;
+                    let copy = folder.map(|folder| wallpaper::copy_in(&path, &folder));
+                    image::ImageResult::Ok((image, copy))
+                })
+                .await;
+            shell
+                .update(cx, |shell, cx| {
+                    let Ok((image, copy)) = loaded else {
+                        shell.wallpaper.stop_waiting();
+                        return;
+                    };
+                    let kept = copy.map(|copy| copy.and_then(OwnCopy::keep));
+                    let path = match kept {
+                        Some(Ok(kept)) => kept,
+                        Some(Err(error)) => {
+                            eprintln!("kratos: wallpaper not copied: {error}");
+                            picked
+                        }
+                        None => picked,
+                    };
+                    shell.wallpaper.set_image(image, path);
+                    shell.save_immediately(cx);
+                    cx.notify();
+                })
+                .ok();
+        });
+        self.wallpaper.wait_for(loading);
     }
 
     pub(super) fn handle_settings_change(
@@ -276,6 +283,7 @@ impl Shell {
             }
             Change::Palette(_)
             | Change::ColorSlot(_)
+            | Change::TextSize(_)
             | Change::Theme(_)
             | Change::ToolRule(_)
             | Change::AgentColor(..) => {
@@ -302,6 +310,7 @@ impl Shell {
                 self.appearance.color_slot = slot;
                 self.sync_slot_hex(window, cx);
             }
+            Change::TextSize(size) => self.set_text_size(size, window, cx),
             Change::Theme(change) => self.handle_theme_change(change, window, cx),
             Change::ToolRule(change) => self.handle_tool_rule_change(change, window, cx),
             Change::AgentColor(provider, color) => {
@@ -421,6 +430,7 @@ impl Shell {
                 .get(terminal.default_shell())
                 .map(|name| (*name).to_owned()),
             theme: self.appearance.theme_choice.clone(),
+            text_size: self.appearance.text_size,
             window: Some(self.window_place),
             looks: self.looks.clone(),
             layout: Layout {

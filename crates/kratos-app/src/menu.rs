@@ -1,14 +1,18 @@
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Anchor, Anchored, AnchoredPositionMode, Animation, AnimationExt as _, AnyElement, App, Div,
-    ElementId, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels,
-    Point, Rgba, SharedString, Stateful, Styled, Window, anchored, deferred, div, ease_out_quint,
-    fade_out_when_removed, px,
+    ElementId, FocusHandle, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    ParentElement, Pixels, Point, Rgba, SharedString, Stateful, StatefulInteractiveElement, Styled,
+    Window, anchored, deferred, div, ease_out_quint, fade_out_when_removed, px,
 };
 
-use std::time::Duration;
+use std::{rc::Rc, time::Duration};
 
-use crate::{assets::Icon, motion, theme};
+use crate::{
+    assets::Icon,
+    escape::{back_to_typing, closes_on_escape},
+    motion, theme,
+};
 
 const ROW: f32 = 30.;
 
@@ -18,8 +22,15 @@ const ROW_IN: f32 = 0.16;
 const ROW_STAGGER: f32 = 0.025;
 const RISE: f32 = 6.;
 
-fn surface() -> Rgba {
+pub(crate) fn surface() -> Rgba {
     theme::surface(1.)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum MenuState {
+    #[default]
+    Closed,
+    Open,
 }
 
 pub(crate) fn popover(
@@ -75,12 +86,15 @@ fn placed(
     items: impl IntoIterator<Item = AnyElement>,
 ) -> impl IntoElement {
     let id = id.into();
-    deferred(fade_out_when_removed(
+    let dismiss = Rc::new(dismiss);
+    let dismiss_outside = dismiss.clone();
+    let menu = fade_out_when_removed(
         id.clone(),
         CLOSE,
         anchored.snap_to_window_with_margin(px(8.)).child(
             div()
-                .id(id)
+                .id(id.clone())
+                .debug_selector(|| "menu".to_owned())
                 .occlude()
                 .w(px(width))
                 .p(px(4.))
@@ -100,7 +114,7 @@ fn placed(
                 .text_size(px(12.5))
                 .text_color(theme::text_soft())
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_mouse_down_out(dismiss)
+                .on_mouse_down_out(move |event, window, cx| dismiss_outside(event, window, cx))
                 .children(
                     items
                         .into_iter()
@@ -111,8 +125,8 @@ fn placed(
                     menu.opacity(shown).relative().top(px(from * (1. - shown)))
                 }),
         ),
-    ))
-    .with_priority(1)
+    );
+    deferred(closes_on_escape(id, dismiss, menu)).with_priority(1)
 }
 
 fn cascade(index: usize, row: AnyElement, from: f32) -> AnyElement {
@@ -220,6 +234,61 @@ pub(crate) fn shortcut(keys: impl Into<SharedString>) -> Div {
         .text_size(px(11.))
         .text_color(theme::text_faint())
         .child(keys.into())
+}
+
+pub(crate) fn opens_menu(
+    button: Stateful<Div>,
+    is_open: bool,
+    rows: &FocusHandle,
+    open: impl Fn(&mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    if is_open {
+        return button.on_mouse_down(MouseButton::Left, |_, window, cx| {
+            window.prevent_default();
+            back_to_typing(window, cx);
+        });
+    }
+    let rows = rows.clone();
+    let open_from_mouse = Rc::new(move |window: &mut Window, cx: &mut App| {
+        open(window, cx);
+        window.focus(&rows, cx);
+    });
+    let open_from_keyboard = open_from_mouse.clone();
+    button
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            open_from_mouse(window, cx);
+            window.prevent_default();
+        })
+        .on_click(move |event, window, cx| {
+            if event.is_keyboard() {
+                open_from_keyboard(window, cx);
+            }
+        })
+}
+
+pub(crate) fn arrow_key_rows(
+    rows: &FocusHandle,
+    items: impl IntoIterator<Item = AnyElement>,
+) -> AnyElement {
+    let inside = rows.clone();
+    div()
+        .track_focus(rows)
+        .flex()
+        .flex_col()
+        .on_key_down(move |event, window, cx| {
+            let before = window.focused(cx);
+            match event.keystroke.key.as_str() {
+                "down" => window.focus_next(cx),
+                "up" => window.focus_prev(cx),
+                _ => return,
+            }
+            cx.stop_propagation();
+            if let Some(before) = before.filter(|_| !inside.contains_focused(window, cx)) {
+                window.focus(&before, cx);
+            }
+        })
+        .children(items)
+        .into_any_element()
 }
 
 pub(crate) fn corner_popover(

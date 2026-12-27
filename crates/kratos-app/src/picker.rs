@@ -499,6 +499,7 @@ impl ModelPicker {
             .children(self.tab_highlight(tab, switch, searching))
             .child(
                 tab_button("favorites", favorites_active)
+                    .tooltip(ui::hint("Favorites"))
                     .debug_selector(|| "tab-0".to_owned())
                     .on_click(cx.listener(|picker, _, window, cx| {
                         picker.show_tab(ModelTab::Favorites, window, cx);
@@ -508,6 +509,7 @@ impl ModelPicker {
             .children(Provider::ALL.into_iter().map(|provider| {
                 let active = !searching && tab == ModelTab::Subscription(provider);
                 tab_button(("subscription", provider as usize), active)
+                    .tooltip(ui::hint(provider.name()))
                     .debug_selector(move || {
                         let slot = rail_slot(ModelTab::Subscription(provider)).unwrap_or_default();
                         format!("tab-{slot}")

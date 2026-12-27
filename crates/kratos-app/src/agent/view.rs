@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui;
 
 pub(crate) type OpenFile = Rc<dyn Fn(SharedString, &mut Window, &mut App)>;
 
@@ -445,33 +446,16 @@ fn ask(
     }
     let button = |label: &'static str, answer: Answer, primary: bool| {
         let act = act.clone();
-        div()
-            .id((
-                SharedString::from(format!("answer-{entry}-{index}")),
-                answer as usize,
-            ))
-            .h(px(30.))
-            .px(px(12.))
-            .flex()
-            .items_center()
-            .rounded(px(8.))
-            .cursor_pointer()
-            .text_size(px(12.5))
-            .map(|button| {
-                if primary {
-                    button
-                        .bg(theme::text())
-                        .text_color(theme::window())
-                        .hover(|style| style.bg(theme::text_soft()))
-                } else {
-                    button
-                        .bg(theme::on_glass())
-                        .text_color(theme::text_soft())
-                        .hover(|style| style.bg(theme::hover()).text_color(theme::text()))
-                }
-            })
-            .on_click(move |_, window, cx| act(entry, Act::Answer(answer), window, cx))
-            .child(label)
+        let id = (
+            SharedString::from(format!("answer-{entry}-{index}")),
+            answer as usize,
+        );
+        if primary {
+            ui::primary_button(id, label)
+        } else {
+            ui::wide_button(id, label)
+        }
+        .on_click(move |_, window, cx| act(entry, Act::Answer(answer), window, cx))
     };
     div()
         .my(px(4.))
@@ -505,16 +489,13 @@ fn ask(
                 .child(format!("$ {command}")),
         )
         .child(
-            div()
-                .flex()
-                .gap(px(6.))
+            ui::button_row()
                 .child(button("Allow", Answer::Allow, true))
                 .child(button(
                     "Always allow in this thread",
                     Answer::AlwaysAllow,
                     false,
                 ))
-                .child(div().flex_1())
                 .child(button("Deny", Answer::Deny, false)),
         )
         .into_any_element()

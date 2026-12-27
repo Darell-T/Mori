@@ -46,7 +46,8 @@ use crate::{
     saved::{Look, Saved, WindowPlace},
     settings_page::{Settings, settings_page},
     sidebar::{self, EngineLink},
-    theme, themes,
+    text_size::{self, SizeStep, TextSize, scaled},
+    theme, theme_catalog,
     thread::thread,
     threads::{Place, Tab, Thread, ThreadDefaults, ThreadId},
     title_bar::{self, title_bar},
@@ -55,7 +56,7 @@ use crate::{
     ui::{self, WindowAction},
     updates::UpdateBanner,
     usage::UsageStack,
-    wallpaper::{Chosen, WallpaperLayer, WallpaperState},
+    wallpaper::{Backdrop, Chosen, WallpaperState},
     zed,
 };
 
@@ -185,7 +186,9 @@ impl Shell {
         );
         message.update(cx, |state, cx| state.focus(window, cx));
         let system_appearance = map_window_appearance(window.appearance());
-        let code_style = zed::code_style(saved.theme.appearance(system_appearance));
+        text_size::set(saved.text_size);
+        let code_style = zed::code_style(saved.theme.appearance(system_appearance)).scaled();
+
         let panes = PaneState::new(&project, &saved, &code_style, window, cx);
         let appearance = AppearanceState::new(&saved, window, cx);
         let picker = cx.new(|cx| {
@@ -211,7 +214,7 @@ impl Shell {
             }
             cx.notify();
         });
-        let access_picker = cx.new(|_| AccessPicker::new(on_access_pick));
+        let access_picker = cx.new(|cx| AccessPicker::new(on_access_pick, cx));
         let on_choose_folder = Self::action(cx, |shell, _, cx| shell.choose_folder(cx));
         let environment = cx.new(|cx| Environment::new(project.clone(), on_choose_folder, cx));
         cx.subscribe(
@@ -392,6 +395,21 @@ impl Shell {
         })
     }
 
+    pub(super) fn set_text_size(
+        &mut self,
+        size: TextSize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.appearance.text_size == size {
+            return;
+        }
+        self.appearance.text_size = size;
+        text_size::set(size);
+        self.apply_theme(window, cx);
+        self.schedule_save(cx);
+    }
+
     fn apply_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let appearance = self
             .appearance
@@ -399,11 +417,11 @@ impl Shell {
             .appearance(self.appearance.system_appearance);
         let name = self.appearance.theme_choice.name(appearance);
         theme::set(
-            themes::find(&self.appearance.themes, name, appearance).palette,
+            theme_catalog::find(&self.appearance.themes, name, appearance).palette,
             self.appearance.theme_choice.glass,
         );
         window.set_background_appearance(theme::backdrop());
-        self.code_style = zed::code_style(appearance);
+        self.code_style = zed::code_style(appearance).scaled();
         cx.set_focus_ring(theme::focus_ring());
         self.panes
             .terminal
@@ -440,11 +458,21 @@ impl Shell {
         });
     }
 
-    fn wallpaper_layer(&mut self, window: &mut Window) -> Option<WallpaperLayer> {
-        let open = self.sidebar_open();
-        let panel = panel_size(window, open);
-        self.wallpaper
-            .prepare_layer(window, panel, panel_origin(open))
+    fn backdrop(&mut self, window: &mut Window) -> Backdrop {
+        let left = self.sidebar_open();
+        let (panel, origin) = (panel_size(window, left), panel_origin(left));
+        let picture = match self.place() {
+            Place::Home => self
+                .wallpaper
+                .prepare_layer(window, panel, origin)
+                .map(Backdrop::Home),
+            Place::Thread(_) => self
+                .wallpaper
+                .behind_chat(window, panel, origin)
+                .map(Backdrop::Chat),
+            Place::Settings | Place::PullRequests | Place::PullRequest(_) => None,
+        };
+        picture.unwrap_or(Backdrop::Glass)
     }
 
     fn content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -477,6 +505,7 @@ impl Shell {
                         shells: terminal.shell_names(),
                         shell: terminal.default_shell(),
                         scroll: self.appearance.settings_scroll.clone(),
+                        text_size: self.appearance.text_size,
                         themes: ThemeSettings {
                             themes: self.appearance.themes.clone(),
                             choice: self.appearance.theme_choice.clone(),
@@ -519,13 +548,16 @@ impl Shell {
                         .agent_colors
                         .rgb(current.defaults.model.maker),
                     code: InlineCode::Tinted,
-                    text_size: crate::markdown::TEXT_SIZE,
+                    text_size: scaled(crate::markdown::TEXT_SIZE),
                 };
-                let composer = reply_composer(
-                    &self.reply,
-                    self.composer_controls(window, cx),
-                    Self::composer_banner(current, cx),
-                );
+                let composer = theme::on_card(|| {
+                    reply_composer(
+                        &self.reply,
+                        self.composer_controls(window, cx),
+                        Self::composer_banner(current, cx),
+                        self.wallpaper.dim_in_chats(),
+                    )
+                });
                 thread(
                     &current.entries,
                     &self.transcript,
@@ -560,6 +592,9 @@ impl Shell {
             AppCommand::NewThread => self.navigate_to(Place::Home, window, cx),
             AppCommand::OpenPalette => self.open_palette(window, cx),
             AppCommand::Settings => self.navigate_to(Place::Settings, window, cx),
+            AppCommand::TextSize(step) => {
+                self.set_text_size(self.appearance.text_size.stepped(step), window, cx);
+            }
             AppCommand::Fullscreen => window.toggle_fullscreen(),
             AppCommand::Tab(tab) => self.run_tab_command(tab, window, cx),
             AppCommand::History(step) => self.run_history_step(step, window, cx),
@@ -605,16 +640,14 @@ impl Render for Shell {
         self.sync_pickers(cx);
         self.sync_pulls_in_tabs(cx);
         self.watch_git(cx);
-        let wallpaper_layer = if self.place() == Place::Home {
-            self.wallpaper_layer(window)
-        } else {
-            None
-        };
+        let backdrop = self.backdrop(window);
         let sidebar_progress = self.sidebar_motion.progress(window);
         let content = div()
             .relative()
             .size_full()
-            .child(self.content(window, cx))
+            .child(theme::drawn_over(backdrop.behind_chat(), || {
+                self.content(window, cx)
+            }))
             .with_animation(
                 SharedString::from(format!("screen-{}-{:?}", self.active, self.place())),
                 motion::appear(motion::SCREEN_ENTER_DURATION),
@@ -650,6 +683,11 @@ impl Render for Shell {
             .text_color(theme::text())
             .font_family(theme::UI_FONT)
             .text_size(px(14.))
+            .on_action(cx.listener(|shell, _: &keys::BackToTyping, window, cx| {
+                if matches!(shell.place(), Place::Home | Place::Thread(_)) {
+                    shell.active_input().focus_handle(cx).focus(window, cx);
+                }
+            }))
             .on_action(|_: &keys::FocusNext, window, cx| window.focus_next(cx))
             .on_action(|_: &keys::FocusPrevious, window, cx| window.focus_prev(cx))
             .on_key_down(cx.listener(|shell, event: &KeyDownEvent, window, cx| {
@@ -694,7 +732,7 @@ impl Render for Shell {
                         )
                     })
                     .child(main_panel(
-                        wallpaper_layer,
+                        backdrop,
                         window.viewport_size(),
                         sidebar_progress,
                         content,
@@ -724,6 +762,8 @@ fn bind_commands(
             }));
         };
     }
+    on_cmd!(keys::BiggerText, AppCommand::TextSize(SizeStep::Bigger));
+    on_cmd!(keys::SmallerText, AppCommand::TextSize(SizeStep::Smaller));
     on_cmd!(keys::NewThread, AppCommand::NewThread);
     on_cmd!(keys::NewTab, AppCommand::Tab(TabCommand::New));
     on_cmd!(keys::CloseTab, AppCommand::Tab(TabCommand::Close));
@@ -743,13 +783,21 @@ fn bind_commands(
 }
 
 fn main_panel(
-    wallpaper: Option<WallpaperLayer>,
+    backdrop: Backdrop,
     viewport: Size<Pixels>,
     sidebar_progress: f32,
     content: AnyElement,
 ) -> impl IntoElement {
-    let has_wallpaper = wallpaper.is_some();
     let left = sidebar::WIDTH * sidebar_progress + FRAME_MARGIN * (1. - sidebar_progress);
+    let over_window = |picture: AnyElement| {
+        div()
+            .absolute()
+            .left(px(-left))
+            .top(px(-title_bar::HEIGHT))
+            .w(viewport.width)
+            .h(viewport.height)
+            .child(picture)
+    };
     div()
         .relative()
         .flex_1()
@@ -760,17 +808,14 @@ fn main_panel(
         .rounded(px(PANEL_RADIUS))
         .border_1()
         .border_color(theme::ink(0.07))
-        .when(!has_wallpaper, |panel| panel.bg(theme::glass()))
         .overflow_hidden()
-        .children(wallpaper.map(|layer| {
-            div()
-                .absolute()
-                .left(px(-left))
-                .top(px(-title_bar::HEIGHT))
-                .w(viewport.width)
-                .h(viewport.height)
-                .child(layer.render())
-        }))
+        .map(|panel| match backdrop {
+            Backdrop::Glass => panel.bg(theme::glass()),
+            Backdrop::Home(layer) => panel.child(over_window(layer.render().into_any_element())),
+            Backdrop::Chat(picture) => {
+                panel.child(over_window(picture.render().into_any_element()))
+            }
+        })
         .child(div().absolute().size_full().child(content))
 }
 
@@ -867,5 +912,85 @@ mod tests {
         });
         let loaded = crate::saved::load(&settings_path);
         assert_eq!(loaded.defaults.plan, !initial.defaults.plan);
+    }
+    fn shell_saving_in<'a>(
+        home: &std::path::Path,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<Shell>, &'a mut gpui::VisualTestContext) {
+        cx.update(gpui_base::init);
+        cx.executor().allow_parking();
+        let settings = home.join("app-settings.json");
+        cx.add_window_view(|window, cx| {
+            Shell::new(
+                Chosen::None,
+                PathBuf::new(),
+                (Saved::default(), Some(settings)),
+                window,
+                cx,
+            )
+        })
+    }
+
+    fn picture(folder: &std::path::Path, name: &str) -> PathBuf {
+        let path = folder.join(name);
+        image::RgbaImage::new(2, 2).save(&path).unwrap();
+        path
+    }
+
+    #[gpui::test]
+    fn the_picture_picked_last_is_the_wallpaper(cx: &mut TestAppContext) {
+        let (home, pictures) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (shell, cx) = shell_saving_in(home.path(), cx);
+        for round in 0..8 {
+            let last = format!("last-{round}.png");
+            shell.update_in(cx, |shell, window, cx| {
+                shell.navigate_to(Place::PullRequests, window, cx);
+                shell.load_wallpaper(picture(pictures.path(), "first.png"), cx);
+                shell.load_wallpaper(picture(pictures.path(), &last), cx);
+            });
+            cx.run_until_parked();
+            let kept = home.path().join("wallpaper").join(&last);
+            shell.read_with(cx, |shell, _| {
+                assert_eq!(shell.wallpaper.path(), Some(kept.as_path()));
+            });
+            assert!(kept.exists());
+        }
+    }
+
+    #[gpui::test]
+    fn a_wallpaper_is_copied_before_the_window_takes_it(cx: &mut TestAppContext) {
+        let (home, pictures) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (shell, cx) = shell_saving_in(home.path(), cx);
+        cx.run_until_parked();
+        let folder = home.path().join("wallpaper");
+        shell.update(cx, |shell, cx| {
+            shell.load_wallpaper(picture(pictures.path(), "dunes.png"), cx);
+        });
+        let mut was_copied_first = false;
+        while cx.executor().tick() {
+            let is_copied =
+                std::fs::read_dir(&folder).is_ok_and(|mut files| files.next().is_some());
+            let is_shown = shell.read_with(cx, |shell, _| shell.wallpaper.path().is_some());
+            was_copied_first |= is_copied && !is_shown;
+        }
+        assert!(was_copied_first);
+        shell.read_with(cx, |shell, _| {
+            assert_eq!(
+                shell.wallpaper.path(),
+                Some(folder.join("dunes.png").as_path())
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn a_wallpaper_removed_while_it_loads_stays_away(cx: &mut TestAppContext) {
+        let (home, pictures) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (shell, cx) = shell_saving_in(home.path(), cx);
+        shell.update_in(cx, |shell, window, cx| {
+            shell.load_wallpaper(picture(pictures.path(), "first.png"), cx);
+            shell.handle_settings_change(Change::Wallpaper(WallpaperChange::Remove), window, cx);
+        });
+        cx.run_until_parked();
+        shell.read_with(cx, |shell, _| assert_eq!(shell.wallpaper.path(), None));
     }
 }

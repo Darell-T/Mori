@@ -1,4 +1,4 @@
-use std::rc::Rc;
+use std::{fs, rc::Rc};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -16,9 +16,10 @@ use crate::{
     assets::Icon,
     attached, dictation,
     environment::Environment,
-    frost::{drop_shadow, floating_shadow, frosted},
+    frost::{drop_shadow, floating_shadow, hanging_glass, thick_glass},
     motion,
     picker::ModelPicker,
+    picture,
     ring::ContextMeter,
     theme,
     ui::{WindowAction, icon_button},
@@ -29,6 +30,7 @@ pub(crate) const REPLY_ROWS: (usize, usize) = (1, 6);
 const REPLY_HEIGHT: f32 = 46.;
 const REPLY_BUTTON: f32 = 32.;
 const CORNER_RADIUS: f32 = 22.;
+const ATTACHED: f32 = 56.;
 const TRAY_HEIGHT: f32 = 38.;
 const CARD_PADDING: f32 = 13.;
 const MESSAGE_FONT_SIZE: f32 = 15.;
@@ -70,9 +72,9 @@ pub(crate) struct ComposerControls {
 pub(crate) fn editor_style() -> InputEditorStyle {
     InputEditorStyle {
         foreground: theme::text().into(),
-        muted_foreground: theme::text_muted().into(),
+        muted_foreground: theme::text_hint().into(),
         caret: theme::text().into(),
-        selection: theme::ink(0.2).into(),
+        selection: theme::selection().into(),
         ..InputEditorStyle::default()
     }
 }
@@ -85,51 +87,48 @@ pub(crate) fn composer(
 ) -> impl IntoElement {
     let access = controls.access.clone();
     let focused = controls.focused;
+    let dim = theme::with_alpha(theme::current().background, backdrop_dim);
+
     div()
         .rounded(px(CORNER_RADIUS))
-        .shadow(vec![backdrop_dim_shadow(backdrop_dim)])
-        .child(frosted(
+        .shadow(vec![backdrop_dim_shadow(dim)])
+        .child(thick_glass(
             CORNER_RADIUS,
             div()
-                .flex()
-                .flex_col()
+                .m(px(-1.))
                 .rounded(px(CORNER_RADIUS))
                 .border_1()
-                .border_color(theme::ink(0.06))
-                .bg(theme::composer_surface())
-                .child(
-                    div()
-                        .m(px(-1.))
-                        .rounded(px(CORNER_RADIUS))
-                        .border_1()
-                        .bg(theme::floating())
-                        .shadow(vec![raised_card_shadow()])
-                        .child(composer_body(message, controls))
-                        .with_animation(
-                            SharedString::from(format!("composer-focus-{focused}")),
-                            motion::appear(motion::QUICK_DURATION),
-                            move |card, shown| {
-                                card.border_color(theme::blend(
-                                    border_color(false),
-                                    border_color(focused),
-                                    shown,
-                                ))
-                            },
-                        ),
-                )
-                .child(
-                    div()
-                        .h(px(TRAY_HEIGHT))
-                        .px(px(10.))
-                        .flex()
-                        .items_center()
-                        .gap(px(4.))
-                        .text_size(px(13.))
-                        .text_color(theme::text_soft())
-                        .child(environment)
-                        .child(div().flex_1())
-                        .child(access),
+                .bg(theme::message_box())
+                .shadow(vec![raised_card_shadow()])
+                .child(composer_body(message, controls))
+                .with_animation(
+                    SharedString::from(format!("composer-focus-{focused}")),
+                    motion::appear(motion::QUICK_DURATION),
+                    move |card, shown| {
+                        card.border_color(theme::blend(
+                            border_color(false),
+                            border_color(focused),
+                            shown,
+                        ))
+                    },
                 ),
+        ))
+        .child(hanging_glass(
+            CORNER_RADIUS,
+            div()
+                .bg(theme::shelf())
+                .rounded_bl(px(CORNER_RADIUS))
+                .rounded_br(px(CORNER_RADIUS))
+                .h(px(TRAY_HEIGHT))
+                .px(px(10.))
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .text_size(px(13.))
+                .text_color(theme::text_soft())
+                .child(environment)
+                .child(div().flex_1())
+                .child(access),
         ))
 }
 
@@ -137,9 +136,9 @@ fn raised_card_shadow() -> BoxShadow {
     drop_shadow(6., 18., 0.32)
 }
 
-fn backdrop_dim_shadow(opacity: f32) -> BoxShadow {
+fn backdrop_dim_shadow(color: Rgba) -> BoxShadow {
     BoxShadow {
-        color: theme::with_alpha(theme::current().background, opacity).into(),
+        color: color.into(),
         offset: point(px(0.), px(0.)),
         blur_radius: px(BACKDROP_DIM_BLUR),
         spread_radius: px(BACKDROP_DIM_BLUR / 4.),
@@ -168,10 +167,10 @@ fn composer_body(message: &Entity<TextareaState>, controls: ComposerControls) ->
         })
         .child(
             div()
-                .min_h(px(LINE_HEIGHT))
+                .min_h(px(crate::text_size::scaled(LINE_HEIGHT)))
                 .pr(px(10.))
-                .text_size(px(MESSAGE_FONT_SIZE))
-                .line_height(px(LINE_HEIGHT))
+                .text_size(px(crate::text_size::scaled(MESSAGE_FONT_SIZE)))
+                .line_height(px(crate::text_size::scaled(LINE_HEIGHT)))
                 .child(Textarea::new(message)),
         )
         .child(
@@ -276,7 +275,9 @@ pub(crate) fn reply_composer(
     reply: &Entity<TextareaState>,
     controls: ComposerControls,
     banner: Option<AnyElement>,
+    backdrop_dim: f32,
 ) -> impl IntoElement {
+    let dim = theme::with_alpha(theme::current().panel, backdrop_dim);
     let ComposerControls {
         focused,
         button,
@@ -307,7 +308,10 @@ pub(crate) fn reply_composer(
                     .children(attachments),
             )
         })
-        .child(frosted(
+        .when(backdrop_dim > 0., |shown| {
+            shown.shadow(vec![backdrop_dim_shadow(dim)])
+        })
+        .child(thick_glass(
             REPLY_HEIGHT / 2.,
             with_file_drop_and_paste(div(), drop, paste)
                 .w_full()
@@ -321,7 +325,7 @@ pub(crate) fn reply_composer(
                 .rounded(px(REPLY_HEIGHT / 2.))
                 .border_1()
                 .border_color(border_color(focused))
-                .bg(theme::composer_surface())
+                .bg(theme::message_box())
                 .shadow(vec![floating_shadow()])
                 .child(
                     div()
@@ -334,8 +338,8 @@ pub(crate) fn reply_composer(
                         .flex_1()
                         .min_w_0()
                         .pl(px(4.))
-                        .text_size(px(MESSAGE_FONT_SIZE))
-                        .line_height(px(22.))
+                        .text_size(px(crate::text_size::scaled(MESSAGE_FONT_SIZE)))
+                        .line_height(px(crate::text_size::scaled(22.)))
                         .child(Textarea::new(reply)),
                 )
                 .children(dictation_button(
@@ -370,28 +374,83 @@ fn with_file_drop_and_paste(surface: Div, drop: OnDropFiles, paste: OnPasteFiles
         })
 }
 
-pub(crate) fn attachment(name: SharedString, index: usize, remove: WindowAction) -> AnyElement {
+pub(crate) fn attachment(reference: &str, index: usize, remove: WindowAction) -> AnyElement {
+    let group = SharedString::from(format!("attachment-{index}"));
+    let held = if picture::is_picture(reference) {
+        picture::preview(reference)
+            .size(px(ATTACHED))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(theme::ink(0.1))
+            .into_any_element()
+    } else {
+        attached_file(reference).into_any_element()
+    };
     div()
-        .h(px(28.))
-        .pl(px(8.))
-        .pr(px(3.))
+        .group(group.clone())
+        .relative()
+        .child(held)
+        .child(
+            div()
+                .id(("remove-attachment", index))
+                .size(px(18.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .cursor_pointer()
+                .debug_selector(move || format!("remove-attachment-{index}"))
+                .absolute()
+                .top(px(-6.))
+                .right(px(-6.))
+                .bg(theme::text())
+                .hover(|style| style.bg(theme::text_soft()))
+                .opacity(0.)
+                .group_hover(group, |style| style.opacity(1.))
+                .focus_visible(|style| style.opacity(1.))
+                .on_click(move |_, window, cx| remove(window, cx))
+                .child(Icon::X.render(9., theme::window())),
+        )
+        .into_any_element()
+}
+
+fn attached_file(reference: &str) -> Div {
+    let name = attached::label(reference);
+    let size = fs::metadata(reference)
+        .ok()
+        .filter(fs::Metadata::is_file)
+        .map(|file| picture::size(file.len()));
+    div()
+        .h(px(ATTACHED))
+        .px(px(12.))
         .flex()
         .items_center()
-        .gap(px(6.))
-        .rounded(px(8.))
+        .gap(px(10.))
+        .rounded(px(10.))
         .border_1()
         .border_color(theme::ink(0.08))
         .bg(theme::on_glass())
-        .text_size(px(12.))
-        .text_color(theme::text_soft())
-        .child(attached::icon(&name).render(13.))
-        .child(div().max_w(px(180.)).truncate().child(name))
+        .child(attached::icon(&name).render(18.))
         .child(
-            icon_button(("remove-attachment", index), 20., 5.)
-                .on_click(move |_, window, cx| remove(window, cx))
-                .child(Icon::X.render(10., theme::text_muted())),
+            div()
+                .max_w(px(180.))
+                .flex()
+                .flex_col()
+                .line_height(px(17.))
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(13.))
+                        .text_color(theme::text())
+                        .child(name),
+                )
+                .children(size.map(|size| {
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(theme::text_muted())
+                        .child(size)
+                })),
         )
-        .into_any_element()
 }
 
 #[cfg(test)]
