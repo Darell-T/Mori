@@ -20,7 +20,7 @@ use crate::{
     motion,
     picker::ModelPicker,
     picture,
-    ring::ContextMeter,
+    ring::context_ring,
     theme,
     ui::{WindowAction, icon_button},
 };
@@ -63,7 +63,7 @@ pub(crate) struct ComposerControls {
     pub(crate) attach: WindowAction,
     pub(crate) picker: Entity<ModelPicker>,
     pub(crate) access: Entity<AccessPicker>,
-    pub(crate) context: Entity<ContextMeter>,
+    pub(crate) context: f32,
     pub(crate) attachments: Vec<AnyElement>,
     pub(crate) drop: OnDropFiles,
     pub(crate) paste: OnPasteFiles,
@@ -360,7 +360,7 @@ pub(crate) fn reply_composer(
                 .text_color(theme::text_soft())
                 .child(picker)
                 .child(access)
-                .child(div().ml(px(2.)).flex().child(context)),
+                .child(div().ml(px(2.)).flex().child(context_ring(context))),
         )
 }
 

@@ -15,10 +15,10 @@ use crate::{
     assets::Icon,
     cli::CommandError,
     frost::{floating_card, floating_shadow},
+    loading_animation::shimmer,
     motion::Presence,
     theme,
     ui::icon_button,
-    working::shimmer,
 };
 
 const DONE_LINGER: Duration = Duration::from_millis(2400);

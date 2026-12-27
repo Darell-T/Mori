@@ -14,12 +14,13 @@ use crate::{
     assets::Icon,
     environment,
     frost::drop_shadow,
-    keys, menu,
+    keys,
+    loading_animation::grid,
+    menu,
     motion::{self, Glide},
     theme,
     threads::{Place, ThreadId},
     ui::{file_name, hint, icon_button, key_chip},
-    working::grid,
 };
 
 pub(crate) const WIDTH: f32 = 248.;

@@ -31,6 +31,14 @@ impl From<ItemStatus> for StepState {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Moment {
+    Starting,
+    Thinking { heading: Option<SharedString> },
+    Compacting,
+    Replying,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Note {
     pub(crate) text: SharedString,
     pub(crate) files: Vec<SharedString>,
@@ -195,6 +203,7 @@ pub(crate) struct Live {
     pub(crate) steps: HashMap<String, StepFacts>,
     pub(crate) started: Instant,
     pub(crate) clock: WorkClock,
+    pub(crate) moment: Moment,
     pub(crate) turn: Option<TurnId>,
     pub(crate) parts: Vec<Part>,
     pub(crate) end: Option<End>,
@@ -206,6 +215,7 @@ impl Live {
             steps: HashMap::new(),
             started: Instant::now(),
             clock: WorkClock::default(),
+            moment: Moment::Starting,
             turn: None,
             parts: Vec::new(),
             end: None,
@@ -324,6 +334,7 @@ impl Live {
     fn update(&mut self, update: LiveUpdate) -> bool {
         match update {
             LiveUpdate::ReplyDelta { item_id, delta, .. } => {
+                self.moment = Moment::Replying;
                 self.push_reply_delta(item_id, &delta);
                 true
             }
@@ -333,7 +344,21 @@ impl Live {
                 }
                 true
             }
-            LiveUpdate::ItemStarted { item, .. } => self.item(item, false),
+            LiveUpdate::ItemStarted { item, .. } => {
+                self.moment = Moment::Starting;
+                self.item(item, false)
+            }
+            LiveUpdate::Thinking { heading, .. } => {
+                self.moment = Moment::Thinking {
+                    heading: heading.map(SharedString::from),
+                };
+                true
+            }
+            LiveUpdate::Compacting { .. } => {
+                self.moment = Moment::Compacting;
+                true
+            }
+
             LiveUpdate::OutputDelta { item_id, delta, .. } => self.output_grew(&item_id, &delta),
             _ => false,
         }
@@ -341,6 +366,10 @@ impl Live {
 
     fn event(&mut self, event: ThreadEventBody) -> bool {
         match event {
+            ThreadEventBody::ContextCompacted { .. } | ThreadEventBody::CompactFailed { .. } => {
+                self.moment = Moment::Thinking { heading: None };
+                true
+            }
             ThreadEventBody::ItemCompleted { item, .. } => self.item(item, true),
             ThreadEventBody::TurnCompleted { outcome, .. } => {
                 self.finish(outcome);
@@ -588,7 +617,7 @@ fn moment_of(item: &AgentItem, finished: bool) -> Option<StepMove> {
     Some(moves(id.clone()))
 }
 
-fn part_id(part: &Part) -> Option<&str> {
+pub(crate) fn part_id(part: &Part) -> Option<&str> {
     match part {
         Part::Reply { id, .. }
         | Part::Command { id, .. }

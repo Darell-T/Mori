@@ -3,3 +3,4 @@
 
 downloads.claude.ai: Claude Code's release feed, read to check for and install a Claude Code update the user asks for
 github.com: the sign-in page that the gh CLI's device flow prints, and the profile pictures on the pull request page
+www.w3.org: the name every SVG picture must carry to be read as one, written into the moving blocks and never contacted

@@ -13,7 +13,9 @@ use crate::{
     agent::{self, Act, Answer, Turn},
     assets::Icon,
     attached,
+    block_row::MessageBox,
     composer::{ComposerControls, SendButton, attachment},
+    live_line::WorkingIcon,
     picker::Choice,
     theme,
     thread_view::title_from,
@@ -24,6 +26,32 @@ use crate::{
 const COPIED_FEEDBACK_DURATION: Duration = Duration::from_millis(1500);
 
 impl Shell {
+    fn has_message(&self, cx: &Context<Self>) -> bool {
+        let text = self.active_input().read(cx).value();
+        !text.trim().is_empty() || !self.attached_files().is_empty()
+    }
+
+    pub(super) fn sync_blocks(&self, cx: &mut Context<Self>) {
+        let message_box = match self.place() {
+            Place::Home if self.has_message(cx) => MessageBox::BeingFilled,
+            Place::Home => MessageBox::Empty,
+            Place::Thread(_) | Place::Settings | Place::PullRequests | Place::PullRequest(_) => {
+                MessageBox::OffScreen
+            }
+        };
+        let defaults = self.current().map_or(self.defaults, |chat| chat.defaults);
+        let agent = self.appearance.agent_colors.rgb(defaults.model.maker);
+        self.blocks
+            .update(cx, |blocks, _| blocks.follow(message_box, agent));
+        let icon = if self.blocks.read(cx).is_becoming_icon() {
+            WorkingIcon::OnItsWay
+        } else {
+            WorkingIcon::Here
+        };
+        self.live_line
+            .update(cx, |line, _| line.wait_for_icon(icon));
+    }
+
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let input = self.active_input().clone();
         let text: SharedString = input.read(cx).value().trim().to_owned().into();
@@ -68,6 +96,7 @@ impl Shell {
             self.send_live(id, cx);
         }
         let left = self.place();
+        self.blocks.update(cx, |blocks, cx| blocks.become_icon(cx));
         self.tabs[self.active].replace(Place::Thread(id));
         self.arrive_from(left, window, cx);
         self.reply.update(cx, |state, cx| state.focus(window, cx));
@@ -307,8 +336,7 @@ impl Shell {
         cx: &Context<Self>,
     ) -> ComposerControls {
         let input = self.active_input();
-        let has_text =
-            !input.read(cx).value().trim().is_empty() || !self.attached_files().is_empty();
+        let has_text = self.has_message(cx);
         let working = self.current().is_some_and(Thread::is_busy);
         let button = if has_text {
             SendButton::Send
@@ -343,7 +371,10 @@ impl Shell {
             attach: Self::action(cx, |shell, _, cx| shell.attach(cx)),
             picker: self.picker.clone(),
             access: self.access_picker.clone(),
-            context: self.context_meter.clone(),
+            context: self
+                .current()
+                .and_then(|thread| thread.context.fraction())
+                .unwrap_or(0.),
             attachments,
             drop: Rc::new(move |paths: &gpui::ExternalPaths, _, cx| {
                 drop_shell

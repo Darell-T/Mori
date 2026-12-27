@@ -1,19 +1,62 @@
 use std::{
     cell::Cell,
+    mem::take,
     rc::Rc,
     sync::OnceLock,
     time::{Duration, Instant},
 };
 
 use gpui::{
-    Animation, AnimationElement, AnimationExt as _, DispatchPhase, Div, ElementId, HitboxBehavior,
-    IntoElement, ParentElement, Pixels, ScrollHandle, ScrollWheelEvent, Styled, Window, canvas,
-    div, ease_in_out, ease_out_quint, point, px,
+    Animation, AnimationElement, AnimationExt as _, App, DispatchPhase, Div, ElementId, EntityId,
+    Global, HitboxBehavior, IntoElement, ParentElement, Pixels, ScrollHandle, ScrollWheelEvent,
+    Styled, Window, canvas, div, ease_in_out, ease_out_quint, point, px,
 };
 
 pub(crate) fn frame(window: &mut Window) -> f32 {
-    static START: OnceLock<Instant> = OnceLock::new();
     window.request_animation_frame();
+    now()
+}
+
+pub(crate) const EACH_BEAT: Duration = Duration::from_millis(33);
+
+#[derive(Default)]
+struct Beat {
+    waiting: Vec<EntityId>,
+}
+
+impl Global for Beat {}
+
+pub(crate) fn beat(window: &Window, cx: &mut App) -> f32 {
+    if cx.reduce_motion() {
+        return 0.;
+    }
+    let view = window.current_view();
+    let waiting = &mut cx.default_global::<Beat>().waiting;
+    let is_first = waiting.is_empty();
+    if !waiting.contains(&view) {
+        waiting.push(view);
+    }
+    if is_first {
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(EACH_BEAT).await;
+            cx.update(|cx| {
+                for view in take(&mut cx.default_global::<Beat>().waiting) {
+                    cx.notify(view);
+                }
+            });
+        })
+        .detach();
+    }
+    now()
+}
+
+#[cfg(test)]
+pub(crate) fn is_beating(cx: &mut App) -> bool {
+    !cx.default_global::<Beat>().waiting.is_empty()
+}
+
+pub(crate) fn now() -> f32 {
+    static START: OnceLock<Instant> = OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_secs_f32()
 }
 

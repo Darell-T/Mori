@@ -13,13 +13,11 @@ use crate::{
     as_shown,
     assets::Icon,
     file_link::{FileLink, ProjectFileLinks},
-    live::{End, Lines, Live, Note, Part, StepFacts, StepState},
+    live::{End, Lines, Live, Moment, Note, Part, StepFacts, StepState, WorkClock, part_id},
     markdown::{self, Passage, Scope},
     motion,
-    orb::{Look, orb},
     text_size::scaled,
     theme,
-    working::shimmer,
 };
 
 mod steps;
@@ -270,6 +268,30 @@ impl Turn {
         live_status(&self.live, self.stopped)
     }
 
+    pub(crate) fn live_step(&self, folder: &Path) -> Option<LiveStep> {
+        let status = self.status();
+        if matches!(status, Status::Done | Status::Stopped) {
+            return None;
+        }
+        let now = match status {
+            Status::Waiting => Some(Now {
+                words: "Waiting for your approval".into(),
+                target: SharedString::default(),
+                pace: Pace::Waiting,
+            }),
+            _ => working_line(&self.live, folder),
+        };
+        let (words, pace) = match now {
+            Some(now) => (format!("{} {}", now.words, now.target), now.pace),
+            None => (String::new(), Pace::Working),
+        };
+        Some(LiveStep {
+            words: words.trim().to_owned().into(),
+            pace,
+            clock: self.live.clock,
+        })
+    }
+
     pub(crate) fn question(&self) -> Option<SharedString> {
         let (shown, status) = self.progress(Path::new(""));
         if status != Status::Waiting {
@@ -358,6 +380,69 @@ impl Turn {
             .collect();
         said.join("\n\n")
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LiveStep {
+    pub(crate) words: SharedString,
+    pub(crate) pace: Pace,
+    pub(crate) clock: WorkClock,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Pace {
+    Working,
+    Compacting,
+    Waiting,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Now {
+    words: SharedString,
+    target: SharedString,
+    pace: Pace,
+}
+
+fn working_line(live: &Live, folder: &Path) -> Option<Now> {
+    let (words, target) = match &live.moment {
+        Moment::Replying => return None,
+        Moment::Starting if !live.parts.is_empty() && step_on_now(live).is_none() => return None,
+        Moment::Thinking {
+            heading: Some(heading),
+        } => (heading.clone(), SharedString::default()),
+        Moment::Compacting => {
+            return Some(Now {
+                words: "Compacting".into(),
+                target: SharedString::default(),
+                pace: Pace::Compacting,
+            });
+        }
+        Moment::Starting | Moment::Thinking { heading: None } => {
+            let step = step_on_now(live);
+            if let Some(reason) = step.and_then(|step| reason_for(live, step)) {
+                return Some(Now {
+                    words: reason,
+                    target: SharedString::default(),
+                    pace: Pace::Working,
+                });
+            }
+            match step.and_then(|step| step_of(&live.parts[step], folder)) {
+                Some(step) => (step.tool.running().into(), step.target),
+                None => ("Thinking".into(), SharedString::default()),
+            }
+        }
+    };
+    Some(Now {
+        words,
+        target,
+        pace: Pace::Working,
+    })
+}
+
+fn reason_for(live: &Live, step: usize) -> Option<SharedString> {
+    let id = part_id(&live.parts[step])?;
+    let reason = &live.steps.get(id)?.reason;
+    (!reason.is_empty()).then(|| reason.clone())
 }
 
 fn live_status(live: &Live, stopped: bool) -> Status {

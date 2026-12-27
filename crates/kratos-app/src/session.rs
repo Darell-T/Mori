@@ -15,7 +15,7 @@ use crate::{
     file_icon::FileIcon,
     frost::{drop_shadow, floating_card},
     provider::Model,
-    ring::{NOT_MEASURED, context_ring},
+    ring::context_ring,
     theme,
     ui::WindowAction,
 };
@@ -96,7 +96,7 @@ pub(crate) fn card(contents: &Contents, actions: &Actions) -> impl IntoElement {
                     list_row()
                         .child(context_ring(contents.context_used.unwrap_or(0.)))
                         .child(contents.context_used.map_or_else(
-                            || NOT_MEASURED.to_owned(),
+                            || "Measured after the agent's first reply".to_owned(),
                             |used| format!("{:.0}% used", used * 100.),
                         )),
                 )

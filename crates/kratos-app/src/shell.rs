@@ -40,11 +40,13 @@ use crate::{
     antigravity_models,
     appearance::ThemeSettings,
     assets::Icon,
+    block_row::BlockRow,
     code::CodeStyle,
     composer::{self, reply_composer},
     environment::{Environment, EnvironmentEvent},
     home::home,
     keys::{self, AppCommand, HistoryStep, PaneCommand, TabCommand},
+    live_line::{LiveLine, LoopOver},
     markdown::{InlineCode, Scope},
     motion,
     palette::{self as command_palette, Palette},
@@ -52,7 +54,6 @@ use crate::{
     provider::Provider,
     pull_page::PullPage,
     pulls_page::{OpenPull, PullsPage},
-    ring::ContextMeter,
     saved::{Look, Saved, WindowPlace},
     settings_page::{Settings, settings_page},
     sidebar,
@@ -130,7 +131,8 @@ pub(crate) struct Shell {
     appearance: AppearanceState,
     picker: Entity<ModelPicker>,
     access_picker: Entity<AccessPicker>,
-    context_meter: Entity<ContextMeter>,
+    blocks: Entity<BlockRow>,
+    live_line: Entity<LiveLine>,
     environment: Entity<Environment>,
     attachments: Vec<SharedString>,
     find: finding::Find,
@@ -314,6 +316,11 @@ impl Shell {
             shell.open_pull(open.pull.clone(), open.opening, window, cx);
         })
         .detach();
+        let live_line = cx.new(LiveLine::new);
+        cx.subscribe(&live_line, |_, _, _: &LoopOver, cx| cx.notify())
+            .detach();
+        let icon_feet = live_line.read(cx).icon_feet();
+        let blocks = cx.new(|_| BlockRow::new(icon_feet));
         let mut shell = Self {
             wallpaper: WallpaperState::new(wallpaper, saved.wallpaper_settings),
             threads: ThreadList::default(),
@@ -344,7 +351,8 @@ impl Shell {
             appearance,
             picker,
             access_picker,
-            context_meter: cx.new(|_| ContextMeter::new()),
+            blocks,
+            live_line,
             environment,
             attachments: Vec::new(),
             find: finding::Find::Closed,
@@ -492,9 +500,6 @@ impl Shell {
             .current()
             .map_or(self.defaults, |thread| thread.defaults);
         let in_thread = self.current().is_some();
-        let context = self.current().and_then(|thread| thread.context.fraction());
-        self.context_meter
-            .update(cx, |meter, _| meter.used = context);
         let colors = self.appearance.effort_colors;
         let place = if in_thread {
             ChipPlace::Thread
@@ -584,6 +589,7 @@ impl Shell {
             Place::Home => home(
                 &self.message,
                 self.composer_controls(window, cx),
+                self.blocks.clone(),
                 self.environment.clone(),
                 self.alert_on_new_thread(cx),
                 self.wallpaper.dim_fraction(),
@@ -648,10 +654,6 @@ impl Shell {
                     style: &self.code_style,
                     act: &on_action,
                     copied: self.copied.key(),
-                    agent_color: self
-                        .appearance
-                        .agent_colors
-                        .rgb(current.defaults.model.maker),
                     folder: &self.project,
                     files: &self.panes.file_links,
                     selection: Some(&current.selection),
@@ -671,7 +673,14 @@ impl Shell {
                     &scope,
                     &Self::jumps_in(current.id, cx),
                     left_of_chat,
-                    (self.find_bar(id, cx), composer.into_any_element()),
+                    (
+                        self.find_bar(id, cx),
+                        self.live_line
+                            .read(cx)
+                            .is_shown()
+                            .then(|| self.live_line.clone().into_any_element()),
+                        composer.into_any_element(),
+                    ),
                 )
                 .into_any_element()
             }
@@ -773,6 +782,16 @@ impl Render for Shell {
         self.sync_pulls_in_tabs(cx);
         self.watch_git(cx);
         let backdrop = self.backdrop(window);
+        self.sync_blocks(cx);
+        let thread = self.current();
+        let step = thread.and_then(|thread| thread.live_step(&self.project));
+        let color = thread.map_or_else(theme::text, |chat| {
+            self.appearance.agent_colors.rgb(chat.defaults.model.maker)
+        });
+        let chat = thread.map(|thread| thread.id);
+        self.live_line.update(cx, |line, cx| {
+            line.show(chat, step, (color, backdrop.behind_chat()), cx)
+        });
         let sidebar_progress = self.sidebar_motion.progress(window);
         let layout = self.lay_out_panes(window);
         let content = div()
@@ -849,6 +868,7 @@ impl Render for Shell {
                     }
                 }),
             );
+        let flying = self.blocks.read(cx).is_becoming_icon();
         bind_commands(root, cx)
             .child(title_bar(self.title_bar_props(window, cx)))
             .child(
@@ -887,6 +907,9 @@ impl Render for Shell {
                         .right(px(FRAME_MARGIN + 10.))
                         .child(self.updates.clone()),
                 )
+            })
+            .when(flying, |shell| {
+                shell.child(div().absolute().inset_0().child(self.blocks.clone()))
             })
             .children(overlay)
     }

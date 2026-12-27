@@ -93,9 +93,14 @@ pub(super) fn part(
     scope: &Scope,
 ) -> AnyElement {
     match shown {
-        Shown::Thinking { seconds, done } => {
-            thinking(seconds, done, scope.agent_color).into_any_element()
-        }
+        Shown::Thinking {
+            seconds,
+            done: true,
+        } => status_row(Icon::THOUGHT.render(ICON_SIDE, theme::text_muted()))
+            .text_color(theme::text_muted())
+            .child(format!("Thought for {seconds}s"))
+            .into_any_element(),
+        Shown::Thinking { done: false, .. } => div().into_any_element(),
         Shown::Call(_) => div().into_any_element(),
         Shown::Ask {
             command,
@@ -211,17 +216,6 @@ pub(crate) const ROW_HEIGHT: f32 = 28.;
 pub(crate) const ICON_COLUMN: f32 = 16.;
 pub(crate) const ICON_GAP: f32 = 10.;
 pub(crate) const ICON_SIDE: f32 = 14.;
-
-const ORB_SIDE: f32 = 32.;
-fn thinking(seconds: u32, done: bool, color: Rgba) -> impl IntoElement {
-    if done {
-        status_row(Icon::THOUGHT.render(ICON_SIDE, theme::text_muted()))
-            .text_color(theme::text_muted())
-            .child(format!("Thought for {seconds}s"))
-    } else {
-        status_row(orb(Look::Reasoning, ORB_SIDE)).child(shimmer("Thinking", color))
-    }
-}
 
 fn step_name(target: SharedString) -> Div {
     div()
@@ -347,7 +341,6 @@ mod tests {
                 text_size: markdown::TEXT_SIZE,
                 files: &ProjectFileLinks::nowhere(),
                 folder: Path::new(""),
-                agent_color: theme::text(),
                 selection: None,
             };
             div().w(px(self.1)).child(turn(

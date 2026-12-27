@@ -8,12 +8,8 @@ use gpui::{
 };
 
 use crate::{
-    assets::Icon,
-    provider::Provider,
-    pulls_page::DraggedPull,
-    sidebar, theme,
-    ui::WindowAction,
-    working::{breathing, sheen},
+    assets::Icon, loading_animation::sheen, provider::Provider, pulls_page::DraggedPull, sidebar,
+    theme, ui::WindowAction,
 };
 
 pub(crate) const HEIGHT: f32 = 40.;
@@ -263,16 +259,16 @@ fn tab_element(index: usize, item: TabItem, on_tab: &OnTabAction) -> impl IntoEl
     let group: SharedString = format!("tab-{index}").into();
     let select = on_tab.clone();
     let close_middle = on_tab.clone();
+    let title_color = match item.icon {
+        TabIcon::Provider(_, ThreadActivity::NeedsYou) => theme::text(),
+        TabIcon::Provider(..) | TabIcon::Icon(_) => theme::text_muted(),
+    };
     let icon = match item.icon {
-        TabIcon::Provider(provider, ThreadActivity::Idle) => provider.logo(TAB_ICON_SIZE),
-        TabIcon::Provider(provider, ThreadActivity::Working) => sheen(
-            move || provider.logo(TAB_ICON_SIZE),
-            TAB_ICON_SIZE,
-            ("tab-working", index),
-        )
-        .into_any_element(),
-        TabIcon::Provider(provider, ThreadActivity::NeedsYou) => {
-            breathing(provider.logo(TAB_ICON_SIZE), ("tab-needs-you", index)).into_any_element()
+        TabIcon::Provider(provider, ThreadActivity::Idle | ThreadActivity::NeedsYou) => {
+            provider.logo(TAB_ICON_SIZE).into_any_element()
+        }
+        TabIcon::Provider(provider, ThreadActivity::Working) => {
+            sheen(move || provider.logo(TAB_ICON_SIZE), TAB_ICON_SIZE).into_any_element()
         }
         TabIcon::Icon(icon) => icon
             .render(TAB_ICON_SIZE, theme::text_muted())
@@ -303,8 +299,8 @@ fn tab_element(index: usize, item: TabItem, on_tab: &OnTabAction) -> impl IntoEl
             } else {
                 tab.border_color(gpui::transparent_black())
                     .when(!theme::uses_backdrop_blur(), |tab| tab.bg(theme::ink(0.04)))
-                    .text_color(theme::text_muted())
-                    .hover(|style| style.bg(theme::hover()).text_color(theme::text_soft()))
+                    .text_color(title_color)
+                    .hover(|style| style.bg(theme::hover()))
             }
         })
         .on_mouse_down(MouseButton::Middle, move |_, window, cx| {

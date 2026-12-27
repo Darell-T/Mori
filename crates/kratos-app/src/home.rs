@@ -2,6 +2,7 @@ use gpui::{Entity, IntoElement, ParentElement, Pixels, Point, Size, Styled, div,
 use gpui_base::input::TextareaState;
 
 use crate::{
+    block_row::BlockRow,
     composer::{ComposerControls, composer},
     environment::Environment,
 };
@@ -24,6 +25,7 @@ pub(crate) fn wallpaper_focus(panel: Size<Pixels>) -> Point<Pixels> {
 pub(crate) fn home(
     message: &Entity<TextareaState>,
     controls: ComposerControls,
+    blocks: Entity<BlockRow>,
     environment: Entity<Environment>,
     alert: Option<gpui::AnyElement>,
     backdrop_dim: f32,
@@ -42,6 +44,7 @@ pub(crate) fn home(
                 .w_full()
                 .max_w(px(COMPOSER_WIDTH))
                 .children(alert)
+                .child(blocks)
                 .child(composer(message, controls, environment, backdrop_dim)),
         )
         .child(div().flex_grow(BOTTOM_SPACER_GROW))

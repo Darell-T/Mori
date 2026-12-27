@@ -8,8 +8,11 @@ mod appearance;
 mod as_shown;
 mod assets;
 mod attached;
+mod block_row;
+mod blocks;
 mod cli;
 mod code;
+mod compacting_blocks;
 mod composer;
 mod desktop;
 mod dictation;
@@ -31,11 +34,12 @@ mod home;
 mod keys;
 mod language;
 mod live;
+mod live_line;
+mod loading_animation;
 mod markdown;
 mod menu;
 mod motion;
 mod nearby;
-mod orb;
 mod palette;
 mod picker;
 mod picture;
@@ -75,7 +79,6 @@ mod updates;
 mod usage;
 mod usage_alerts;
 mod wallpaper;
-mod working;
 mod zed;
 
 use std::{
@@ -103,6 +106,7 @@ fn main() {
             keys::bind(cx);
             assets::load_fonts(cx);
             cx.set_hover_fade(motion::HOVER);
+            cx.set_reduce_motion(desktop::keeps_still());
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit();

@@ -23,7 +23,6 @@ use crate::{
     tool_rules::{ToolRuleChange, ToolRuleList, tool_rules_section},
     ui::{self, toggle_switch},
     wallpaper::{InChats, WallpaperSettings, WallpaperSlider},
-    working::{Mark, working},
 };
 
 pub(crate) const PAGE_WIDTH: f32 = 680.;
@@ -509,8 +508,6 @@ fn agent_color_row(
                 .text_color(theme::text_soft())
                 .child(provider.name()),
         )
-        .child(working(Mark::Atom, rgb(color), 16.))
-        .child(working(Mark::Mori, rgb(color), 13.))
         .child(div().ml(px(6.)).flex().gap(px(8.)).children(swatches))
         .child(div().flex_1())
         .child(

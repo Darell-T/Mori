@@ -42,7 +42,6 @@ pub(crate) struct Scope<'a> {
     pub(crate) text_size: f32,
     pub(crate) folder: &'a std::path::Path,
     pub(crate) files: &'a ProjectFileLinks,
-    pub(crate) agent_color: gpui::Rgba,
     pub(crate) selection: Option<&'a TextSelection>,
 }
 

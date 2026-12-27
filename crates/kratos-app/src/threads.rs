@@ -9,7 +9,7 @@ use kratos_protocol::{
 
 use crate::{
     access::Access,
-    agent::{Status, Turn},
+    agent::{LiveStep, Status, Turn},
     attached,
     effort::Effort,
     live::{self, Live, Note},
@@ -522,6 +522,14 @@ impl Thread {
 
     pub(crate) fn status(&self) -> Status {
         self.turns().last().map_or(Status::Done, Turn::status)
+    }
+
+    pub(crate) fn live_step(&self, folder: &Path) -> Option<LiveStep> {
+        let turn = self.entries.iter().rev().find_map(|entry| match entry {
+            Entry::Agent(turn) => Some(turn),
+            Entry::You { .. } => None,
+        })?;
+        turn.live_step(folder)
     }
 
     pub(crate) fn is_working(&self) -> bool {

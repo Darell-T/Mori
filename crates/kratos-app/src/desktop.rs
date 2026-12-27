@@ -54,6 +54,24 @@ fn picture_path() -> Option<PathBuf> {
     None
 }
 
+#[cfg(windows)]
+pub(crate) fn keeps_still() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+    };
+    let mut animates = 1_i32;
+    #[allow(unsafe_code, reason = "SystemParametersInfoW has no safe wrapper")]
+    let read = unsafe {
+        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut animates).cast(), 0)
+    };
+    read != 0 && animates == 0
+}
+
+#[cfg(not(windows))]
+pub(crate) fn keeps_still() -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
