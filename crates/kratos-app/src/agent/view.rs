@@ -6,6 +6,7 @@ use super::*;
 use crate::{
     compacted::{LineAt, SummaryFold, compacted_line},
     file_icon::FileIcon,
+    helper_line::talk_line,
     markdown::without_backticks,
     ui,
     viewer::Pictures,
@@ -22,6 +23,7 @@ pub(crate) enum Act {
     Answer(Answer),
     TakeBack(QuestionId),
     OpenPlan,
+    OpenHelper(HelperId),
     Copy,
     CopyText {
         key: SharedString,
@@ -82,6 +84,18 @@ pub(crate) fn turn(
         })
 }
 
+pub(crate) fn helpers_side(turn: &Turn, entry: usize, scope: &Scope) -> Vec<AnyElement> {
+    let (shown, status) = turn.progress(scope.thread.folder);
+    let shown = shown
+        .into_iter()
+        .filter(|shown| !matches!(shown, Shown::Thinking { .. }))
+        .collect();
+    let mut rows = steps::rows(turn, shown, entry, scope);
+    rows.extend(steps::work_on_now(turn, entry, scope));
+    rows.extend((status == Status::Stopped).then(|| stopped().into_any_element()));
+    rows
+}
+
 fn stopped() -> Div {
     status_row(Icon::STOP.render(11., theme::text_faint()))
         .text_color(theme::text_faint())
@@ -139,6 +153,10 @@ pub(super) fn part(
 
 fn can_open(shown: Shown, index: usize, turn: &Turn, entry: usize, scope: &Scope) -> AnyElement {
     match shown {
+        Shown::Talk { step, talk } => {
+            let fold = crate::trouble::Fold::of(turn.is_step_open(step));
+            talk_line(&talk, fold, (entry, index, step), scope)
+        }
         Shown::Trouble { step, trouble } => crate::trouble::trouble_pill(
             &trouble,
             crate::trouble::Fold::of(turn.is_step_open(step)),

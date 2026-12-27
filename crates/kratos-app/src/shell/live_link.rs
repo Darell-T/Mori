@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use gpui::{AppContext as _, Context, SharedString};
 use kratos_api_client::{ClientError, Followed};
 use kratos_protocol::{
-    ApprovalDecision, ApprovalId, GetReady, Provider as EngineProvider, SetToolRule,
+    ApprovalDecision, ApprovalId, GetReady, HelperId, Provider as EngineProvider, SetToolRule,
     ThreadEventBody,
 };
 
@@ -12,7 +12,8 @@ use crate::{
     agent::{Answer, Status},
     engine::{self, Engine, Started},
     live::Trouble,
-    threads::{CompactAsk, Start, Thread, ThreadId},
+    provider::Provider,
+    threads::{CompactAsk, Start, Thread, ThreadId, ThreadKind},
 };
 
 const SENT_WHILE_RESTARTING: &str = "The engine is restarting. Send it again in a moment.";
@@ -40,10 +41,10 @@ impl Shell {
         let Some(engine) = self.engine.connected().cloned() else {
             return;
         };
-        for saved in saved
+        let (helpers, saved): (Vec<_>, Vec<_>) = saved
             .into_iter()
-            .filter(|saved| saved.details.helper_of.is_none())
-        {
+            .partition(|saved| saved.details.helper_of.is_some());
+        for saved in saved {
             if self
                 .threads
                 .iter()
@@ -62,6 +63,12 @@ impl Shell {
                     thread.title = title.clone().into();
                 }
             }
+            for helper in &helpers {
+                if is_helper_of(helper, &thread) {
+                    let (helper, agent) = helper_and_agent(helper);
+                    thread.helper_runs_on(&helper, agent);
+                }
+            }
             let followed = thread.remote().cloned().map(|remote| engine.follow(remote));
             self.threads.add_last(thread);
             if let Some(followed) = followed {
@@ -76,6 +83,94 @@ impl Shell {
             .collect();
         self.environment
             .update(cx, |environment, _| environment.remember_projects(folders));
+    }
+
+    pub(super) fn load_helper_chat(&mut self, helper: &HelperId, cx: &mut Context<Self>) {
+        let is_loaded = self.helper_chat(helper).is_some();
+        let Some(engine) = self.engine.connected().cloned().filter(|_| !is_loaded) else {
+            return;
+        };
+        let remote = kratos_protocol::ThreadId::new(helper.as_str().to_owned());
+        cx.spawn(async move |shell, cx| {
+            let found = cx
+                .background_spawn(async move { engine.helper_chat(&remote) })
+                .await;
+            shell
+                .update(cx, |shell, cx| {
+                    if let Some(saved) = found {
+                        shell.show_helper_chat(saved, cx);
+                    }
+                })
+                .ok();
+        })
+        .detach();
+    }
+
+    fn show_helper_chat(&mut self, saved: engine::Saved, cx: &mut Context<Self>) {
+        let (helper, agent) = helper_and_agent(&saved);
+        let Some(engine) = self.engine.connected().cloned() else {
+            return;
+        };
+        if self.helper_chat(&helper).is_some() {
+            return;
+        }
+        let Some(parent) = self
+            .threads
+            .iter_mut()
+            .find(|thread| is_helper_of(&saved, thread))
+        else {
+            return;
+        };
+        parent.helper_runs_on(&helper, agent);
+        let main_agent = parent.in_charge().model.subscription;
+        let (id, remote) = (self.threads.new_id(), saved.details.thread.id.clone());
+        let mut thread = engine::saved_thread(id, saved);
+        if let ThreadKind::HelperOf {
+            main_agent: from, ..
+        } = &mut thread.kind
+        {
+            *from = main_agent;
+        }
+        self.threads.add_last(thread);
+        self.follow_live(id, engine.follow(remote), cx);
+        self.bring_back_queue(id, cx);
+        cx.notify();
+    }
+
+    fn follow_helpers_move(&mut self, id: ThreadId, batch: &[Followed]) {
+        let last_move = batch.iter().rev().find_map(|followed| match followed {
+            Followed::Event(event) => match &event.event {
+                ThreadEventBody::HandedOff { to, to_model, .. } => Some((*to, to_model.clone())),
+                _ => None,
+            },
+            _ => None,
+        });
+        let (Some((to, model)), Some(helper)) = (last_move, self.helper_id_of(id)) else {
+            return;
+        };
+        let parent = self.threads.parent_of(id).map(|parent| parent.id);
+        if let Some(parent) = parent.and_then(|parent| self.thread_mut(parent)) {
+            let agent = engine::subscription_of(to);
+            parent.helpers.moved_to(&helper, agent, model);
+        }
+    }
+
+    fn helpers_at_work(&self, id: ThreadId, batch: &[Followed]) -> Vec<HelperId> {
+        let Some(thread) = self.thread(id) else {
+            return Vec::new();
+        };
+        batch
+            .iter()
+            .filter_map(|followed| match followed {
+                Followed::Event(event) => match &event.event {
+                    ThreadEventBody::HelperStarted { helper } => Some(&helper.id),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .filter(|helper| thread.helpers.is_at_work(helper))
+            .cloned()
+            .collect()
     }
 
     pub(super) fn runner(&self, thread: &Thread) -> Runner {
@@ -228,12 +323,17 @@ impl Shell {
         if changed && thread.transcript.is_at_end() {
             thread.transcript.scroll_to_bottom();
         }
+        self.follow_open_helper();
+        self.follow_helpers_move(id, &batch);
         self.follow_questions(id, &batch, cx);
         if sends_queued {
             self.drain_queued(id, cx);
         }
         if changed {
             self.find_in_new_words(id, cx);
+        }
+        for helper in self.helpers_at_work(id, &batch) {
+            self.load_helper_chat(&helper, cx);
         }
     }
 
@@ -273,6 +373,19 @@ impl Shell {
 pub(super) enum Runner {
     Engine,
     Missing(Trouble),
+}
+
+fn is_helper_of(saved: &engine::Saved, parent: &Thread) -> bool {
+    let role = saved.details.helper_of.as_ref();
+    role.is_some_and(|role| parent.remote() == Some(&role.parent))
+}
+
+fn helper_and_agent(saved: &engine::Saved) -> (HelperId, Provider) {
+    let thread = &saved.details.thread;
+    (
+        HelperId::new(thread.id.as_str().to_owned()),
+        engine::subscription_of(thread.provider),
+    )
 }
 
 fn target_folder(thread_folder: &Path, engine: &Engine) -> PathBuf {
@@ -321,7 +434,7 @@ pub(super) fn why_not_sent(error: &ClientError) -> Trouble {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::provider::{Model, Provider};
+    use crate::provider::Model;
 
     use super::super::{
         conversation::append_message,

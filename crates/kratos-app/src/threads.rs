@@ -3,9 +3,9 @@ use std::path::{Path, PathBuf};
 use gpui::SharedString;
 use kratos_api_client::Followed;
 use kratos_protocol::{
-    AgentItem, Approval, ContextLimit, ContinuationState, MessageId, MessageInput, MessageOrigin,
-    MessageStatus, PauseReason, QuestionId, Seq, ThreadDetails, ThreadEvent, ThreadEventBody,
-    ThreadSettings, Timestamp, TurnId, TurnOrigin,
+    AgentItem, Approval, ContextLimit, ContinuationState, HelperId, MessageId, MessageInput,
+    MessageOrigin, MessageStatus, PauseReason, QuestionId, Seq, ThreadDetails, ThreadEvent,
+    ThreadEventBody, ThreadSettings, Timestamp, TurnId, TurnOrigin,
 };
 
 use crate::{
@@ -15,11 +15,13 @@ use crate::{
     attached,
     compacted::{CompactEnd, ContextSize},
     effort::Effort,
+    engine,
+    helpers::{Helpers, News, Talk},
     live::{self, Live, Note, Part, QuestionStage},
     motion::Glide,
     nearby::NearbyEntries,
     plan::{self, PlanStage, PlanWork, Proposal, StartedBy},
-    provider::Model,
+    provider::{Model, Provider},
     takeover::{AgentName, Takeover},
 };
 
@@ -41,6 +43,23 @@ fn words_in(input: &[MessageInput]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn queued(followed: &Followed) -> Option<(&[MessageInput], &MessageOrigin)> {
+    match followed {
+        Followed::Event(ThreadEvent {
+            event: ThreadEventBody::MessageQueued { input, origin, .. },
+            ..
+        }) => Some((input, origin)),
+        _ => None,
+    }
+}
+
+fn after_note(text: &str) -> &str {
+    match text.split_once("]\n\n") {
+        Some((note, words)) if note.starts_with('[') => words,
+        _ => text,
+    }
 }
 
 fn written_by_you<'a>(input: &'a [MessageInput], origin: &MessageOrigin) -> &'a [MessageInput] {
@@ -149,6 +168,17 @@ impl WorkspaceTarget {
     pub(crate) fn settle_in(&mut self, settled: ProjectPlace) {
         if let Self::Project { place, .. } = self {
             *place = settled;
+        }
+    }
+
+    pub(crate) fn place_label(&self) -> SharedString {
+        match self {
+            Self::Project {
+                name,
+                place: ProjectPlace::ExistingWorktree { label, .. },
+                ..
+            } => format!("{name}, {label}").into(),
+            Self::NoProject | Self::Project { .. } => self.project_label(),
         }
     }
 
@@ -295,6 +325,7 @@ pub(crate) struct ThreadBackend {
     pub(crate) allowance: Allowance,
     pub(crate) compacting: CompactAsk,
     pub(crate) own_limit: OwnLimit,
+    heard: Vec<Talk>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -447,33 +478,46 @@ pub(crate) struct Thread {
     pub(crate) decision_change: DecisionChange,
     pub(crate) kind: ThreadKind,
     pub(crate) unsent_side_chat: SharedString,
+    pub(crate) helpers: Helpers,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ThreadKind {
     OnItsOwn,
     SideChatOf(kratos_protocol::ThreadId),
+    HelperOf {
+        parent: kratos_protocol::ThreadId,
+        main_agent: Provider,
+    },
 }
 
 impl ThreadKind {
     pub(crate) fn of(details: &ThreadDetails) -> Self {
-        match &details.side_chat_of {
-            Some(parent) => Self::SideChatOf(parent.clone()),
-            None => Self::OnItsOwn,
+        match (&details.side_chat_of, &details.helper_of) {
+            (Some(parent), _) => Self::SideChatOf(parent.clone()),
+            (None, Some(role)) => Self::HelperOf {
+                parent: role.parent.clone(),
+                main_agent: engine::subscription_of(details.thread.provider),
+            },
+            (None, None) => Self::OnItsOwn,
         }
+    }
+
+    pub(crate) fn is_helper(&self) -> bool {
+        matches!(self, Self::HelperOf { .. })
     }
 
     pub(crate) fn parent(&self) -> Option<&kratos_protocol::ThreadId> {
         match self {
             Self::OnItsOwn => None,
-            Self::SideChatOf(parent) => Some(parent),
+            Self::SideChatOf(parent) | Self::HelperOf { parent, .. } => Some(parent),
         }
     }
 
     fn reads(&self, followed: Followed) -> Followed {
         match self {
             Self::OnItsOwn => followed,
-            Self::SideChatOf(_) => live::plan_as_reply(followed),
+            Self::SideChatOf(_) | Self::HelperOf { .. } => live::plan_as_reply(followed),
         }
     }
 }
@@ -534,6 +578,7 @@ impl Thread {
             decision_change: DecisionChange::default(),
             kind: ThreadKind::OnItsOwn,
             unsent_side_chat: SharedString::default(),
+            helpers: Helpers::default(),
         }
     }
 
@@ -660,7 +705,10 @@ impl Thread {
 
     pub(crate) fn follow(&mut self, followed: Followed) -> bool {
         let followed = self.kind.reads(followed);
-        let follows: [fn(&mut Self, &Followed) -> bool; 3] = [
+        let follows: [fn(&mut Self, &Followed) -> bool; 6] = [
+            Self::follow_helper,
+            Self::follow_report,
+            Self::follow_main_agent,
             Self::follow_plan,
             Self::follow_answer,
             Self::follow_takeover,
@@ -688,6 +736,64 @@ impl Thread {
             self.keep_question_behind_draft();
         }
         changed
+    }
+
+    fn follow_helper(&mut self, followed: &Followed) -> bool {
+        let Followed::Event(event) = followed else {
+            return false;
+        };
+        let in_charge = self.in_charge().model.subscription;
+        match self.helpers.follow(event, in_charge) {
+            News::NotAboutHelpers => false,
+            News::Changed => true,
+            News::Talked(talk) => {
+                if let Some(turn) = self.last_turn() {
+                    turn.live.talk(talk);
+                }
+                true
+            }
+        }
+    }
+
+    pub(crate) fn helper_runs_on(&mut self, id: &HelperId, agent: Provider) {
+        self.helpers.runs_on(id, agent);
+        for entry in &mut self.entries {
+            if let Entry::Agent(turn) = entry {
+                turn.live.helper_runs_on(id, agent);
+            }
+        }
+    }
+
+    fn follow_report(&mut self, followed: &Followed) -> bool {
+        let Some((input, MessageOrigin::HelperReport { helper })) = queued(followed) else {
+            return false;
+        };
+        let id = HelperId::new(helper.as_str().to_owned());
+        let news = self.helpers.reported(&id, after_note(&words_in(input)));
+        if let (Some(talk), Some(turn)) = (news, self.last_turn()) {
+            turn.live.talk(talk);
+        }
+        true
+    }
+
+    fn follow_main_agent(&mut self, followed: &Followed) -> bool {
+        let ThreadKind::HelperOf { main_agent, .. } = self.kind else {
+            return false;
+        };
+        let Some((input, MessageOrigin::Thread { .. })) = queued(followed) else {
+            return false;
+        };
+        let words = words_in(input);
+        let heard = Talk::from_main_agent(main_agent, after_note(&words).to_owned().into());
+        self.hear(heard);
+        true
+    }
+
+    fn hear(&mut self, heard: Talk) {
+        match self.running_live() {
+            Some(live) => live.talk(heard),
+            None => self.backend.heard.push(heard),
+        }
     }
 
     fn follow_takeover(&mut self, followed: &Followed) -> bool {
@@ -934,7 +1040,11 @@ impl Thread {
             self.backend.unechoed.turns -= 1;
             return false;
         }
-        self.entries.push(Entry::Agent(Turn::live()));
+        let mut turn = Turn::live();
+        for heard in self.backend.heard.drain(..) {
+            turn.live.talk(heard);
+        }
+        self.entries.push(Entry::Agent(turn));
         true
     }
 
@@ -1096,6 +1206,9 @@ impl Thread {
     }
 
     pub(crate) fn needs_you(&self) -> bool {
+        if self.kind.is_helper() {
+            return self.waiting_approvals().is_some();
+        }
         self.status() == Status::Waiting
             || self.open_question().is_some()
             || self.plan_work() == Some(PlanWork::WaitsForYou)

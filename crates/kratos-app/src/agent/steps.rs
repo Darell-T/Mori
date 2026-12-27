@@ -190,7 +190,10 @@ pub(super) fn rows(turn: &Turn, shown: Vec<Shown>, entry: usize, scope: &Scope) 
         })
         .flatten()
         .collect();
-    let folded = folded_away(every.len(), is_over);
+    let folded = match turn.steps {
+        StepsFold::AlwaysOpen => 0,
+        StepsFold::Folded => folded_away(every.len(), is_over),
+    };
     let mut fold = (folded > 0).then(|| {
         let heading = if is_over {
             finished_heading(turn, &every)
@@ -226,6 +229,10 @@ pub(super) fn rows(turn: &Turn, shown: Vec<Shown>, entry: usize, scope: &Scope) 
     placed.finished()
 }
 
+fn is_a_line(shown: &Shown) -> bool {
+    matches!(shown, Shown::Talk { talk, .. } if !talk.kind.is_a_bubble())
+}
+
 #[derive(Default)]
 struct Placed {
     rows: Vec<AnyElement>,
@@ -235,7 +242,13 @@ struct Placed {
 impl Placed {
     fn part(&mut self, shown: Shown, index: usize, at: (&Turn, usize, &Scope)) {
         let (turn, entry, scope) = at;
-        self.on_its_own(view::part(shown, index, turn, entry, scope));
+        let is_line = is_a_line(&shown);
+        let part = view::part(shown, index, turn, entry, scope);
+        if is_line {
+            self.list.push(part);
+        } else {
+            self.on_its_own(part);
+        }
     }
 
     fn on_its_own(&mut self, row: AnyElement) {
@@ -544,7 +557,7 @@ pub(super) fn work_on_now(turn: &Turn, entry: usize, scope: &Scope) -> Option<An
     if turn.status() != Status::Working {
         return None;
     }
-    let step = step_on_now(&turn.live)?;
+    let step = step_on_now(&turn.live).filter(|&step| !is_told_by_a_message(&turn.live, step))?;
     let mut work = work_of(&turn.live.parts[step], scope.thread.folder)?;
     if let Body::Output(output) = &mut work.body {
         *output = newest_lines(output);

@@ -1,11 +1,14 @@
 use std::rc::Rc;
 
+use kratos_protocol::AdviceWeight;
+
 use crate::{
     agent::{self, Act},
     assets::Icon,
     attached,
     file_link::ProjectFileLinks,
     frost::{floating_shadow, frosted},
+    helpers::{Talk, TalkKind},
     live::Note,
     markdown::{self, Passage, Scope},
     motion,
@@ -276,6 +279,42 @@ pub(crate) fn note(
         .child(agent::copy_note(at, note.text.clone(), group, scope))
         .into_any_element()
 }
+
+pub(crate) fn heard(talk: &Talk, at: (usize, usize), scope: &Scope) -> impl IntoElement {
+    let from = div()
+        .flex()
+        .items_center()
+        .gap(px(7.))
+        .text_size(px(scaled(13.)))
+        .text_color(theme::text_muted())
+        .child(talk.agent.logo(13.))
+        .child(sender(talk.name.clone()))
+        .when(talk.kind == TalkKind::Advised(AdviceWeight::Stop), |from| {
+            from.child(
+                div()
+                    .debug_selector(|| "stopped-the-agent".to_owned())
+                    .text_color(theme::coral())
+                    .child("stopped the agent"),
+            )
+        });
+    div()
+        .when(matches!(talk.kind, TalkKind::Advised(_)), |bubble| {
+            bubble.debug_selector(|| "advisor-bubble".to_owned())
+        })
+        .py(px(8.))
+        .flex()
+        .flex_col()
+        .items_end()
+        .gap(px(6.))
+        .child(from)
+        .child(your_words(talk.text.clone(), &[], at, scope))
+}
+
+fn sender(name: SharedString) -> Div {
+    let selector = format!("sent-by-{name}");
+    div().debug_selector(|| selector).child(name)
+}
+
 fn your_words(
     text: SharedString,
     files: &[SharedString],

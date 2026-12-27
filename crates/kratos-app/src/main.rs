@@ -39,7 +39,14 @@ mod frost;
 mod git;
 mod git_tab;
 mod github;
+mod helper_line;
+mod helper_models;
+mod helper_panel;
+mod helper_tiles;
+mod helpers;
 mod home;
+#[expect(dead_code, reason = "reviewer and advisor settings are kept next")]
+mod kept;
 mod keys;
 mod language;
 mod live;

@@ -454,8 +454,17 @@ pub(crate) enum PromptSlot {
 }
 
 #[derive(Default)]
+pub(crate) enum HelperSlot {
+    #[default]
+    Empty,
+    AboveMessageBox(AnyElement),
+    BehindMessageBox(AnyElement),
+}
+
+#[derive(Default)]
 pub(crate) struct AboveReply {
     pub(crate) prompt: PromptSlot,
+    pub(crate) helpers: HelperSlot,
     pub(crate) banner: Option<AnyElement>,
 }
 
@@ -468,7 +477,7 @@ pub(crate) fn reply_composer(
     let mut controls = controls;
     let menu = controls.mentions.menu.take();
     let row = controls_row(&controls);
-    let above = above_the_box(above);
+    let (above, behind) = above_the_box(above);
     let dim = theme::with_alpha(theme::current().panel, backdrop_dim);
     let shown = div()
         .debug_selector(|| "reply-field".to_owned())
@@ -479,7 +488,7 @@ pub(crate) fn reply_composer(
         })
         .children(menu.map(|menu| div().absolute().top_0().left_0().child(menu)))
         .child(thick_glass(CORNER_RADIUS, message_box(reply, controls)));
-    above.child(
+    above.children(behind).child(
         div()
             .flex()
             .flex_col()
@@ -493,7 +502,8 @@ pub(crate) fn side_reply_composer(
     controls: ComposerControls,
     above: AboveReply,
 ) -> impl IntoElement {
-    above_the_box(above).child(frosted(
+    let (above, behind) = above_the_box(above);
+    above.children(behind).child(frosted(
         REPLY_HEIGHT / 2.,
         reply_field(reply, controls)
             .w_full()
@@ -516,19 +526,26 @@ fn controls_row(controls: &ComposerControls) -> Div {
         )
 }
 
-fn above_the_box(above: AboveReply) -> Div {
+fn above_the_box(above: AboveReply) -> (Div, Option<AnyElement>) {
     let inset = || div().w_full().px(px(14.));
     let prompt = match above.prompt {
         PromptSlot::Empty => None,
         PromptSlot::WorkingLine(line) => Some(div().w_full().px(px(16.)).child(line)),
         PromptSlot::Request(request) => Some(inset().child(request)),
     };
-    div()
+    let (above_box, behind_box) = match above.helpers {
+        HelperSlot::Empty => (None, None),
+        HelperSlot::AboveMessageBox(helpers) => (Some(helpers), None),
+        HelperSlot::BehindMessageBox(helpers) => (None, Some(helpers)),
+    };
+    let shown = div()
         .flex()
         .flex_col()
         .gap(px(6.))
         .children(prompt)
-        .children(above.banner.map(|banner| inset().child(banner)))
+        .children(above_box)
+        .children(above.banner.map(|banner| inset().child(banner)));
+    (shown, behind_box)
 }
 
 fn reply_field(reply: &Entity<TextareaState>, controls: ComposerControls) -> Div {

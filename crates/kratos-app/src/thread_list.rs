@@ -74,7 +74,7 @@ impl ThreadList {
     }
 
     pub(crate) fn is_listed(&self, thread: &Thread) -> bool {
-        self.parent_of(thread.id).is_none()
+        !thread.kind.is_helper() && self.parent_of(thread.id).is_none()
     }
 
     pub(crate) fn listed(&self) -> impl Iterator<Item = &Thread> {

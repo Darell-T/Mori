@@ -12,10 +12,11 @@ use kratos_api_client::{Client, ClientError, EventSocket, Followed, Incoming};
 use kratos_protocol::{
     AnswerQuestion, ApprovalDecision, ApprovalId, ArchiveThread, ClientMessage, ContextLimit,
     ContextReport, CreateThread, CreateWorkspace, DEFAULT_PORT, DecideApproval,
-    Effort as EngineEffort, GetReady, HOME_VAR, HandOffThread, Message, MessageInput, Permission,
-    Place, PlaceRequest, Provider as EngineProvider, QuestionId, RequiredText, SavedToolRule,
-    SendMessage, Seq, ServerMessage, SetToolRule, StartSideChat, Thread as EngineThread,
-    ThreadDetails, ThreadId, ThreadSettings, UsageReport, Workspace, engine_home, routes,
+    Effort as EngineEffort, GetReady, HOME_VAR, HandOffThread, HelperModels, Message, MessageInput,
+    Permission, Place, PlaceRequest, Provider as EngineProvider, QuestionId, RequiredText,
+    SavedToolRule, SendMessage, Seq, ServerMessage, SetHelperModel, SetToolRule, StartSideChat,
+    Thread as EngineThread, ThreadDetails, ThreadId, ThreadSettings, UsageReport, Workspace,
+    engine_home, routes,
 };
 
 use crate::{
@@ -130,6 +131,28 @@ impl Engine {
             folder: workspace.path.clone(),
             details,
         }
+    }
+
+    pub(crate) fn helper_chat(&self, helper: &ThreadId) -> Option<Saved> {
+        let reply = self.client.get(&routes::thread(helper)).ok()?;
+        let details: ThreadDetails = reply.parse().ok()?;
+        details.helper_of.as_ref()?;
+        let workspaces: Vec<Workspace> = self.client.get(routes::WORKSPACES).ok()?.parse().ok()?;
+        let workspace = workspaces
+            .into_iter()
+            .find(|workspace| workspace.id == details.thread.workspace_id)?;
+        Some(self.saved_in(&workspace, details))
+    }
+
+    pub(crate) fn helper_models(&self) -> Result<HelperModels, ClientError> {
+        self.client.get(routes::HELPER_MODELS)?.parse()
+    }
+
+    pub(crate) fn set_helper_model(
+        &self,
+        request: &SetHelperModel,
+    ) -> Result<HelperModels, ClientError> {
+        self.client.put(routes::HELPER_MODELS, request)?.parse()
     }
 
     pub(crate) fn start(

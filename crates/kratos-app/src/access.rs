@@ -141,7 +141,9 @@ impl Render for AccessPicker {
         .into_any_element();
         let (anchor, offset) = match self.place {
             ChipPlace::Thread => (Anchor::BottomRight, point(px(0.), px(-6.))),
-            ChipPlace::NewThread => (Anchor::TopRight, point(px(0.), px(height + 10.))),
+            ChipPlace::NewThread | ChipPlace::Settings => {
+                (Anchor::TopRight, point(px(0.), px(height + 10.)))
+            }
         };
         let opening = cx.weak_entity();
         div()

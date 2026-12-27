@@ -7,7 +7,7 @@ use gpui::{
     percentage, px,
 };
 
-use kratos_protocol::{Approval, ApprovalDecision, CommandPurpose, QuestionId, Todo};
+use kratos_protocol::{Approval, ApprovalDecision, CommandPurpose, HelperId, QuestionId, Todo};
 
 use crate::{
     answers::{AnswerSheet, DecidedAnswer, Decision},
@@ -15,6 +15,7 @@ use crate::{
     assets::Icon,
     compacted::CompactEnd,
     file_link::{FileLink, ProjectFileLinks},
+    helpers::{Talk, TalkKind},
     live::{
         End, Lines, Live, Moment, Note, Part, QuestionStage, StepFacts, StepState, WorkClock,
         part_id,
@@ -28,6 +29,7 @@ use crate::{
 
 mod steps;
 mod view;
+pub(crate) use steps::in_two_units;
 pub(crate) use view::*;
 
 const OUTPUT_HEIGHT: f32 = 220.;
@@ -162,6 +164,10 @@ enum Shown {
         part: usize,
         note: Note,
     },
+    Talk {
+        step: usize,
+        talk: Talk,
+    },
     Text(SharedString),
 }
 
@@ -262,6 +268,14 @@ pub(crate) struct Turn {
     stopped: bool,
     open: Vec<usize>,
     folds: Vec<(usize, bool)>,
+    steps: StepsFold,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum StepsFold {
+    #[default]
+    Folded,
+    AlwaysOpen,
 }
 
 impl Turn {
@@ -271,6 +285,14 @@ impl Turn {
             stopped: false,
             open: Vec::new(),
             folds: Vec::new(),
+            steps: StepsFold::Folded,
+        }
+    }
+
+    pub(crate) fn of_a_helper() -> Self {
+        Self {
+            steps: StepsFold::AlwaysOpen,
+            ..Self::live()
         }
     }
 
@@ -424,7 +446,47 @@ impl Turn {
     }
 
     fn steps_are_open(&self) -> bool {
-        self.run_is_open(0, false)
+        self.steps == StepsFold::AlwaysOpen || self.run_is_open(0, false)
+    }
+
+    pub(crate) fn step_words(&self, id: &str, folder: &Path) -> StepWords {
+        let part = self.live.part_with_id(id);
+        let Some((part, step)) = part.and_then(|part| Some((part, step_of(part, folder)?))) else {
+            return StepWords::default();
+        };
+        let reason = self
+            .live
+            .steps
+            .get(id)
+            .map(|facts| facts.reason.clone())
+            .filter(|reason| !reason.is_empty());
+        let end = part_end(part).unwrap_or(StepEnd::Done);
+        let target = match step.tool {
+            Tool::Read | Tool::Changed => file_names(&step.target),
+            Tool::Search | Tool::Page | Tool::Run | Tool::Other => step.target,
+        };
+        let said = |verb: &str| {
+            reason
+                .clone()
+                .unwrap_or_else(|| format!("{verb} {target}").into())
+        };
+        StepWords {
+            now: said(step.tool.running()),
+            before: said(step.tool.verb(end)),
+            target: reason.clone().unwrap_or_else(|| target.clone()),
+        }
+    }
+
+    pub(crate) fn lines_changed(&self) -> Option<Lines> {
+        let edits = self.live.parts.iter().filter_map(|part| match part {
+            Part::Changes {
+                edits,
+                state: StepState::Done,
+                ..
+            } => Some(edits.lines),
+            _ => None,
+        });
+        edits.reduce(Lines::and)
     }
 
     pub(crate) fn passages(&self, entry: usize, files: &ProjectFileLinks) -> Vec<Passage> {
@@ -441,6 +503,12 @@ impl Turn {
                     .summary()
                     .map(|summary| markdown::replied(summary, (entry, index), files))
                     .unwrap_or_default(),
+                Shown::Talk { talk, .. } if talk.kind.is_a_bubble() => {
+                    markdown::typed_words(&talk.text, (entry, index), files)
+                }
+                Shown::Talk { step, talk } if self.is_step_open(step) => {
+                    markdown::replied(&talk.text, (entry, index), files)
+                }
                 Shown::Trouble { step, trouble } => trouble
                     .words(
                         crate::trouble::Fold::of(self.is_step_open(step)),
@@ -468,6 +536,13 @@ impl Turn {
             .collect();
         said.join("\n\n")
     }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StepWords {
+    pub(crate) now: SharedString,
+    pub(crate) before: SharedString,
+    pub(crate) target: SharedString,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -515,6 +590,16 @@ fn working_line(live: &Live, folder: &Path) -> Option<Now> {
                     pace: Pace::Working,
                 });
             }
+            let waits_for = step
+                .filter(|&step| is_told_by_a_message(live, step))
+                .and_then(|_| unanswered(live));
+            if let Some(helpers) = waits_for {
+                return Some(Now {
+                    words: "Waiting for".into(),
+                    target: helpers,
+                    pace: Pace::Working,
+                });
+            }
             match step.and_then(|step| step_of(&live.parts[step], folder)) {
                 Some(step) => (step.tool.running().into(), step.target),
                 None => ("Thinking".into(), SharedString::default()),
@@ -532,6 +617,56 @@ fn reason_for(live: &Live, step: usize) -> Option<SharedString> {
     let id = part_id(&live.parts[step])?;
     let reason = &live.steps.get(id)?.reason;
     (!reason.is_empty()).then(|| reason.clone())
+}
+
+const LAUNCHES_A_HELPER: [&str; 2] = ["Agent", "Task"];
+const KRATOS_HELPER: &str = "start_helper";
+
+fn is_helper_tool(name: &str) -> bool {
+    LAUNCHES_A_HELPER.contains(&name) || name.ends_with(KRATOS_HELPER)
+}
+
+fn launches_a_helper(part: &Part) -> bool {
+    matches!(part, Part::Used { tool, .. } if is_helper_tool(tool))
+}
+
+fn is_told_by_a_message(live: &Live, step: usize) -> bool {
+    if !launches_a_helper(&live.parts[step]) {
+        return false;
+    }
+    let before = live.parts[..step]
+        .iter()
+        .filter(|part| launches_a_helper(part))
+        .count();
+    let asked = live
+        .parts
+        .iter()
+        .filter(|part| matches!(part, Part::Talk(talk) if talk.kind == TalkKind::Asked))
+        .count();
+    before < asked
+}
+
+fn unanswered(live: &Live) -> Option<SharedString> {
+    let mut waiting: Vec<&Talk> = Vec::new();
+    for part in &live.parts {
+        let Part::Talk(talk) = part else { continue };
+        match talk.kind {
+            TalkKind::Asked | TalkKind::Told => {
+                if waiting.iter().all(|other| other.helper != talk.helper) {
+                    waiting.push(talk);
+                }
+            }
+            TalkKind::Replied | TalkKind::Finished | TalkKind::Failed => {
+                waiting.retain(|other| other.helper != talk.helper)
+            }
+            TalkKind::Wondered | TalkKind::Heard | TalkKind::Advised(_) => {}
+        }
+    }
+    match waiting.as_slice() {
+        [] => None,
+        [only] => Some(only.name.clone()),
+        many => Some(format!("{} helpers", many.len()).into()),
+    }
 }
 
 fn live_status(live: &Live, stopped: bool) -> Status {
@@ -624,6 +759,15 @@ fn step_of(part: &Part, folder: &Path) -> Option<Step> {
     })
 }
 
+fn file_names(paths: &str) -> SharedString {
+    paths
+        .split(", ")
+        .map(|path| path.rsplit(['/', '\\']).next().unwrap_or(path))
+        .collect::<Vec<_>>()
+        .join(", ")
+        .into()
+}
+
 fn used_step(name: &str, target: Option<&str>, folder: &Path) -> Step {
     let tool = tool_named(name);
     let shown = match (tool, target) {
@@ -634,6 +778,7 @@ fn used_step(name: &str, target: Option<&str>, folder: &Path) -> Step {
         (Tool::Page, address) => address.unwrap_or("a web page").to_owned().into(),
         (Tool::Search, None) => "something".into(),
         (Tool::Run, None) => "a command".into(),
+        (Tool::Other, _) if is_helper_tool(name) => "a helper".into(),
         (Tool::Other, _) => name.rsplit("__").next().unwrap_or(name).to_owned().into(),
     };
     Step {
@@ -698,6 +843,10 @@ fn part_row(live: &Live, step: usize, part: &Part, folder: &Path) -> Option<Show
             step,
             end: end.clone(),
         },
+        Part::Talk(talk) => Shown::Talk {
+            step,
+            talk: talk.clone(),
+        },
     })
 }
 
@@ -711,7 +860,9 @@ fn call_row(live: &Live, step: usize, (id, part): (&str, &Part), folder: &Path) 
             return None;
         }
     };
-    if matches!(part, Part::Used { tool, .. } if tool == ASKS_A_QUESTION) {
+    if matches!(part, Part::Used { tool, .. } if tool == ASKS_A_QUESTION)
+        || is_told_by_a_message(live, step)
+    {
         return None;
     }
     let Step { tool, target } = step_of(part, folder)?;

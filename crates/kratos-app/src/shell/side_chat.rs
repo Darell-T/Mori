@@ -25,6 +25,13 @@ use crate::{
 pub(super) const HINT: &str = "Ask about this chat";
 const COMMAND: &str = "/btw";
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum SideBox {
+    #[default]
+    SideChat,
+    Helper(ThreadId),
+}
+
 pub(super) fn composer_input(
     window: &mut Window,
     cx: &mut Context<Shell>,
@@ -62,17 +69,19 @@ impl Shell {
     }
 
     pub(super) fn side_chat_on_screen(&self) -> Option<&Thread> {
-        let is_on_screen =
-            self.panes.dock.is_panel_open() && self.panes.panel.shows(PanelTab::SideChat);
+        let is_on_screen = self.panes.dock.is_panel_open()
+            && self.panes.panel.shows(PanelTab::SideChat)
+            && !self.is_showing_helpers();
         self.side_chat().filter(|_| is_on_screen)
     }
 
     pub(super) fn chat_in_panel(&self) -> Option<&Thread> {
-        self.side_chat()
+        self.helper_chat_on_screen().or_else(|| self.side_chat())
     }
 
     pub(super) fn chat_on_panel_screen(&self) -> Option<&Thread> {
-        self.side_chat_on_screen()
+        self.helper_chat_on_screen()
+            .or_else(|| self.side_chat_on_screen())
     }
 
     pub(super) fn side_chat_tab(&self) -> SideChatTab {
@@ -100,7 +109,18 @@ impl Shell {
         if self.side_chat().is_none() {
             self.panes.panel.leave_side_chat();
         }
+        self.panes.side_box = SideBox::SideChat;
         self.fill_side_box(window, cx);
+    }
+
+    pub(super) fn settle_side_box(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let wanted = self
+            .helper_chat_on_screen()
+            .map_or(SideBox::SideChat, |helper| SideBox::Helper(helper.id));
+        if wanted != self.panes.side_box {
+            self.panes.side_box = wanted;
+            self.fill_side_box(window, cx);
+        }
     }
 
     fn fill_side_box(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -110,7 +130,11 @@ impl Shell {
     }
 
     fn side_box_draft(&mut self) -> Option<&mut SharedString> {
-        match self.side_chat().map(|side_chat| side_chat.id) {
+        let chat = match self.panes.side_box {
+            SideBox::SideChat => self.side_chat().map(|side_chat| side_chat.id),
+            SideBox::Helper(id) => Some(id),
+        };
+        match chat {
             Some(id) => self.thread_mut(id).map(|chat| &mut chat.draft.text),
             None => self
                 .current_mut()

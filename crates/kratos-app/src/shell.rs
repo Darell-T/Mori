@@ -18,6 +18,10 @@ mod engine_watch;
 mod finding;
 mod git_link;
 mod handing_off;
+#[cfg(test)]
+mod helped;
+mod helper_picking;
+mod helping;
 mod keeping_focus;
 mod live_link;
 #[cfg(test)]
@@ -33,6 +37,8 @@ mod new_thread;
 #[cfg(test)]
 mod new_thread_box;
 mod on_screen;
+#[cfg(test)]
+mod own_helpers;
 mod palette;
 mod panes;
 mod planning;
@@ -65,7 +71,7 @@ use self::{
     new_thread::NewThread,
     panes::{DragState, FRAME_MARGIN, PaneState, panel_origin, panel_size},
     pull_requests::PullRequests,
-    settings::{AppearanceState, Persistence, map_window_appearance},
+    settings::{AppearanceState, Persistence, SettingsState, map_window_appearance},
 };
 use crate::{
     access::{AccessPicker, Pick},
@@ -73,9 +79,11 @@ use crate::{
     appearance::ThemeSettings,
     block_row::BlockRow,
     code::CodeStyle,
-    composer::{self, AboveReply, PromptSlot, reply_composer},
+    composer::{self, AboveReply, HelperSlot, PromptSlot, reply_composer},
     context_panel::{ContextAsk, ContextMeter},
     environment::{Environment, EnvironmentEvent},
+    helper_panel::HelperPanel,
+    helper_tiles::{HelperTiles, Room},
     home::home,
     keys::{self, AppCommand, HistoryStep, PaneCommand, TabCommand},
     live_line::{LiveLine, LoopOver},
@@ -94,7 +102,7 @@ use crate::{
     theme_catalog,
     thread_list::ThreadList,
     thread_view::{Jumps, thread},
-    threads::{Place, Thread, ThreadDefaults, ThreadId},
+    threads::{Place, Thread, ThreadDefaults, ThreadId, ThreadKind},
     title_bar::{self, title_bar},
     tool_rules::ToolRuleList,
     tree::FileTree,
@@ -167,6 +175,7 @@ pub(crate) struct Shell {
     defaults: ThreadDefaults,
     tool_rules: ToolRuleList,
     tool_name: Entity<TextareaState>,
+    settings: SettingsState,
     appearance: AppearanceState,
     picker: Entity<ModelPicker>,
     access_picker: Entity<AccessPicker>,
@@ -174,6 +183,8 @@ pub(crate) struct Shell {
     blocks: Entity<BlockRow>,
     live_line: Entity<LiveLine>,
     side_live_line: Entity<LiveLine>,
+    helper_tiles: Entity<HelperTiles>,
+    helper_panel: Entity<HelperPanel>,
     environment: Entity<Environment>,
     find: finding::Find,
     copied: CopyFeedback,
@@ -284,6 +295,16 @@ impl Shell {
         let [live_line, side_live_line] = live_lines;
         let icon_feet = live_line.read(cx).icon_feet();
         let blocks = cx.new(|_| BlockRow::new(icon_feet));
+        let helper_tiles = cx.new(|_| HelperTiles::new());
+        cx.subscribe(&helper_tiles, |shell, _, act, cx| {
+            shell.hear_helpers(act, cx)
+        })
+        .detach();
+        let helper_panel = cx.new(|_| HelperPanel::new());
+        cx.subscribe(&helper_panel, |shell, _, act, cx| {
+            shell.hear_helpers(act, cx)
+        })
+        .detach();
         let mut shell = Self {
             wallpaper: WallpaperState::new(wallpaper, saved.wallpaper_settings),
             threads: ThreadList::default(),
@@ -311,6 +332,7 @@ impl Shell {
                     cx,
                 )
             }),
+            settings: SettingsState::new(window, cx),
             appearance,
             picker,
             access_picker,
@@ -318,6 +340,8 @@ impl Shell {
             blocks,
             live_line,
             side_live_line,
+            helper_tiles,
+            helper_panel,
             environment,
             find: finding::Find::Closed,
             copied: CopyFeedback::None,
@@ -476,6 +500,7 @@ impl Shell {
             .current()
             .map_or(self.defaults, |thread| thread.defaults);
         let in_thread = self.current().is_some();
+        self.sync_helper_pickers(cx);
         self.sync_context_meter(cx);
         let colors = self.appearance.effort_colors;
         let place = if in_thread {
@@ -616,6 +641,7 @@ impl Shell {
                         plan: self.defaults.plan,
                         tool_rules: self.tool_rules.clone(),
                         tool_name: self.tool_name.clone(),
+                        helpers: self.settings.helpers.clone(),
                         wallpaper: self.wallpaper.path().map(ui::file_name),
                         wallpaper_settings: self.wallpaper.settings,
                         shells: terminal.shell_names(),
@@ -694,8 +720,18 @@ impl Shell {
             }
             None => PromptSlot::Empty,
         };
+        let is_main = thread.kind == ThreadKind::OnItsOwn;
+        let tiles = self.helper_tiles.clone().into_any_element();
+        let helpers = match self.helper_tiles.read(cx).room().filter(|_| is_main) {
+            None => HelperSlot::Empty,
+            Some(Room::BehindMessageBox) => HelperSlot::BehindMessageBox(tiles),
+            Some(Room::NamesOnly | Room::Little | Room::Plenty) => {
+                HelperSlot::AboveMessageBox(tiles)
+            }
+        };
         AboveReply {
             prompt,
+            helpers,
             banner: self.composer_banner(thread, cx),
         }
     }
@@ -808,6 +844,7 @@ impl Focusable for Shell {
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_panes_folder(window, cx);
+        self.settle_side_box(window, cx);
         self.panes.panel.keep_to(self.thread_plan());
         self.show_message_hints(window, cx);
         self.settle_question_box(window, cx);
@@ -818,6 +855,7 @@ impl Render for Shell {
         let backdrop = self.backdrop(window);
         self.sync_blocks(cx);
         self.sync_live_lines(backdrop.behind_chat(), cx);
+        self.sync_helpers(backdrop.behind_chat(), window, cx);
         let sidebar_progress = self.sidebar_motion.progress(window);
         let layout = self.lay_out_panes(window, cx);
         let content = div()

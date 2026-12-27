@@ -18,7 +18,7 @@ use crate::{
     live_line::WorkingIcon,
     mention,
     picker::Choice,
-    side_panel::PanelTab,
+    side_panel::{PanelTab, PanelView},
     theme,
     thread_view::title_from,
     threads::{Entry, Place, QueuedMessage, Thread, ThreadId, WorkspaceTarget},
@@ -197,8 +197,8 @@ impl Shell {
             Act::Retry => self.retry_turn(id, entry_index, cx),
             Act::TakeBack(question) => self.take_back_answer(id, &question, cx),
             Act::Answer(Answer::Deny) => self.deny_with_note(id, entry_index, window, cx),
-            Act::OpenPlan | Act::Toggle(_) | Act::Fold | Act::Answer(_) => {
-                self.handle_turn_action(id, entry_index, action, cx);
+            Act::OpenPlan | Act::OpenHelper(_) | Act::Toggle(_) | Act::Fold | Act::Answer(_) => {
+                self.handle_turn_action(id, entry_index, action, cx)
             }
         }
         cx.notify();
@@ -272,8 +272,10 @@ impl Shell {
         action: Act,
         cx: &mut Context<Self>,
     ) {
-        if action == Act::OpenPlan {
-            return self.show_tab(PanelTab::Plan);
+        match action {
+            Act::OpenPlan => return self.show_tab(PanelTab::Plan),
+            Act::OpenHelper(helper) => return self.show_helpers(PanelView::Helper(helper), cx),
+            _ => {}
         }
         let Some(thread) = self.thread_mut(id) else {
             return;

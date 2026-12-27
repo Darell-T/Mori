@@ -9,7 +9,7 @@ use gpui::{
 
 use gpui_base::input::Position;
 
-use super::Shell;
+use super::{Shell, side_chat::SideBox};
 use crate::{
     branch_pull::BranchPull,
     code::CodeStyle,
@@ -22,7 +22,7 @@ use crate::{
     project_search::ProjectSearch,
     saved::Saved,
     session::{self, Section},
-    side_panel::{self, PanelAct, PanelSize, PanelTab, SidePanel, Views},
+    side_panel::{self, PanelAct, PanelSize, PanelTab, PanelView, SidePanel, Views},
     sidebar,
     terminal_panel::{self, TerminalEvent, TerminalPanel},
     theme,
@@ -36,49 +36,45 @@ const MIN_CONTENT_WIDTH: f32 = 480.;
 const MAX_CONVERSATION_WIDTH: f32 = 768.;
 const RESIZE_HANDLE_WIDTH: f32 = 8.;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct OpenPanel {
+    size: PanelSize,
+    view: PanelView,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum ColumnContent {
-    Panel(PanelSize),
+    Panel(OpenPanel),
     Terminal,
-    Both(PanelSize),
+    Both(OpenPanel),
 }
 
 impl ColumnContent {
-    fn has_panel(self) -> bool {
-        matches!(self, Self::Panel(_) | Self::Both(_))
+    fn panel(&self) -> Option<&OpenPanel> {
+        match self {
+            Self::Panel(panel) | Self::Both(panel) => Some(panel),
+            Self::Terminal => None,
+        }
     }
 
-    fn has_terminal(self) -> bool {
+    fn panel_mut(&mut self) -> Option<&mut OpenPanel> {
+        match self {
+            Self::Panel(panel) | Self::Both(panel) => Some(panel),
+            Self::Terminal => None,
+        }
+    }
+
+    fn has_terminal(&self) -> bool {
         matches!(self, Self::Terminal | Self::Both(_))
     }
 
-    fn is_full_panel(self) -> bool {
-        matches!(
-            self,
-            Self::Panel(PanelSize::Full) | Self::Both(PanelSize::Full)
-        )
-    }
-
-    fn unfull(self) -> Self {
-        match self {
-            Self::Panel(_) => Self::Panel(PanelSize::Beside),
-            Self::Both(_) => Self::Both(PanelSize::Beside),
-            Self::Terminal => Self::Terminal,
-        }
-    }
-
-    fn toggle_full(self) -> Self {
-        match self {
-            Self::Panel(PanelSize::Beside) => Self::Panel(PanelSize::Full),
-            Self::Panel(PanelSize::Full) => Self::Panel(PanelSize::Beside),
-            Self::Both(PanelSize::Beside) => Self::Both(PanelSize::Full),
-            Self::Both(PanelSize::Full) => Self::Both(PanelSize::Beside),
-            Self::Terminal => Self::Terminal,
-        }
+    fn is_full_panel(&self) -> bool {
+        self.panel()
+            .is_some_and(|panel| panel.size == PanelSize::Full)
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) enum RightDock {
     #[default]
     Closed,
@@ -87,63 +83,98 @@ pub(super) enum RightDock {
 }
 
 impl RightDock {
-    pub(super) fn is_panel_open(self) -> bool {
-        matches!(self, Self::Column(content) if content.has_panel())
+    fn panel(&self) -> Option<&OpenPanel> {
+        match self {
+            Self::Closed | Self::SessionCard => None,
+            Self::Column(content) => content.panel(),
+        }
     }
 
-    pub(super) fn is_terminal_open(self) -> bool {
+    fn panel_mut(&mut self) -> Option<&mut OpenPanel> {
+        match self {
+            Self::Closed | Self::SessionCard => None,
+            Self::Column(content) => content.panel_mut(),
+        }
+    }
+
+    pub(super) fn view(&self) -> Option<&PanelView> {
+        self.panel().map(|panel| &panel.view)
+    }
+
+    pub(super) fn is_panel_open(&self) -> bool {
+        self.panel().is_some()
+    }
+
+    pub(super) fn is_terminal_open(&self) -> bool {
         matches!(self, Self::Column(content) if content.has_terminal())
     }
 
-    pub(super) fn is_full_panel(self) -> bool {
+    pub(super) fn is_full_panel(&self) -> bool {
         matches!(self, Self::Column(content) if content.is_full_panel())
     }
 
-    pub(super) fn open_panel(&mut self) {
-        *self = match *self {
-            Self::Closed | Self::SessionCard => {
-                Self::Column(ColumnContent::Panel(PanelSize::Beside))
-            }
-            Self::Column(ColumnContent::Terminal) => {
-                Self::Column(ColumnContent::Both(PanelSize::Beside))
-            }
-            Self::Column(content) => Self::Column(content),
+    pub(super) fn open_panel(&mut self, view: PanelView) {
+        if let Some(panel) = self.panel_mut() {
+            panel.view = view;
+            return;
+        }
+        let panel = OpenPanel {
+            size: PanelSize::Beside,
+            view,
         };
+        *self = Self::Column(if self.is_terminal_open() {
+            ColumnContent::Both(panel)
+        } else {
+            ColumnContent::Panel(panel)
+        });
+    }
+
+    pub(super) fn leave_helpers(&mut self) {
+        if let Some(panel) = self.panel_mut() {
+            panel.view = PanelView::Tabs;
+        }
     }
 
     pub(super) fn close_panel(&mut self) {
-        *self = match *self {
-            Self::Column(ColumnContent::Both(_)) => Self::Column(ColumnContent::Terminal),
-            Self::Column(ColumnContent::Panel(_)) => Self::Closed,
-            other => other,
+        if !self.is_panel_open() {
+            return;
+        }
+        *self = if self.is_terminal_open() {
+            Self::Column(ColumnContent::Terminal)
+        } else {
+            Self::Closed
         };
     }
 
     pub(super) fn unfull_panel(&mut self) {
-        if let Self::Column(content) = *self {
-            *self = Self::Column(content.unfull());
+        if let Some(panel) = self.panel_mut() {
+            panel.size = PanelSize::Beside;
         }
     }
 
     pub(super) fn toggle_panel_full(&mut self) {
-        if let Self::Column(content) = *self {
-            *self = Self::Column(content.toggle_full());
+        if let Some(panel) = self.panel_mut() {
+            panel.size = match panel.size {
+                PanelSize::Beside => PanelSize::Full,
+                PanelSize::Full => PanelSize::Beside,
+            };
         }
     }
 
     pub(super) fn open_terminal(&mut self) {
-        *self = match *self {
-            Self::Closed | Self::SessionCard => Self::Column(ColumnContent::Terminal),
-            Self::Column(ColumnContent::Panel(size)) => Self::Column(ColumnContent::Both(size)),
-            Self::Column(content) => Self::Column(content),
-        };
+        *self = Self::Column(match self.panel().cloned() {
+            Some(panel) => ColumnContent::Both(panel),
+            None => ColumnContent::Terminal,
+        });
     }
 
     pub(super) fn close_terminal(&mut self) {
-        *self = match *self {
-            Self::Column(ColumnContent::Both(size)) => Self::Column(ColumnContent::Panel(size)),
-            Self::Column(ColumnContent::Terminal) => Self::Closed,
-            other => other,
+        if !self.is_terminal_open() {
+            return;
+        }
+        *self = match self.panel().cloned() {
+            Some(panel) => Self::Column(ColumnContent::Panel(panel)),
+            None => Self::Closed,
         };
     }
 }
@@ -189,12 +220,21 @@ pub(super) struct PaneState {
     pub(super) search: Entity<ProjectSearch>,
     pub(super) file_scroll: Glide,
     pub(super) plan_scroll: ScrollHandle,
+    pub(super) side_box: SideBox,
+    pub(super) helper_scroll: Glide,
     card_motion: Presence,
     column_motion: Presence,
     last_column: ColumnContent,
 }
 
 impl PaneState {
+    pub(super) fn drawn_view(&self) -> &PanelView {
+        self.dock
+            .view()
+            .or_else(|| self.last_column.panel().map(|panel| &panel.view))
+            .unwrap_or(&PanelView::Tabs)
+    }
+
     fn grab(&mut self, target: ResizeTarget, start_size: f32, at: Point<Pixels>) {
         let start_pos = match target {
             ResizeTarget::Card | ResizeTarget::ColumnWidth => at.x,
@@ -265,9 +305,14 @@ impl PaneState {
             search,
             file_scroll: Glide::new(),
             plan_scroll: ScrollHandle::new(),
+            side_box: SideBox::default(),
+            helper_scroll: Glide::new(),
             card_motion: Presence::new(false),
             column_motion: Presence::new(false),
-            last_column: ColumnContent::Panel(PanelSize::Beside),
+            last_column: ColumnContent::Panel(OpenPanel {
+                size: PanelSize::Beside,
+                view: PanelView::Tabs,
+            }),
         }
     }
 }
@@ -383,13 +428,13 @@ impl Shell {
         if self.panes.dock.is_panel_open() {
             self.panes.dock.close_panel();
         } else {
-            self.panes.dock.open_panel();
+            self.panes.dock.open_panel(PanelView::Tabs);
         }
     }
 
     pub(super) fn show_tab(&mut self, tab: PanelTab) {
         self.panes.panel.show(tab);
-        self.panes.dock.open_panel();
+        self.panes.dock.open_panel(PanelView::Tabs);
     }
 
     pub(super) fn is_card_visible(&self) -> bool {
@@ -507,10 +552,19 @@ impl Shell {
     fn side_panel(
         &self,
         width: f32,
-        content: ColumnContent,
+        content: &ColumnContent,
         window: &Window,
         cx: &Context<Self>,
     ) -> Div {
+        let frame = div()
+            .debug_selector(|| "side-panel".to_owned())
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col();
+        if let Some(helpers) = self.helpers_view(window, cx) {
+            return frame.child(helpers);
+        }
         let panel = self.panes.panel;
         let second = panel.second();
         let view_width = if second.is_some() { width / 2. } else { width };
@@ -537,12 +591,7 @@ impl Shell {
             }),
             close: Self::action(cx, |shell, _, _| shell.panes.dock.close_panel()),
         };
-        div()
-            .debug_selector(|| "side-panel".to_owned())
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
+        frame
             .child(side_panel::header(&header, actions))
             .child(side_panel::body(
                 self.panel_view(panel.tab, view_width, window, cx),
@@ -550,10 +599,10 @@ impl Shell {
             ))
     }
 
-    fn terminal(&self, content: ColumnContent, cx: &Context<Self>) -> Div {
+    fn terminal(&self, content: &ColumnContent, cx: &Context<Self>) -> Div {
         let height = self.panes.terminal_height;
         let terminal = div().debug_selector(|| "terminal".to_owned());
-        if !content.has_panel() {
+        if content.panel().is_none() {
             return terminal
                 .flex_1()
                 .min_h_0()
@@ -588,7 +637,7 @@ impl Shell {
         &self,
         width: f32,
         progress: f32,
-        content: ColumnContent,
+        content: &ColumnContent,
         window: &Window,
         cx: &Context<Self>,
     ) -> Div {
@@ -601,7 +650,7 @@ impl Shell {
             .border_color(theme::ink(0.1))
             .bg(theme::surface(1.))
             .overflow_hidden()
-            .when(content.has_panel(), |frame| {
+            .when(content.panel().is_some(), |frame| {
                 frame.child(self.side_panel(width, content, window, cx))
             })
             .when(content.has_terminal(), |frame| {
@@ -634,20 +683,28 @@ impl Shell {
             )
     }
 
-    fn narrowest_column(&self, content: ColumnContent) -> f32 {
+    fn narrowest_column(&self, content: &ColumnContent) -> f32 {
         match self.panes.panel.views {
-            Views::Two if content.has_panel() => side_panel::NARROWEST_WITH_TWO_VIEWS,
+            Views::Two if content.panel().is_some() => side_panel::NARROWEST_WITH_TWO_VIEWS,
             Views::One | Views::Two => side_panel::NARROWEST,
         }
     }
 
-    fn width_of(&self, column: ColumnContent, panel_width: f32) -> f32 {
+    fn width_of(&self, column: &ColumnContent, panel_width: f32) -> f32 {
         let narrowest = self.narrowest_column(column);
         column_width(
             panel_width,
             (self.panes.column_width.max(narrowest), narrowest),
             column.is_full_panel(),
         )
+    }
+
+    pub(super) fn chat_width(&self, window: &Window) -> f32 {
+        let panel_width = f32::from(panel_size(window, self.sidebar_open()).width);
+        match &self.panes.dock {
+            RightDock::Closed | RightDock::SessionCard => panel_width,
+            RightDock::Column(column) => panel_width - self.width_of(column, panel_width),
+        }
     }
 
     fn keep_chats_at_end(&mut self, widths: (f32, f32)) {
@@ -674,8 +731,8 @@ impl Shell {
         self.panes
             .card_motion
             .set_visible(in_thread && self.is_card_visible());
-        let column_visible = if let RightDock::Column(content) = self.panes.dock {
-            self.panes.last_column = content;
+        let column_visible = if let RightDock::Column(content) = &self.panes.dock {
+            self.panes.last_column = content.clone();
             true
         } else {
             false
@@ -684,8 +741,8 @@ impl Shell {
         let card_progress = self.panes.card_motion.progress(window);
         let column_progress = self.panes.column_motion.progress(window);
         let panel_width = f32::from(panel_size(window, self.sidebar_open()).width);
-        let last_column = self.panes.last_column;
-        let col_width = self.width_of(last_column, panel_width);
+        let last_column = self.panes.last_column.clone();
+        let col_width = self.width_of(&last_column, panel_width);
         let changes_width = match self.panes.panel.views {
             Views::One => col_width,
             Views::Two => col_width / 2.,
@@ -717,7 +774,7 @@ impl Shell {
     }
 
     pub(super) fn is_chat_covered(&self, window: &Window) -> bool {
-        let RightDock::Column(column) = self.panes.dock else {
+        let RightDock::Column(column) = &self.panes.dock else {
             return false;
         };
         let panel_width = f32::from(panel_size(window, self.sidebar_open()).width);
@@ -756,7 +813,7 @@ impl Shell {
                 container.child(self.session_card(layout.card_shown, &changes, cx))
             })
             .when(*progress > 0., |container| {
-                container.child(self.right_column(*width, *progress, *shows, window, cx))
+                container.child(self.right_column(*width, *progress, shows, window, cx))
             })
             .into_any_element()
     }

@@ -84,8 +84,15 @@ struct TabSwitch {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ChipPlace {
+    Settings,
     NewThread,
     Thread,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Chip {
+    Picked,
+    NothingPicked,
 }
 
 struct OpenMenu {
@@ -123,6 +130,7 @@ pub(crate) struct ModelPicker {
     search: Entity<TextareaState>,
     pub(crate) colors: Colors,
     pub(crate) place: ChipPlace,
+    pub(crate) chip: Chip,
     _keys: gpui::Subscription,
 }
 
@@ -152,6 +160,7 @@ impl ModelPicker {
             search,
             colors: Colors::default(),
             place: ChipPlace::Thread,
+            chip: Chip::Picked,
             _keys: keys,
         }
     }
@@ -409,7 +418,7 @@ impl Render for ModelPicker {
         let (model, effort) = self.current;
         let open = self.menu.is_some();
         let subscription = model.subscription;
-        let shows_effort = !model.efforts.is_empty();
+        let shows_effort = self.chip == Chip::Picked && !model.efforts.is_empty();
         let opening = cx.weak_entity();
         div()
             .relative()
@@ -443,14 +452,20 @@ impl Render for ModelPicker {
                         .flex()
                         .items_center()
                         .gap(px(6.))
-                        .child(div().flex_none().child(subscription.logo(15.)))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(model.name),
-                        )
+                        .map(|label| match self.chip {
+                            Chip::Picked => label
+                                .child(div().flex_none().child(subscription.logo(15.)))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(model.name),
+                                ),
+                            Chip::NothingPicked => {
+                                label.text_color(theme::text_muted()).child("Pick a model")
+                            }
+                        })
                         .with_animation(
                             ("picked-subscription", subscription as usize),
                             motion::appear(SWITCH),
@@ -473,7 +488,11 @@ impl Render for ModelPicker {
                 ),
             )
             .when(open, |picker| {
-                let corner = div().absolute().top_0().left_0();
+                let corner = div().absolute().top_0();
+                let corner = match self.place {
+                    ChipPlace::Settings => corner.right_0(),
+                    ChipPlace::NewThread | ChipPlace::Thread => corner.left_0(),
+                };
                 picker.child(corner.child(self.menu(cx)))
             })
     }
@@ -511,6 +530,7 @@ impl ModelPicker {
             )
             .child(self.effort_section(cx));
         let (corner, offset) = match self.place {
+            ChipPlace::Settings => (Anchor::TopRight, point(px(0.), px(BELOW_NEW_THREAD_BUTTON))),
             ChipPlace::NewThread => (Anchor::TopLeft, point(px(0.), px(BELOW_NEW_THREAD_BUTTON))),
             ChipPlace::Thread => (Anchor::BottomLeft, point(px(0.), px(-8.))),
         };

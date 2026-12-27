@@ -137,6 +137,12 @@ impl Trouble {
             .into()
     }
 
+    pub(crate) fn reason(&self) -> SharedString {
+        self.line()
+            .filter(|_| self.title == UNKNOWN)
+            .unwrap_or_else(|| self.title.into())
+    }
+
     pub(crate) fn line(&self) -> Option<SharedString> {
         if !self.advice.is_empty() {
             return Some(self.advice.clone());

@@ -8,11 +8,13 @@ use gpui::{
     App, AppContext, Context, Entity, PathPromptOptions, ScrollHandle, Window, WindowAppearance,
 };
 use gpui_base::input::{InputEvent, TextareaState};
+use kratos_protocol::HelperModel;
 
-use super::Shell;
+use super::{Shell, helper_picking};
 use crate::{
     appearance, desktop,
     effort::{self, Colors, Slot},
+    helper_models::HelperSettings,
     motion::Glide,
     provider::{AgentColors, Provider},
     saved::{self, Layout, Saved},
@@ -109,6 +111,18 @@ impl AppearanceState {
             theme_choice: saved.theme.clone(),
             text_size: saved.text_size,
             system_appearance: map_window_appearance(window.appearance()),
+        }
+    }
+}
+
+pub(super) struct SettingsState {
+    pub(super) helpers: HelperSettings,
+}
+
+impl SettingsState {
+    pub(super) fn new(window: &mut Window, cx: &mut Context<Shell>) -> Self {
+        Self {
+            helpers: helper_picking::helper_settings(window, cx),
         }
     }
 }
@@ -271,6 +285,10 @@ impl Shell {
                 self.handle_wallpaper_change(wallpaper, cx);
                 return true;
             }
+            Change::HelperSameAsChat(kind) => {
+                self.save_helper_model(kind, HelperModel::SameAsChat, cx);
+                return true;
+            }
             Change::Palette(_)
             | Change::ColorSlot(_)
             | Change::TextSize(_)
@@ -315,6 +333,7 @@ impl Shell {
             | Change::Access(_)
             | Change::Plan(_)
             | Change::Shell(_)
+            | Change::HelperSameAsChat(_)
             | Change::Wallpaper(_) => {}
         }
     }

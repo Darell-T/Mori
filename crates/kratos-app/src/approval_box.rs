@@ -72,7 +72,6 @@ pub(crate) fn summary(request: &ApprovalRequest, folder: &Path) -> SharedString 
     }
 }
 
-#[expect(dead_code, reason = "hover card and helper tiles show wishes next")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Wish {
     pub(crate) wants: SharedString,
@@ -80,7 +79,6 @@ pub(crate) struct Wish {
     pub(crate) why: Option<SharedString>,
 }
 
-#[expect(dead_code, reason = "hover card and helper tiles read wishes next")]
 pub(crate) fn wish(approval: &Approval, folder: &Path, place: &SharedString) -> Wish {
     let why = match approval.why {
         AskReason::AskEveryAction => agents_reason(&approval.request).map(str::to_owned),

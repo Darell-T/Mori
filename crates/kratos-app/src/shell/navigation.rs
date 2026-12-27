@@ -11,6 +11,7 @@ use crate::{
     pulls::PullRequest,
     pulls_page::{DraggedPull, Opening, PullsPage},
     saved::{Look, WaitingMessage},
+    side_panel::PanelView,
     sidebar::{
         self, Facts, OnSidebarAction, RowActivity, RowMode, RowSelection, Section, SidebarAction,
         SidebarProps, ThreadAction, ThreadRow,
@@ -44,7 +45,8 @@ impl Shell {
         let is_in_panel = self
             .chat_on_panel_screen()
             .is_some_and(|thread| thread.id == id);
-        is_open_chat || is_in_panel
+        let is_on_a_tile = self.is_helper_of_open_chat(id) && !self.is_chat_covered(window);
+        is_open_chat || is_in_panel || is_on_a_tile
     }
 
     fn jump_to_waiting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -57,14 +59,19 @@ impl Shell {
         let next = after
             .iter()
             .chain(before)
-            .find(|thread| thread.needs_you() && !self.is_in_front_of_you(thread.id, window))
+            .find(|thread| {
+                self.needs_you_from(thread) && !self.is_in_front_of_you(thread.id, window)
+            })
             .map(|thread| thread.id);
         let Some(id) = next else {
             return;
         };
         if let Some(parent) = self.threads.parent_of(id).map(|parent| parent.id) {
             self.navigate_to(Place::Thread(parent), window, cx);
-            self.open_side_chat(window, cx);
+            match self.helper_id_of(id) {
+                Some(helper) => self.show_helpers(PanelView::Helper(helper), cx),
+                None => self.open_side_chat(window, cx),
+            }
         } else {
             self.navigate_to(Place::Thread(id), window, cx);
             self.show_newest();
@@ -363,7 +370,7 @@ impl Shell {
         let shown_in_sidebar =
             |thread: &Thread| self.sidebar_open() && self.threads.is_listed(thread);
         let waiting = self.threads.iter().filter(|thread| {
-            thread.needs_you()
+            self.needs_you_from(thread)
                 && !shown_in_sidebar(thread)
                 && !self.is_in_front_of_you(thread.id, window)
         });

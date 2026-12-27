@@ -8,8 +8,8 @@ use gpui::SharedString;
 use kratos_api_client::Followed;
 use kratos_protocol::{
     AgentItem, Approval, ApprovalDecision, ApprovalId, AskedIn, CommandPurpose, FileChange,
-    ItemStatus, LiveUpdate, MessageStatus, PauseReason, QuestionId, ThreadEvent, ThreadEventBody,
-    Todo, TurnId, TurnOutcome,
+    HelperId, ItemStatus, LiveUpdate, MessageStatus, PauseReason, QuestionId, ThreadEvent,
+    ThreadEventBody, Todo, TurnId, TurnOutcome,
 };
 
 pub(crate) use crate::trouble::Trouble;
@@ -17,7 +17,9 @@ use crate::{
     answers::{AnswerSheet, AnsweredBy, Decision},
     compacted::{CompactEnd, ContextSize},
     diff::{Diff, Line},
+    helpers::{Talk, TalkKind},
     plan::{PlanStage, Proposal},
+    provider::Provider,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -202,6 +204,7 @@ pub(crate) enum Part {
     },
     Trouble(Trouble),
     Compacted(CompactEnd),
+    Talk(Talk),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -407,6 +410,48 @@ impl Live {
             Followed::Live(_) => return,
         };
         self.time_step(item, reason.as_deref(), finished, at);
+    }
+
+    pub(crate) fn step(
+        &mut self,
+        item: AgentItem,
+        reason: Option<String>,
+        at: SystemTime,
+    ) -> Option<String> {
+        self.time_step(&item, reason.as_deref(), true, at);
+        let id = match moment_of(&item, true) {
+            Some(StepMove::Began(id) | StepMove::Ended(id)) => Some(id),
+            None => None,
+        };
+        self.item(item, true);
+        id
+    }
+
+    pub(crate) fn helper_runs_on(&mut self, id: &HelperId, agent: Provider) {
+        for part in &mut self.parts {
+            if let Part::Talk(talk) = part
+                && talk.helper == *id
+            {
+                talk.agent = agent;
+            }
+        }
+    }
+
+    pub(crate) fn talk(&mut self, talk: Talk) {
+        let unworded = self.parts.iter_mut().rev().find_map(|part| match part {
+            Part::Talk(asked)
+                if asked.helper == talk.helper
+                    && asked.kind == TalkKind::Asked
+                    && asked.text.is_empty() =>
+            {
+                Some(asked)
+            }
+            _ => None,
+        });
+        match unworded {
+            Some(asked) if talk.kind == TalkKind::Asked => asked.text = talk.text,
+            _ => self.parts.push(Part::Talk(talk)),
+        }
     }
 
     fn time_step(
@@ -861,6 +906,13 @@ impl WorkClock {
         };
     }
 
+    pub(crate) fn start_or_go_on(&mut self, at: SystemTime) {
+        match self {
+            Self::Unknown => self.start(at),
+            Self::Running { .. } | Self::Paused { .. } | Self::Stopped { .. } => self.go_on(at),
+        }
+    }
+
     pub(crate) fn pause(&mut self, at: SystemTime) {
         if let Self::Running { since, before } = *self {
             *self = Self::Paused {
@@ -946,7 +998,8 @@ pub(crate) fn part_id(part: &Part) -> Option<&str> {
         | Part::Ask { .. }
         | Part::Questions { .. }
         | Part::Trouble(_)
-        | Part::Compacted(_) => None,
+        | Part::Compacted(_)
+        | Part::Talk(_) => None,
     }
 }
 

@@ -2,7 +2,7 @@ use std::{path::PathBuf, time::Duration};
 
 use gpui::{AppContext as _, AsyncApp, Context, SharedString, WeakEntity};
 use kratos_api_client::{ClientError, EventSocket};
-use kratos_protocol::{SavedToolRule, UsageReport};
+use kratos_protocol::{HelperModels, SavedToolRule, UsageReport};
 
 use super::{Shell, live_link::engine_is_off};
 use crate::{
@@ -24,6 +24,7 @@ struct Reached {
     engine: Engine,
     saved: Result<Vec<Saved>, ClientError>,
     rules: Result<Vec<SavedToolRule>, ClientError>,
+    helpers: Result<HelperModels, ClientError>,
 }
 
 impl Shell {
@@ -69,6 +70,7 @@ impl Shell {
 
     fn engine_reached(&mut self, reached: Reached, cx: &mut Context<Self>) {
         self.show_tool_rules(reached.rules);
+        self.show_helper_models(reached.helpers);
         self.engine.connect(reached.engine);
         match reached.saved {
             Ok(saved) => self.show_saved_threads(saved, cx),
@@ -128,6 +130,7 @@ fn reach(mut starts: Starts) -> (Starts, Result<Reached, String>) {
     let reached = starts.reach_engine().map(|engine| Reached {
         saved: engine.saved_threads(),
         rules: engine.tool_rules(),
+        helpers: engine.helper_models(),
         engine,
     });
     (starts, reached)
@@ -276,6 +279,7 @@ mod tests {
                 engine: engine.engine(),
                 saved: Ok(Vec::new()),
                 rules: Ok(Vec::new()),
+                helpers: Ok(HelperModels::default()),
             };
             shell.engine_reached(reached, cx);
         });

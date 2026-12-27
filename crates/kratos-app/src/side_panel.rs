@@ -6,6 +6,8 @@ use gpui::{
     StatefulInteractiveElement, Styled, Window, div, point, px,
 };
 
+use kratos_protocol::HelperId;
+
 use crate::{
     assets::Icon,
     menu, theme,
@@ -67,6 +69,13 @@ impl PanelTab {
             Self::Plan | Self::Files | Self::SideChat => Self::Changes,
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PanelView {
+    Tabs,
+    AllHelpers,
+    Helper(HelperId),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -7,12 +7,14 @@ use gpui::{
     px, rgb,
 };
 use gpui_base::input::TextareaState;
+use kratos_protocol::HelperKind;
 
 use crate::{
     access::{self, Access},
     appearance::{ThemeSettings, theme_dropdown},
     assets::Icon,
     effort::{self, Colors, Effort, Slot},
+    helper_models::{HelperSettings, helpers_section},
     keys,
     motion::Glide,
     provider::{AgentColors, Model, Provider, SWATCHES},
@@ -42,6 +44,7 @@ pub(crate) enum Change {
     Theme(ThemeChange),
     TextSize(TextSize),
     ToolRule(ToolRuleChange),
+    HelperSameAsChat(HelperKind),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,6 +83,7 @@ pub(crate) struct Settings {
     pub(crate) scroll: Glide,
     pub(crate) themes: ThemeSettings,
     pub(crate) text_size: TextSize,
+    pub(crate) helpers: HelperSettings,
 }
 
 pub(crate) fn on_pick(
@@ -169,6 +173,7 @@ pub(crate) fn settings_page(settings: &Settings, on_change: &OnChange) -> Div {
                         .font_weight(FontWeight::SEMIBOLD)
                         .child("Settings"),
                 )
+                .child(helpers_section(&settings.helpers, on_change))
                 .child(appearance_section(&settings.themes, settings.text_size, on_change))
                 .child(section(
                     "New threads",

@@ -22,7 +22,8 @@ impl Shell {
     pub(super) fn follow_plan(&mut self, id: ThreadId, batch: &[Followed]) {
         let is_following = self.place() == Place::Thread(id)
             && self.panes.dock.is_panel_open()
-            && self.panes.panel.follows_agent();
+            && self.panes.panel.follows_agent()
+            && !self.is_showing_helpers();
         if is_following && batch.iter().any(live::finishes_a_plan) {
             self.panes.panel.show(PanelTab::Plan);
         }
