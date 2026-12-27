@@ -3,17 +3,17 @@ use std::path::{Path, PathBuf};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, AppContext, Context, Div, Entity, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, ParentElement, Pixels, Point, SharedString, Size,
-    StatefulInteractiveElement, Styled, Window, div, px, size,
+    MouseButton, MouseDownEvent, ParentElement, Pixels, Point, SharedString, Size, Styled, Window,
+    div, px, size,
 };
 
-use super::{
-    Shell,
-    git_link::{ChangesView, OpenDiff, Undo},
-};
+use gpui_base::input::Position;
+
+use super::Shell;
 use crate::{
-    code::{CodeStyle, Columns},
-    diff::{self, Diff, Review, Shape},
+    branch_pull::BranchPull,
+    code::CodeStyle,
+    diff::Diff,
     file_link::{FileLink, ProjectFileLinks},
     files_tab::{self, FileView},
     git_tab::{GitEvent, GitTab},
@@ -27,8 +27,7 @@ use crate::{
     terminal_panel::{self, TerminalEvent, TerminalPanel},
     theme,
     threads::Place,
-    title_bar,
-    ui::{self, text_button},
+    title_bar, ui,
 };
 
 const PANE_GAP: f32 = 10.;
@@ -36,10 +35,6 @@ const PANE_RADIUS: f32 = 12.;
 const MIN_CONTENT_WIDTH: f32 = 480.;
 const MAX_CONVERSATION_WIDTH: f32 = 768.;
 const RESIZE_HANDLE_WIDTH: f32 = 8.;
-const CHANGES_LIST_NARROWEST: f32 = 170.;
-const CHANGES_LIST_WIDEST: f32 = 240.;
-const CHANGES_LIST_SHARE: f32 = 0.3;
-const CHANGES_NARROW: f32 = 460.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ColumnContent {
@@ -180,8 +175,8 @@ pub(super) struct PaneState {
     pub(super) dock: RightDock,
     pub(super) panel: SidePanel,
     pub(super) file: Option<FileView>,
-    pub(super) changes: ChangesView,
     pub(super) git: Entity<GitTab>,
+    pub(super) branch_pull: Entity<BranchPull>,
     pub(super) terminal: Entity<TerminalPanel>,
     pub(super) terminal_height: f32,
     collapsed_sections: Vec<Section>,
@@ -236,23 +231,26 @@ impl PaneState {
             |shell, _, event: &TerminalEvent, window, cx| match event {
                 TerminalEvent::Empty | TerminalEvent::Close => shell.hide_terminal(window, cx),
                 TerminalEvent::Open(link) => shell.open_link(link.clone(), cx),
+                TerminalEvent::SendToChat(text) => shell.quote_in_message(text, window, cx),
             },
         )
         .detach();
-        let git = cx.new(|cx| GitTab::new(project.to_path_buf(), window, cx));
-        cx.subscribe(&git, |shell, _, event: &GitEvent, cx| {
-            shell.show_change(event, cx);
+        let git = cx.new(|cx| GitTab::new(project.to_path_buf(), code_style, window, cx));
+        cx.subscribe_in(&git, window, |shell, _, event: &GitEvent, window, cx| {
+            shell.hear_changes_tab(event, window, cx);
         })
         .detach();
         cx.observe(&git, |_, _, cx| cx.notify()).detach();
+        let branch_pull = cx.new(|_| BranchPull::default());
+        cx.observe(&branch_pull, |_, _, cx| cx.notify()).detach();
         Self {
             folder: project.to_path_buf(),
             file_links: ProjectFileLinks::new(project.to_path_buf()),
             dock: RightDock::Closed,
             panel: SidePanel::default(),
             file: None,
-            changes: ChangesView::new(cx.new(|_| OpenIn::new())),
             git,
+            branch_pull,
             terminal,
             terminal_height: saved.layout.terminal_height,
             collapsed_sections: Vec::new(),
@@ -320,7 +318,7 @@ impl Shell {
                 }
                 cx.notify();
             }),
-            choose_folder: Self::action(cx, |shell, _, cx| shell.choose_folder(cx)),
+            choose_folder: Self::action(cx, |shell, window, cx| shell.choose_folder(window, cx)),
             add_to_chat: Self::action(cx, |shell, window, cx| {
                 if let Some(lines) = shell.panes.file.as_mut().and_then(FileView::take_picked) {
                     shell.attach_lines(lines, window, cx);
@@ -339,6 +337,42 @@ impl Shell {
         self.active_input()
             .clone()
             .update(cx, |input, cx| input.focus(window, cx));
+    }
+
+    fn quote_in_message(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.add_to_message(&format!("```\n{text}\n```\n"), window, cx);
+    }
+
+    pub(super) fn add_to_message(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = self.active_input().clone();
+        input.update(cx, |input, cx| {
+            let written = input.value();
+            let start = if written.is_empty() { "" } else { "\n\n" };
+            input.set_cursor_position(end_of(&written), window, cx);
+            input.insert(format!("{start}{text}"), window, cx);
+            input.focus(window, cx);
+        });
+        self.keep_draft(cx);
+        cx.notify();
+    }
+
+    pub(super) fn watch_branch_pull(&mut self, cx: &mut Context<Self>) {
+        let branch = self
+            .current()
+            .and_then(|_| self.panes.git.read(cx).feature_branch())
+            .map(str::to_owned);
+        let folder = self.panes.folder.clone();
+        self.panes.branch_pull.update(cx, |pull, cx| {
+            pull.watch(
+                branch.as_deref().map(|branch| (folder.as_path(), branch)),
+                cx,
+            );
+        });
     }
 
     pub(super) fn toggle_panel(&mut self) {
@@ -431,162 +465,9 @@ impl Shell {
         })
     }
 
-    fn changes_view(&self, width: f32, cx: &Context<Self>) -> AnyElement {
-        let list = self.panes.git.clone();
-        let Some(open) = self.panes.changes.open.as_ref() else {
-            return div()
-                .size_full()
-                .min_h_0()
-                .flex()
-                .flex_col()
-                .child(list)
-                .into_any_element();
-        };
-        let is_narrow = width < CHANGES_NARROW;
-        let list_side = div()
-            .flex()
-            .flex_none()
-            .flex_col()
-            .border_color(theme::divider());
-        div()
-            .size_full()
-            .min_h_0()
-            .flex()
-            .map(|tab| {
-                if is_narrow {
-                    tab.flex_col()
-                        .child(list_side.h(gpui::relative(0.4)).border_b_1().child(list))
-                } else {
-                    let list_width = (width * CHANGES_LIST_SHARE)
-                        .clamp(CHANGES_LIST_NARROWEST, CHANGES_LIST_WIDEST);
-                    tab.child(list_side.w(px(list_width)).border_r_1().child(list))
-                }
-            })
-            .child(self.diff_pane(open, cx))
-            .into_any_element()
-    }
-
-    fn diff_pane(&self, open: &OpenDiff, cx: &Context<Self>) -> Div {
-        let shape = self.panes.changes.shape;
-        let shown = open.shown();
-        let undo = (open.undo == Undo::Offered).then(|| {
-            Self::callback(cx, |shell, hunk, _, cx| {
-                if let Some(open) = &shell.panes.changes.open {
-                    let diff = open.diff.clone();
-                    shell
-                        .panes
-                        .git
-                        .update(cx, |git, cx| git.undo(diff, hunk, cx));
-                }
-            })
-        });
-        let mut under = |_| Vec::new();
-        let review = Review {
-            picked: open.picked(),
-            pick: Self::callback2(cx, |shell, line, extend, _, cx| {
-                if let Some(open) = shell.panes.changes.open.as_mut() {
-                    open.pick(line, extend);
-                }
-                cx.notify();
-            }),
-            undo,
-            show_more: Self::callback(cx, |shell, gap, _, cx| {
-                if let Some(open) = shell.panes.changes.open.as_mut() {
-                    open.show_more(gap);
-                }
-                cx.notify();
-            }),
-            file_length: open.file_length(),
-            under: &mut under,
-        };
-        let scroll = &self.panes.changes.scroll;
-        let content = match shape {
-            Shape::Unified => scroll
-                .over(diff::unified(&shown, &self.code_style, review).scrolling(&scroll.handle)),
-            Shape::SideBySide => {
-                let sides = diff::side_by_side(&shown, &self.code_style, review);
-                scroll.over(Columns::beside(sides.old, sides.new, &scroll.handle))
-            }
-        };
-        div()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .child(self.diff_header(open, shape, cx))
-            .child(content)
-    }
-
-    fn diff_header(&self, open: &OpenDiff, shape: Shape, cx: &Context<Self>) -> Div {
-        let shape_button = |id: &'static str, label: &'static str, target: Shape| {
-            let active = shape == target;
-            div()
-                .id(id)
-                .h(px(24.))
-                .px(px(8.))
-                .flex()
-                .items_center()
-                .rounded(px(6.))
-                .text_size(px(12.))
-                .cursor_pointer()
-                .map(|button| {
-                    if active {
-                        button.bg(theme::on_glass()).text_color(theme::text())
-                    } else {
-                        button.text_color(theme::text_muted())
-                    }
-                })
-                .hover(|style| style.bg(theme::hover()).text_color(theme::text()))
-                .on_click(cx.listener(move |shell, _, _, cx| {
-                    shell.panes.changes.shape = target;
-                    cx.notify();
-                }))
-                .child(label)
-        };
-        let add_to_chat = open.picked().map(|_| {
-            text_button("add-diff-to-chat", "Add to chat").on_click(cx.listener(
-                |shell, _, window, cx| {
-                    if let Some(lines) = shell
-                        .panes
-                        .changes
-                        .open
-                        .as_mut()
-                        .and_then(OpenDiff::take_picked)
-                    {
-                        shell.attach_lines(lines, window, cx);
-                    }
-                },
-            ))
-        });
-        div()
-            .h(px(36.))
-            .flex_none()
-            .px(px(12.))
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .border_b_1()
-            .border_color(theme::divider())
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(12.5))
-                    .text_color(theme::text())
-                    .child(SharedString::from(open.diff.path.as_ref().to_owned())),
-            )
-            .child(diff::counts(&open.diff))
-            .children(add_to_chat)
-            .child(shape_button("diff-unified", "Unified", Shape::Unified))
-            .child(shape_button("diff-split", "Split", Shape::SideBySide))
-            .child(self.panes.changes.open_in.clone())
-    }
-
     fn panel_view(&self, tab: PanelTab, width: f32, cx: &Context<Self>) -> AnyElement {
         match tab {
-            PanelTab::Changes => self.changes_view(width, cx),
+            PanelTab::Changes => self.panes.git.clone().into_any_element(),
             PanelTab::Files => {
                 let git = self.panes.git.read(cx);
                 files_tab::files_tab(
@@ -756,7 +637,11 @@ impl Shell {
         }
     }
 
-    pub(super) fn lay_out_panes(&mut self, window: &mut Window) -> PaneLayout {
+    pub(super) fn lay_out_panes(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> PaneLayout {
         let in_thread = self.current().is_some();
         if !in_thread {
             self.panes.card_motion = Presence::new(false);
@@ -776,6 +661,13 @@ impl Shell {
         let panel_width = f32::from(panel_size(window, self.sidebar_open()).width);
         let last_column = self.panes.last_column;
         let col_width = self.width_of(last_column, panel_width);
+        let changes_width = match self.panes.panel.views {
+            Views::One => col_width,
+            Views::Two => col_width / 2.,
+        };
+        self.panes
+            .git
+            .update(cx, |git, cx| git.set_width(changes_width, cx));
         let covered_right = ((col_width + PANE_GAP * 2.) * column_progress)
             .max((self.panes.card_width + 24.) * card_progress);
         let (left_inset, right_inset) =
@@ -944,6 +836,11 @@ fn column_width(panel_width: f32, (preferred, min_width): (f32, f32), full_width
     } else {
         beside_width
     }
+}
+
+fn end_of(text: &str) -> Position {
+    let last_line = u32::try_from(text.matches('\n').count()).unwrap_or(u32::MAX);
+    Position::new(last_line, u32::MAX)
 }
 
 struct Column {

@@ -300,22 +300,8 @@ fn your_words(
             })
         })
         .collect();
-    div()
-        .flex()
-        .flex_col()
-        .items_end()
-        .gap(px(6.))
-        .when(!sent.is_empty(), |bubble| {
-            bubble.child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .justify_end()
-                    .gap(px(6.))
-                    .children(sent),
-            )
-        })
-        .child(frosted(
+    let words = (!text.trim().is_empty()).then(|| {
+        frosted(
             BUBBLE_RADIUS,
             div()
                 .debug_selector(move || format!("words-{}-{}", at.0, at.1))
@@ -331,7 +317,24 @@ fn your_words(
                 .child(theme::on_card(|| {
                     markdown::as_typed(text, scaled(BUBBLE_TEXT), at, scope)
                 })),
-        ))
+        )
+    });
+    div()
+        .flex()
+        .flex_col()
+        .items_end()
+        .gap(px(6.))
+        .when(!sent.is_empty(), |bubble| {
+            bubble.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .justify_end()
+                    .gap(px(6.))
+                    .children(sent),
+            )
+        })
+        .children(words)
 }
 
 fn sent_file(name: &SharedString) -> AnyElement {

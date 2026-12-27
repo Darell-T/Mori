@@ -192,6 +192,7 @@ impl Shell {
         batch: Vec<Followed>,
         cx: &mut Context<Self>,
     ) {
+        self.follow_edits(id, &batch, cx);
         let Some(thread) = self.thread_mut(id) else {
             return;
         };

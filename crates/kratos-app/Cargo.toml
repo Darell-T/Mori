@@ -16,6 +16,7 @@ gpui-base.workspace = true
 gpui_platform.workspace = true
 image.workspace = true
 kratos-api-client.workspace = true
+kratos-process.workspace = true
 kratos-protocol.workspace = true
 pulldown-cmark.workspace = true
 reqwest_client.workspace = true

@@ -8,7 +8,8 @@ mod view;
 
 pub(crate) use more_lines::{Gap, MoreLines};
 pub(crate) use view::{
-    PickLine, Review, Shape, counts, line_counts, line_number, read_only, side_by_side, unified,
+    Inline, PickLine, Review, Shape, counts, line_counts, line_number, read_only, side_by_side,
+    unified,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]

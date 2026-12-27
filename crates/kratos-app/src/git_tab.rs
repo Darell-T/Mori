@@ -1,40 +1,127 @@
-use std::{collections::HashSet, path::PathBuf, time::Duration};
-
-use gpui::prelude::FluentBuilder as _;
-use gpui::{
-    AnyElement, AppContext as _, Context, Div, Entity, EventEmitter, InteractiveElement,
-    IntoElement, ParentElement, Render, SharedString, Stateful, StatefulInteractiveElement, Styled,
-    Task, Window, div, px,
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    time::Duration,
 };
-use gpui_base::{Textarea, input::TextareaState};
+
+use gpui::{AppContext as _, Context, Entity, EventEmitter, SharedString, Task, Window};
+use gpui_base::input::TextareaState;
 
 use crate::{
-    assets::Icon,
+    attached,
     cli::CommandError,
-    composer,
-    diff::{self, Diff},
-    empty_state::notice,
-    file_icon::FileIcon,
+    code::CodeStyle,
+    diff::{Diff, Shape},
     git::{self, Branch, Change, ChangedFile, Head, Scope, Snapshot},
-    pulls, theme,
-    ui::{list_row, name, note},
+    motion::Glide,
+    open_in::OpenIn,
+    pulls,
+    refresh::Refresh,
+    ui,
 };
 
+mod comments;
+mod open_change;
 #[cfg(test)]
 mod tests;
+mod unfinished_comment;
+mod view;
 
-const WATCH_EVERY: Duration = Duration::from_secs(3);
+use comments::{Comment, Comments};
+use open_change::{OpenChange, Undo};
+use unfinished_comment::{UnfinishedComment, UnfinishedComments};
+use view::Size;
 
 pub(crate) struct GitTab {
-    project: PathBuf,
+    project: ProjectChanges,
+    unfinished_elsewhere: HashMap<PathBuf, Unfinished>,
     scope: Scope,
-    read: Reading,
-    flipped: HashSet<String>,
-    selected: Option<String>,
-    message: Entity<TextareaState>,
-    activity: Activity,
-    reading: Refresh,
+    shape: Shape,
+    comments: Comments,
+    style: CodeStyle,
+    open_in: Entity<OpenIn>,
+    scroll: Glide,
+    size: Size,
     watching: Watch,
+}
+
+struct ProjectChanges {
+    folder: PathBuf,
+    read: Reading,
+    reading: Refresh,
+    open: Option<OpenChange>,
+    unfinished: Unfinished,
+}
+
+struct Unfinished {
+    commit: CommitForm,
+    comments: HashMap<String, UnfinishedComments>,
+}
+
+struct CommitForm {
+    message: Entity<TextareaState>,
+    ticks: HashMap<String, Tick>,
+    activity: Activity,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tick {
+    Included,
+    LeftOut,
+}
+
+impl ProjectChanges {
+    fn unread(folder: PathBuf, unfinished: Unfinished) -> Self {
+        Self {
+            folder,
+            read: Reading::Loading,
+            reading: Refresh::Idle,
+            open: None,
+            unfinished,
+        }
+    }
+}
+
+impl Unfinished {
+    fn new(window: &mut Window, cx: &mut Context<GitTab>) -> Self {
+        Self {
+            commit: CommitForm::new(window, cx),
+            comments: HashMap::new(),
+        }
+    }
+
+    fn is_worth_keeping(&self, cx: &Context<GitTab>) -> bool {
+        self.commit.is_unfinished(cx) || !self.comments.is_empty()
+    }
+
+    fn forget_blank_comments(&mut self, except: Option<&str>, cx: &Context<GitTab>) {
+        self.comments
+            .retain(|path, comment| except == Some(path) || !comment.is_blank(cx));
+    }
+}
+
+impl CommitForm {
+    fn new(window: &mut Window, cx: &mut Context<GitTab>) -> Self {
+        Self {
+            message: cx.new(|cx| ui::textarea((1, 4), "Say what changed", window, cx)),
+            ticks: HashMap::new(),
+            activity: Activity::Idle,
+        }
+    }
+
+    fn is_unfinished(&self, cx: &Context<GitTab>) -> bool {
+        self.activity.is_busy()
+            || !self.ticks.is_empty()
+            || !self.message.read(cx).value().is_empty()
+    }
+
+    fn clear_if_unchanged(&self, submitted: &str, window: &mut Window, cx: &mut Context<GitTab>) {
+        self.message.update(cx, |message, cx| {
+            if message.value().trim() == submitted {
+                message.set_value("", window, cx);
+            }
+        });
+    }
 }
 
 enum Reading {
@@ -51,8 +138,20 @@ enum Doing {
     CreatePr,
 }
 
+impl Doing {
+    fn id(self) -> &'static str {
+        match self {
+            Self::Commit => "commit",
+            Self::CommitAndPush => "commit-and-push",
+            Self::Push => "push",
+            Self::CreatePr => "create-pr",
+        }
+    }
+}
+
 enum Said {
     Done(SharedString),
+    CommittedButNotPushed(SharedString),
     Failed(SharedString),
     Opened(SharedString),
 }
@@ -64,6 +163,16 @@ enum Activity {
     Running(Doing),
     Undoing,
     Done(Said),
+}
+
+impl Said {
+    fn is_commit_saved(&self, doing: Doing) -> bool {
+        match self {
+            Self::Done(_) => matches!(doing, Doing::Commit | Doing::CommitAndPush),
+            Self::CommittedButNotPushed(_) => true,
+            Self::Failed(_) | Self::Opened(_) => false,
+        }
+    }
 }
 
 impl Activity {
@@ -87,117 +196,203 @@ impl Activity {
 }
 
 #[derive(Default)]
-enum Refresh {
-    #[default]
-    Idle,
-    Running {
-        _task: Task<()>,
-    },
-}
-
-#[derive(Default)]
 enum Watch {
     #[default]
     Off,
     On {
+        pace: Pace,
         _task: Task<()>,
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Pace {
+    Closely,
+    Slowly,
+}
+
+impl Pace {
+    fn every(self) -> Duration {
+        match self {
+            Self::Closely => Duration::from_secs(3),
+            Self::Slowly => Duration::from_secs(10),
+        }
+    }
+}
+
 pub(crate) enum GitEvent {
-    Open { diff: Diff, undoable: bool },
-    Changed { diff: Diff, undoable: bool },
-    Gone(SharedString),
+    Send(String),
+    Attach {
+        lines: SharedString,
+        words: Option<SharedString>,
+    },
 }
 
 impl EventEmitter<GitEvent> for GitTab {}
 
 impl GitTab {
-    pub(crate) fn new(project: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let message = cx.new(|cx| {
-            let mut state = TextareaState::new(window, cx)
-                .auto_grow(1, 4)
-                .placeholder("Message");
-            state.set_editor_style(composer::editor_style());
-            state
-        });
+    pub(crate) fn new(
+        project: PathBuf,
+        style: &CodeStyle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         Self {
-            project,
+            project: ProjectChanges::unread(project, Unfinished::new(window, cx)),
+            unfinished_elsewhere: HashMap::new(),
             scope: Scope::default(),
-            read: Reading::Loading,
-            flipped: HashSet::new(),
-            selected: None,
-            message,
-            activity: Activity::default(),
-            reading: Refresh::default(),
+            shape: Shape::default(),
+            comments: Comments::default(),
+            style: style.clone(),
+            open_in: cx.new(|_| OpenIn::new()),
+            scroll: Glide::new(),
+            size: Size { width: 0. },
             watching: Watch::default(),
         }
     }
 
-    pub(crate) fn set_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
-        self.project = folder;
-        self.read = Reading::Loading;
-        self.flipped.clear();
-        self.selected = None;
-        if matches!(self.activity, Activity::Done(_)) {
-            self.activity = Activity::Idle;
+    pub(crate) fn set_folder(
+        &mut self,
+        folder: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let unfinished = self
+            .unfinished_elsewhere
+            .remove(&folder)
+            .unwrap_or_else(|| Unfinished::new(window, cx));
+        let arriving = ProjectChanges::unread(folder, unfinished);
+        let left = std::mem::replace(&mut self.project, arriving);
+        let mut unfinished = left.unfinished;
+        if matches!(unfinished.commit.activity, Activity::Done(_)) {
+            unfinished.commit.activity = Activity::Idle;
         }
-        self.reading = Refresh::Idle;
+        unfinished.forget_blank_comments(None, cx);
+        if unfinished.is_worth_keeping(cx) {
+            self.unfinished_elsewhere.insert(left.folder, unfinished);
+        }
         if matches!(self.watching, Watch::On { .. }) {
             self.refresh(cx);
         }
         cx.notify();
     }
 
+    fn commit_in(&mut self, folder: &Path) -> Option<&mut CommitForm> {
+        if self.project.folder == folder {
+            Some(&mut self.project.unfinished.commit)
+        } else {
+            let unfinished = self.unfinished_elsewhere.get_mut(folder)?;
+            Some(&mut unfinished.commit)
+        }
+    }
+
+    fn finish(&mut self, folder: &Path, activity: Activity, cx: &mut Context<Self>) {
+        if let Some(commit) = self.commit_in(folder) {
+            commit.activity = activity;
+        }
+        if self.project.folder == folder {
+            self.refresh(cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_style(&mut self, style: &CodeStyle) {
+        self.style = style.clone();
+    }
+
+    pub(crate) fn set_width(&mut self, width: f32, cx: &mut Context<Self>) {
+        let size = Size { width };
+        if self.size != size {
+            self.size = size;
+            cx.notify();
+        }
+    }
+
     pub(crate) fn count(&self) -> Option<usize> {
-        match &self.read {
-            Reading::Read(snapshot) => Some(snapshot.status.files.len()),
+        self.snapshot().map(|snapshot| snapshot.status.files.len())
+    }
+
+    fn snapshot(&self) -> Option<&Snapshot> {
+        match &self.project.read {
+            Reading::Read(snapshot) => Some(snapshot),
             Reading::Loading | Reading::Failed(_) => None,
         }
     }
 
-    pub(crate) fn counts_of(&self, path: &str) -> Option<&Diff> {
-        let Reading::Read(snapshot) = &self.read else {
-            return None;
-        };
-        snapshot.diffs.iter().find(|diff| diff.path == path)
+    #[expect(dead_code, reason = "session card reads the current branch next")]
+    pub(crate) fn branch(&self) -> Option<&Branch> {
+        self.snapshot().map(|snapshot| &snapshot.status.branch)
     }
 
-    pub(crate) fn watch(&mut self, wanted: bool, cx: &mut Context<Self>) {
-        if !wanted {
+    pub(crate) fn feature_branch(&self) -> Option<&str> {
+        let snapshot = self.snapshot()?;
+        match &snapshot.status.branch.head {
+            Head::Branch(name) if is_feature_branch(&snapshot.status.branch, snapshot.base()) => {
+                Some(name)
+            }
+            Head::Branch(_) | Head::Detached => None,
+        }
+    }
+
+    #[expect(dead_code, reason = "session card reads diff line totals next")]
+    pub(crate) fn lines_changed(&self) -> (u32, u32) {
+        let files = self
+            .snapshot()
+            .map_or(&[][..], |snapshot| &snapshot.status.files);
+        files.iter().fold((0, 0), |(added, removed), file| {
+            (added + file.added, removed + file.removed)
+        })
+    }
+
+    pub(crate) fn watch(&mut self, wanted: Option<Pace>, cx: &mut Context<Self>) {
+        let Some(pace) = wanted else {
             self.watching = Watch::Off;
             return;
-        }
-        if matches!(self.watching, Watch::On { .. }) {
+        };
+        if matches!(self.watching, Watch::On { pace: now, .. } if now == pace) {
             return;
         }
         self.watching = Watch::On {
+            pace,
             _task: cx.spawn(async move |tab, cx| {
                 loop {
                     let read = tab.update(cx, |tab, cx| {
-                        if matches!(tab.reading, Refresh::Idle) {
+                        if matches!(tab.project.reading, Refresh::Idle) {
                             tab.refresh(cx);
                         }
                     });
                     if read.is_err() {
                         break;
                     }
-                    cx.background_executor().timer(WATCH_EVERY).await;
+                    cx.background_executor().timer(pace.every()).await;
                 }
             }),
         };
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        let (folder, scope) = (self.project.clone(), self.scope);
-        self.reading = Refresh::Running {
+        self.read_then(None, cx);
+    }
+
+    pub(crate) fn follow_edit(&mut self, path: String, cx: &mut Context<Self>) {
+        self.read_then(Some(path), cx);
+    }
+
+    fn read_then(&mut self, opens: Option<String>, cx: &mut Context<Self>) {
+        let (folder, scope) = (self.project.folder.clone(), self.scope);
+        self.project.reading = Refresh::Running {
             _task: cx.spawn(async move |tab, cx| {
                 let read = cx
                     .background_spawn(async move { git::snapshot(&folder, scope) })
                     .await;
                 tab.update(cx, |tab, cx| {
-                    tab.reading = Refresh::Idle;
+                    tab.project.reading = Refresh::Idle;
                     tab.settle(read, cx);
+                    if let Some(path) = opens
+                        && !tab.is_choosing_lines()
+                    {
+                        tab.open(&path, cx);
+                    }
                 })
                 .ok();
             }),
@@ -208,76 +403,187 @@ impl GitTab {
         let snapshot = match read {
             Ok(snapshot) => snapshot,
             Err(error) => {
-                self.read = Reading::Failed(why(&error).into());
+                self.project.read = Reading::Failed(why(&error).into());
                 cx.notify();
                 return;
             }
         };
-        if matches!(&self.read, Reading::Read(old) if *old == snapshot) {
+        if matches!(&self.project.read, Reading::Read(old) if *old == snapshot) {
             return;
         }
-        let before = self.selected.as_deref().and_then(|path| self.diff_of(path));
-        self.read = Reading::Read(snapshot);
-        if let Some(path) = self.selected.clone() {
-            match self.diff_of(&path) {
-                Some((diff, undoable)) if before.as_ref() != Some(&(diff.clone(), undoable)) => {
-                    cx.emit(GitEvent::Changed { diff, undoable });
-                }
-                Some(_) => {}
-                None => {
-                    self.selected = None;
-                    cx.emit(GitEvent::Gone(path.into()));
-                }
-            }
-        }
+        self.project.unfinished.commit.ticks.retain(|path, _| {
+            let mut files = snapshot.status.files.iter();
+            files.any(|file| file.path == *path)
+        });
+        self.project.read = Reading::Read(snapshot);
+        self.keep_open_change();
+        let open = self.project.open.as_ref().map(|open| &*open.diff.path);
+        self.project.unfinished.forget_blank_comments(open, cx);
+        self.aim_editor(cx);
         cx.notify();
     }
 
-    fn diff_of(&self, path: &str) -> Option<(Diff, bool)> {
-        let Reading::Read(snapshot) = &self.read else {
-            return None;
-        };
+    fn aim_editor(&self, cx: &mut Context<Self>) {
+        if let Some(open) = &self.project.open {
+            let target = self.project.folder.join(open.diff.path.as_ref());
+            let line = open.diff.first_change();
+            self.open_in
+                .update(cx, |open_in, _| open_in.aim(target, line));
+        }
+    }
+
+    fn keep_open_change(&mut self) {
+        let path = self.open_path().map(str::to_owned);
+        let found = path.and_then(|path| self.change_to(&path));
+        match found.or_else(|| self.first_change()) {
+            Some(found) => match &mut self.project.open {
+                Some(open) if open.diff.path == found.diff.path => open.refresh(found),
+                open => *open = Some(found),
+            },
+            None => self.project.open = None,
+        }
+    }
+
+    fn first_change(&self) -> Option<OpenChange> {
+        let first = self.snapshot()?.diffs.first()?.path.to_string();
+        self.scroll.jump_to(0.);
+        self.change_to(&first)
+    }
+
+    fn change_to(&self, path: &str) -> Option<OpenChange> {
+        let snapshot = self.snapshot()?;
         let diff = snapshot.diffs.iter().find(|diff| diff.path == path)?;
         let tracked = snapshot.status.files.iter().any(|file| {
             file.path == path && !matches!(file.change, Change::Added | Change::Untracked)
         });
-        Some((diff.clone(), self.scope == Scope::Uncommitted && tracked))
+        let undo = if self.scope == Scope::Uncommitted && tracked {
+            Undo::Offered
+        } else {
+            Undo::Unavailable
+        };
+        Some(OpenChange::new(diff.clone(), undo, &self.project.folder))
     }
 
-    fn open(&mut self, path: String, cx: &mut Context<Self>) {
-        if let Some((diff, undoable)) = self.diff_of(&path) {
-            self.selected = Some(path);
-            cx.emit(GitEvent::Open { diff, undoable });
-            cx.notify();
-        }
+    pub(crate) fn open_path(&self) -> Option<&str> {
+        self.project
+            .open
+            .as_ref()
+            .map(|open| open.diff.path.as_ref())
     }
 
-    fn tick(&mut self, path: String, cx: &mut Context<Self>) {
-        if !self.flipped.remove(&path) {
-            self.flipped.insert(path);
+    pub(crate) fn is_unreadable(&self) -> bool {
+        matches!(self.project.read, Reading::Failed(_))
+    }
+
+    pub(crate) fn counts_of(&self, path: &str) -> Option<&Diff> {
+        self.snapshot()?.diffs.iter().find(|diff| diff.path == path)
+    }
+
+    fn is_choosing_lines(&self) -> bool {
+        self.unfinished_comment().is_some()
+    }
+
+    fn unfinished_comment(&self) -> Option<&UnfinishedComment> {
+        let comments = &self.project.unfinished.comments;
+        comments.get(self.open_path()?)?.open()
+    }
+
+    fn open(&mut self, path: &str, cx: &mut Context<Self>) {
+        let Some(open) = self.change_to(path) else {
+            return;
+        };
+        self.project.open = Some(open);
+        self.project.unfinished.forget_blank_comments(None, cx);
+        self.aim_editor(cx);
+        self.scroll.jump_to(0.);
+        cx.notify();
+    }
+
+    fn pick(&mut self, line: u32, extend: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.open_path().map(str::to_owned) else {
+            return;
+        };
+        let comments = self.project.unfinished.comments.entry(path).or_default();
+        if extend {
+            comments.pick_up_to(line, window, cx);
+        } else {
+            comments.pick(line, window, cx);
         }
+        if let Some(open) = comments.open() {
+            open.text.update(cx, |text, cx| text.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    fn add_comment(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.open_path().map(str::to_owned) else {
+            return;
+        };
+        let Some((lines, text)) = self
+            .unfinished_comment()
+            .and_then(|comment| Some((comment.lines(), comment.words(cx)?)))
+        else {
+            return;
+        };
+        if let Some(comments) = self.project.unfinished.comments.get_mut(&path) {
+            comments.take_open();
+        }
+        self.comments
+            .add(&self.project.folder, Comment { path, lines, text });
+        cx.notify();
+    }
+
+    fn send_comments(&mut self, cx: &mut Context<Self>) {
+        if let Some(message) = self.comments.take_message(&self.project.folder) {
+            cx.emit(GitEvent::Send(message));
+        }
+        cx.notify();
+    }
+
+    fn attach_lines(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.open_path().map(str::to_owned) else {
+            return;
+        };
+        if let Some(comments) = self.project.unfinished.comments.get_mut(&path)
+            && let Some(comment) = comments.take_open()
+        {
+            let (first, last) = comment.lines();
+            cx.emit(GitEvent::Attach {
+                lines: attached::lines(&path, first, last),
+                words: comment.words(cx),
+            });
+        }
+        cx.notify();
+    }
+
+    fn set_tick(&mut self, path: String, tick: Tick, cx: &mut Context<Self>) {
+        self.project.unfinished.commit.ticks.insert(path, tick);
         cx.notify();
     }
 
     fn set_scope(&mut self, scope: Scope, cx: &mut Context<Self>) {
         if scope != self.scope {
             self.scope = scope;
-            self.read = Reading::Loading;
+            self.project.read = Reading::Loading;
             self.refresh(cx);
             cx.notify();
         }
     }
 
     fn ticked(&self, file: &ChangedFile) -> bool {
-        (file.change != Change::Untracked) != self.flipped.contains(&file.path)
+        match self.project.unfinished.commit.ticks.get(&file.path) {
+            Some(tick) => *tick == Tick::Included,
+            None => file.change != Change::Untracked,
+        }
     }
 
-    fn chosen(&self, snapshot: &Snapshot) -> Vec<String> {
-        snapshot
-            .status
-            .files
-            .iter()
-            .filter(|file| self.ticked(file))
+    fn ticked_files<'a>(&'a self, snapshot: &'a Snapshot) -> impl Iterator<Item = &'a ChangedFile> {
+        let files = snapshot.status.files.iter();
+        files.filter(|file| self.ticked(file))
+    }
+
+    fn commit_paths(&self, snapshot: &Snapshot) -> Vec<String> {
+        self.ticked_files(snapshot)
             .flat_map(|file| match &file.change {
                 Change::Renamed { from } => vec![file.path.clone(), from.clone()],
                 _ => vec![file.path.clone()],
@@ -286,60 +592,72 @@ impl GitTab {
     }
 
     fn run(&mut self, doing: Doing, window: &mut Window, cx: &mut Context<Self>) {
-        let Reading::Read(snapshot) = &self.read else {
+        let Reading::Read(snapshot) = &self.project.read else {
             return;
         };
-        if self.activity.is_busy() {
+        if self.project.unfinished.commit.activity.is_busy() {
             return;
         }
-        let message = self.message.read(cx).value().trim().to_owned();
+        let message = self
+            .project
+            .unfinished
+            .commit
+            .message
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
         if matches!(doing, Doing::Commit | Doing::CommitAndPush) && message.is_empty() {
-            self.activity = Activity::Done(Said::Failed("Write a message first.".into()));
+            self.project.unfinished.commit.activity =
+                Activity::Done(Said::Failed("Write a message first.".into()));
             cx.notify();
             return;
         }
+        let folder = self.project.folder.clone();
         let job = Job {
             doing,
-            folder: self.project.clone(),
-            paths: self.chosen(snapshot),
-            message,
+            folder: folder.clone(),
+            paths: self.commit_paths(snapshot),
+            message: message.clone(),
             branch: snapshot.status.branch.clone(),
         };
-        self.activity = Activity::Running(doing);
+        self.project.unfinished.commit.activity = Activity::Running(doing);
         cx.notify();
         cx.spawn_in(window, async move |tab, cx| {
             let said = cx.background_spawn(async move { job.perform() }).await;
             tab.update_in(cx, |tab, window, cx| {
-                if matches!(said, Said::Done(_))
-                    && matches!(doing, Doing::Commit | Doing::CommitAndPush)
+                if said.is_commit_saved(doing)
+                    && let Some(commit) = tab.commit_in(&folder)
                 {
-                    tab.message
-                        .update(cx, |message, cx| message.set_value("", window, cx));
+                    commit.clear_if_unchanged(&message, window, cx);
                 }
-                tab.activity = Activity::Done(said);
-                tab.refresh(cx);
+                tab.finish(&folder, Activity::Done(said), cx);
             })
             .ok();
         })
         .detach();
     }
 
-    pub(crate) fn undo(&mut self, diff: Diff, hunk: usize, cx: &mut Context<Self>) {
-        if self.activity.is_busy() {
+    fn undo_change(&mut self, hunk: usize, cx: &mut Context<Self>) {
+        let Some(diff) = self.project.open.as_ref().map(|open| open.diff.clone()) else {
+            return;
+        };
+        if self.project.unfinished.commit.activity.is_busy() {
             return;
         }
-        self.activity = Activity::Undoing;
-        let folder = self.project.clone();
+        self.project.unfinished.commit.activity = Activity::Undoing;
+        let folder = self.project.folder.clone();
+        let undone_in = folder.clone();
         cx.spawn(async move |tab, cx| {
             let undone = cx
-                .background_spawn(async move { git::undo(&folder, &diff, hunk) })
+                .background_spawn(async move { git::undo(&undone_in, &diff, hunk) })
                 .await;
             tab.update(cx, |tab, cx| {
-                tab.activity = match undone {
+                let activity = match undone {
                     Ok(()) => Activity::Idle,
                     Err(error) => Activity::Done(Said::Failed(why(&error).into())),
                 };
-                tab.refresh(cx);
+                tab.finish(&folder, activity, cx);
             })
             .ok();
         })
@@ -363,9 +681,12 @@ impl Job {
             Doing::Commit => {
                 git::commit(folder, &paths, &self.message).map(|()| Said::Done("Committed.".into()))
             }
-            Doing::CommitAndPush => git::commit(folder, &paths, &self.message)
-                .and_then(|()| git::push(folder, &self.branch))
-                .map(|()| Said::Done("Committed and pushed.".into())),
+            Doing::CommitAndPush => git::commit(folder, &paths, &self.message).map(|()| {
+                match git::push(folder, &self.branch) {
+                    Ok(()) => Said::Done("Committed and pushed.".into()),
+                    Err(error) => Said::CommittedButNotPushed(why(&error).into()),
+                }
+            }),
             Doing::Push => git::push(folder, &self.branch).map(|()| Said::Done("Pushed.".into())),
             Doing::CreatePr => self.open_pull(),
         };
@@ -391,341 +712,9 @@ fn why(error: &CommandError) -> String {
     pulls::explain(error)
 }
 
-impl Render for GitTab {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut list = div()
-            .id("changes")
-            .flex_1()
-            .min_h_0()
-            .px(px(6.))
-            .pb(px(8.))
-            .flex()
-            .flex_col()
-            .overflow_y_scroll()
-            .children(self.rows(cx));
-        list.style().restrict_scroll_to_axis = Some(true);
-        div()
-            .size_full()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .child(self.top(cx))
-            .child(list)
-            .children(self.actions(cx))
-    }
-}
-
-impl GitTab {
-    fn top(&self, cx: &mut Context<Self>) -> Div {
-        let branch = match &self.read {
-            Reading::Read(snapshot) => Some(&snapshot.status.branch),
-            Reading::Loading | Reading::Failed(_) => None,
-        };
-        let head: SharedString = match branch.map(|branch| &branch.head) {
-            Some(Head::Branch(name)) => name.clone().into(),
-            Some(Head::Detached) => "No branch".into(),
-            None => "".into(),
-        };
-        let distance = branch
-            .filter(|branch| branch.ahead + branch.behind > 0)
-            .map(|branch| format!("↑{} ↓{}", branch.ahead, branch.behind));
-        div()
-            .flex_none()
-            .px(px(10.))
-            .pt(px(8.))
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .child(
-                div()
-                    .h(px(28.))
-                    .flex()
-                    .items_center()
-                    .gap(px(7.))
-                    .text_size(px(12.5))
-                    .child(Icon::BRANCH.render(14., theme::text_muted()))
-                    .child(name(head).text_color(theme::text()))
-                    .children(distance.map(|distance| {
-                        div()
-                            .flex_none()
-                            .font_family(theme::MONO_FONT)
-                            .text_size(px(11.))
-                            .text_color(theme::text_muted())
-                            .child(distance)
-                    }))
-                    .child(
-                        small_button("reread", Icon::RETRY)
-                            .on_click(cx.listener(|tab, _, _, cx| tab.refresh(cx))),
-                    ),
-            )
-            .child(self.scopes(cx))
-    }
-
-    fn scopes(&self, cx: &mut Context<Self>) -> Div {
-        let option = |scope: Scope, label: &'static str| {
-            let chosen = scope == self.scope;
-            div()
-                .id(label)
-                .flex_1()
-                .h(px(24.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(6.))
-                .text_size(px(12.))
-                .cursor_pointer()
-                .map(|option| {
-                    if chosen {
-                        option.bg(theme::hover()).text_color(theme::text())
-                    } else {
-                        option
-                            .text_color(theme::text_muted())
-                            .hover(|style| style.text_color(theme::text()))
-                    }
-                })
-                .on_click(cx.listener(move |tab, _, _, cx| tab.set_scope(scope, cx)))
-                .child(label)
-        };
-        div()
-            .p(px(2.))
-            .flex()
-            .gap(px(2.))
-            .rounded(px(8.))
-            .bg(theme::on_glass())
-            .child(option(Scope::Uncommitted, "Uncommitted"))
-            .child(option(Scope::Branch, "Branch"))
-    }
-
-    fn rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let snapshot = match &self.read {
-            Reading::Loading => return vec![note("Reading git…").into_any_element()],
-            Reading::Failed(why) => {
-                return vec![notice("Can't show changes", why.clone()).into_any_element()];
-            }
-            Reading::Read(snapshot) => snapshot,
-        };
-        let mut rows = vec![self.heading(snapshot).into_any_element()];
-        rows.extend(
-            snapshot
-                .diffs
-                .iter()
-                .enumerate()
-                .map(|row| self.file_row(row, snapshot, cx)),
-        );
-        rows
-    }
-
-    fn heading(&self, snapshot: &Snapshot) -> Div {
-        let count = snapshot.diffs.len();
-        let text: SharedString = match (self.scope, snapshot.base()) {
-            (Scope::Uncommitted, _) if count == 0 => "Nothing to commit".into(),
-            (Scope::Uncommitted, _) => format!("{count} changed").into(),
-            (Scope::Branch, Some(base)) => format!("{count} changed since {base}").into(),
-            (Scope::Branch, None) => "No main branch to compare with".into(),
-        };
-        div()
-            .h(px(26.))
-            .mt(px(4.))
-            .px(px(10.))
-            .flex()
-            .items_center()
-            .text_size(px(11.5))
-            .text_color(theme::text_muted())
-            .child(text)
-    }
-
-    fn file_row(
-        &self,
-        (index, diff): (usize, &Diff),
-        snapshot: &Snapshot,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let path = diff.path.to_string();
-        let file_name = path.rsplit('/').next().unwrap_or(&path).to_owned();
-        let selected = self.selected.as_deref() == Some(path.as_str());
-        let ticks = self.scope == Scope::Uncommitted;
-        let ticked = snapshot
-            .status
-            .files
-            .iter()
-            .any(|file| file.path == path && self.ticked(file));
-        let (open, tick) = (path.clone(), path.clone());
-        list_row(("changed", index), selected)
-            .pl(px(10.))
-            .on_click(cx.listener(move |tab, _, _, cx| tab.open(open.clone(), cx)))
-            .when(ticks, |row| {
-                row.child(checkbox(("tick", index), ticked).on_click(cx.listener(
-                    move |tab, _, _, cx| {
-                        cx.stop_propagation();
-                        tab.tick(tick.clone(), cx);
-                    },
-                )))
-            })
-            .child(FileIcon::file(&file_name).render(15.))
-            .child(name(file_name.into()))
-            .child(diff::counts(diff).text_size(px(11.)))
-            .into_any_element()
-    }
-
-    fn actions(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let Reading::Read(snapshot) = &self.read else {
-            return None;
-        };
-        let commits = self.scope == Scope::Uncommitted && !snapshot.status.files.is_empty();
-        let branch = &snapshot.status.branch;
-        let pushes =
-            !commits && (branch.ahead > 0 || branch.upstream.is_none()) && snapshot.is_committed();
-        let pulls = feature_branch(branch, snapshot.base());
-        let chosen = self.chosen(snapshot).len();
-        let button = |doing: Doing, label: SharedString, main: bool| {
-            action_button(doing, label, main, self.activity.running())
-                .on_click(cx.listener(move |tab, _, window, cx| tab.run(doing, window, cx)))
-        };
-        Some(
-            div()
-                .flex_none()
-                .p(px(10.))
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .border_t_1()
-                .border_color(theme::ink(0.06))
-                .when(commits, |box_| {
-                    box_.child(
-                        div()
-                            .px(px(9.))
-                            .py(px(6.))
-                            .rounded(px(8.))
-                            .bg(theme::on_glass())
-                            .text_size(px(12.5))
-                            .child(Textarea::new(&self.message)),
-                    )
-                })
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap(px(6.))
-                        .when(commits, |row| {
-                            row.child(button(
-                                Doing::Commit,
-                                format!("Commit {chosen}").into(),
-                                true,
-                            ))
-                            .child(button(
-                                Doing::CommitAndPush,
-                                "Commit and push".into(),
-                                false,
-                            ))
-                        })
-                        .when(pushes, |row| {
-                            row.child(button(Doing::Push, "Push".into(), !commits))
-                        })
-                        .when(pulls, |row| {
-                            row.child(button(Doing::CreatePr, "Create PR".into(), false))
-                        }),
-                )
-                .children(self.activity.said().map(|said| said_line(said, cx))),
-        )
-    }
-}
-
-fn feature_branch(branch: &Branch, base: Option<&str>) -> bool {
+fn is_feature_branch(branch: &Branch, base: Option<&str>) -> bool {
     match (&branch.head, base) {
-        (Head::Branch(name), Some(base)) => base.rsplit('/').next() != Some(name.as_str()),
+        (Head::Branch(name), Some(base)) => base.strip_prefix("origin/").unwrap_or(base) != name,
         (Head::Branch(_), None) | (Head::Detached, _) => false,
     }
-}
-
-fn said_line(said: &Said, cx: &mut Context<GitTab>) -> AnyElement {
-    match said {
-        Said::Done(text) => message(text.clone(), theme::text_muted()),
-        Said::Failed(text) => message(text.clone(), theme::coral()),
-        Said::Opened(address) => {
-            let open = address.clone();
-            div()
-                .id("opened-pull")
-                .text_size(px(12.))
-                .text_color(theme::accent())
-                .cursor_pointer()
-                .hover(|style| style.underline())
-                .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&open)))
-                .child(format!("Opened {address}"))
-                .into_any_element()
-        }
-    }
-}
-
-fn message(text: SharedString, color: gpui::Rgba) -> AnyElement {
-    div()
-        .px(px(4.))
-        .text_size(px(12.))
-        .text_color(color)
-        .child(text)
-        .into_any_element()
-}
-
-fn action_button(
-    doing: Doing,
-    label: SharedString,
-    main: bool,
-    busy: Option<Doing>,
-) -> Stateful<Div> {
-    let running = busy == Some(doing);
-    div()
-        .id(label.clone())
-        .h(px(28.))
-        .px(px(11.))
-        .flex()
-        .flex_none()
-        .items_center()
-        .rounded(px(7.))
-        .text_size(px(12.))
-        .cursor_pointer()
-        .map(|button| {
-            if main {
-                button
-                    .bg(theme::with_alpha(theme::accent(), 0.28))
-                    .text_color(theme::text())
-                    .hover(|style| style.bg(theme::with_alpha(theme::accent(), 0.4)))
-            } else {
-                button
-                    .bg(theme::on_glass())
-                    .text_color(theme::text_soft())
-                    .hover(|style| style.bg(theme::hover()).text_color(theme::text()))
-            }
-        })
-        .when(busy.is_some() && !running, |button| button.opacity(0.5))
-        .child(if running { "Working…".into() } else { label })
-}
-
-fn checkbox(id: (&'static str, usize), ticked: bool) -> Stateful<Div> {
-    div()
-        .id(id)
-        .size(px(14.))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(4.))
-        .border_1()
-        .border_color(theme::ink(0.25))
-        .when(ticked, |box_| {
-            box_.bg(theme::with_alpha(theme::accent(), 0.5))
-                .child(Icon::CHECK.render(10., theme::text()))
-        })
-}
-
-fn small_button(id: &'static str, icon: Icon) -> Stateful<Div> {
-    div()
-        .id(id)
-        .size(px(24.))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(6.))
-        .cursor_pointer()
-        .hover(|style| style.bg(theme::hover()))
-        .child(icon.render(13., theme::text_muted()))
 }

@@ -1,10 +1,11 @@
 use std::{cell::RefCell, fs, path::Path, rc::Rc};
 
-use gpui::{Entity, TestAppContext, VisualTestContext};
+use gpui::{Context, Entity, Modifiers, TestAppContext, VisualTestContext, Window};
 
-use super::{Doing, GitEvent, GitTab, Reading, feature_branch};
+use super::{Doing, GitEvent, GitTab, Pace, Reading, Said, Tick, Undo, is_feature_branch};
 use crate::cli::run;
 use crate::git::{Branch, Head};
+use crate::zed;
 
 fn git(folder: &Path, args: &[&str]) -> String {
     run("git", folder, args).expect("git runs")
@@ -28,33 +29,45 @@ fn repo() -> tempfile::TempDir {
     folder
 }
 
-type Heard = Rc<RefCell<Vec<(String, bool)>>>;
+type Sent = Rc<RefCell<Vec<String>>>;
 
 fn open<'a>(
     folder: &Path,
     cx: &'a mut TestAppContext,
-) -> (Entity<GitTab>, Heard, &'a mut VisualTestContext) {
+) -> (Entity<GitTab>, Sent, &'a mut VisualTestContext) {
     cx.executor().allow_parking();
     let project = folder.to_owned();
-    let (tab, cx) = cx.add_window_view(|window, cx| GitTab::new(project, window, cx));
-    let heard: Heard = Rc::default();
+    let style = zed::code_style(crate::theme::Appearance::Dark);
+    let (tab, cx) = cx.add_window_view(|window, cx| {
+        gpui_base::init(cx);
+        GitTab::new(project, &style, window, cx)
+    });
+    let sent = Sent::default();
     cx.update(|_, cx| {
-        let heard = heard.clone();
+        let sent = sent.clone();
         cx.subscribe(&tab, move |_, event: &GitEvent, _| {
-            if let GitEvent::Open { diff, undoable } | GitEvent::Changed { diff, undoable } = event
-            {
-                heard.borrow_mut().push((diff.path.to_string(), *undoable));
+            if let GitEvent::Send(message) = event {
+                sent.borrow_mut().push(message.clone());
             }
         })
         .detach();
     });
-    tab.update(cx, |tab, cx| tab.watch(true, cx));
+    tab.update(cx, |tab, cx| tab.watch(Some(Pace::Closely), cx));
     cx.run_until_parked();
-    (tab, heard, cx)
+    (tab, sent, cx)
+}
+
+fn on_screen(tab: &Entity<GitTab>, cx: &mut VisualTestContext) -> Option<(String, Undo)> {
+    tab.read_with(cx, |tab, _| {
+        tab.project
+            .open
+            .as_ref()
+            .map(|open| (open.diff.path.to_string(), open.undo))
+    })
 }
 
 fn changed(tab: &Entity<GitTab>, cx: &mut VisualTestContext) -> Vec<String> {
-    tab.read_with(cx, |tab, _| match &tab.read {
+    tab.read_with(cx, |tab, _| match &tab.project.read {
         Reading::Read(snapshot) => snapshot
             .diffs
             .iter()
@@ -70,17 +83,19 @@ fn the_tab_lists_what_changed_and_opens_a_files_diff(cx: &mut TestAppContext) {
     let folder = repo();
     fs::write(folder.path().join("a.txt"), "a\nmore\n").unwrap();
     fs::write(folder.path().join("new.txt"), "new\n").unwrap();
-    let (tab, heard, cx) = open(folder.path(), cx);
+    let (tab, _, cx) = open(folder.path(), cx);
     assert_eq!(changed(&tab, cx), ["a.txt", "new.txt"]);
     assert_eq!(tab.read_with(cx, |tab, _| tab.count()), Some(2));
-    tab.update(cx, |tab, cx| {
-        tab.open("a.txt".into(), cx);
-        tab.open("new.txt".into(), cx);
-    });
     assert_eq!(
-        *heard.borrow(),
-        [("a.txt".to_owned(), true), ("new.txt".to_owned(), false)],
-        "a change to a committed file can be undone a stretch at a time; a new file can't"
+        on_screen(&tab, cx),
+        Some(("a.txt".to_owned(), Undo::Offered)),
+        "the first file is open from the start, and a change to a committed file can be undone"
+    );
+    tab.update(cx, |tab, cx| tab.open("new.txt", cx));
+    assert_eq!(
+        on_screen(&tab, cx),
+        Some(("new.txt".to_owned(), Undo::Unavailable)),
+        "a new file has nothing to go back to"
     );
 }
 
@@ -92,8 +107,11 @@ fn commit_takes_the_ticked_files_and_clears_the_message(cx: &mut TestAppContext)
     fs::write(path.join("b.txt"), "b changed\n").unwrap();
     let (tab, _, cx) = open(path, cx);
     tab.update_in(cx, |tab, window, cx| {
-        tab.tick("b.txt".into(), cx);
-        tab.message
+        tab.set_tick("b.txt".into(), Tick::LeftOut, cx);
+        tab.project
+            .unfinished
+            .commit
+            .message
             .update(cx, |message, cx| message.set_value("Change a", window, cx));
         tab.run(Doing::Commit, window, cx);
     });
@@ -105,7 +123,14 @@ fn commit_takes_the_ticked_files_and_clears_the_message(cx: &mut TestAppContext)
         "the unticked file is still uncommitted"
     );
     assert_eq!(
-        tab.read_with(cx, |tab, cx| tab.message.read(cx).value().to_string()),
+        tab.read_with(cx, |tab, cx| tab
+            .project
+            .unfinished
+            .commit
+            .message
+            .read(cx)
+            .value()
+            .to_string()),
         ""
     );
 }
@@ -118,7 +143,10 @@ fn a_new_file_waits_to_be_ticked_before_a_commit_takes_it(cx: &mut TestAppContex
     fs::write(path.join("stray.txt"), "not meant for the repo\n").unwrap();
     let (tab, _, cx) = open(path, cx);
     tab.update_in(cx, |tab, window, cx| {
-        tab.message
+        tab.project
+            .unfinished
+            .commit
+            .message
             .update(cx, |message, cx| message.set_value("Change a", window, cx));
         tab.run(Doing::Commit, window, cx);
     });
@@ -129,8 +157,11 @@ fn a_new_file_waits_to_be_ticked_before_a_commit_takes_it(cx: &mut TestAppContex
         "the new file was left out"
     );
     tab.update_in(cx, |tab, window, cx| {
-        tab.tick("stray.txt".into(), cx);
-        tab.message
+        tab.set_tick("stray.txt".into(), Tick::Included, cx);
+        tab.project
+            .unfinished
+            .commit
+            .message
             .update(cx, |message, cx| message.set_value("Add stray", window, cx));
         tab.run(Doing::Commit, window, cx);
     });
@@ -156,28 +187,77 @@ fn undoing_the_only_change_to_a_file_takes_it_off_the_list(cx: &mut TestAppConte
     let path = folder.path();
     fs::write(path.join("a.txt"), "a changed\n").unwrap();
     let (tab, _, cx) = open(path, cx);
-    let gone = Rc::new(RefCell::new(Vec::new()));
-    cx.update(|_, cx| {
-        let gone = gone.clone();
-        cx.subscribe(&tab, move |_, event: &GitEvent, _| {
-            if let GitEvent::Gone(path) = event {
-                gone.borrow_mut().push(path.to_string());
-            }
-        })
-        .detach();
-    });
     tab.update(cx, |tab, cx| {
-        tab.open("a.txt".into(), cx);
-        let (diff, _) = tab.diff_of("a.txt").expect("a.txt changed");
-        tab.undo(diff, 0, cx);
+        tab.open("a.txt", cx);
+        tab.undo_change(0, cx);
     });
     cx.run_until_parked();
     assert_eq!(fs::read_to_string(path.join("a.txt")).unwrap().trim(), "a");
     assert!(changed(&tab, cx).is_empty());
     assert_eq!(
-        *gone.borrow(),
-        ["a.txt"],
-        "the sheet is told the diff it shows is gone"
+        on_screen(&tab, cx),
+        None,
+        "a change that is gone is no longer shown"
+    );
+}
+
+fn numbered(changed: &[(usize, &str)]) -> String {
+    (1..=40)
+        .map(|line| {
+            let text = changed
+                .iter()
+                .find(|(at, _)| *at == line)
+                .map_or_else(|| format!("line {line}"), |(_, text)| (*text).to_owned());
+            format!("{text}\n")
+        })
+        .collect()
+}
+
+#[gpui::test]
+fn undo_this_change_reverts_one_hunk_only(cx: &mut TestAppContext) {
+    let folder = repo();
+    let path = folder.path();
+    fs::write(path.join("a.txt"), numbered(&[])).unwrap();
+    git(
+        path,
+        &["commit", "--quiet", "--all", "--message", "forty lines"],
+    );
+    fs::write(path.join("a.txt"), numbered(&[(3, "top"), (35, "bottom")])).unwrap();
+    let (tab, _, cx) = open(path, cx);
+    tab.update(cx, |tab, cx| {
+        if let Some(open) = tab.project.open.as_mut() {
+            open.show_more(crate::diff::Gap::Above(1));
+        }
+        tab.undo_change(1, cx);
+    });
+    cx.run_until_parked();
+    let left = fs::read_to_string(path.join("a.txt")).unwrap();
+    assert_eq!(left.replace('\r', ""), numbered(&[(3, "top")]));
+}
+
+#[gpui::test]
+fn comments_collect_until_you_send_them(cx: &mut TestAppContext) {
+    let folder = repo();
+    let path = folder.path();
+    fs::write(path.join("a.txt"), "a changed\n").unwrap();
+    fs::write(path.join("b.txt"), "b changed\n").unwrap();
+    let (tab, sent, cx) = open(path, cx);
+    for (file, text) in [("a.txt", "Why?"), ("b.txt", "Say more.")] {
+        tab.update_in(cx, |tab, window, cx| {
+            tab.open(file, cx);
+            tab.pick(1, false, window, cx);
+            write_comment(tab, text, window, cx);
+            tab.add_comment(cx);
+        });
+        assert!(sent.borrow().is_empty(), "nothing goes out by itself");
+    }
+    tab.update(cx, |tab, cx| {
+        tab.send_comments(cx);
+        tab.send_comments(cx);
+    });
+    assert_eq!(
+        *sent.borrow(),
+        ["My comments on the changes:\n\n`a.txt:1`\nWhy?\n\n`b.txt:1`\nSay more."]
     );
 }
 
@@ -185,7 +265,7 @@ fn undoing_the_only_change_to_a_file_takes_it_off_the_list(cx: &mut TestAppConte
 fn a_folder_outside_git_says_so(cx: &mut TestAppContext) {
     let folder = tempfile::tempdir().unwrap();
     let (tab, _, cx) = open(folder.path(), cx);
-    let said = tab.read_with(cx, |tab, _| match &tab.read {
+    let said = tab.read_with(cx, |tab, _| match &tab.project.read {
         Reading::Failed(why) => why.to_string(),
         Reading::Loading | Reading::Read(_) => String::new(),
     });
@@ -200,14 +280,434 @@ fn only_a_branch_other_than_the_base_can_open_a_pull_request() {
         ahead: 0,
         behind: 0,
     };
-    assert!(feature_branch(
+    assert!(is_feature_branch(
         &on(Head::Branch("fix".into())),
         Some("origin/main")
     ));
-    assert!(!feature_branch(
+    assert!(!is_feature_branch(
         &on(Head::Branch("main".into())),
         Some("origin/main")
     ));
-    assert!(!feature_branch(&on(Head::Branch("fix".into())), None));
-    assert!(!feature_branch(&on(Head::Detached), Some("origin/main")));
+    assert!(!is_feature_branch(
+        &on(Head::Branch("release/stable".into())),
+        Some("origin/release/stable")
+    ));
+    assert!(is_feature_branch(
+        &on(Head::Branch("stable".into())),
+        Some("origin/release/stable")
+    ));
+    assert!(!is_feature_branch(&on(Head::Branch("fix".into())), None));
+    assert!(!is_feature_branch(&on(Head::Detached), Some("origin/main")));
+}
+
+#[gpui::test]
+fn lines_clicked_in_a_change_name_the_new_files_lines(cx: &mut TestAppContext) {
+    let folder = repo();
+    let path = folder.path();
+    fs::write(path.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+    git(
+        path,
+        &["commit", "--quiet", "--all", "--message", "three lines"],
+    );
+    fs::write(
+        path.join("a.txt"),
+        "added\nadded too\none\ntwo changed\nthree\n",
+    )
+    .unwrap();
+    let (tab, sent, cx) = open(path, cx);
+    for (line, held) in [
+        ("diff-line-5", Modifiers::none()),
+        ("diff-line-4", Modifiers::shift()),
+    ] {
+        let row = cx.debug_bounds(line).expect("the line is on screen");
+        cx.simulate_click(row.center(), held);
+        cx.run_until_parked();
+    }
+    tab.update_in(cx, |tab, window, cx| {
+        write_comment(tab, "Why both?", window, cx);
+        tab.add_comment(cx);
+        tab.send_comments(cx);
+    });
+    assert_eq!(
+        *sent.borrow(),
+        ["My comments on the changes:\n\n`a.txt:4-5`\nWhy both?"]
+    );
+}
+
+#[gpui::test]
+fn a_comment_stays_with_the_lines_it_was_written_for(cx: &mut TestAppContext) {
+    let folder = repo();
+    let path = folder.path();
+    let lines = |changed: &str| {
+        (1..=90)
+            .map(|at| format!("{changed}{at}\n"))
+            .collect::<String>()
+    };
+    fs::write(path.join("a.txt"), lines("line ")).unwrap();
+    let (tab, sent, cx) = open(path, cx);
+    let click = |line: u32, cx: &mut VisualTestContext| {
+        tab.update_in(cx, |tab, window, cx| {
+            tab.open("a.txt", cx);
+            tab.pick(line, false, window, cx);
+        });
+    };
+    let open_comment = |cx: &mut VisualTestContext| {
+        tab.read_with(cx, |tab, cx| {
+            let comment = tab.unfinished_comment()?;
+            Some((comment.lines(), comment.text.read(cx).value().to_string()))
+        })
+    };
+    let written = Some(((12, 12), "Why?".to_owned()));
+    let leaves: [fn(&mut GitTab, &mut Window, &mut Context<GitTab>); 2] = [
+        |tab, window, cx| {
+            tab.pick(80, false, window, cx);
+            tab.pick(80, false, window, cx);
+        },
+        |tab, window, cx| tab.pick(12, false, window, cx),
+    ];
+    click(12, cx);
+    tab.update_in(cx, |tab, window, cx| write_comment(tab, "Why?", window, cx));
+    for leave in leaves {
+        tab.update_in(cx, leave);
+        assert_eq!(open_comment(cx), None);
+        click(80, cx);
+        assert_eq!(open_comment(cx), Some(((80, 80), String::new())));
+        click(12, cx);
+        assert_eq!(open_comment(cx), written);
+    }
+    click(80, cx);
+    tab.update_in(cx, |tab, window, cx| {
+        write_comment(tab, "Too long.", window, cx);
+        tab.add_comment(cx);
+        tab.send_comments(cx);
+    });
+    assert_eq!(
+        *sent.borrow(),
+        ["My comments on the changes:\n\n`a.txt:80`\nToo long."]
+    );
+    click(12, cx);
+    assert_eq!(open_comment(cx), written);
+}
+
+#[gpui::test]
+fn lines_added_to_the_chat_take_the_comment_along(cx: &mut TestAppContext) {
+    let folder = repo();
+    let path = folder.path();
+    fs::write(path.join("a.txt"), numbered(&[])).unwrap();
+    let (tab, _, cx) = open(path, cx);
+    type Taken = Vec<(String, Option<String>)>;
+    let taken = Rc::new(RefCell::new(Taken::new()));
+    let heard = taken.clone();
+    cx.update(|_, cx| {
+        cx.subscribe(&tab, move |_, event, _| {
+            if let GitEvent::Attach { lines, words } = event {
+                let words = words.as_ref().map(ToString::to_string);
+                heard.borrow_mut().push((lines.to_string(), words));
+            }
+        })
+        .detach();
+    });
+    for text in ["Remove this one.", ""] {
+        tab.update_in(cx, |tab, window, cx| {
+            tab.open("a.txt", cx);
+            tab.pick(3, false, window, cx);
+            let left = tab.unfinished_comment().expect("a box").words(cx);
+            assert_eq!(left, None, "nothing is left behind");
+            write_comment(tab, text, window, cx);
+            tab.attach_lines(cx);
+            assert!(tab.unfinished_comment().is_none());
+        });
+    }
+    let words = Some("Remove this one.".to_owned());
+    let lines = "a.txt:3".to_owned();
+    assert_eq!(*taken.borrow(), [(lines.clone(), words), (lines, None)]);
+}
+
+#[gpui::test]
+fn a_line_inside_a_range_can_have_its_own_comment(cx: &mut TestAppContext) {
+    let folder = repo();
+    let path = folder.path();
+    fs::write(path.join("a.txt"), numbered(&[])).unwrap();
+    let (tab, _, cx) = open(path, cx);
+    let click = |line: u32, cx: &mut VisualTestContext| {
+        tab.update_in(cx, |tab, window, cx| {
+            tab.open("a.txt", cx);
+            tab.pick(line, false, window, cx);
+            let comment = tab.unfinished_comment()?;
+            Some((comment.lines(), comment.text.read(cx).value().to_string()))
+        })
+    };
+    let write = |text: &'static str, cx: &mut VisualTestContext| {
+        tab.update_in(cx, |tab, window, cx| write_comment(tab, text, window, cx));
+    };
+    click(10, cx);
+    tab.update_in(cx, |tab, window, cx| tab.pick(30, true, window, cx));
+    write("All of it", cx);
+    assert_eq!(click(10, cx), None);
+    assert_eq!(click(18, cx), Some(((18, 18), String::new())));
+    write("Just this", cx);
+    let (range, line) = (
+        Some(((10, 30), "All of it".to_owned())),
+        Some(((18, 18), "Just this".to_owned())),
+    );
+    assert_eq!(click(10, cx), range);
+    assert_eq!(click(18, cx), line);
+    assert_eq!(click(18, cx), None);
+    assert_eq!(click(10, cx), range);
+}
+
+fn write_comment(tab: &GitTab, text: &'static str, window: &mut Window, cx: &mut Context<GitTab>) {
+    let comment = tab.unfinished_comment().expect("lines are picked");
+    comment
+        .text
+        .update(cx, |comment, cx| comment.set_value(text, window, cx));
+}
+
+fn write_message(tab: &Entity<GitTab>, text: &'static str, cx: &mut VisualTestContext) {
+    tab.update_in(cx, |tab, window, cx| {
+        let message = tab.project.unfinished.commit.message.clone();
+        message.update(cx, |message, cx| message.set_value(text, window, cx));
+    });
+}
+
+fn message(tab: &Entity<GitTab>, cx: &mut VisualTestContext) -> String {
+    tab.read_with(cx, |tab, cx| {
+        let message = tab.project.unfinished.commit.message.read(cx);
+        message.value().to_string()
+    })
+}
+
+fn go_to(tab: &Entity<GitTab>, folder: &Path, cx: &mut VisualTestContext) {
+    tab.update_in(cx, |tab, window, cx| {
+        tab.set_folder(folder.to_owned(), window, cx);
+    });
+}
+
+fn said(tab: &Entity<GitTab>, cx: &mut VisualTestContext) -> Option<String> {
+    tab.read_with(cx, |tab, _| {
+        match tab.project.unfinished.commit.activity.said()? {
+            Said::Done(text)
+            | Said::CommittedButNotPushed(text)
+            | Said::Failed(text)
+            | Said::Opened(text) => Some(text.to_string()),
+        }
+    })
+}
+
+#[gpui::test]
+fn a_commit_that_ends_after_you_left_its_project_stays_with_that_project(cx: &mut TestAppContext) {
+    let (first, second) = (repo(), repo());
+    fs::write(first.path().join("a.txt"), "a changed\n").unwrap();
+    let (tab, _, cx) = open(first.path(), cx);
+    write_message(&tab, "Change a", cx);
+    tab.update_in(cx, |tab, window, cx| tab.run(Doing::Commit, window, cx));
+    go_to(&tab, second.path(), cx);
+    assert!(
+        !tab.read_with(cx, |tab, _| tab
+            .project
+            .unfinished
+            .commit
+            .activity
+            .is_busy()),
+        "the second project can commit while the first is busy"
+    );
+    write_message(&tab, "Still writing this", cx);
+    cx.run_until_parked();
+    assert_eq!(message(&tab, cx), "Still writing this");
+    assert_eq!(said(&tab, cx), None);
+
+    go_to(&tab, first.path(), cx);
+    cx.run_until_parked();
+    assert_eq!(message(&tab, cx), "");
+    assert_eq!(said(&tab, cx).as_deref(), Some("Committed."));
+    go_to(&tab, second.path(), cx);
+    assert_eq!(message(&tab, cx), "Still writing this");
+}
+
+#[gpui::test]
+fn a_message_written_while_a_commit_runs_stays(cx: &mut TestAppContext) {
+    let folder = repo();
+    fs::write(folder.path().join("a.txt"), "a changed\n").unwrap();
+    let (tab, _, cx) = open(folder.path(), cx);
+    write_message(&tab, "Change a", cx);
+    tab.update_in(cx, |tab, window, cx| tab.run(Doing::Commit, window, cx));
+    write_message(&tab, "And the next one", cx);
+    cx.run_until_parked();
+    assert_eq!(message(&tab, cx), "And the next one");
+}
+
+#[gpui::test]
+fn a_file_left_out_once_is_ticked_when_it_changes_again_later(cx: &mut TestAppContext) {
+    let folder = repo();
+    let file = folder.path().join("a.txt");
+    let (tab, _, cx) = open(folder.path(), cx);
+    let write = |text: &str, cx: &mut VisualTestContext| {
+        fs::write(&file, text).unwrap();
+        tab.update(cx, |tab, cx| tab.refresh(cx));
+        cx.run_until_parked();
+    };
+    write("a changed\n", cx);
+    tab.update(cx, |tab, cx| {
+        tab.set_tick("a.txt".into(), Tick::LeftOut, cx)
+    });
+    write("a\n", cx);
+    write("a changed again\n", cx);
+    assert!(first_file_is_ticked(&tab, cx));
+}
+
+fn first_file_is_ticked(tab: &Entity<GitTab>, cx: &mut VisualTestContext) -> bool {
+    tab.read_with(cx, |tab, _| {
+        let file = &tab.snapshot().expect("git answered").status.files[0];
+        tab.ticked(file)
+    })
+}
+
+#[gpui::test]
+fn a_new_file_you_committed_is_ticked_when_it_changes_again(cx: &mut TestAppContext) {
+    let folder = repo();
+    let path = folder.path();
+    fs::write(path.join("new.txt"), "new\n").unwrap();
+    let (tab, _, cx) = open(path, cx);
+    write_message(&tab, "Add new", cx);
+    tab.update_in(cx, |tab, window, cx| {
+        tab.set_tick("new.txt".into(), Tick::Included, cx);
+        tab.run(Doing::Commit, window, cx);
+    });
+    cx.run_until_parked();
+    fs::write(path.join("new.txt"), "newer\n").unwrap();
+    tab.update(cx, |tab, cx| tab.refresh(cx));
+    cx.run_until_parked();
+    assert!(first_file_is_ticked(&tab, cx));
+}
+
+#[gpui::test]
+fn a_commit_whose_push_fails_says_it_was_saved(cx: &mut TestAppContext) {
+    let folder = repo();
+    let path = folder.path();
+    fs::write(path.join("a.txt"), "a changed\n").unwrap();
+    let (tab, _, cx) = open(path, cx);
+    write_message(&tab, "Change a", cx);
+    tab.update_in(cx, |tab, window, cx| {
+        tab.run(Doing::CommitAndPush, window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(git(path, &["log", "-1", "--format=%s"]).trim(), "Change a");
+    assert_eq!(message(&tab, cx), "");
+    tab.read_with(cx, |tab, _| {
+        let said = tab.project.unfinished.commit.activity.said();
+        assert!(matches!(said, Some(Said::CommittedButNotPushed(_))));
+    });
+}
+
+#[gpui::test]
+fn one_renamed_file_counts_as_one(cx: &mut TestAppContext) {
+    let folder = repo();
+    git(folder.path(), &["mv", "a.txt", "renamed.txt"]);
+    let (tab, _, cx) = open(folder.path(), cx);
+    tab.read_with(cx, |tab, _| {
+        let snapshot = tab.snapshot().expect("git answered");
+        assert_eq!(tab.ticked_files(snapshot).count(), 1);
+        assert_eq!(tab.commit_paths(snapshot), ["renamed.txt", "a.txt"]);
+    });
+}
+
+#[gpui::test]
+fn files_left_out_stay_left_out_after_a_visit_to_another_project(cx: &mut TestAppContext) {
+    let (first, second) = (repo(), repo());
+    let path = first.path();
+    fs::write(path.join("a.txt"), "a changed\n").unwrap();
+    fs::write(path.join("b.txt"), "b changed\n").unwrap();
+    let (tab, _, cx) = open(path, cx);
+    tab.update(cx, |tab, cx| {
+        tab.set_tick("b.txt".into(), Tick::LeftOut, cx)
+    });
+    go_to(&tab, second.path(), cx);
+    cx.run_until_parked();
+    go_to(&tab, path, cx);
+    cx.run_until_parked();
+    write_message(&tab, "Change a", cx);
+    tab.update_in(cx, |tab, window, cx| tab.run(Doing::Commit, window, cx));
+    cx.run_until_parked();
+    let committed = git(path, &["show", "--name-only", "--format="]);
+    assert_eq!(committed.trim(), "a.txt");
+}
+
+#[gpui::test]
+fn an_unfinished_comment_stays_with_its_project(cx: &mut TestAppContext) {
+    let (first, second) = (repo(), repo());
+    for folder in [&first, &second] {
+        fs::write(folder.path().join("a.txt"), "a changed\n").unwrap();
+    }
+    let (tab, _, cx) = open(first.path(), cx);
+    let comment = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        tab.read_with(cx, |tab, cx| {
+            let comment = tab.unfinished_comment()?;
+            Some(comment.text.read(cx).value().to_string())
+        })
+    };
+    tab.update_in(cx, |tab, window, cx| {
+        tab.pick(1, false, window, cx);
+        write_comment(tab, "Why?", window, cx);
+    });
+    go_to(&tab, second.path(), cx);
+    assert_eq!(comment(cx), None);
+    go_to(&tab, first.path(), cx);
+    assert_eq!(comment(cx).as_deref(), Some("Why?"));
+}
+
+#[gpui::test]
+fn a_failed_push_is_shown_at_once(cx: &mut TestAppContext) {
+    let folder = repo();
+    let (tab, _, cx) = open(folder.path(), cx);
+    tab.update(cx, |tab, cx| tab.watch(None, cx));
+    let redraws = Rc::new(RefCell::new(Vec::new()));
+    cx.update(|_, cx| {
+        let redraws = redraws.clone();
+        cx.observe(&tab, move |tab, cx| {
+            let has_said = tab
+                .read(cx)
+                .project
+                .unfinished
+                .commit
+                .activity
+                .said()
+                .is_some();
+            redraws.borrow_mut().push(has_said);
+        })
+        .detach();
+    });
+    tab.update_in(cx, |tab, window, cx| tab.run(Doing::Push, window, cx));
+    cx.run_until_parked();
+    assert_eq!(redraws.borrow().last(), Some(&true));
+}
+
+#[track_caller]
+fn click_on(name: &'static str, cx: &mut VisualTestContext) {
+    cx.run_until_parked();
+    let bounds = cx.debug_bounds(name).expect("it is on screen");
+    cx.simulate_click(bounds.center(), Modifiers::none());
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn an_unfinished_comment_waits_on_its_own_file_and_line(cx: &mut TestAppContext) {
+    let folder = repo();
+    let path = folder.path();
+    fs::write(path.join("a.txt"), "a\nmore\n").unwrap();
+    fs::write(path.join("b.txt"), "b\nmore\nand more\n").unwrap();
+    let (tab, sent, cx) = open(path, cx);
+    click_on("diff-line-2", cx);
+    cx.simulate_input("Why?");
+    tab.update(cx, |tab, cx| tab.open("b.txt", cx));
+    click_on("diff-line-3", cx);
+    cx.simulate_input("Say more.");
+    click_on("add-comment", cx);
+    tab.update(cx, |tab, cx| tab.open("a.txt", cx));
+    click_on("add-comment", cx);
+    tab.update(cx, |tab, cx| tab.send_comments(cx));
+    assert_eq!(
+        *sent.borrow(),
+        ["My comments on the changes:\n\n`b.txt:3`\nSay more.\n\n`a.txt:2`\nWhy?"]
+    );
 }

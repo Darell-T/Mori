@@ -580,7 +580,7 @@ fn a_file_link_opens_the_side_panel_at_its_line(cx: &mut TestAppContext) {
             folder: folder.path().to_path_buf(),
             place: ProjectPlace::LocalCheckout,
         };
-        shell.sync_panes_folder(cx);
+        shell.sync_panes_folder(window, cx);
         let link = shell.panes.file_links.find("notes.md:30").expect("a link");
         shell.handle_entry_action(0, Act::OpenLink(link), window, cx);
         assert!(shell.panes.dock.is_panel_open());

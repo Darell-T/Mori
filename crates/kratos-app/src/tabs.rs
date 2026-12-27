@@ -109,6 +109,7 @@ impl Tabs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::threads::PullPageId;
 
     fn tabs_at(places: &[Place]) -> Tabs {
         let mut tabs = Tabs::new(places[0]);
@@ -125,9 +126,12 @@ mod tests {
     #[test]
     fn opening_here_navigates_active_tab_and_preserves_back_history() {
         let mut tabs = tabs_at(&[Place::Home, Place::PullRequests]);
-        let change = tabs.open(Place::PullRequest(7), Opening::Here);
+        let change = tabs.open(Place::PullRequest(PullPageId(7)), Opening::Here);
         assert_eq!(change, ScreenChange::Changed);
-        assert_eq!(all(&tabs), (vec![Place::Home, Place::PullRequest(7)], 1));
+        assert_eq!(
+            all(&tabs),
+            (vec![Place::Home, Place::PullRequest(PullPageId(7))], 1)
+        );
         tabs.front_mut().back();
         assert_eq!(tabs.place(), Place::PullRequests);
     }
@@ -136,7 +140,7 @@ mod tests {
     fn opening_behind_deduplicates_tabs_without_switching_focus() {
         let mut tabs = Tabs::new(Place::PullRequests);
         for number in [3, 4, 3] {
-            let change = tabs.open(Place::PullRequest(number), Opening::Behind);
+            let change = tabs.open(Place::PullRequest(PullPageId(number)), Opening::Behind);
             assert_eq!(change, ScreenChange::Unchanged);
         }
         assert_eq!(
@@ -144,8 +148,8 @@ mod tests {
             (
                 vec![
                     Place::PullRequests,
-                    Place::PullRequest(3),
-                    Place::PullRequest(4),
+                    Place::PullRequest(PullPageId(3)),
+                    Place::PullRequest(PullPageId(4)),
                 ],
                 0
             )
@@ -154,15 +158,15 @@ mod tests {
 
     #[test]
     fn opening_in_front_reuses_existing_tab_or_appends_one() {
-        let mut tabs = tabs_at(&[Place::PullRequests, Place::PullRequest(3)]);
+        let mut tabs = tabs_at(&[Place::PullRequests, Place::PullRequest(PullPageId(3))]);
         tabs.select(0);
-        tabs.open(Place::PullRequest(3), Opening::InFront);
+        tabs.open(Place::PullRequest(PullPageId(3)), Opening::InFront);
         assert_eq!((tabs.places().count(), tabs.front_index()), (2, 1));
-        let change = tabs.open(Place::PullRequest(9), Opening::InFront);
+        let change = tabs.open(Place::PullRequest(PullPageId(9)), Opening::InFront);
         assert_eq!(change, ScreenChange::Changed);
         assert_eq!(
             (tabs.place(), tabs.front_index()),
-            (Place::PullRequest(9), 2)
+            (Place::PullRequest(PullPageId(9)), 2)
         );
     }
 

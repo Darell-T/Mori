@@ -124,6 +124,17 @@ impl PullRequest {
 const FIELDS: &str = "number,title,author,headRefName,baseRefName,state,isDraft,reviewDecision,\
                       statusCheckRollup,additions,deletions,updatedAt,url,reviewRequests";
 
+pub(crate) fn for_branch(folder: &Path, branch: &str) -> Result<Option<PullRequest>, CommandError> {
+    let json = run(
+        "gh",
+        folder,
+        &[
+            "pr", "list", "--head", branch, "--state", "all", "--limit", "1", "--json", FIELDS,
+        ],
+    )?;
+    Ok(parse(&json)?.into_iter().next())
+}
+
 const FINISHED_SHOWN: &str = "50";
 
 pub(crate) fn all(folder: &Path) -> Result<Vec<PullRequest>, CommandError> {
@@ -249,6 +260,26 @@ pub(crate) fn viewer(folder: &Path) -> Option<String> {
     let login = run("gh", folder, &["api", "user", "--jq", ".login"]).ok()?;
     let login = login.trim();
     (!login.is_empty()).then(|| login.to_owned())
+}
+
+#[cfg(test)]
+pub(crate) fn sample(number: u32) -> PullRequest {
+    PullRequest {
+        number,
+        title: "Theme dropdown".into(),
+        author: "sam".into(),
+        branch: "theme-dropdown".into(),
+        base: "main".into(),
+        state: State::Open,
+        draft: false,
+        review: Review::None,
+        checks: Vec::new(),
+        added: 0,
+        removed: 0,
+        updated: String::new(),
+        url: String::new(),
+        reviewers: Vec::new(),
+    }
 }
 
 pub(crate) fn details(folder: &Path, number: u32) -> Result<Details, CommandError> {
@@ -665,6 +696,26 @@ impl<'de> Deserialize<'de> for Details {
             said,
             finished: finished.filter(|when| !when.is_empty()),
         })
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn sample_pull(number: u32, branch: &str) -> PullRequest {
+    PullRequest {
+        number,
+        title: "Keep panes in place".into(),
+        author: "sam".into(),
+        branch: branch.to_owned(),
+        base: "main".into(),
+        state: State::Open,
+        draft: false,
+        review: Review::default(),
+        checks: Vec::new(),
+        added: 0,
+        removed: 0,
+        updated: String::new(),
+        url: String::new(),
+        reviewers: Vec::new(),
     }
 }
 

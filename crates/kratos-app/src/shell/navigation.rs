@@ -1,6 +1,6 @@
-use std::rc::Rc;
+use std::{path::PathBuf, rc::Rc};
 
-use gpui::{App, AppContext, Context, Entity, Focusable, IntoElement, SharedString, Window};
+use gpui::{App, AppContext, Context, Focusable, IntoElement, SharedString, Window};
 use gpui_base::input::InputEvent;
 
 use super::{Overlay, Shell};
@@ -31,7 +31,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         if place == Place::PullRequests {
-            self.pulls.update(cx, PullsPage::opened);
+            self.pulls.list().update(cx, PullsPage::opened);
         }
         let left = self.place();
         self.tabs.go_to(place);
@@ -50,7 +50,6 @@ impl Shell {
         if matches!(self.overlay, Overlay::ThreadMenu(_)) {
             self.overlay = Overlay::None;
         }
-        self.panes.changes.open = None;
         let input = self.active_input().clone();
         input.update(cx, |state, cx| state.focus(window, cx));
         cx.notify();
@@ -58,26 +57,19 @@ impl Shell {
 
     pub(super) fn open_pull(
         &mut self,
+        folder: PathBuf,
         pull: PullRequest,
         opening: Opening,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let place = Place::PullRequest(pull.number);
-        let existing_index = self
-            .pull_pages
-            .iter()
-            .position(|page| page.read(cx).pull().number == pull.number);
-        let matching_project = existing_index
-            .filter(|&index| self.pull_pages[index].read(cx).folder() == self.project);
-        if matching_project.is_none() {
-            let (folder, style) = (self.project.clone(), self.code_style.clone());
+        let open = self.pulls.find(&folder, pull.number, cx);
+        let page = open.unwrap_or_else(|| {
+            let style = self.code_style.clone();
             let page = cx.new(|cx| PullPage::new(folder, pull, style, window, cx));
-            match existing_index {
-                Some(index) => self.pull_pages[index] = page,
-                None => self.pull_pages.push(page),
-            }
-        }
+            self.pulls.add(page)
+        });
+        let place = Place::PullRequest(page);
         let left = self.place();
         match self.tabs.open(place, opening) {
             ScreenChange::Changed => self.sync_after_navigation(left, window, cx),
@@ -90,18 +82,15 @@ impl Shell {
             .tabs
             .places()
             .filter_map(|place| match place {
-                Place::PullRequest(number) => Some(number),
+                Place::PullRequest(id) => Some(self.pulls.page(id).read(cx)),
                 _ => None,
             })
+            .filter(|page| page.folder() == self.project)
+            .map(|page| page.pull().number)
             .collect();
         self.pulls
+            .list()
             .update(cx, |page, cx| page.set_in_tabs(numbers, cx));
-    }
-
-    pub(super) fn pull_page(&self, number: u32, cx: &App) -> Option<&Entity<PullPage>> {
-        self.pull_pages
-            .iter()
-            .find(|page| page.read(cx).pull().number == number)
     }
 
     pub(super) fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -240,11 +229,11 @@ impl Shell {
 
     fn new_thread_in_project(
         &mut self,
-        folder: std::path::PathBuf,
+        folder: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.set_project(folder, cx);
+        self.set_project(folder, window, cx);
         self.navigate_to(Place::Home, window, cx);
         self.message.update(cx, |state, cx| state.focus(window, cx));
     }
@@ -307,13 +296,13 @@ impl Shell {
             ),
             Place::Settings => ("Settings".into(), TabIcon::Icon(Icon::SETTINGS)),
             Place::PullRequests => ("Pull requests".into(), TabIcon::Icon(Icon::PULL_REQUEST)),
-            Place::PullRequest(number) => (
-                self.pull_page(number, cx).map_or_else(
-                    || format!("#{number}").into(),
-                    |page| format!("#{number} {}", page.read(cx).pull().title).into(),
-                ),
-                TabIcon::Icon(Icon::PULL_REQUEST),
-            ),
+            Place::PullRequest(id) => {
+                let pull = self.pulls.page(id).read(cx).pull();
+                (
+                    format!("#{} {}", pull.number, pull.title).into(),
+                    TabIcon::Icon(Icon::PULL_REQUEST),
+                )
+            }
             Place::Thread(id) => self.thread(id).map_or_else(
                 || {
                     (
@@ -390,7 +379,8 @@ impl Shell {
                 let on_drop: OnDropPull = Rc::new(move |DraggedPull(pull), window, cx| {
                     shell
                         .update(cx, |shell, cx| {
-                            shell.open_pull(pull.clone(), Opening::InFront, window, cx);
+                            let folder = shell.project.clone();
+                            shell.open_pull(folder, pull.clone(), Opening::InFront, window, cx);
                         })
                         .ok();
                 });
@@ -476,4 +466,32 @@ fn thread_tab_icon(thread: &Thread) -> TabIcon {
         ThreadActivity::Idle
     };
     TabIcon::Provider(thread.defaults.model.subscription, activity)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[gpui::test]
+    fn the_same_pull_request_number_in_two_projects_is_two_pages(cx: &mut gpui::TestAppContext) {
+        let (shell, cx) = crate::shell::long_thread::open_threads(cx, [2]);
+        let open = |project: &'static str, cx: &mut gpui::VisualTestContext| {
+            shell.update_in(cx, |shell, window, cx| {
+                let pull = crate::pulls::sample(12);
+                shell.open_pull(project.into(), pull, Opening::InFront, window, cx);
+                shell.place()
+            })
+        };
+        let first = open("C:/work/first", cx);
+        let second = open("C:/work/second", cx);
+        assert_ne!(first, second);
+        assert_eq!(open("C:/work/first", cx), first);
+        shell.read_with(cx, |shell, cx| {
+            let Place::PullRequest(page) = first else {
+                panic!("{first:?} is not a pull request");
+            };
+            let folder = shell.pulls.page(page).read(cx).folder();
+            assert_eq!(folder, std::path::Path::new("C:/work/first"));
+        });
+    }
 }

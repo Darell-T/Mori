@@ -3368,6 +3368,7 @@ dependencies = [
  "gpui_platform",
  "image",
  "kratos-api-client",
+ "kratos-process",
  "kratos-protocol",
  "pulldown-cmark",
  "reqwest_client",

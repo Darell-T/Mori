@@ -107,6 +107,18 @@ fn typed_text_and_what_an_input_method_commits_reach_the_shell(cx: &mut TestAppC
 }
 
 #[gpui::test]
+fn a_narrow_terminal_shortens_its_name_beside_send_to_chat(cx: &mut TestAppContext) {
+    let (_panel, cx) = open(cx);
+    cx.simulate_resize(gpui::size(gpui::px(330.), gpui::px(300.)));
+    cx.run_until_parked();
+    let tab = cx.debug_bounds("terminal-tab").expect("the terminal's tab");
+    let send = cx
+        .debug_bounds("send-terminal-to-chat")
+        .expect("Send to chat");
+    assert!(tab.right() <= send.left(), "{tab:?} runs under {send:?}");
+}
+
+#[gpui::test]
 fn the_search_finds_printed_text_and_typing_goes_to_it_not_the_shell(cx: &mut TestAppContext) {
     let (panel, cx) = open(cx);
     cx.simulate_input("echo needle-one");
@@ -146,8 +158,8 @@ fn ctrl_click_on_a_printed_path_opens_the_file_at_its_line(cx: &mut TestAppConte
     cx.update(|_, cx| {
         let opened = opened.clone();
         cx.subscribe(&panel, move |_, event: &TerminalEvent, _| {
-            if let TerminalEvent::Open(link) = event {
-                opened.borrow_mut().push((link.path.to_string(), link.line));
+            if let TerminalEvent::Open(crate::file_link::FileLink { path, line }) = event {
+                opened.borrow_mut().push((path.to_string(), *line));
             }
         })
         .detach();
@@ -185,4 +197,23 @@ fn ctrl_click_on_a_printed_path_opens_the_file_at_its_line(cx: &mut TestAppConte
     );
     cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::secondary_key());
     assert_eq!(*opened.borrow(), [("src/main.rs".to_owned(), Some(5))]);
+}
+
+#[gpui::test]
+fn each_folder_keeps_its_own_terminals(cx: &mut TestAppContext) {
+    let (panel, cx) = open(cx);
+    let first = panel.read_with(cx, |panel, _| panel.folder.clone());
+    let other = tempfile::tempdir().expect("a temp folder");
+    panel.update(cx, |panel, cx| {
+        panel.set_folder(other.path().to_path_buf(), cx);
+        assert!(
+            panel.session().is_none(),
+            "the other folder has no terminal yet"
+        );
+        panel.set_folder(first, cx);
+        assert!(
+            panel.session().is_some(),
+            "the first terminal is still there"
+        );
+    });
 }

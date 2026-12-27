@@ -14,6 +14,7 @@ mod navigation;
 mod on_screen;
 mod palette;
 mod panes;
+mod pull_requests;
 #[cfg(test)]
 mod selecting;
 mod settings;
@@ -34,6 +35,7 @@ use self::{
     conversation::composer_input,
     engine_connection::EngineConnection,
     panes::{DragState, FRAME_MARGIN, PaneState, panel_origin, panel_size},
+    pull_requests::PullRequests,
     settings::{AppearanceState, Persistence, map_window_appearance},
 };
 use crate::{
@@ -54,7 +56,6 @@ use crate::{
     palette::{self as command_palette, Palette},
     picker::{ChipPlace, ModelPicker, PickerEvent},
     provider::Provider,
-    pull_page::PullPage,
     pulls_page::{OpenPull, PullsPage},
     saved::{Look, Saved, WindowPlace},
     settings_page::{Settings, settings_page},
@@ -125,8 +126,7 @@ pub(crate) struct Shell {
     engine: EngineConnection,
     project: PathBuf,
     tree: FileTree,
-    pulls: Entity<PullsPage>,
-    pull_pages: Vec<Entity<PullPage>>,
+    pulls: PullRequests,
     panes: PaneState,
     code_style: CodeStyle,
     sidebar_scroll: motion::Glide,
@@ -293,13 +293,15 @@ impl Shell {
             cx.notify();
         });
         let access_picker = cx.new(|cx| AccessPicker::new(on_access_pick, cx));
-        let on_choose_folder = Self::action(cx, |shell, _, cx| shell.choose_folder(cx));
+        let on_choose_folder =
+            Self::action(cx, |shell, window, cx| shell.choose_folder(window, cx));
         let environment = cx.new(|cx| Environment::new(project.clone(), on_choose_folder, cx));
-        cx.subscribe(
+        cx.subscribe_in(
             &environment,
-            |shell, _, event: &EnvironmentEvent, cx| match event {
+            window,
+            |shell, _, event: &EnvironmentEvent, window, cx| match event {
                 EnvironmentEvent::FolderChanged(folder) => {
-                    shell.sync_project_panes(folder.clone(), cx);
+                    shell.sync_project_panes(folder.clone(), window, cx);
                 }
             },
         )
@@ -317,7 +319,8 @@ impl Shell {
         });
         let pulls = cx.new(|cx| PullsPage::new(project.clone(), window, cx));
         cx.subscribe_in(&pulls, window, |shell, _, open: &OpenPull, window, cx| {
-            shell.open_pull(open.pull.clone(), open.opening, window, cx);
+            let folder = shell.project.clone();
+            shell.open_pull(folder, open.pull.clone(), open.opening, window, cx);
         })
         .detach();
         let live_line = cx.new(LiveLine::new);
@@ -335,8 +338,7 @@ impl Shell {
             updates: cx.new(UpdateBanner::new),
             engine: EngineConnection::new(),
             tree: FileTree::new(project.clone()),
-            pulls,
-            pull_pages: Vec::new(),
+            pulls: PullRequests::new(pulls),
             project,
             panes,
             code_style,
@@ -493,7 +495,10 @@ impl Shell {
         self.panes
             .terminal
             .update(cx, |terminal, _| terminal.set_style(&self.code_style));
-        for page in &self.pull_pages {
+        self.panes
+            .git
+            .update(cx, |git, _| git.set_style(&self.code_style));
+        for page in self.pulls.pages() {
             page.update(cx, |page, _| page.set_style(&self.code_style));
         }
         cx.refresh_windows();
@@ -638,17 +643,16 @@ impl Shell {
             }
             Place::PullRequests => self
                 .pulls
+                .list()
                 .clone()
                 .cached(StyleRefinement::default().size_full())
                 .into_any_element(),
-            Place::PullRequest(number) => self.pull_page(number, cx).map_or_else(
-                || div().into_any_element(),
-                |page| {
-                    page.clone()
-                        .cached(StyleRefinement::default().size_full())
-                        .into_any_element()
-                },
-            ),
+            Place::PullRequest(id) => self
+                .pulls
+                .page(id)
+                .clone()
+                .cached(StyleRefinement::default().size_full())
+                .into_any_element(),
             Place::Thread(id) => {
                 let Some(current) = self.thread(id) else {
                     return div().into_any_element();
@@ -779,7 +783,7 @@ impl Shell {
             PaneCommand::Terminal => self.toggle_terminal(window, cx),
             PaneCommand::Details => self.toggle_card(),
             PaneCommand::Code => self.show_tab(PanelTab::Files),
-            PaneCommand::Changes => self.show_changes(),
+            PaneCommand::Changes => self.show_tab(PanelTab::Changes),
         }
     }
 }
@@ -795,6 +799,7 @@ impl Render for Shell {
         self.sync_pickers(cx);
         self.sync_pulls_in_tabs(cx);
         self.watch_git(cx);
+        self.watch_branch_pull(cx);
         let backdrop = self.backdrop(window);
         self.sync_blocks(cx);
         let thread = self.current();
@@ -807,7 +812,7 @@ impl Render for Shell {
             line.show(chat, step, (color, backdrop.behind_chat()), cx)
         });
         let sidebar_progress = self.sidebar_motion.progress(window);
-        let layout = self.lay_out_panes(window);
+        let layout = self.lay_out_panes(window, cx);
         let content = div()
             .relative()
             .size_full()

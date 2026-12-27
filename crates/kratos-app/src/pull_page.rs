@@ -13,7 +13,7 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, AppContext as _, ClipboardItem, Context, Div, Entity, FontWeight, HighlightStyle,
     InteractiveElement, IntoElement, ParentElement, Render, Rgba, ScrollHandle, SharedString,
-    Stateful, StatefulInteractiveElement, Styled, StyledText, Subscription, Task, Window, div, px,
+    Stateful, StatefulInteractiveElement, Styled, StyledText, Subscription, Window, div, px,
     transparent_black,
 };
 use gpui_base::input::{InputEvent, TextareaState};
@@ -30,6 +30,7 @@ use crate::{
     pulls_page::{
         ago, button, checks_mark, checks_note, notice, now, running_color, size, state_mark,
     },
+    refresh::Refresh,
     theme,
 };
 
@@ -51,6 +52,26 @@ enum DiffScope {
     #[default]
     All,
     Commit(usize),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum DiffKey {
+    All,
+    Commit(String),
+}
+
+impl DiffKey {
+    fn sha(&self) -> Option<&str> {
+        match self {
+            Self::All => None,
+            Self::Commit(sha) => Some(sha),
+        }
+    }
+}
+
+struct LoadedDiff {
+    read: Reading<Vec<Diff>>,
+    refresh: Refresh,
 }
 
 #[derive(Default)]
@@ -95,7 +116,8 @@ pub(crate) struct PullPage {
     folder: PathBuf,
     pull: PullRequest,
     details: Reading<LoadedDetails>,
-    diffs: HashMap<Option<String>, Reading<Vec<Diff>>>,
+    refresh: Refresh,
+    diffs: HashMap<DiffKey, LoadedDiff>,
     section: Section,
     scope: DiffScope,
     picked: usize,
@@ -107,8 +129,6 @@ pub(crate) struct PullPage {
     _reply_changed: Subscription,
     sending: act::Sending,
     prompt: Prompt,
-    work: Option<Task<()>>,
-    diff_work: HashMap<Option<String>, Task<()>>,
 }
 
 impl PullPage {
@@ -143,6 +163,7 @@ impl PullPage {
             folder,
             pull,
             details: Reading::Loading,
+            refresh: Refresh::Idle,
             diffs: HashMap::new(),
             section: Section::Conversation,
             scope: DiffScope::default(),
@@ -155,8 +176,6 @@ impl PullPage {
             _reply_changed: reply_changed,
             sending: act::Sending::Idle,
             prompt: Prompt::default(),
-            work: None,
-            diff_work: HashMap::new(),
         };
         page.load(cx);
         page
@@ -187,66 +206,70 @@ impl PullPage {
         }
         let folder = self.folder.clone();
         let number = self.pull.number;
-        self.work = Some(cx.spawn(async move |page, cx| {
+        let task = cx.spawn(async move |page, cx| {
             let read = cx
                 .background_executor()
                 .spawn(async move { (pulls::details(&folder, number), pulls::viewer(&folder)) })
                 .await;
             let (read, viewer) = read;
-            page.update(cx, |page, cx| {
-                page.details = match read {
-                    Ok(details) => {
-                        page.pull = details.pull.clone();
-                        if matches!(page.scope, DiffScope::Commit(index) if index >= details.commits.len())
-                        {
-                            page.scope = DiffScope::All;
-                        }
-                        if page.section == Section::Files {
-                            page.need_diff(cx);
-                        }
-                        Reading::Read(LoadedDetails { details, viewer })
-                    }
-                    Err(error) => Reading::Failed(pulls::explain(&error).into()),
-                };
-                cx.notify();
-            })
-            .ok();
-        }));
-        let shown = self.shown_sha();
-        self.diffs.retain(|sha, _| *sha == shown);
-        self.diff_work.clear();
+            page.update(cx, |page, cx| page.show(read, viewer, cx)).ok();
+        });
+        self.refresh = Refresh::Running { _task: task };
         if self.section == Section::Files {
+            let shown = self.shown_diff();
+            self.diffs.retain(|key, _| *key == shown);
             self.load_diff(shown, cx);
+        } else {
+            self.diffs.clear();
         }
         cx.notify();
     }
 
-    fn shown_sha(&self) -> Option<String> {
-        let Reading::Read(loaded) = &self.details else {
-            return None;
-        };
-        match self.scope {
-            DiffScope::All => None,
-            DiffScope::Commit(index) => loaded
-                .details
-                .commits
-                .get(index)
-                .map(|commit| commit.sha.clone()),
+    fn show(
+        &mut self,
+        read: Result<Details, CommandError>,
+        viewer: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.refresh = Refresh::Idle;
+        match read {
+            Ok(details) => {
+                self.pull = details.pull.clone();
+                if matches!(self.scope, DiffScope::Commit(index) if index >= details.commits.len())
+                {
+                    self.scope = DiffScope::All;
+                }
+                self.details = Reading::Read(LoadedDetails { details, viewer });
+                if self.section == Section::Files {
+                    self.need_diff(cx);
+                }
+            }
+            Err(error) => self.details = Reading::Failed(pulls::explain(&error).into()),
         }
+        cx.notify();
     }
 
-    fn load_diff(&mut self, sha: Option<String>, cx: &mut Context<Self>) {
-        if !matches!(self.diffs.get(&sha), Some(Reading::Read(_))) {
-            self.diffs.insert(sha.clone(), Reading::Loading);
-        }
+    fn shown_diff(&self) -> DiffKey {
+        let Reading::Read(loaded) = &self.details else {
+            return DiffKey::All;
+        };
+        let commit = match self.scope {
+            DiffScope::All => None,
+            DiffScope::Commit(index) => loaded.details.commits.get(index),
+        };
+        commit.map_or(DiffKey::All, |commit| DiffKey::Commit(commit.sha.clone()))
+    }
+
+    fn load_diff(&mut self, key: DiffKey, cx: &mut Context<Self>) {
         let folder = self.folder.clone();
         let number = self.pull.number;
-        let (key, entry) = (sha.clone(), sha.clone());
+        let loading = key.clone();
         let task = cx.spawn(async move |page, cx| {
+            let asked = loading.clone();
             let read = cx
                 .background_executor()
                 .spawn(async move {
-                    pulls::diff(&folder, number, sha.as_deref()).map(|text| {
+                    pulls::diff(&folder, number, asked.sha()).map(|text| {
                         let mut diffs = diff::parse(&text);
                         files::in_tree_order(&mut diffs);
                         diffs
@@ -254,18 +277,29 @@ impl PullPage {
                 })
                 .await;
             page.update(cx, |page, cx| {
-                page.diffs.insert(key, read.into());
+                let loaded = LoadedDiff {
+                    read: read.into(),
+                    refresh: Refresh::Idle,
+                };
+                page.diffs.insert(loading, loaded);
                 cx.notify();
             })
             .ok();
         });
-        self.diff_work.insert(entry, task);
+        let diff = self.diffs.entry(key).or_insert(LoadedDiff {
+            read: Reading::Loading,
+            refresh: Refresh::Idle,
+        });
+        if let Reading::Failed(_) = diff.read {
+            diff.read = Reading::Loading;
+        }
+        diff.refresh = Refresh::Running { _task: task };
     }
 
     fn need_diff(&mut self, cx: &mut Context<Self>) {
-        let sha = self.shown_sha();
-        if !self.diffs.contains_key(&sha) {
-            self.load_diff(sha, cx);
+        let key = self.shown_diff();
+        if !self.diffs.contains_key(&key) {
+            self.load_diff(key, cx);
         }
     }
 
@@ -794,8 +828,93 @@ fn checks(checks: &[Check]) -> Div {
 #[cfg(test)]
 mod tests {
     use chrono::FixedOffset;
+    use gpui::{TestAppContext, VisualTestContext};
 
     use super::*;
+
+    fn open_page(cx: &mut TestAppContext) -> (Entity<PullPage>, &mut VisualTestContext) {
+        cx.executor().allow_parking();
+        let pull = pulls::sample(12);
+        let style = crate::zed::code_style(theme::Appearance::Dark);
+        cx.add_window_view(|window, cx| {
+            gpui_base::init(cx);
+            PullPage::new("no-such-folder".into(), pull, style, window, cx)
+        })
+    }
+
+    fn reply_after_sending(typed_meanwhile: &'static str, cx: &mut TestAppContext) -> SharedString {
+        const SUBMITTED: &str = "Please fix the first test.";
+        let (page, cx) = open_page(cx);
+        page.update_in(cx, |page, window, cx| {
+            page.reply
+                .update(cx, |reply, cx| reply.set_value(typed_meanwhile, window, cx));
+            let send = act::Send::Reply(pulls::Reply::Comment);
+            page.finish_sending(send, SUBMITTED, Ok(()), window, cx);
+            page.reply.read(cx).value()
+        })
+    }
+
+    fn details_with_commit(sha: &str) -> Details {
+        Details {
+            pull: pulls::sample(12),
+            description: String::new(),
+            opened: String::new(),
+            conflicts: Conflicts::Unknown,
+            commits: vec![Commit {
+                sha: sha.to_owned(),
+                headline: "Fix the theme".into(),
+                author: "sam".into(),
+                agents: Vec::new(),
+                when: String::new(),
+            }],
+            files: Vec::new(),
+            said: Vec::new(),
+            finished: None,
+        }
+    }
+
+    #[gpui::test]
+    fn a_refresh_loads_the_new_version_of_the_commit_on_screen(cx: &mut TestAppContext) {
+        let (page, cx) = open_page(cx);
+        page.update(cx, |page, cx| {
+            page.show(Ok(details_with_commit("old")), None, cx);
+            page.inspect(DiffScope::Commit(0), cx);
+            assert!(page.diffs.contains_key(&DiffKey::Commit("old".to_owned())));
+            page.show(Ok(details_with_commit("new")), None, cx);
+            assert!(page.diffs.contains_key(&DiffKey::Commit("new".to_owned())));
+        });
+    }
+
+    #[gpui::test]
+    fn a_refresh_from_another_tab_loads_the_changes_again(cx: &mut TestAppContext) {
+        let (page, cx) = open_page(cx);
+        page.update(cx, |page, cx| {
+            page.show(Ok(details_with_commit("one")), None, cx);
+            page.open(Section::Files, cx);
+            page.open(Section::Conversation, cx);
+            page.load(cx);
+            page.open(Section::Files, cx);
+        });
+        cx.run_until_parked();
+        page.read_with(cx, |page, _| {
+            let shown = page
+                .diffs
+                .get(&DiffKey::All)
+                .expect("the changes were asked for");
+            assert!(!matches!(shown.read, Reading::Loading));
+        });
+    }
+
+    #[gpui::test]
+    fn a_sent_comment_leaves_the_box(cx: &mut TestAppContext) {
+        assert_eq!(reply_after_sending("Please fix the first test.", cx), "");
+    }
+
+    #[gpui::test]
+    fn a_comment_written_while_another_is_sending_stays(cx: &mut TestAppContext) {
+        let next = "And the second one.";
+        assert_eq!(reply_after_sending(next, cx), next);
+    }
 
     #[test]
     fn a_commit_day_reads_as_a_heading_says_it() {

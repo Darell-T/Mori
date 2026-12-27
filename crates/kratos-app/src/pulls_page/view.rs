@@ -285,7 +285,7 @@ pub(super) fn note(each: &Listed) -> Option<(String, Rgba)> {
     match pull.state {
         State::Merged | State::Closed => None,
         State::Open if pull.draft => Some(("Draft".into(), theme::text_faint())),
-        State::Open => Some(checks_note(pull).unwrap_or_else(|| review_note(each))),
+        State::Open => checks_note(pull).or_else(|| review_note(each)),
     }
 }
 
@@ -310,16 +310,17 @@ pub(crate) fn checks_note(pull: &PullRequest) -> Option<(String, Rgba)> {
     }
 }
 
-fn review_note(each: &Listed) -> (String, Rgba) {
+fn review_note(each: &Listed) -> Option<(String, Rgba)> {
     let muted = theme::text_muted();
-    match each.pull.review {
-        Review::ChangesRequested => ("Changes requested".into(), theme::coral()),
-        Review::Required if each.asked_me => ("Waiting for your review".into(), muted),
-        Review::Required => ("Waiting for a review".into(), muted),
-        Review::Approved => ("Approved, ready to merge".into(), theme::green()),
-        Review::None if each.pull.checks.is_empty() => ("No checks".into(), muted),
-        Review::None => ("Checks passed".into(), muted),
-    }
+    let (words, color): (&str, Rgba) = match each.pull.review {
+        Review::ChangesRequested => ("Changes requested", theme::coral()),
+        Review::Required if each.asked_me => ("Waiting for your review", muted),
+        Review::Required => ("Waiting for a review", muted),
+        Review::Approved => ("Approved, ready to merge", theme::green()),
+        Review::None if each.pull.checks.is_empty() => return None,
+        Review::None => ("Checks passed", muted),
+    };
+    Some((words.to_owned(), color))
 }
 
 pub(super) fn listing(names: &[&str]) -> String {

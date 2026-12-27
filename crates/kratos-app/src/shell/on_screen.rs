@@ -27,7 +27,7 @@ impl Shell {
             self.reply
                 .update(cx, |reply, cx| reply.set_value(draft, window, cx));
         }
-        self.sync_panes_folder(cx);
+        self.sync_panes_folder(window, cx);
     }
 
     pub(super) fn keep_draft(&mut self, cx: &Context<Self>) {
@@ -82,7 +82,7 @@ impl Shell {
         }
     }
 
-    pub(super) fn sync_panes_folder(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn sync_panes_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let folder = self.folder_on_screen();
         if folder == self.panes.folder {
             return;
@@ -93,13 +93,12 @@ impl Shell {
             .search
             .update(cx, |search, cx| search.set_folder(folder.clone(), cx));
         self.panes.file = None;
-        self.panes.changes.open = None;
         self.panes
             .git
-            .update(cx, |git, cx| git.set_folder(folder.clone(), cx));
+            .update(cx, |git, cx| git.set_folder(folder.clone(), window, cx));
         self.panes
             .terminal
-            .update(cx, |terminal, _| terminal.set_folder(folder.clone()));
+            .update(cx, |terminal, cx| terminal.set_folder(folder.clone(), cx));
         self.panes.file_links = ProjectFileLinks::new(folder.clone());
         self.panes.folder = folder;
         cx.notify();

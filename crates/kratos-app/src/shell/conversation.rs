@@ -103,7 +103,7 @@ impl Shell {
         self.reply.update(cx, |state, cx| state.focus(window, cx));
     }
 
-    fn send_to_thread(
+    pub(super) fn send_to_thread(
         &mut self,
         id: ThreadId,
         text: SharedString,
@@ -374,7 +374,7 @@ impl Shell {
             button,
             send: Self::action(cx, Self::send),
             stop: Self::action(cx, |shell, _, cx| shell.stop_active_turn(cx)),
-            attach: Self::action(cx, |shell, _, cx| shell.attach(cx)),
+            attach: Self::action(cx, |shell, window, cx| shell.attach(window, cx)),
             picker: self.picker.clone(),
             access: self.access_picker.clone(),
             context: self

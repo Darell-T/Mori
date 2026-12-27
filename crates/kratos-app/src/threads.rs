@@ -565,8 +565,11 @@ pub(crate) enum Place {
     Thread(ThreadId),
     Settings,
     PullRequests,
-    PullRequest(u32),
+    PullRequest(PullPageId),
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PullPageId(pub(crate) usize);
 
 #[derive(Debug)]
 pub(crate) struct Tab {

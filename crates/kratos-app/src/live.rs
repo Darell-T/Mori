@@ -209,6 +209,24 @@ pub(crate) struct Live {
     pub(crate) end: Option<End>,
 }
 
+pub(crate) fn edited_file(followed: &Followed) -> Option<&str> {
+    let Followed::Event(event) = followed else {
+        return None;
+    };
+    match &event.event {
+        ThreadEventBody::ItemCompleted {
+            item:
+                AgentItem::FileChanges {
+                    changes,
+                    status: ItemStatus::Completed,
+                    ..
+                },
+            ..
+        } => changes.last().map(|change| change.path.as_str()),
+        _ => None,
+    }
+}
+
 impl Live {
     pub(crate) fn new() -> Self {
         Self {

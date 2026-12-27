@@ -107,6 +107,10 @@ impl SidePanel {
         }
     }
 
+    pub(crate) fn follows_agent(self) -> bool {
+        self.follow == FollowAgent::On
+    }
+
     pub(crate) fn act(&mut self, act: PanelAct) {
         self.tools = match (act, self.tools) {
             (PanelAct::ToggleTools, ToolsMenu::Closed) => ToolsMenu::Open,

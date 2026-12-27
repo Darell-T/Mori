@@ -10,6 +10,7 @@ use std::rc::Rc;
 use super::{Prompt, PullPage};
 use crate::{
     assets::Icon,
+    cli::CommandError,
     composer::{self, SendButton},
     frost::{floating_shadow, frosted},
     menu,
@@ -40,7 +41,8 @@ impl PullPage {
         if matches!(self.sending, Sending::Busy { .. }) {
             return;
         }
-        let body = self.reply.read(cx).value().to_string();
+        let submitted = self.reply.read(cx).value();
+        let body = submitted.to_string();
         self.prompt = Prompt::None;
         let (folder, number) = (self.folder.clone(), self.pull.number);
         let request = send.clone();
@@ -56,24 +58,34 @@ impl PullPage {
                 })
                 .await;
             page.update_in(cx, |page, window, cx| {
-                match sent {
-                    Ok(()) => {
-                        page.sending = Sending::Idle;
-                        if let Send::Reply(_) = send {
-                            page.reply
-                                .update(cx, |reply, cx| reply.set_value("", window, cx));
-                        }
-                        page.load(cx);
-                    }
-                    Err(error) => {
-                        page.sending = Sending::Failed(send, pulls::explain(&error).into())
-                    }
-                }
-                cx.notify();
+                page.finish_sending(send, &submitted, sent, window, cx);
             })
             .ok();
         });
         self.sending = Sending::Busy { _task: task };
+        cx.notify();
+    }
+
+    pub(super) fn finish_sending(
+        &mut self,
+        send: Send,
+        submitted: &str,
+        sent: Result<(), CommandError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match sent {
+            Ok(()) => {
+                self.sending = Sending::Idle;
+                let is_unchanged = self.reply.read(cx).value() == submitted;
+                if matches!(send, Send::Reply(_)) && is_unchanged {
+                    self.reply
+                        .update(cx, |reply, cx| reply.set_value("", window, cx));
+                }
+                self.load(cx);
+            }
+            Err(error) => self.sending = Sending::Failed(send, pulls::explain(&error).into()),
+        }
         cx.notify();
     }
 
