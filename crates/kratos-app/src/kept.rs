@@ -12,7 +12,7 @@ pub(crate) enum Kept<T> {
     },
 }
 
-impl<T: Clone> Kept<T> {
+impl<T> Kept<T> {
     pub(crate) fn saved(&self) -> Option<&T> {
         match self {
             Self::Read(saved) | Self::NotSaved { saved, .. } => Some(saved),
@@ -28,12 +28,9 @@ impl<T: Clone> Kept<T> {
     }
 
     pub(crate) fn fail(&mut self, problem: SharedString) {
-        *self = match self.saved() {
-            Some(saved) => Self::NotSaved {
-                saved: saved.clone(),
-                problem,
-            },
-            None => Self::CouldNotRead(problem),
+        *self = match std::mem::take(self) {
+            Self::Read(saved) | Self::NotSaved { saved, .. } => Self::NotSaved { saved, problem },
+            Self::NotRead | Self::CouldNotRead(_) => Self::CouldNotRead(problem),
         };
     }
 }

@@ -20,21 +20,14 @@ const SENT_WHILE_RESTARTING: &str = "The engine is restarting. Send it again in 
 
 impl Shell {
     pub(super) fn save_tool_rule(&mut self, request: SetToolRule, cx: &mut Context<Self>) {
-        let Some(engine) = self.engine.connected().cloned() else {
-            return;
-        };
-        cx.spawn(async move |shell, cx| {
-            let rules = cx
-                .background_spawn(async move { engine.set_tool_rule(&request) })
-                .await;
-            shell
-                .update(cx, |shell, cx| {
-                    shell.show_tool_rules(rules);
-                    cx.notify();
-                })
-                .ok();
-        })
-        .detach();
+        self.spawn_engine(
+            cx,
+            move |engine| engine.set_tool_rule(&request),
+            |shell, rules, cx| {
+                shell.show_tool_rules(rules);
+                cx.notify();
+            },
+        );
     }
 
     pub(super) fn show_saved_threads(&mut self, saved: Vec<engine::Saved>, cx: &mut Context<Self>) {

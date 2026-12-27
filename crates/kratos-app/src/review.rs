@@ -310,7 +310,7 @@ pub(crate) mod samples {
         }
     }
 
-    pub(crate) fn two_problems() -> Vec<Problem> {
+    fn two_problems() -> Vec<Problem> {
         vec![
             problem(
                 "The app saves the width but never reads it when it opens.",

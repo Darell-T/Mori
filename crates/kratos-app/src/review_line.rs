@@ -6,7 +6,7 @@ use gpui::{
 };
 
 use crate::{
-    agent::{Act, ICON_COLUMN, ICON_GAP, ICON_SIDE, OnAct, status_row},
+    agent::{Act, ICON_SIDE, OnAct, status_row},
     assets::Icon,
     provider::Provider,
     review::{Below, Fate, FoundProblem, ReviewAct, ReviewLine, ShownReview, problems_words},
@@ -14,7 +14,6 @@ use crate::{
     theme, ui,
 };
 
-const TEXT: f32 = 13.;
 const PLACE_TEXT: f32 = 12.;
 const PLACE_WIDTH: f32 = 0.42;
 const TICK: f32 = 16.;
@@ -119,17 +118,8 @@ fn opened(review: &ShownReview, below: Below, place: &ReviewPlace) -> Div {
         .flex()
         .flex_col()
         .children(rows);
-    div()
+    crate::proof_line::detail_card()
         .debug_selector(|| format!("review-open-{entry}"))
-        .ml(px(ICON_COLUMN + ICON_GAP))
-        .mt(px(4.))
-        .mb(px(6.))
-        .rounded(px(10.))
-        .border_1()
-        .border_color(theme::ink(0.09))
-        .bg(theme::well(0.6))
-        .overflow_hidden()
-        .text_size(px(scaled(TEXT)))
         .child(list)
         .when(can_decide, |card| card.child(decisions(review, place)))
 }

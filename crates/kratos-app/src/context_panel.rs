@@ -29,7 +29,7 @@ const SWATCH: f32 = 8.;
 const PART_COLORS: [u32; 6] = [
     0x7A_A2F7, 0xE0_A13C, 0x73_C991, 0xC7_92EA, 0xE5_8F7B, 0x5F_C4C0,
 ];
-pub(crate) const NOT_MEASURED: &str = "Measured after the agent's first reply";
+const NOT_MEASURED: &str = "Measured after the agent's first reply";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CompactNow {
@@ -238,12 +238,7 @@ impl ContextMeter {
     }
 
     fn fold(&mut self, part: &str, cx: &mut Context<Self>) {
-        match self.open_parts.iter().position(|open| open == part) {
-            Some(at) => {
-                self.open_parts.remove(at);
-            }
-            None => self.open_parts.push(part.to_owned()),
-        }
+        crate::ui::toggle_item(&mut self.open_parts, part.to_owned());
         cx.notify();
     }
 

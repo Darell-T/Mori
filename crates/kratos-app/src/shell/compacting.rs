@@ -1,9 +1,10 @@
-use gpui::{AppContext as _, Context, Entity};
+use gpui::{Context, Entity};
 use kratos_protocol::ContextLimit;
 
 use super::Shell;
 use crate::{
     context_panel::{CompactNow, ContextAsk, ContextMeter, InChat, NextModel},
+    engine::Engine,
     provider::Model,
     threads::{CompactAsk, Thread, ThreadId},
 };
@@ -75,48 +76,33 @@ impl Shell {
         meter: &Entity<ContextMeter>,
         cx: &mut Context<Self>,
     ) {
-        let (Some(engine), Some(remote)) = (self.engine.connected().cloned(), self.remote_of(chat))
-        else {
-            return;
-        };
-        let read = cx.background_spawn(async move { engine.context(&remote) });
         let meter = meter.downgrade();
-        cx.spawn(async move |_, cx| {
-            if let Ok(report) = read.await {
+        self.spawn_for_chat(chat, cx, Engine::context, move |_, read, cx| {
+            if let Ok(report) = read {
                 meter
                     .update(cx, |meter, cx| meter.tell(chat, report, cx))
                     .ok();
             }
-        })
-        .detach();
+        });
     }
 
     fn compact(&mut self, chat: ThreadId, cx: &mut Context<Self>) {
-        let (Some(engine), Some(remote)) = (self.engine.connected().cloned(), self.remote_of(chat))
-        else {
-            return;
-        };
-        if let Some(thread) = self.thread_mut(chat) {
-            thread.backend.compacting = CompactAsk::OnItsWay;
+        let started = self.spawn_for_chat(chat, cx, Engine::compact, move |shell, asked, cx| {
+            if let Err(error) = asked {
+                if let Some(thread) = shell.thread_mut(chat) {
+                    thread.compact_failed(error.to_string().into());
+                    thread.transcript.scroll_to_bottom();
+                }
+                shell.drain_queued(chat, cx);
+                cx.notify();
+            }
+        });
+        if started {
+            if let Some(thread) = self.thread_mut(chat) {
+                thread.backend.compacting = CompactAsk::OnItsWay;
+            }
+            cx.notify();
         }
-        let asked = cx.background_spawn(async move { engine.compact(&remote) });
-        cx.spawn(async move |shell, cx| {
-            let Err(error) = asked.await else {
-                return;
-            };
-            shell
-                .update(cx, |shell, cx| {
-                    if let Some(thread) = shell.thread_mut(chat) {
-                        thread.compact_failed(error.to_string().into());
-                        thread.transcript.scroll_to_bottom();
-                    }
-                    shell.drain_queued(chat, cx);
-                    cx.notify();
-                })
-                .ok();
-        })
-        .detach();
-        cx.notify();
     }
 
     fn move_mark(
@@ -126,18 +112,17 @@ impl Shell {
         meter: &Entity<ContextMeter>,
         cx: &mut Context<Self>,
     ) {
-        let (Some(engine), Some(remote)) = (self.engine.connected().cloned(), self.remote_of(chat))
-        else {
-            return;
-        };
-        let moved = cx.background_spawn(async move { engine.limit_context(&remote, limit) });
         let meter = meter.downgrade();
-        cx.spawn(async move |_, cx| {
-            if moved.await.is_err() {
-                meter.update(cx, ContextMeter::mark_refused).ok();
-            }
-        })
-        .detach();
+        self.spawn_for_chat(
+            chat,
+            cx,
+            move |engine, remote| engine.limit_context(remote, limit),
+            move |_, moved, cx| {
+                if moved.is_err() {
+                    meter.update(cx, ContextMeter::mark_refused).ok();
+                }
+            },
+        );
     }
 
     pub(super) fn remote_of(&self, chat: ThreadId) -> Option<kratos_protocol::ThreadId> {

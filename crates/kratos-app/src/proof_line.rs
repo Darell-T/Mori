@@ -139,7 +139,7 @@ fn mono(text: SharedString) -> Div {
         .child(text)
 }
 
-pub(crate) fn run_label(command: &SharedString) -> SharedString {
+fn run_label(command: &SharedString) -> SharedString {
     format!("Run {command}").into()
 }
 
@@ -186,8 +186,13 @@ fn opened(work: &CheckedWork, rows: Vec<ProofRow>, entry: usize, act: &OnAct) ->
         .flex_col()
         .py(px(4.))
         .children(rows);
-    div()
+    detail_card()
         .debug_selector(|| format!("proof-open-{entry}"))
+        .child(list)
+}
+
+pub(crate) fn detail_card() -> Div {
+    div()
         .ml(px(ICON_COLUMN + ICON_GAP))
         .mt(px(4.))
         .mb(px(6.))
@@ -197,7 +202,6 @@ fn opened(work: &CheckedWork, rows: Vec<ProofRow>, entry: usize, act: &OnAct) ->
         .bg(theme::well(0.6))
         .overflow_hidden()
         .text_size(px(scaled(TEXT)))
-        .child(list)
 }
 
 pub(crate) fn plain_row() -> Div {

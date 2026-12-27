@@ -9,6 +9,7 @@ use crate::{
     advisor_settings::{AdvisorChoices, advisor_row},
     effort::{Colors, Effort},
     engine,
+    kept::Kept,
     picker::{Chip, ChipPlace, ModelPicker},
     provider::Model,
     reviewer_settings::{ReviewerSettings, reviewer_row},
@@ -16,61 +17,24 @@ use crate::{
     theme,
 };
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum SavedModels {
-    Unavailable,
-    NotLoaded {
-        problem: SharedString,
-    },
-    Loaded(HelperModels),
-    NotSaved {
-        saved: HelperModels,
-        problem: SharedString,
-    },
-}
-
-impl SavedModels {
-    pub(crate) fn fail(&mut self, problem: &str) {
-        let problem = SharedString::from(problem.to_owned());
-        *self = match self.models() {
-            Some(saved) => Self::NotSaved {
-                saved: saved.clone(),
-                problem,
-            },
-            None => Self::NotLoaded { problem },
-        };
-    }
-
-    pub(crate) fn expect(&mut self, kind: HelperKind, model: &HelperModel) {
-        if let Self::Loaded(saved) | Self::NotSaved { saved, .. } = self {
-            saved.of_mut(kind).clone_from(model);
-        }
-    }
-
-    fn models(&self) -> Option<&HelperModels> {
-        match self {
-            Self::Loaded(saved) | Self::NotSaved { saved, .. } => Some(saved),
-            Self::Unavailable | Self::NotLoaded { .. } => None,
-        }
-    }
-
+impl Kept<HelperModels> {
     fn message(&self) -> Option<SharedString> {
         match self {
-            Self::Unavailable => {
+            Self::NotRead => {
                 Some("Kratos's engine isn't connected, so helpers can't be shown.".into())
             }
-            Self::NotLoaded { problem } => Some(format!("Helpers didn't load: {problem}").into()),
+            Self::CouldNotRead(problem) => Some(format!("Helpers didn't load: {problem}").into()),
             Self::NotSaved { problem, .. } => {
                 Some(format!("That model wasn't saved: {problem}").into())
             }
-            Self::Loaded(_) => None,
+            Self::Read(_) => None,
         }
     }
 }
 
 #[derive(Clone)]
 pub(crate) struct HelperSettings {
-    pub(crate) saved: SavedModels,
+    pub(crate) models: Kept<HelperModels>,
     pub(crate) pickers: [(HelperKind, Entity<ModelPicker>); 4],
 }
 
@@ -84,8 +48,8 @@ impl HelperSettings {
     ) {
         for (kind, picker) in &self.pickers {
             let chosen = self
-                .saved
-                .models()
+                .models
+                .saved()
                 .and_then(|saved| chosen(saved.of(*kind)));
             picker.update(cx, |picker, _| {
                 picker.place = ChipPlace::Settings;
@@ -146,7 +110,7 @@ pub(crate) fn helpers_section(
     on_change: &OnChange,
 ) -> Div {
     let mut rows: Vec<AnyElement> = settings
-        .saved
+        .models
         .message()
         .into_iter()
         .chain(reviewer.problem().cloned())
@@ -158,7 +122,7 @@ pub(crate) fn helpers_section(
                 .into_any_element()
         })
         .collect();
-    if let Some(saved) = settings.saved.models() {
+    if let Some(saved) = settings.models.saved() {
         rows.extend(settings.pickers.iter().filter_map(|(kind, picker)| {
             let model = saved.of(*kind);
             let choices = choices(*kind, model, picker, on_change);

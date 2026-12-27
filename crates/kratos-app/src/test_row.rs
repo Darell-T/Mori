@@ -212,11 +212,13 @@ impl TestRow {
     fn inside(&self, run: &RunningTest, at: usize, cx: &Context<Self>) -> Vec<AnyElement> {
         let every_test = Opened::EveryFailedTestOf(run.started_by.clone());
         let rows = failed_tests(&run.failed_tests, self.is_open(&every_test));
-        let failed = rows.into_iter().map(|row| {
-            let toggle = Self::toggle(every_test.clone(), cx);
-            shown_failed_test(row, toggle)
-        });
-        let failed: Vec<AnyElement> = failed.flatten().collect();
+        let failed: Vec<AnyElement> = rows
+            .into_iter()
+            .filter_map(|row| {
+                let toggle = Self::toggle(every_test.clone(), cx);
+                shown_failed_test(row, toggle)
+            })
+            .collect();
         let list = (!failed.is_empty()).then(|| {
             div()
                 .id(("tests-failed-so-far", at))

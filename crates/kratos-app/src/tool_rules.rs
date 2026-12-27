@@ -6,23 +6,13 @@ use gpui_base::input::TextareaState;
 use kratos_protocol::{RequiredText, SavedToolRule, SetToolRule, ToolKind, ToolRule};
 
 use crate::{
+    kept::Kept,
     settings_page::{Change, OnChange, on_pick, option_button, row as row_of, section, segmented},
     text_box::TextBox,
     theme, ui,
 };
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ToolRuleList {
-    Unavailable,
-    NotLoaded {
-        problem: SharedString,
-    },
-    Loaded(Vec<SavedToolRule>),
-    NotSaved {
-        saved: Vec<SavedToolRule>,
-        problem: SharedString,
-    },
-}
+pub(crate) type ToolRuleList = Kept<Vec<SavedToolRule>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ToolRuleChange {
@@ -39,34 +29,16 @@ struct ToolRow {
 }
 
 impl ToolRuleList {
-    pub(crate) fn fail(&mut self, problem: &str) {
-        let problem = SharedString::from(problem.to_owned());
-        *self = match self.saved() {
-            Some(saved) => Self::NotSaved {
-                saved: saved.to_vec(),
-                problem,
-            },
-            None => Self::NotLoaded { problem },
-        };
-    }
-
-    fn saved(&self) -> Option<&[SavedToolRule]> {
-        match self {
-            Self::Loaded(saved) | Self::NotSaved { saved, .. } => Some(saved),
-            Self::Unavailable | Self::NotLoaded { .. } => None,
-        }
-    }
-
     fn message(&self) -> Option<SharedString> {
         match self {
-            Self::Unavailable => {
+            Self::NotRead => {
                 Some("Kratos's engine isn't connected, so rules can't be shown.".into())
             }
-            Self::NotLoaded { problem } => Some(format!("Rules didn't load: {problem}").into()),
+            Self::CouldNotRead(problem) => Some(format!("Rules didn't load: {problem}").into()),
             Self::NotSaved { problem, .. } => {
                 Some(format!("That rule wasn't saved: {problem}").into())
             }
-            Self::Loaded(_) => None,
+            Self::Read(_) => None,
         }
     }
 
@@ -256,7 +228,7 @@ mod tests {
     #[gpui::test]
     fn the_choices_of_every_row_stay_on_one_line_inside_the_page(cx: &mut TestAppContext) {
         let (_, cx) = cx.add_window_view(|window, cx| RulesPreview {
-            list: ToolRuleList::Loaded(vec![saved(
+            list: ToolRuleList::Read(vec![saved(
                 "mcp__a_server_with_a_long_name__a_tool_with_an_even_longer_name",
                 ToolRule::Ask,
             )]),
@@ -319,7 +291,7 @@ mod tests {
 
     #[test]
     fn a_click_names_the_tool_of_its_row_and_a_blank_name_saves_nothing() {
-        let list = ToolRuleList::Loaded(vec![saved("Agent", ToolRule::Ask)]);
+        let list = ToolRuleList::Read(vec![saved("Agent", ToolRule::Ask)]);
         let clear = ToolRuleChange::Set { row: 4, rule: None };
         let request = list.request(clear, "").unwrap();
         assert_eq!((request.tool.as_str(), request.rule), ("Agent", None));
@@ -331,18 +303,21 @@ mod tests {
             ("WebSearch", Some(ToolRule::Block))
         );
         assert_eq!(list.request(add, "  "), None);
-        assert_eq!(ToolRuleList::Unavailable.request(add, "WebSearch"), None);
+        assert_eq!(ToolRuleList::NotRead.request(add, "WebSearch"), None);
     }
 
     #[test]
     fn a_rule_that_did_not_save_keeps_the_saved_ones_on_the_page() {
-        let mut list = ToolRuleList::Loaded(vec![saved("web", ToolRule::Block)]);
-        list.fail("timed out");
-        assert_eq!(list.saved(), Some(&[saved("web", ToolRule::Block)][..]));
+        let mut list = ToolRuleList::Read(vec![saved("web", ToolRule::Block)]);
+        list.fail("timed out".into());
+        assert_eq!(
+            list.saved().map(Vec::as_slice),
+            Some(&[saved("web", ToolRule::Block)][..])
+        );
         assert!(list.message().unwrap().contains("timed out"));
 
-        let mut unloaded = ToolRuleList::Unavailable;
-        unloaded.fail("timed out");
+        let mut unloaded = ToolRuleList::NotRead;
+        unloaded.fail("timed out".into());
         assert_eq!(unloaded.saved(), None);
     }
 

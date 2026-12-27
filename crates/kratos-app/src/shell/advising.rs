@@ -1,5 +1,5 @@
 use chrono::Local;
-use gpui::{AppContext as _, Context, Window};
+use gpui::{Context, Window};
 use kratos_api_client::ClientError;
 use kratos_protocol::{AdvisorSettings, ChatAdvisor};
 
@@ -28,23 +28,16 @@ impl Shell {
             self.settings.advisor.open_or_close();
             return;
         }
-        let (Some(engine), Some(wanted)) = (
-            self.engine.connected().cloned(),
-            self.settings.advisor.wanted(change),
-        ) else {
-            return;
-        };
-        let saved = cx.background_spawn(async move { engine.set_advisor_settings(&wanted) });
-        cx.spawn(async move |shell, cx| {
-            let saved = saved.await;
-            shell
-                .update(cx, |shell, cx| {
+        if let Some(wanted) = self.settings.advisor.wanted(change) {
+            self.spawn_engine(
+                cx,
+                move |engine| engine.set_advisor_settings(&wanted),
+                |shell, saved, cx| {
                     shell.show_advisor_settings(saved);
                     cx.notify();
-                })
-                .ok();
-        })
-        .detach();
+                },
+            );
+        }
     }
 
     pub(super) fn advisor_display_for(&self, thread: &Thread) -> Option<AdvisorDisplay> {
@@ -68,16 +61,11 @@ impl Shell {
     }
 
     pub(super) fn ask_about_advisor(&self, chat: ThreadId, cx: &mut Context<Self>) {
-        self.with_advisor_of(
-            chat,
-            cx,
-            |engine, remote| engine.chat_advisor(remote),
-            |thread, read| {
-                if let Ok(advisor) = read {
-                    thread.advisor.read(advisor);
-                }
-            },
-        );
+        self.with_advisor_of(chat, cx, Engine::chat_advisor, |thread, read| {
+            if let Ok(advisor) = read {
+                thread.advisor.read(advisor);
+            }
+        });
     }
 
     pub(super) fn switch_advisor(&self, chat: ThreadId, to: Switch, cx: &mut Context<Self>) {
@@ -106,24 +94,13 @@ impl Shell {
         + 'static,
         then: impl FnOnce(&mut Thread, Result<ChatAdvisor, ClientError>) + 'static,
     ) {
-        let (Some(engine), Some(remote)) = (self.engine.connected().cloned(), self.remote_of(chat))
-        else {
-            return;
-        };
-        let answer = cx.background_spawn(async move { ask(&engine, &remote) });
-        cx.spawn(async move |shell, cx| {
-            let answer = answer.await;
-            shell
-                .update(cx, |shell, cx| {
-                    if let Some(thread) = shell.thread_mut(chat) {
-                        then(thread, answer);
-                    }
-                    shell.refill_mentions();
-                    cx.notify();
-                })
-                .ok();
-        })
-        .detach();
+        self.spawn_for_chat(chat, cx, ask, move |shell, answer, cx| {
+            if let Some(thread) = shell.thread_mut(chat) {
+                then(thread, answer);
+            }
+            shell.refill_mentions();
+            cx.notify();
+        });
     }
 
     pub(super) fn switch_advisor_from_composer(

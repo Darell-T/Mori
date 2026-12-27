@@ -41,35 +41,29 @@ impl Shell {
     }
 
     fn run_tests(&mut self, chat: ThreadId, command: String, cx: &mut Context<Self>) {
-        let (Some(engine), Some(remote)) = (self.engine.connected().cloned(), self.remote_of(chat))
-        else {
-            return;
-        };
-        let Some(thread) = self.thread_mut(chat) else {
-            return;
-        };
-        if !thread.tests.can_start() {
+        if !self
+            .thread(chat)
+            .is_some_and(|thread| thread.tests.can_start())
+        {
             return;
         }
-        thread.tests = TestsNow::Asked;
-        let asked = cx.background_spawn(async move { engine.run_tests(&remote, &command) });
-        cx.spawn(async move |shell, cx| {
-            let answer = asked.await;
-            shell
-                .update(cx, |shell, cx| {
-                    if let Some(thread) = shell.thread_mut(chat) {
-                        match answer {
-                            Ok(run) => thread.tests.accepted(run),
-                            Err(error) => {
-                                thread.tests.refused(why("The tests didn't start", &error))
-                            }
-                        }
+        let started = self.spawn_for_chat(
+            chat,
+            cx,
+            move |engine, remote| engine.run_tests(remote, &command),
+            move |shell, answer, cx| {
+                if let Some(thread) = shell.thread_mut(chat) {
+                    match answer {
+                        Ok(run) => thread.tests.accepted(run),
+                        Err(error) => thread.tests.refused(why("The tests didn't start", &error)),
                     }
-                    cx.notify();
-                })
-                .ok();
-        })
-        .detach();
+                }
+                cx.notify();
+            },
+        );
+        if started && let Some(thread) = self.thread_mut(chat) {
+            thread.tests = TestsNow::Asked;
+        }
     }
 
     pub(super) fn stop_tests(&mut self, chat: ThreadId, cx: &mut Context<Self>) {
@@ -107,38 +101,27 @@ impl Shell {
     }
 
     pub(super) fn ask_about_tests(&mut self, cx: &mut Context<Self>) {
-        let chats: Vec<ThreadId> = [self.current(), self.chat_in_panel()]
-            .into_iter()
-            .flatten()
-            .map(|thread| thread.id)
-            .collect();
-        for chat in chats {
-            let (Some(engine), Some(remote)) =
-                (self.engine.connected().cloned(), self.remote_of(chat))
-            else {
-                continue;
-            };
-            let read = cx.background_spawn(async move {
-                let command = engine.projects_test_command(&remote);
-                (engine.running_tests(&remote), command)
-            });
-            cx.spawn(async move |shell, cx| {
-                let (run, command) = read.await;
-                shell
-                    .update(cx, |shell, cx| {
-                        if let Some(thread) = shell.thread_mut(chat) {
-                            if let Ok(run) = run {
-                                thread.tests.found(run);
-                            }
-                            if let Ok(command) = command {
-                                thread.projects_test_command = command;
-                            }
+        for thread in [self.current(), self.chat_in_panel()].into_iter().flatten() {
+            let chat = thread.id;
+            self.spawn_for_chat(
+                chat,
+                cx,
+                |engine, remote| {
+                    let command = engine.projects_test_command(remote);
+                    (engine.running_tests(remote), command)
+                },
+                move |shell, (run, command), cx| {
+                    if let Some(thread) = shell.thread_mut(chat) {
+                        if let Ok(run) = run {
+                            thread.tests.found(run);
                         }
-                        cx.notify();
-                    })
-                    .ok();
-            })
-            .detach();
+                        if let Ok(command) = command {
+                            thread.projects_test_command = command;
+                        }
+                    }
+                    cx.notify();
+                },
+            );
         }
     }
 

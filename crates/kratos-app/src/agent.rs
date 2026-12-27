@@ -407,12 +407,7 @@ impl Turn {
     }
 
     pub(crate) fn toggle(&mut self, step: usize) {
-        match self.open.iter().position(|&open| open == step) {
-            Some(at) => {
-                self.open.remove(at);
-            }
-            None => self.open.push(step),
-        }
+        crate::ui::toggle_item(&mut self.open, step);
     }
 
     pub(crate) fn fold_or_unfold(&mut self) {

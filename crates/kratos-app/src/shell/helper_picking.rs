@@ -4,7 +4,8 @@ use kratos_protocol::{HelperKind, HelperModel, HelperModels, SetHelperModel};
 
 use super::Shell;
 use crate::{
-    helper_models::{HelperSettings, SavedModels, picked},
+    helper_models::{HelperSettings, picked},
+    kept::Kept,
     picker::{Choice, ModelPicker, PickerEvent},
 };
 
@@ -18,7 +19,7 @@ pub(super) fn helper_settings(window: &mut Window, cx: &mut Context<Shell>) -> H
         (kind, picker)
     });
     HelperSettings {
-        saved: SavedModels::Unavailable,
+        models: Kept::NotRead,
         pickers,
     }
 }
@@ -65,8 +66,8 @@ impl Shell {
 
     pub(super) fn show_helper_models(&mut self, models: Result<HelperModels, ClientError>) {
         match models {
-            Ok(models) => self.settings.helpers.saved = SavedModels::Loaded(models),
-            Err(error) => self.settings.helpers.saved.fail(&error.to_string()),
+            Ok(models) => self.settings.helpers.models = Kept::Read(models),
+            Err(error) => self.settings.helpers.models.fail(error.to_string().into()),
         }
     }
 
@@ -76,26 +77,27 @@ impl Shell {
         model: HelperModel,
         cx: &mut Context<Self>,
     ) {
-        let Some(engine) = self.engine.connected().cloned() else {
-            return;
+        let before = self.settings.helpers.models.clone();
+        let request = SetHelperModel {
+            kind,
+            model: model.clone(),
         };
-        let before = self.settings.helpers.saved.clone();
-        self.settings.helpers.saved.expect(kind, &model);
-        let request = SetHelperModel { kind, model };
-        cx.spawn(async move |shell, cx| {
-            let models = cx
-                .background_spawn(async move { engine.set_helper_model(&request) })
-                .await;
-            shell
-                .update(cx, |shell, cx| {
-                    if models.is_err() {
-                        shell.settings.helpers.saved = before;
-                    }
-                    shell.show_helper_models(models);
-                    cx.notify();
-                })
-                .ok();
-        })
-        .detach();
+        let started = self.spawn_engine(
+            cx,
+            move |engine| engine.set_helper_model(&request),
+            move |shell, models, cx| {
+                if models.is_err() {
+                    shell.settings.helpers.models = before;
+                }
+                shell.show_helper_models(models);
+                cx.notify();
+            },
+        );
+        if started
+            && let Kept::Read(saved) | Kept::NotSaved { saved, .. } =
+                &mut self.settings.helpers.models
+        {
+            *saved.of_mut(kind) = model;
+        }
     }
 }

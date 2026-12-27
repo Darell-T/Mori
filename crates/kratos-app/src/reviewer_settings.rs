@@ -126,7 +126,7 @@ pub(crate) fn is_missing_words(path: &str) -> SharedString {
     }
 }
 
-pub(crate) fn file_label(file: &str) -> SharedString {
+fn file_label(file: &str) -> SharedString {
     ui::file_name(Path::new(file))
 }
 

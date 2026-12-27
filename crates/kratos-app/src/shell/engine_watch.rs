@@ -7,8 +7,8 @@ use kratos_protocol::{AdvisorSettings, HelperModels, ReviewOverview, SavedToolRu
 use super::{Shell, live_link::engine_is_off};
 use crate::{
     engine::{self, Engine, Saved, starting::Starts},
+    kept::Kept,
     live::Trouble,
-    tool_rules::ToolRuleList,
     usage::{self, Subscription},
 };
 
@@ -127,8 +127,8 @@ impl Shell {
 
     pub(super) fn show_tool_rules(&mut self, rules: Result<Vec<SavedToolRule>, ClientError>) {
         match rules {
-            Ok(saved) => self.settings.tool_rules = ToolRuleList::Loaded(saved),
-            Err(error) => self.settings.tool_rules.fail(&error.to_string()),
+            Ok(saved) => self.settings.tool_rules = Kept::Read(saved),
+            Err(error) => self.settings.tool_rules.fail(error.to_string().into()),
         }
     }
 }

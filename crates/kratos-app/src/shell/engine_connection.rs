@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 
-use gpui::{SharedString, Task};
+use gpui::{AppContext as _, Context, SharedString, Task};
 use kratos_protocol::GetReady;
 
+use super::Shell;
 use crate::{engine::Engine, sidebar::EngineLink, threads::ThreadId};
 
 pub(super) enum EngineState {
@@ -84,5 +85,38 @@ impl EngineConnection {
         }
         self.got_ready.clone_from(&wanted);
         wanted
+    }
+}
+
+impl Shell {
+    pub(super) fn spawn_engine<T: Send + 'static>(
+        &self,
+        cx: &mut Context<Self>,
+        ask: impl FnOnce(&Engine) -> T + Send + 'static,
+        then: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+    ) -> bool {
+        let Some(engine) = self.engine.connected().cloned() else {
+            return false;
+        };
+        let task = cx.background_spawn(async move { ask(&engine) });
+        cx.spawn(async move |shell, cx| {
+            let answer = task.await;
+            shell.update(cx, |shell, cx| then(shell, answer, cx)).ok();
+        })
+        .detach();
+        true
+    }
+
+    pub(super) fn spawn_for_chat<T: Send + 'static>(
+        &self,
+        chat: ThreadId,
+        cx: &mut Context<Self>,
+        ask: impl FnOnce(&Engine, &kratos_protocol::ThreadId) -> T + Send + 'static,
+        then: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+    ) -> bool {
+        let Some(remote) = self.remote_of(chat) else {
+            return false;
+        };
+        self.spawn_engine(cx, move |engine| ask(engine, &remote), then)
     }
 }

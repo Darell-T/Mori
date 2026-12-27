@@ -19,7 +19,7 @@ pub(crate) struct CheckedWork {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum MissingTests {
+enum MissingTests {
     SaidElsewhere,
     SaidHere,
 }

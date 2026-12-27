@@ -123,7 +123,7 @@ impl SettingsState {
         Self {
             section: Section::default(),
             scroll: Glide::new(),
-            tool_rules: ToolRuleList::Unavailable,
+            tool_rules: ToolRuleList::NotRead,
             tool_name: cx.new(|cx| ui::textarea((1, 1), example, window, cx)),
             helpers: helper_picking::helper_settings(window, cx),
             reviewer: ReviewerSettings::default(),

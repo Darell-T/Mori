@@ -70,47 +70,46 @@ impl Shell {
         decision: ReviewDecision,
         cx: &mut Context<Self>,
     ) {
-        let engine = self.engine.connected().cloned();
-        let remote = self.remote_of(chat);
         let Some(review) = self
             .thread_mut(chat)
             .and_then(|thread| thread.review_at(entry))
         else {
             return;
         };
-        let (Some(engine), Some(remote)) = (engine, remote) else {
-            review.submission_failed("Kratos's engine isn't connected.".into());
-            return;
-        };
         let id = review.id().clone();
         let picks_a_file = matches!(decision, ReviewDecision::UseFile { .. });
-        let sent = cx.background_spawn({
-            let id = id.clone();
-            async move { engine.decide_review(&remote, &id, &decision) }
-        });
-        cx.spawn(async move |shell, cx| {
-            let answer = sent.await;
-            shell
-                .update(cx, |shell, cx| {
-                    if picks_a_file && answer.is_ok() {
-                        shell.update_reviews(cx, Engine::reviews);
-                    }
-                    if let Some(thread) = shell.thread_mut(chat) {
-                        match answer {
-                            Ok(reviews) => {
-                                thread.review_submission_finished(&id);
-                                if let Some(latest) = reviews.latest {
-                                    thread.review_changed(latest);
-                                }
+        let sent = self.spawn_for_chat(
+            chat,
+            cx,
+            move |engine, remote| {
+                let answer = engine.decide_review(remote, &id, &decision);
+                (id, answer)
+            },
+            move |shell, (id, answer), cx| {
+                if picks_a_file && answer.is_ok() {
+                    shell.update_reviews(cx, Engine::reviews);
+                }
+                if let Some(thread) = shell.thread_mut(chat) {
+                    match answer {
+                        Ok(reviews) => {
+                            thread.review_submission_finished(&id);
+                            if let Some(latest) = reviews.latest {
+                                thread.review_changed(latest);
                             }
-                            Err(error) => thread.review_submission_failed(&id, why(&error)),
                         }
+                        Err(error) => thread.review_submission_failed(&id, why(&error)),
                     }
-                    cx.notify();
-                })
-                .ok();
-        })
-        .detach();
+                }
+                cx.notify();
+            },
+        );
+        if !sent
+            && let Some(review) = self
+                .thread_mut(chat)
+                .and_then(|thread| thread.review_at(entry))
+        {
+            review.submission_failed("Kratos's engine isn't connected.".into());
+        }
     }
 
     pub(super) fn missing_review_file(
@@ -228,53 +227,37 @@ impl Shell {
     }
 
     fn choose_review(&mut self, choice: ChatReviewChoice, cx: &mut Context<Self>) {
-        let Some(chat) = self.current().map(|thread| thread.id) else {
+        let Some(thread) = self.current() else {
             return;
         };
-        let (Some(engine), Some(remote)) = (self.engine.connected().cloned(), self.remote_of(chat))
-        else {
-            return;
-        };
-        let before = self
-            .thread_mut(chat)
-            .map(|thread| std::mem::replace(&mut thread.review_choice, choice));
-        let saved = cx.background_spawn(async move { engine.set_review_choice(&remote, choice) });
-        cx.spawn(async move |shell, cx| {
-            let saved = saved.await.ok().map(|reviews| reviews.choice);
-            shell
-                .update(cx, |shell, cx| {
-                    if let (Some(thread), Some(choice)) = (shell.thread_mut(chat), saved.or(before))
-                    {
-                        thread.review_choice = choice;
-                    }
-                    cx.notify();
-                })
-                .ok();
-        })
-        .detach();
-        cx.notify();
+        let chat = thread.id;
+        let before = thread.review_choice;
+        let started = self.spawn_for_chat(
+            chat,
+            cx,
+            move |engine, remote| engine.set_review_choice(remote, choice),
+            move |shell, saved, cx| {
+                if let Some(thread) = shell.thread_mut(chat) {
+                    thread.review_choice = saved.map_or(before, |reviews| reviews.choice);
+                }
+                cx.notify();
+            },
+        );
+        if started && let Some(thread) = self.thread_mut(chat) {
+            thread.review_choice = choice;
+            cx.notify();
+        }
     }
 
     pub(super) fn ask_about_reviews(&self, chat: ThreadId, cx: &mut Context<Self>) {
-        let (Some(engine), Some(remote)) = (self.engine.connected().cloned(), self.remote_of(chat))
-        else {
-            return;
-        };
-        let read = cx.background_spawn(async move { engine.chat_reviews(&remote) });
-        cx.spawn(async move |shell, cx| {
-            let Ok(reviews) = read.await else {
-                return;
-            };
-            shell
-                .update(cx, |shell, cx| {
-                    if let Some(thread) = shell.thread_mut(chat) {
-                        thread.review_choice = reviews.choice;
-                    }
-                    cx.notify();
-                })
-                .ok();
-        })
-        .detach();
+        self.spawn_for_chat(chat, cx, Engine::chat_reviews, move |shell, read, cx| {
+            if let Ok(reviews) = read {
+                if let Some(thread) = shell.thread_mut(chat) {
+                    thread.review_choice = reviews.choice;
+                }
+                cx.notify();
+            }
+        });
     }
 
     pub(super) fn show_reviews(&mut self, reviews: Result<ReviewOverview, ClientError>) {
@@ -338,20 +321,10 @@ impl Shell {
         cx: &mut Context<Self>,
         ask: impl FnOnce(&Engine) -> Result<ReviewOverview, ClientError> + Send + 'static,
     ) {
-        let Some(engine) = self.engine.connected().cloned() else {
-            return;
-        };
-        let saved = cx.background_spawn(async move { ask(&engine) });
-        cx.spawn(async move |shell, cx| {
-            let saved = saved.await;
-            shell
-                .update(cx, |shell, cx| {
-                    shell.show_reviews(saved);
-                    cx.notify();
-                })
-                .ok();
-        })
-        .detach();
+        self.spawn_engine(cx, ask, |shell, saved, cx| {
+            shell.show_reviews(saved);
+            cx.notify();
+        });
     }
 }
 

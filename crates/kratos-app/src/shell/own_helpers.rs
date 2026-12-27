@@ -18,9 +18,9 @@ use crate::{
     answers::sample_item,
     approval_box::sample_command,
     engine::fake::{FakeEngine, thread_details},
-    helper_models::SavedModels,
     helper_tiles::Tile,
     helpers::{Run, TalkKind},
+    kept::Kept,
     live::{Part, sample_event},
     provider::Provider,
     side_panel::PanelView,
@@ -444,7 +444,7 @@ fn settings_choose_what_helpers_run_on(cx: &mut TestAppContext) {
     });
     engine.answer(path, 200, &sonnet);
     shell.update_in(cx, |shell, window, cx| {
-        shell.settings.helpers.saved = SavedModels::Loaded(HelperModels::default());
+        shell.settings.helpers.models = Kept::Read(HelperModels::default());
         shell.navigate_to(Place::Settings, window, cx);
     });
     settle(cx);
@@ -455,8 +455,8 @@ fn settings_choose_what_helpers_run_on(cx: &mut TestAppContext) {
     let sent = engine.sent_to(path);
     assert!(sent[0].contains(r#""kind":"reader""#), "{sent:?}");
     assert!(sent[0].contains(r#""use":"chosen""#), "{sent:?}");
-    let is_chosen = |shell: &Shell| match &shell.settings.helpers.saved {
-        SavedModels::Loaded(saved) => *saved.of(HelperKind::Reader) != HelperModel::SameAsChat,
+    let is_chosen = |shell: &Shell| match &shell.settings.helpers.models {
+        Kept::Read(saved) => *saved.of(HelperKind::Reader) != HelperModel::SameAsChat,
         _ => false,
     };
     wait_until(&shell, cx, is_chosen);
@@ -475,11 +475,11 @@ fn a_model_that_was_not_saved_goes_back_and_says_so(cx: &mut TestAppContext) {
         effort: None,
     });
     shell.update(cx, |shell, cx| {
-        shell.settings.helpers.saved = SavedModels::Loaded(HelperModels::default());
+        shell.settings.helpers.models = Kept::Read(HelperModels::default());
         shell.save_helper_model(HelperKind::Builder, model, cx);
     });
     wait_until(&shell, cx, |shell| {
-        matches!(&shell.settings.helpers.saved, SavedModels::NotSaved { saved, .. }
+        matches!(&shell.settings.helpers.models, Kept::NotSaved { saved, .. }
             if *saved == HelperModels::default())
     });
 }
