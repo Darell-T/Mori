@@ -2,7 +2,6 @@ name: CI
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, labeled]
   push:
     branches: [main]
   workflow_dispatch:
@@ -23,17 +22,20 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest]
+        # Exercise all host paths; the real sandbox blocking tests run separately on Windows.
+        os: [windows-latest, ubuntu-latest, macos-latest]
         check: [lint, test]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     env:
+      # Integration tests spawn process trees; avoid starving Windows startup and shutdown probes.
       RUST_TEST_THREADS: 2
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install the toolchain rust-toolchain.toml pins
         run: rustup toolchain install
       - name: Install the system libraries GPUI links on Linux
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
@@ -51,40 +53,8 @@ jobs:
       - if: matrix.check == 'test'
         run: cargo test --workspace --locked --no-fail-fast
 
-  rust-other-os:
-    name: Rust ${{ matrix.check }} (${{ matrix.os }})
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'test-all-os')
-    strategy:
-      fail-fast: false
-      matrix:
-        # Exercise Windows and macOS on main, manual runs, or PRs labeled test-all-os.
-        os: [windows-latest, macos-latest]
-        check: [lint, test]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    env:
-      # Integration tests spawn process trees; avoid starving Windows startup and shutdown probes.
-      RUST_TEST_THREADS: 2
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install the toolchain rust-toolchain.toml pins
-        run: rustup toolchain install
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          key: ${{ matrix.check }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - if: matrix.check == 'lint'
-        run: cargo fmt --all --check
-      - if: matrix.check == 'lint'
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - if: matrix.check == 'lint'
-        run: cargo clippy --workspace --lib --bins --locked -- -D warnings -D clippy::unwrap_used -D clippy::panic_in_result_fn
-      - if: matrix.check == 'test'
-        run: cargo test --workspace --locked --no-fail-fast
-
   real-codex:
     name: Real Codex sandbox (Windows)
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'test-all-os')
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
