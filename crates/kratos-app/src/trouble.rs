@@ -137,6 +137,13 @@ impl Trouble {
             .into()
     }
 
+    pub(crate) fn in_short(&self) -> SharedString {
+        match self.line() {
+            Some(line) => format!("{}\n{line}", self.title).into(),
+            None => self.title.into(),
+        }
+    }
+
     pub(crate) fn reason(&self) -> SharedString {
         self.line()
             .filter(|_| self.title == UNKNOWN)

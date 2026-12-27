@@ -12,7 +12,7 @@ use crate::{
     loading_animation::sheen,
     provider::Provider,
     pulls_page::DraggedPull,
-    sidebar, theme,
+    theme,
     ui::{WindowAction, hint},
 };
 
@@ -84,6 +84,7 @@ pub(crate) struct TitleBarProps {
     pub(crate) back: NavButton,
     pub(crate) forward: NavButton,
     pub(crate) sidebar: Toggle,
+    pub(crate) sidebar_width: f32,
     pub(crate) waiting: Waiting,
     pub(crate) panel: Toggle,
     pub(crate) session: Option<Toggle>,
@@ -101,6 +102,7 @@ pub(crate) fn title_bar(props: TitleBarProps) -> impl IntoElement {
         back,
         forward,
         sidebar,
+        sidebar_width,
         waiting,
         panel,
         session,
@@ -139,7 +141,7 @@ pub(crate) fn title_bar(props: TitleBarProps) -> impl IntoElement {
         .flex_none()
         .items_center()
         .when(sidebar.active, |controls| {
-            controls.w(px(sidebar::WIDTH - left_padding))
+            controls.w(px(sidebar_width - left_padding))
         })
         .mr(px(10.))
         .child(nav_pill);

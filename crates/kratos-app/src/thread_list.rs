@@ -21,7 +21,6 @@ impl ThreadList {
         self.threads.iter_mut()
     }
 
-    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.threads.len()
     }
@@ -50,9 +49,12 @@ impl ThreadList {
         self.threads.push(thread);
     }
 
-    #[cfg(test)]
     pub(crate) fn put_back(&mut self, row: usize, thread: Thread) {
         self.threads.insert(row.min(self.threads.len()), thread);
+    }
+
+    pub(crate) fn move_last_to_front(&mut self, count: usize) {
+        self.threads.rotate_right(count);
     }
 
     pub(crate) fn take(&mut self, id: ThreadId) -> Option<Thread> {
@@ -81,6 +83,7 @@ impl ThreadList {
         self.threads.iter().filter(|thread| self.is_listed(thread))
     }
 }
+
 #[cfg(test)]
 impl std::ops::Index<usize> for ThreadList {
     type Output = Thread;

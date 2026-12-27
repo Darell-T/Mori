@@ -19,6 +19,7 @@ use crate::{
     motion,
     picker::ModelPicker,
     picture,
+    project_chip::WorksOn,
     text_box::{Tag, TextBox},
     text_size::scaled,
     theme,
@@ -473,11 +474,12 @@ pub(crate) fn reply_composer(
     reply: &Entity<TextareaState>,
     controls: ComposerControls,
     above: AboveReply,
+    works_on: WorksOn,
     backdrop_dim: f32,
 ) -> impl IntoElement {
     let mut controls = controls;
     let menu = controls.mentions.menu.take();
-    let row = controls_row(&controls);
+    let row = controls_row(&controls, works_on);
     let (above, behind) = above_the_box(above);
     let dim = theme::with_alpha(theme::current().panel, backdrop_dim);
     let shown = div()
@@ -513,9 +515,9 @@ pub(crate) fn side_reply_composer(
     ))
 }
 
-fn controls_row(controls: &ComposerControls) -> Div {
+fn controls_row(controls: &ComposerControls, works_on: WorksOn) -> Div {
     shelf("reply-tray")
-        .child(div().flex_1())
+        .child(works_on.render())
         .child(div().flex_none().child(controls.access.clone()))
         .child(
             div()

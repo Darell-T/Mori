@@ -12,7 +12,7 @@ use crate::{
     access::Access,
     effort::{self, Colors, Effort},
     provider::{AgentColors, Model, Provider},
-    session, side_panel, terminal_panel,
+    session, side_panel, sidebar, terminal_panel,
     text_size::TextSize,
     theme::Glass,
     theme_catalog::{Mode, ThemeChoice},
@@ -141,6 +141,7 @@ impl WindowPlace {
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct Layout {
     pub(crate) sidebar_open: bool,
+    pub(crate) sidebar_width: f32,
     pub(crate) card_width: f32,
     pub(crate) column_width: f32,
     pub(crate) terminal_height: f32,
@@ -150,6 +151,7 @@ impl Default for Layout {
     fn default() -> Self {
         Self {
             sidebar_open: true,
+            sidebar_width: sidebar::WIDTH,
             card_width: session::WIDTH,
             column_width: side_panel::WIDTH,
             terminal_height: terminal_panel::HEIGHT,
@@ -499,6 +501,7 @@ mod tests {
             shell: Some("PowerShell".to_owned()),
             layout: Layout {
                 sidebar_open: false,
+                sidebar_width: 333.,
                 card_width: 333.,
                 column_width: 777.,
                 terminal_height: 222.,

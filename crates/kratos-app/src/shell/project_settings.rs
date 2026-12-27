@@ -1,11 +1,125 @@
-use gpui::{AppContext as _, Context, Window};
+use gpui::{AppContext as _, Context, Entity, SharedString, Window};
+use gpui_base::input::{InputEvent, TextareaState};
+use kratos_protocol::{ProjectTests, RunTestsWhen};
 
 use super::Shell;
-use crate::threads::{Place, ThreadId};
+use crate::{
+    projects::ProjectChange,
+    threads::{Place, ThreadId},
+    ui,
+};
+
+pub(super) fn command_input(window: &mut Window, cx: &mut Context<Shell>) -> Entity<TextareaState> {
+    let input = cx.new(|cx| ui::textarea((1, 1), "For example npm test", window, cx));
+    cx.subscribe_in(
+        &input,
+        window,
+        |shell, _, event: &InputEvent, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                shell.save_project_row(None, window, cx);
+            }
+        },
+    )
+    .detach();
+    input
+}
 
 impl Shell {
     pub(super) fn show_projects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.navigate_to(Place::Settings, window, cx);
+    }
+
+    pub(super) fn load_projects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(engine) = self.engine.connected().cloned() else {
+            let off = "Kratos can't read your projects until its engine is on.";
+            self.settings.projects.fail(off.into());
+            return;
+        };
+        self.save_project_row(None, window, cx);
+        self.settings.projects.close();
+        let read = cx.background_spawn(async move { engine.projects() });
+        cx.spawn(async move |shell, cx| {
+            let projects = read.await;
+            shell
+                .update(cx, |shell, cx| {
+                    match projects {
+                        Ok(projects) => shell.settings.projects.show(projects),
+                        Err(error) => shell.settings.projects.fail(error.to_string().into()),
+                    }
+                    cx.notify();
+                })
+                .ok();
+        })
+        .detach();
+    }
+
+    pub(super) fn handle_project_change(
+        &mut self,
+        change: ProjectChange,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match change {
+            ProjectChange::OpenOrClose(row) => {
+                self.save_project_row(None, window, cx);
+                let command = self.settings.projects.open_or_close(row);
+                self.settings
+                    .test_command
+                    .update(cx, |input, cx| input.set_value(command, window, cx));
+            }
+            ProjectChange::RunWhen(when) => self.save_project_row(Some(when), window, cx),
+        }
+    }
+
+    fn save_project_row(
+        &mut self,
+        run_when: Option<RunTestsWhen>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let typed = self.settings.test_command.read(cx).value();
+        let Some((project, request)) = self.settings.projects.wanted(&typed, run_when) else {
+            return;
+        };
+        let Some(engine) = self.engine.connected().cloned() else {
+            return;
+        };
+        let save = cx.background_spawn(async move { engine.set_project_tests(&project, &request) });
+        cx.spawn_in(window, async move |shell, cx| {
+            let saved = save.await;
+            shell
+                .update_in(cx, |shell, window, cx| {
+                    match saved {
+                        Ok(tests) => {
+                            shell.show_saved_command(&typed, &tests, window, cx);
+                            shell.settings.projects.saved(tests);
+                        }
+                        Err(error) => {
+                            let problem = format!("Not saved: {error}");
+                            shell.settings.projects.fail(problem.into());
+                        }
+                    }
+                    cx.notify();
+                })
+                .ok();
+        })
+        .detach();
+    }
+
+    fn show_saved_command(
+        &self,
+        sent: &SharedString,
+        saved: &ProjectTests,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_open = self.settings.projects.opened_project() == Some(&saved.workspace_id);
+        let command = saved.test_command.command().unwrap_or_default();
+        self.settings.test_command.update(cx, |input, cx| {
+            if is_open && input.value() == *sent && sent.trim() != command {
+                input.set_value(command.to_owned(), window, cx);
+            }
+        });
     }
 
     pub(super) fn count_as_test(

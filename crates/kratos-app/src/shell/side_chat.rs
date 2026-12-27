@@ -299,7 +299,7 @@ impl Shell {
         thread.defaults.plan = false;
         let left = self.place();
         self.tabs.add_in_front(Place::Thread(id));
-        self.sync_after_navigation(left, window, cx);
+        self.finish_navigation(left, window, cx);
     }
 
     fn say_not_promoted(

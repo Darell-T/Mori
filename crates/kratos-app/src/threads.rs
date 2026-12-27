@@ -1,4 +1,7 @@
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
 
 use gpui::SharedString;
 use kratos_api_client::Followed;
@@ -461,8 +464,18 @@ enum Visit {
     },
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Unopened {
+    #[default]
+    Nothing,
+    Finished,
+    StoppedWithError,
+}
+
 pub(crate) struct Thread {
     visit: Visit,
+    unopened: Unopened,
+    shown_since: SystemTime,
     pub(crate) draft: Draft,
     pub(crate) id: ThreadId,
     pub(crate) title: SharedString,
@@ -545,6 +558,7 @@ impl Thread {
             Visit::NotOpenedYet | Visit::Left { .. } => Visit::OnScreen,
             on_screen @ (Visit::OnScreen | Visit::OnScreenWithNews { .. }) => on_screen,
         };
+        self.unopened = Unopened::Nothing;
         self.nearby.chat_opened();
     }
 
@@ -569,6 +583,8 @@ impl Thread {
             id,
             title: crate::markdown::without_backticks(&title),
             visit: Visit::default(),
+            unopened: Unopened::default(),
+            shown_since: SystemTime::now(),
             draft: Draft::default(),
             selection: Default::default(),
             entries: Vec::new(),
@@ -709,7 +725,41 @@ impl Thread {
         false
     }
 
+    pub(crate) fn unopened(&self) -> Unopened {
+        self.unopened
+    }
+
     pub(crate) fn follow(&mut self, followed: Followed) -> bool {
+        let is_new =
+            matches!(&followed, Followed::Event(event) if event.at.instant() >= self.shown_since);
+        let was_busy = self.is_busy();
+        let changed = self.follow_one(followed);
+        if changed {
+            self.nearby
+                .changed_from(self.entries.len().saturating_sub(2));
+        }
+        if self.is_busy() {
+            self.unopened = Unopened::Nothing;
+        } else if was_busy && is_new && self.is_out_of_sight() {
+            self.unopened = self.how_it_ended();
+        }
+        changed
+    }
+
+    fn is_out_of_sight(&self) -> bool {
+        self.kind == ThreadKind::OnItsOwn
+            && matches!(self.visit, Visit::NotOpenedYet | Visit::Left { .. })
+    }
+
+    fn how_it_ended(&self) -> Unopened {
+        match self.turns().last().and_then(|turn| turn.live.end.as_ref()) {
+            Some(live::End::Done) => Unopened::Finished,
+            Some(live::End::Failed | live::End::NotSent) => Unopened::StoppedWithError,
+            Some(live::End::Stopped) | None => Unopened::Nothing,
+        }
+    }
+
+    fn follow_one(&mut self, followed: Followed) -> bool {
         let followed = self.kind.reads(followed);
         let follows: [fn(&mut Self, &Followed) -> bool; 7] = [
             Self::follow_tests,
@@ -1282,6 +1332,15 @@ impl Thread {
         self.status() == Status::Waiting
             || self.open_question().is_some()
             || self.plan_work() == Some(PlanWork::WaitsForYou)
+            || self.unopened == Unopened::StoppedWithError
+    }
+
+    pub(crate) fn last_reply(&self) -> Option<&str> {
+        self.turns().last()?.live.last_reply()
+    }
+
+    pub(crate) fn last_trouble(&self) -> Option<SharedString> {
+        self.turns().last()?.live.last_trouble()
     }
 
     pub(crate) fn waiting_approvals(&self) -> Option<(usize, Vec<&Approval>)> {

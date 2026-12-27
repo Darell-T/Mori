@@ -9,7 +9,7 @@ use gpui::{
 
 use gpui_base::input::Position;
 
-use super::{Shell, side_chat::SideBox};
+use super::{Shell, side_chat::SideBox, sidebar_edge::within_limits};
 use crate::{
     branch_pull::BranchPull,
     code::CodeStyle,
@@ -23,7 +23,6 @@ use crate::{
     saved::Saved,
     session::{self, Section},
     side_panel::{self, PanelAct, PanelSize, PanelTab, PanelView, SidePanel, Views},
-    sidebar,
     terminal_panel::{self, TerminalEvent, TerminalPanel},
     theme,
     threads::Place,
@@ -180,7 +179,8 @@ impl RightDock {
 }
 
 #[derive(Clone, Copy)]
-enum ResizeTarget {
+pub(super) enum ResizeTarget {
+    SidebarWidth,
     Card,
     ColumnWidth,
     TerminalHeight,
@@ -213,6 +213,7 @@ pub(super) struct PaneState {
     collapsed_sections: Vec<Section>,
     pub(super) card_width: f32,
     pub(super) column_width: f32,
+    pub(super) sidebar_width: f32,
     pub(super) covered_right: f32,
     chat_widths: (f32, f32),
     pub(super) drag: DragState,
@@ -235,9 +236,9 @@ impl PaneState {
             .unwrap_or(&PanelView::Tabs)
     }
 
-    fn grab(&mut self, target: ResizeTarget, start_size: f32, at: Point<Pixels>) {
+    pub(super) fn grab(&mut self, target: ResizeTarget, start_size: f32, at: Point<Pixels>) {
         let start_pos = match target {
-            ResizeTarget::Card | ResizeTarget::ColumnWidth => at.x,
+            ResizeTarget::SidebarWidth | ResizeTarget::Card | ResizeTarget::ColumnWidth => at.x,
             ResizeTarget::TerminalHeight => at.y,
         };
         self.drag = DragState::Active(ResizeDrag {
@@ -298,6 +299,7 @@ impl PaneState {
             collapsed_sections: Vec::new(),
             card_width: saved.layout.card_width,
             column_width: saved.layout.column_width,
+            sidebar_width: within_limits(saved.layout.sidebar_width),
             covered_right: 0.,
             chat_widths: (0., 0.),
             drag: DragState::Idle,
@@ -479,9 +481,12 @@ impl Shell {
         let DragState::Active(drag) = self.panes.drag else {
             return;
         };
-        let panel = panel_size(window, self.sidebar_open());
+        let panel = panel_size(window, self.panel_left(window));
         let max_width = f32::from(panel.width) - MIN_CONTENT_WIDTH - PANE_GAP * 2.;
         match drag.target {
+            ResizeTarget::SidebarWidth => {
+                self.drag_sidebar_to(px(drag.start_size) + cursor.x - drag.start_pos);
+            }
             ResizeTarget::Card => {
                 let width = drag.start_size + f32::from(drag.start_pos - cursor.x);
                 self.panes.card_width = width.clamp(session::NARROWEST, session::WIDEST);
@@ -700,7 +705,7 @@ impl Shell {
     }
 
     pub(super) fn chat_width(&self, window: &Window) -> f32 {
-        let panel_width = f32::from(panel_size(window, self.sidebar_open()).width);
+        let panel_width = f32::from(panel_size(window, self.panel_left(window)).width);
         match &self.panes.dock {
             RightDock::Closed | RightDock::SessionCard => panel_width,
             RightDock::Column(column) => panel_width - self.width_of(column, panel_width),
@@ -740,7 +745,7 @@ impl Shell {
         self.panes.column_motion.set_visible(column_visible);
         let card_progress = self.panes.card_motion.progress(window);
         let column_progress = self.panes.column_motion.progress(window);
-        let panel_width = f32::from(panel_size(window, self.sidebar_open()).width);
+        let panel_width = f32::from(panel_size(window, self.panel_left(window)).width);
         let last_column = self.panes.last_column.clone();
         let col_width = self.width_of(&last_column, panel_width);
         let changes_width = match self.panes.panel.views {
@@ -777,7 +782,7 @@ impl Shell {
         let RightDock::Column(column) = &self.panes.dock else {
             return false;
         };
-        let panel_width = f32::from(panel_size(window, self.sidebar_open()).width);
+        let panel_width = f32::from(panel_size(window, self.panel_left(window)).width);
         self.width_of(column, panel_width) + PANE_GAP * 2. >= panel_width
     }
 
@@ -891,18 +896,13 @@ impl Shell {
 
 pub(super) const FRAME_MARGIN: f32 = 8.;
 
-pub(super) fn panel_origin(sidebar_open: bool) -> Point<Pixels> {
-    let left = if sidebar_open {
-        sidebar::WIDTH
-    } else {
-        FRAME_MARGIN
-    };
+pub(super) fn panel_origin(left: f32) -> Point<Pixels> {
     gpui::point(px(left), px(title_bar::HEIGHT))
 }
 
-pub(super) fn panel_size(window: &Window, sidebar_open: bool) -> Size<Pixels> {
+pub(super) fn panel_size(window: &Window, left: f32) -> Size<Pixels> {
     let viewport = window.viewport_size();
-    let origin = panel_origin(sidebar_open);
+    let origin = panel_origin(left);
     size(
         viewport.width - origin.x - px(FRAME_MARGIN),
         viewport.height - origin.y - px(FRAME_MARGIN),

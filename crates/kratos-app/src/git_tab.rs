@@ -319,7 +319,6 @@ impl GitTab {
         }
     }
 
-    #[expect(dead_code, reason = "session card reads the current branch next")]
     pub(crate) fn branch(&self) -> Option<&Branch> {
         self.snapshot().map(|snapshot| &snapshot.status.branch)
     }

@@ -606,6 +606,20 @@ impl Live {
         })
     }
 
+    pub(crate) fn last_reply(&self) -> Option<&str> {
+        self.parts.iter().rev().find_map(|part| match part {
+            Part::Reply { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn last_trouble(&self) -> Option<SharedString> {
+        self.parts.iter().rev().find_map(|part| match part {
+            Part::Trouble(trouble) => Some(trouble.in_short()),
+            _ => None,
+        })
+    }
+
     pub(crate) fn plan(&self) -> Option<(&Proposal, PlanStage)> {
         self.parts.iter().rev().find_map(|part| match part {
             Part::Plan { plan, stage, .. } => Some((plan.as_ref(), *stage)),

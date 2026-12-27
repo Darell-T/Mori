@@ -31,7 +31,14 @@ impl Shell {
                 .update(cx, |reply, cx| reply.set_value(draft, window, cx));
         }
         self.sync_panes_folder(window, cx);
+        self.read_what_is_new(window, cx);
+    }
+
+    fn read_what_is_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.ask_about_tests(cx);
+        if self.place() == Place::Settings {
+            self.load_projects(window, cx);
+        }
     }
 
     pub(super) fn keep_draft(&mut self, cx: &Context<Self>) {

@@ -103,6 +103,7 @@ mod tests {
     fn has_started(shell: &Entity<Shell>, engine: &FakeEngine, cx: &mut VisualTestContext) {
         shell.update(cx, |shell, cx| {
             let started = Started {
+                title: "Fix it".into(),
                 thread: Remote::new("t".into()),
                 place: ProjectPlace::LocalCheckout,
             };

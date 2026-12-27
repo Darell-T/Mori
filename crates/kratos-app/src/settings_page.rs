@@ -13,10 +13,12 @@ use crate::{
     access::{self, Access},
     appearance::{ThemeSettings, theme_dropdown},
     assets::Icon,
+    deleted::{DeletedChats, deleted_section},
     effort::{self, Colors, Effort, Slot},
     helper_models::{HelperSettings, helpers_section},
     keys,
     motion::Glide,
+    projects::{ProjectChange, Projects, projects_section},
     provider::{AgentColors, Model, Provider, SWATCHES},
     slider::stepped_slider,
     text_box::TextBox,
@@ -45,6 +47,8 @@ pub(crate) enum Change {
     TextSize(TextSize),
     ToolRule(ToolRuleChange),
     HelperSameAsChat(HelperKind),
+    BringBack(usize),
+    Project(ProjectChange),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,7 +87,10 @@ pub(crate) struct Settings {
     pub(crate) scroll: Glide,
     pub(crate) themes: ThemeSettings,
     pub(crate) text_size: TextSize,
+    pub(crate) deleted: DeletedChats,
     pub(crate) helpers: HelperSettings,
+    pub(crate) projects: Projects,
+    pub(crate) test_command: Entity<TextareaState>,
 }
 
 pub(crate) fn on_pick(
@@ -173,6 +180,11 @@ pub(crate) fn settings_page(settings: &Settings, on_change: &OnChange) -> Div {
                         .font_weight(FontWeight::SEMIBOLD)
                         .child("Settings"),
                 )
+                .child(projects_section(
+                    &settings.projects,
+                    &settings.test_command,
+                    on_change,
+                ))
                 .child(helpers_section(&settings.helpers, on_change))
                 .child(appearance_section(&settings.themes, settings.text_size, on_change))
                 .child(section(
@@ -214,6 +226,7 @@ pub(crate) fn settings_page(settings: &Settings, on_change: &OnChange) -> Div {
                     "The shell a new terminal starts. The + menu in the terminal starts any of them.",
                     vec![field("Default shell", segmented(shells))],
                 ))
+                .child(deleted_section(&settings.deleted, on_change))
                 .child(section(
                     "Keyboard shortcuts",
                     "",

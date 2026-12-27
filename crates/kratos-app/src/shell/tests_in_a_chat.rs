@@ -192,6 +192,21 @@ fn a_command_of_many_lines_keeps_the_running_row_and_run_button_low(cx: &mut Tes
 }
 
 #[gpui::test]
+fn a_projects_command_of_many_lines_stays_on_its_row(cx: &mut TestAppContext) {
+    let (shell, engine, cx) = with_engine(cx);
+    let command = writes_files_then_tests();
+    projects(&engine, &json!({ "from": "user", "command": command }));
+    shell.update_in(cx, |shell, window, cx| shell.show_projects(window, cx));
+    for _ in 0..200 {
+        settle(cx);
+        if has("project-0", cx) {
+            break;
+        }
+    }
+    assert!(height("project-command", cx) <= gpui::px(24.));
+}
+
+#[gpui::test]
 fn a_stop_that_fails_says_so_until_you_try_again(cx: &mut TestAppContext) {
     let (shell, engine, cx) = with_engine(cx);
     finished_work(&shell, CHAT, not_run(), cx);
@@ -235,6 +250,74 @@ fn the_running_card_scrolls_instead_of_growing_over_the_chat(cx: &mut TestAppCon
     assert!(details.size.height <= gpui::px(320.), "{details:?}");
     let card = cx.debug_bounds("test-row").expect("the card");
     assert!(card.size.height <= gpui::px(360.), "{card:?}");
+}
+
+#[gpui::test]
+fn clearing_your_command_shows_the_one_kratos_found(cx: &mut TestAppContext) {
+    let (shell, engine, cx) = with_engine(cx);
+    projects(&engine, &json!({ "from": "user", "command": "make old" }));
+    shell.update_in(cx, |shell, window, cx| shell.show_projects(window, cx));
+    for _ in 0..200 {
+        settle(cx);
+        if has("project-0", cx) {
+            break;
+        }
+    }
+    click("project-0", cx);
+    projects(
+        &engine,
+        &json!({ "from": "project", "command": "cargo test" }),
+    );
+    shell.update_in(cx, |shell, window, cx| {
+        let input = shell.settings.test_command.clone();
+        input.update(cx, |input, cx| input.set_value("", window, cx));
+    });
+    click("project-test-command", cx);
+    cx.simulate_keystrokes("enter");
+    wait_until(&shell, cx, |_| {
+        engine.heard("PUT", "/api/workspaces/w/tests") == 1
+    });
+    settle(cx);
+    shell.read_with(cx, |shell, cx| {
+        let shown = shell.settings.test_command.read(cx).value();
+        assert_eq!(shown, "cargo test");
+    });
+}
+
+#[gpui::test]
+fn opening_settings_again_never_saves_an_old_test_command(cx: &mut TestAppContext) {
+    let (shell, engine, cx) = with_engine(cx);
+    let open_settings = |cx: &mut VisualTestContext| {
+        shell.update_in(cx, |shell, window, cx| {
+            shell.navigate_to(Place::Thread(CHAT), window, cx);
+            shell.show_projects(window, cx);
+        });
+        for _ in 0..200 {
+            settle(cx);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            if has("project-0", cx) && !has("project-test-command", cx) {
+                break;
+            }
+        }
+    };
+    projects(&engine, &json!({ "from": "user", "command": "make old" }));
+    open_settings(cx);
+    click("project-0", cx);
+    projects(&engine, &json!({ "from": "user", "command": "make new" }));
+    let reads = engine.heard("GET", "/api/project-tests");
+    open_settings(cx);
+    wait_until(&shell, cx, |_| {
+        engine.heard("GET", "/api/project-tests") > reads
+    });
+    settle(cx);
+    click("project-0", cx);
+    click("project-0", cx);
+    settle(cx);
+    assert_eq!(engine.heard("PUT", "/api/workspaces/w/tests"), 0);
+    click("project-0", cx);
+    shell.read_with(cx, |shell, cx| {
+        assert_eq!(shell.settings.test_command.read(cx).value(), "make new");
+    });
 }
 
 #[gpui::test]
@@ -396,6 +479,44 @@ fn a_command_already_saved_as_a_test_is_not_asked_about_again(cx: &mut TestAppCo
         chat.projects_test_command.is_some()
     });
     assert!(!has("count-as-test", cx) && has("run-tests", cx));
+}
+
+#[gpui::test]
+fn a_projects_command_and_when_it_runs_are_saved(cx: &mut TestAppContext) {
+    let (shell, engine, cx) = with_engine(cx);
+    projects(
+        &engine,
+        &json!({ "from": "project", "command": "cargo test" }),
+    );
+    shell.update_in(cx, |shell, window, cx| shell.show_projects(window, cx));
+    for _ in 0..200 {
+        settle(cx);
+        if has("project-0", cx) {
+            break;
+        }
+    }
+    click("project-0", cx);
+    click("run-tests-filesChanged", cx);
+    let path = "/api/workspaces/w/tests";
+    wait_until(&shell, cx, |_| engine.sent_to(path).len() == 1);
+    let sent = engine.sent_to(path);
+    assert_eq!(
+        sent[0], r#"{"runWhen":"filesChanged"}"#,
+        "still found, not chosen"
+    );
+    click("project-test-command", cx);
+    cx.simulate_input(" --all");
+    let saved = json!({ "from": "project", "command": "cargo test --all" });
+    projects(&engine, &saved);
+    cx.dispatch_action(gpui_base::input::Enter {
+        secondary: false,
+        shift: false,
+    });
+    wait_until(&shell, cx, |_| engine.sent_to(path).len() == 2);
+    settle(cx);
+    let shown = shell.read_with(cx, |shell, cx| shell.settings.test_command.read(cx).value());
+    assert_eq!(shown, "cargo test --all", "Enter adds no line");
+    assert!(engine.sent_to(path)[1].contains("--all"));
 }
 
 #[gpui::test]

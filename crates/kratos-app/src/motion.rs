@@ -70,6 +70,17 @@ pub(crate) fn appear(duration: Duration) -> Animation {
     Animation::new(duration).with_easing(ease_out_quint())
 }
 
+pub(crate) const FADE_OUT: Duration = Duration::from_millis(190);
+
+pub(crate) fn fade_out<E: IntoElement + Styled + 'static>(
+    element: E,
+    id: impl Into<ElementId>,
+) -> AnimationElement<E> {
+    element.with_animation(id, appear(FADE_OUT), |element, gone| {
+        element.opacity(1. - gone)
+    })
+}
+
 const RISE_DURATION: Duration = Duration::from_millis(240);
 const RISE_STAGGER: Duration = Duration::from_millis(28);
 pub(crate) const RISE_OFFSET_Y: f32 = 6.;

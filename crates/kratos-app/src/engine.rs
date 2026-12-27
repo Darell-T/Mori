@@ -16,14 +16,15 @@ use kratos_protocol::{
     Permission, Place, PlaceRequest, ProjectTests, Provider as EngineProvider, QuestionId,
     RequiredText, RunTests, RunningTests, SavedToolRule, SendMessage, Seq, ServerMessage,
     SetHelperModel, SetProjectTests, SetToolRule, StartSideChat, Thread as EngineThread,
-    ThreadDetails, ThreadId, ThreadSettings, UsageReport, Workspace, WorkspaceId, engine_home,
-    routes,
+    ThreadDetails, ThreadId, ThreadSettings, Timestamp, UsageReport, Workspace, WorkspaceId,
+    engine_home, routes,
 };
 
 use crate::{
     access::Access,
     antigravity_models,
     effort::Effort,
+    projects::Project,
     provider::{Model, Provider},
     threads::{
         self, History, LastSent, OwnLimit, ProjectPlace, Thread, ThreadDefaults, ThreadKind,
@@ -69,6 +70,7 @@ pub(crate) struct Order {
 }
 
 pub(crate) struct Started {
+    pub(crate) title: String,
     pub(crate) thread: ThreadId,
     pub(crate) place: ProjectPlace,
 }
@@ -94,6 +96,20 @@ impl Engine {
         saved.retain(|saved| saved.details.archived_at.is_none());
         saved.sort_by_key(|saved| Reverse(saved.details.thread.updated_at.instant()));
         Ok(saved)
+    }
+
+    pub(crate) fn deleted_threads(&self) -> Result<Vec<Saved>, ClientError> {
+        let mut deleted = self.every_thread()?;
+        deleted.retain(|saved| {
+            let details = &saved.details;
+            details.archived_at.is_some()
+                && details.side_chat_of.is_none()
+                && details.helper_of.is_none()
+        });
+        deleted.sort_by_key(|saved| {
+            Reverse(saved.details.archived_at.as_ref().map(Timestamp::instant))
+        });
+        Ok(deleted)
     }
 
     fn every_thread(&self) -> Result<Vec<Saved>, ClientError> {
@@ -177,6 +193,7 @@ impl Engine {
         let details: ThreadDetails = self.client.get(&routes::thread(&thread.id))?.parse()?;
         self.send(&thread.id, text)?;
         Ok(Started {
+            title: thread.title.as_str().to_owned(),
             thread: thread.id,
             place: (&details.place).into(),
         })
@@ -206,6 +223,7 @@ impl Engine {
             .post(&routes::thread_side_chats(parent), &request)?
             .parse()?;
         Ok(Started {
+            title: details.thread.title.as_str().to_owned(),
             place: (&details.place).into(),
             thread: details.thread.id,
         })
@@ -361,6 +379,22 @@ impl Engine {
             .map(drop)
     }
 
+    pub(crate) fn projects(&self) -> Result<Vec<Project>, ClientError> {
+        let workspaces: Vec<Workspace> = self.client.get(routes::WORKSPACES)?.parse()?;
+        let no_project = self.no_project_folder();
+        let tests: Vec<ProjectTests> = self.client.get(routes::PROJECT_TESTS)?.parse()?;
+        let projects = tests.into_iter().filter_map(|tests| {
+            let workspace = workspaces
+                .iter()
+                .find(|workspace| workspace.id == tests.workspace_id)?;
+            (Path::new(&workspace.path) != no_project).then(|| Project {
+                name: workspace.name.clone().into(),
+                tests,
+            })
+        });
+        Ok(projects.collect())
+    }
+
     pub(crate) fn set_project_tests(
         &self,
         project: &WorkspaceId,
@@ -457,6 +491,13 @@ impl Engine {
     pub(crate) fn archive(&self, thread: &ThreadId) -> Result<(), ClientError> {
         self.client
             .post(&routes::thread_archive(thread), &ArchiveThread::default())?
+            .parse::<serde_json::Value>()
+            .map(drop)
+    }
+
+    pub(crate) fn restore(&self, thread: &ThreadId) -> Result<(), ClientError> {
+        self.client
+            .post(&routes::thread_restore(thread), &serde_json::json!({}))?
             .parse::<serde_json::Value>()
             .map(drop)
     }
@@ -1115,5 +1156,31 @@ mod tests {
             .map(|saved| saved.details.thread.id.as_str())
             .collect();
         assert!(ids.is_empty());
+    }
+
+    #[test]
+    fn a_deleted_helper_is_not_in_the_archive_list() {
+        let engine = fake::FakeEngine::start();
+        let mut helper = fake::thread_details("h");
+        helper["helperOf"] = serde_json::json!({ "parent": "t", "kind": "builder" });
+        let mut chat = fake::thread_details("c");
+        for details in [&mut helper, &mut chat] {
+            details["archivedAt"] = "2026-12-24T00:00:00.000Z".into();
+        }
+        let at = "2026-12-23T00:00:00.000Z";
+        let workspace = serde_json::json!({
+            "id": "w", "name": "kratos", "path": "C:/kratos", "createdAt": at,
+        });
+        engine.answer(routes::WORKSPACES, 200, &serde_json::json!([workspace]));
+        let path = routes::threads_in(&kratos_protocol::WorkspaceId::new("w".into()));
+        engine.answer(&path, 200, &serde_json::json!([helper, chat]));
+        engine.answer("/api/threads/h", 200, &helper);
+        engine.answer("/api/threads/c", 200, &chat);
+        let deleted = engine.engine().deleted_threads().expect("the list");
+        let ids: Vec<_> = deleted
+            .iter()
+            .map(|saved| saved.details.thread.id.as_str())
+            .collect();
+        assert_eq!(ids, ["c"]);
     }
 }

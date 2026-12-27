@@ -126,7 +126,7 @@ pub(crate) fn render(
                 .on_click(move |_, window, cx| run(what.clone(), window, cx))
                 .child(match command.mark {
                     Mark::Icon(icon) => icon.render(15., theme::text_muted()).into_any_element(),
-                    Mark::Provider(provider) => provider.logo(14.),
+                    Mark::Provider(provider) => provider.logo(14.).into_any_element(),
                     Mark::File => FileIcon::file(&command.label)
                         .render(15.)
                         .into_any_element(),

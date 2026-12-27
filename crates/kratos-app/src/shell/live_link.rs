@@ -261,8 +261,9 @@ impl Shell {
                     thread.set_remote(started.thread.clone());
                     thread.workspace.settle_in(started.place);
                 }
-                let followed = engine.follow(started.thread);
+                let followed = engine.follow(started.thread.clone());
                 self.follow_live(id, followed, cx);
+                self.keep_early_look(id, &started.title, cx);
                 self.keep_queue(id, cx);
                 self.stop_if_asked_early(id, cx);
             }

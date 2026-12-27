@@ -41,16 +41,6 @@ pub(crate) enum EnvironmentEvent {
 
 impl EventEmitter<EnvironmentEvent> for Environment {}
 
-pub(crate) fn machine_name() -> SharedString {
-    ["COMPUTERNAME", "HOSTNAME"]
-        .into_iter()
-        .find_map(|key| std::env::var(key).ok())
-        .map(|name| name.trim().to_owned())
-        .filter(|name| !name.is_empty())
-        .map(SharedString::from)
-        .unwrap_or_else(|| "This machine".into())
-}
-
 enum Project {
     None,
     Checking {

@@ -10,12 +10,15 @@ use gpui::{
 use gpui_base::input::{InputEvent, TextareaState};
 use kratos_protocol::HelperModel;
 
-use super::{Shell, helper_picking};
+use super::{Shell, helper_picking, project_settings};
 use crate::{
-    appearance, desktop,
+    appearance,
+    deleted::DeletedChats,
+    desktop,
     effort::{self, Colors, Slot},
     helper_models::HelperSettings,
     motion::Glide,
+    projects::Projects,
     provider::{AgentColors, Provider},
     saved::{self, Layout, Saved},
     settings_page::{Change, ThemeChange, WallpaperChange},
@@ -117,12 +120,18 @@ impl AppearanceState {
 
 pub(super) struct SettingsState {
     pub(super) helpers: HelperSettings,
+    pub(super) deleted_chats: DeletedChats,
+    pub(super) projects: Projects,
+    pub(super) test_command: Entity<TextareaState>,
 }
 
 impl SettingsState {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Shell>) -> Self {
         Self {
             helpers: helper_picking::helper_settings(window, cx),
+            deleted_chats: DeletedChats::default(),
+            projects: Projects::default(),
+            test_command: project_settings::command_input(window, cx),
         }
     }
 }
@@ -265,7 +274,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.apply_default_change(change, cx) {
+        if let Change::BringBack(row) = change {
+            self.bring_back(row, window, cx);
+        } else if !self.apply_default_change(change, cx) {
             self.apply_appearance_change(change, window, cx);
         }
         cx.notify();
@@ -294,6 +305,8 @@ impl Shell {
             | Change::TextSize(_)
             | Change::Theme(_)
             | Change::ToolRule(_)
+            | Change::BringBack(_)
+            | Change::Project(_)
             | Change::AgentColor(..) => {
                 return false;
             }
@@ -321,6 +334,7 @@ impl Shell {
             Change::TextSize(size) => self.set_text_size(size, window, cx),
             Change::Theme(change) => self.handle_theme_change(change, window, cx),
             Change::ToolRule(change) => self.handle_tool_rule_change(change, window, cx),
+            Change::Project(change) => self.handle_project_change(change, window, cx),
             Change::AgentColor(provider, color) => {
                 self.appearance.agent_colors.set(provider, color);
                 self.appearance.agent_hex[provider as usize].update(cx, |state, cx| {
@@ -334,6 +348,7 @@ impl Shell {
             | Change::Plan(_)
             | Change::Shell(_)
             | Change::HelperSameAsChat(_)
+            | Change::BringBack(_)
             | Change::Wallpaper(_) => {}
         }
     }
@@ -446,7 +461,8 @@ impl Shell {
             looks: self.looks.clone(),
             missing_tests_said: self.missing_tests_said.clone(),
             layout: Layout {
-                sidebar_open: self.sidebar_open(),
+                sidebar_open: self.sidebar.is_open(),
+                sidebar_width: self.panes.sidebar_width,
                 card_width: self.panes.card_width,
                 column_width: self.panes.column_width,
                 terminal_height: self.panes.terminal_height,

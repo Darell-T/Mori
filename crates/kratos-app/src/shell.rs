@@ -12,6 +12,7 @@ mod attaching;
 mod checking_off;
 mod compacting;
 mod conversation;
+mod deleting;
 mod editing;
 mod engine_connection;
 mod engine_watch;
@@ -22,6 +23,7 @@ mod handing_off;
 mod helped;
 mod helper_picking;
 mod helping;
+mod hovering;
 mod keeping_focus;
 mod live_link;
 #[cfg(test)]
@@ -46,10 +48,14 @@ mod project_settings;
 mod pull_requests;
 mod queueing;
 mod recalling;
+mod renaming;
 #[cfg(test)]
 mod selecting;
+mod session_card;
 mod settings;
 mod side_chat;
+mod sidebar_edge;
+mod sidebar_state;
 mod stopping;
 mod testing;
 #[cfg(test)]
@@ -76,6 +82,7 @@ use self::{
     panes::{DragState, FRAME_MARGIN, PaneState, panel_origin, panel_size},
     pull_requests::PullRequests,
     settings::{AppearanceState, Persistence, SettingsState, map_window_appearance},
+    sidebar_state::SidebarState,
 };
 use crate::{
     access::{AccessPicker, Pick},
@@ -99,7 +106,6 @@ use crate::{
     saved::{Look, Saved, WindowPlace},
     settings_page::{Settings, settings_page},
     side_panel::PanelTab,
-    sidebar,
     tabs::Tabs,
     test_row::{StopTests, TestRow},
     text_size::{self, SizeStep, scaled},
@@ -177,7 +183,7 @@ pub(crate) struct Shell {
     pulls: PullRequests,
     panes: PaneState,
     code_style: CodeStyle,
-    sidebar_scroll: motion::Glide,
+    sidebar: SidebarState,
     defaults: ThreadDefaults,
     tool_rules: ToolRuleList,
     tool_name: Entity<TextareaState>,
@@ -199,10 +205,10 @@ pub(crate) struct Shell {
     project_files: ProjectFiles,
     mentions: Mentions,
     recall: recalling::Recall,
-    folded_sections: Vec<sidebar::Section>,
+    hovering: hovering::Hovering,
+    deleting: deleting::Deleting,
     overlay: Overlay,
     focus: FocusHandle,
-    sidebar_motion: motion::Presence,
     window_place: WindowPlace,
     looks: BTreeMap<String, Look>,
     persistence: Option<Persistence>,
@@ -338,7 +344,7 @@ impl Shell {
             pulls: PullRequests::new(pulls),
             panes,
             code_style,
-            sidebar_scroll: motion::Glide::new(),
+            sidebar: SidebarState::new(saved.layout.sidebar_open),
             defaults: saved.defaults,
             tool_rules: ToolRuleList::Unavailable,
             tool_name: cx.new(|cx| {
@@ -367,10 +373,10 @@ impl Shell {
             project_files: ProjectFiles::Unloaded,
             mentions: Mentions::new(),
             recall: recalling::Recall::Nothing,
-            folded_sections: Vec::new(),
+            hovering: hovering::Hovering::default(),
+            deleting: deleting::Deleting::new(cx.focus_handle()),
             overlay: Overlay::None,
             focus: cx.focus_handle(),
-            sidebar_motion: motion::Presence::new(saved.layout.sidebar_open),
             window_place: WindowPlace::of(window.window_bounds()),
             looks: saved.looks,
             persistence: settings_path.map(Persistence::new),
@@ -399,13 +405,8 @@ impl Shell {
         shell
     }
 
-    pub(super) fn sidebar_open(&self) -> bool {
-        self.sidebar_motion.is_visible()
-    }
-
     pub(super) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
-        let open = !self.sidebar_open();
-        self.sidebar_motion.set_visible(open);
+        self.sidebar.toggle();
         self.schedule_save(cx);
         cx.notify();
     }
@@ -612,7 +613,7 @@ impl Shell {
     }
 
     fn backdrop(&mut self, window: &mut Window) -> Backdrop {
-        let left = self.sidebar_open();
+        let left = self.panel_left(window);
         let (panel, origin) = (panel_size(window, left), panel_origin(left));
         let picture = match self.place() {
             Place::Home => self
@@ -660,6 +661,9 @@ impl Shell {
                         plan: self.defaults.plan,
                         tool_rules: self.tool_rules.clone(),
                         tool_name: self.tool_name.clone(),
+                        deleted: self.settings.deleted_chats.clone(),
+                        projects: self.settings.projects.clone(),
+                        test_command: self.settings.test_command.clone(),
                         helpers: self.settings.helpers.clone(),
                         wallpaper: self.wallpaper.path().map(ui::file_name),
                         wallpaper_settings: self.wallpaper.settings,
@@ -707,6 +711,7 @@ impl Shell {
                         &self.reply,
                         self.composer_controls(window, cx),
                         self.above_reply(current, (&self.live_line, &self.test_row), window, cx),
+                        self.works_on(current, cx),
                         self.wallpaper.dim_in_chats(),
                     )
                 });
@@ -844,7 +849,7 @@ impl Shell {
             HistoryStep::Back => self.tabs.front_mut().back(),
             HistoryStep::Forward => self.tabs.front_mut().forward(),
         }
-        self.sync_after_navigation(left, window, cx);
+        self.finish_navigation(left, window, cx);
     }
 
     fn run_pane_command(&mut self, pane: PaneCommand, window: &mut Window, cx: &mut Context<Self>) {
@@ -880,7 +885,7 @@ impl Render for Shell {
         self.sync_live_lines(backdrop.behind_chat(), cx);
         self.sync_test_rows(backdrop.behind_chat(), cx);
         self.sync_helpers(backdrop.behind_chat(), window, cx);
-        let sidebar_progress = self.sidebar_motion.progress(window);
+        let sidebar_progress = self.sidebar.progress(window);
         let layout = self.lay_out_panes(window, cx);
         let content = div()
             .relative()
@@ -920,6 +925,7 @@ impl Render for Shell {
             )),
             Overlay::None | Overlay::ThreadMenu(_) | Overlay::Renaming(..) => None,
         };
+        let sidebar_width = self.sidebar_width(window);
         let root = div()
             .id("shell")
             .key_context("Kratos")
@@ -970,31 +976,35 @@ impl Render for Shell {
             .child(title_bar(self.title_bar_props(window, cx)))
             .child(
                 div()
+                    .relative()
                     .flex()
                     .flex_1()
                     .min_h_0()
                     .when(sidebar_progress > 0., |row| {
                         row.child(
                             div()
-                                .w(px(sidebar::WIDTH * sidebar_progress))
+                                .w(px(sidebar_width * sidebar_progress))
                                 .flex_none()
                                 .flex()
                                 .overflow_hidden()
                                 .opacity(sidebar_progress)
                                 .child(
                                     div()
-                                        .ml(px(-sidebar::WIDTH * (1. - sidebar_progress)))
+                                        .ml(px(-sidebar_width * (1. - sidebar_progress)))
                                         .flex()
-                                        .child(self.render_sidebar(cx)),
+                                        .child(self.render_sidebar(sidebar_width, cx)),
                                 ),
                         )
                     })
                     .child(main_panel(
                         backdrop,
                         window.viewport_size(),
-                        sidebar_progress,
+                        (sidebar_width, sidebar_progress),
                         content,
-                    )),
+                    ))
+                    .when(sidebar_progress >= 1., |row| {
+                        row.child(self.sidebar_edge(sidebar_width, cx))
+                    }),
             )
             .when(self.has_room_for_updates(window), |shell| {
                 shell.child(
@@ -1048,10 +1058,10 @@ fn bind_commands(
 fn main_panel(
     backdrop: Backdrop,
     viewport: Size<Pixels>,
-    sidebar_progress: f32,
+    (sidebar_width, sidebar_progress): (f32, f32),
     content: AnyElement,
 ) -> impl IntoElement {
-    let left = sidebar::WIDTH * sidebar_progress + FRAME_MARGIN * (1. - sidebar_progress);
+    let left = sidebar_width * sidebar_progress + FRAME_MARGIN * (1. - sidebar_progress);
     let over_window = |picture: AnyElement| {
         div()
             .absolute()

@@ -6,7 +6,6 @@ use kratos_protocol::HelperId;
 use super::Shell;
 use crate::{
     agent::Act,
-    approval_box,
     helper_panel::{Contents, helpers_chat, helpers_talk},
     helper_tiles::{HelperAct, Room, Tile, Waits},
     helpers::Helper,
@@ -20,16 +19,6 @@ fn waits_for(chat: &Thread) -> Waits {
         Some(wish) => Waits::Approval(wish),
         None if chat.open_question().is_some() => Waits::Answer,
         None => Waits::Nothing,
-    }
-}
-
-impl Thread {
-    pub(super) fn wish(&self) -> Option<approval_box::Wish> {
-        let (_, approvals) = self.waiting_approvals()?;
-        approvals.first().map(|approval| {
-            let folder = self.workspace.working_folder();
-            approval_box::wish(approval, folder, &self.workspace.place_label())
-        })
     }
 }
 
