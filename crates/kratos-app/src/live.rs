@@ -1,15 +1,32 @@
-use std::collections::HashMap;
-use std::time::{Duration, Instant, SystemTime};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant, SystemTime},
+};
 
 use gpui::SharedString;
 use kratos_api_client::Followed;
 use kratos_protocol::{
-    AgentItem, ApprovalDecision, ApprovalId, ApprovalRequest, CommandPurpose, FileChange,
-    ItemStatus, LiveUpdate, MessageStatus, PauseReason, ThreadEventBody, TurnId, TurnOutcome,
+    AgentItem, Approval, ApprovalDecision, ApprovalId, AskedIn, CommandPurpose, FileChange,
+    ItemStatus, LiveUpdate, MessageStatus, PauseReason, QuestionId, ThreadEventBody, Todo, TurnId,
+    TurnOutcome,
 };
 
-use crate::diff::{Diff, Line};
 pub(crate) use crate::trouble::Trouble;
+use crate::{
+    answers::{AnswerSheet, AnsweredBy, Decision},
+    diff::{Diff, Line},
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum QuestionStage {
+    Asking(AnswerSheet),
+    SendingSoon(AnswerSheet),
+    Answered(Vec<Decision>),
+    AnsweredInMessage(Vec<Decision>),
+    Withdrawn,
+    Replaced(AnswerSheet),
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StepState {
@@ -35,6 +52,7 @@ pub(crate) enum Moment {
     Starting,
     Thinking { heading: Option<SharedString> },
     Compacting,
+    OnStep { id: String },
     Replying,
 }
 
@@ -163,10 +181,12 @@ pub(crate) enum Part {
         state: StepState,
     },
     Ask {
-        approval: ApprovalId,
-        command: SharedString,
-        reason: SharedString,
+        approval: Approval,
         decided: Option<ApprovalDecision>,
+    },
+    Questions {
+        id: QuestionId,
+        stage: QuestionStage,
     },
     Used {
         id: String,
@@ -206,6 +226,7 @@ pub(crate) struct Live {
     pub(crate) moment: Moment,
     pub(crate) turn: Option<TurnId>,
     pub(crate) parts: Vec<Part>,
+    pub(crate) todos: Arc<[Todo]>,
     pub(crate) end: Option<End>,
 }
 
@@ -236,6 +257,7 @@ impl Live {
             moment: Moment::Starting,
             turn: None,
             parts: Vec::new(),
+            todos: Arc::default(),
             end: None,
         }
     }
@@ -294,6 +316,10 @@ impl Live {
                 ThreadEventBody::ItemCompleted { item, reason, .. } => {
                     (item, reason, true, event.at.instant())
                 }
+                ThreadEventBody::ApprovalDecided { approval_id, .. } => {
+                    self.time_step_from(approval_id, event.at.instant());
+                    return;
+                }
                 _ => return,
             },
             Followed::Live(_) => return,
@@ -326,6 +352,16 @@ impl Live {
         };
     }
 
+    fn time_step_from(&mut self, answered: &ApprovalId, at: SystemTime) {
+        let step = self.parts.iter().find_map(|part| match part {
+            Part::Ask { approval, .. } if approval.id == *answered => approval.item_id.clone(),
+            _ => None,
+        });
+        if let Some(step) = step {
+            self.steps.entry(step).or_default().time = StepTime::Since(at);
+        }
+    }
+
     fn output_grew(&mut self, step: &str, more: &str) -> bool {
         let Some(Part::Command { output, .. }) = self
             .parts
@@ -343,10 +379,91 @@ impl Live {
         true
     }
 
+    pub(crate) fn step_on_now(&self) -> Option<usize> {
+        let Moment::OnStep { id } = &self.moment else {
+            return None;
+        };
+        self.parts
+            .iter()
+            .position(|part| part_id(part) == Some(id.as_str()))
+    }
+
+    pub(crate) fn part_with_id(&self, wanted: &str) -> Option<&Part> {
+        self.parts.iter().find(|part| part_id(part) == Some(wanted))
+    }
+
+    fn step_began(&mut self, id: String) {
+        self.moment = Moment::OnStep { id };
+    }
+
+    fn step_ended(&mut self, ended: &str) {
+        if !matches!(&self.moment, Moment::OnStep { id } if id == ended) {
+            return;
+        }
+        let still_running = self.parts.iter().rev().find_map(|part| match part {
+            Part::Command {
+                id,
+                state: StepState::Running,
+                ..
+            }
+            | Part::Changes {
+                id,
+                state: StepState::Running,
+                ..
+            } => Some(id.clone()),
+            _ => None,
+        });
+        self.moment = still_running.map_or(Moment::Thinking { heading: None }, |id| {
+            Moment::OnStep { id }
+        });
+    }
+
     pub(crate) fn waiting(&self) -> bool {
         self.parts
             .iter()
             .any(|part| matches!(part, Part::Ask { decided: None, .. }))
+            || self
+                .open_question()
+                .is_some_and(|(_, sheet)| !sheet.is_answered_by_message())
+    }
+
+    pub(crate) fn open_question(&self) -> Option<(&QuestionId, &AnswerSheet)> {
+        let ended = self.end.is_some();
+        self.parts.iter().find_map(|part| match part {
+            Part::Questions {
+                id,
+                stage: QuestionStage::Asking(sheet),
+            } if !ended || sheet.is_answered_by_message() => Some((id, sheet)),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn open_sheet_mut(&mut self) -> Option<&mut AnswerSheet> {
+        let ended = self.end.is_some();
+        self.parts.iter_mut().find_map(|part| match part {
+            Part::Questions {
+                stage: QuestionStage::Asking(sheet),
+                ..
+            } if !ended || sheet.is_answered_by_message() => Some(sheet),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn question_stage_mut(&mut self, wanted: &QuestionId) -> Option<&mut QuestionStage> {
+        self.parts.iter_mut().find_map(|part| match part {
+            Part::Questions { id, stage } if id == wanted => Some(stage),
+            _ => None,
+        })
+    }
+
+    fn settle_question(&mut self, id: &QuestionId, settle: impl Fn(&AnswerSheet) -> QuestionStage) {
+        if let Some(stage) = self.question_stage_mut(id)
+            && let QuestionStage::Asking(sheet)
+            | QuestionStage::SendingSoon(sheet)
+            | QuestionStage::Replaced(sheet) = stage
+        {
+            *stage = settle(sheet);
+        }
     }
 
     fn update(&mut self, update: LiveUpdate) -> bool {
@@ -362,21 +479,21 @@ impl Live {
                 }
                 true
             }
-            LiveUpdate::ItemStarted { item, .. } => {
-                self.moment = Moment::Starting;
-                self.item(item, false)
-            }
+            LiveUpdate::ItemStarted { item, .. } => self.item(item, false),
             LiveUpdate::Thinking { heading, .. } => {
                 self.moment = Moment::Thinking {
                     heading: heading.map(SharedString::from),
                 };
                 true
             }
+            LiveUpdate::Todos { todos, .. } => {
+                self.todos = todos.into();
+                true
+            }
             LiveUpdate::Compacting { .. } => {
                 self.moment = Moment::Compacting;
                 true
             }
-
             LiveUpdate::OutputDelta { item_id, delta, .. } => self.output_grew(&item_id, &delta),
             _ => false,
         }
@@ -394,11 +511,8 @@ impl Live {
                 true
             }
             ThreadEventBody::ApprovalRequested { approval } => {
-                let (command, reason) = asked(approval.request);
                 self.parts.push(Part::Ask {
-                    approval: approval.id,
-                    command,
-                    reason,
+                    approval,
                     decided: None,
                 });
                 true
@@ -438,9 +552,71 @@ impl Live {
             } => self.report(paused(reason)),
             ThreadEventBody::ThreadPaused { reason } => self.fail(paused(reason)),
             ThreadEventBody::ThreadResumed => self.end = None,
+            other => return self.question_event(other),
+        }
+        true
+    }
+
+    pub(crate) fn question_event(&mut self, event: ThreadEventBody) -> bool {
+        match event {
+            ThreadEventBody::QuestionAsked { question } => {
+                if let AskedIn::Reply { item_id } = &question.asked_in {
+                    self.parts
+                        .retain(|part| !matches!(part, Part::Reply { id, .. } if id == item_id));
+                    self.replace_untouched_questions();
+                }
+                let answered_by = AnsweredBy::from(&question.asked_in);
+                let sheet = AnswerSheet::new(question.items).answered_by(answered_by);
+                self.parts.push(Part::Questions {
+                    id: question.id,
+                    stage: QuestionStage::Asking(sheet),
+                });
+            }
+            ThreadEventBody::QuestionAnswered { question_id } => {
+                self.settle_question(&question_id, |sheet| {
+                    let decisions = sheet.decided_elsewhere();
+                    if sheet.is_answered_by_message() {
+                        QuestionStage::AnsweredInMessage(decisions)
+                    } else {
+                        QuestionStage::Answered(decisions)
+                    }
+                });
+            }
+            ThreadEventBody::QuestionClosed { question_id, .. } => {
+                self.parts.retain(|part| {
+                    !matches!(
+                        part,
+                        Part::Questions { id, stage: QuestionStage::Replaced(_) }
+                            if *id == question_id
+                    )
+                });
+                self.settle_question(&question_id, |_| QuestionStage::Withdrawn);
+            }
             _ => return false,
         }
         true
+    }
+
+    fn replace_untouched_questions(&mut self) {
+        for part in &mut self.parts {
+            if let Part::Questions { stage, .. } = part
+                && let QuestionStage::Asking(sheet) = stage
+                && sheet.is_answered_by_message()
+                && sheet.is_untouched()
+            {
+                *stage = QuestionStage::Replaced(sheet.clone());
+            }
+        }
+    }
+
+    pub(crate) fn replaced_questions(&self) -> impl Iterator<Item = &QuestionId> {
+        self.parts.iter().filter_map(|part| match part {
+            Part::Questions {
+                id,
+                stage: QuestionStage::Replaced(_),
+            } => Some(id),
+            _ => None,
+        })
     }
 
     fn push_reply_delta(&mut self, id: String, delta: &str) {
@@ -475,6 +651,7 @@ impl Live {
     }
 
     fn item(&mut self, item: AgentItem, finished: bool) -> bool {
+        let moves_to = moment_of(&item, finished);
         let part = match item {
             AgentItem::Message { id, text } | AgentItem::Plan { id, text } => {
                 Part::Reply { id, text }
@@ -521,18 +698,35 @@ impl Live {
             },
         };
         self.put(part);
+        match moves_to {
+            Some(StepMove::Began(id)) => self.step_began(id),
+            Some(StepMove::Ended(id)) => self.step_ended(&id),
+            None => {}
+        }
         true
     }
 
     fn decide(&mut self, id: &ApprovalId, decision: ApprovalDecision) -> bool {
-        let Some(Part::Ask { decided, .. }) = self
+        let Some(Part::Ask { decided, approval }) = self
             .parts
             .iter_mut()
-            .find(|part| matches!(part, Part::Ask { approval, .. } if approval == id))
+            .find(|part| matches!(part, Part::Ask { approval, .. } if approval.id == *id))
         else {
             return false;
         };
-        decided.get_or_insert(decision);
+        let item_id = approval.item_id.clone();
+        if decided.is_some() {
+            return true;
+        }
+        *decided = Some(decision);
+        let approved = match decision {
+            ApprovalDecision::Accept | ApprovalDecision::AcceptForSession => item_id,
+            ApprovalDecision::Decline | ApprovalDecision::Cancel => None,
+        };
+        self.moment = match approved {
+            Some(id) if self.part_with_id(&id).is_some() => Moment::OnStep { id },
+            Some(_) | None => Moment::Thinking { heading: None },
+        };
         true
     }
 }
@@ -641,24 +835,8 @@ pub(crate) fn part_id(part: &Part) -> Option<&str> {
         | Part::Command { id, .. }
         | Part::Changes { id, .. }
         | Part::Used { id, .. } => Some(id),
-        Part::Said(_) | Part::Ask { .. } | Part::Trouble(_) => None,
+        Part::Said(_) | Part::Ask { .. } | Part::Questions { .. } | Part::Trouble(_) => None,
     }
-}
-
-fn asked(request: ApprovalRequest) -> (SharedString, SharedString) {
-    let (what, reason) = match request {
-        ApprovalRequest::Command {
-            command, reason, ..
-        } => (command, reason),
-        ApprovalRequest::FileChanges { changes, reason } => {
-            let paths: Vec<&str> = changes.iter().map(|change| change.path.as_str()).collect();
-            (format!("Change {}", paths.join(", ")), reason)
-        }
-        ApprovalRequest::Permissions { reason, .. } => {
-            ("More access for this turn".to_owned(), reason)
-        }
-    };
-    (what.into(), reason.unwrap_or_default().into())
 }
 
 pub(crate) const KEPT_OUTPUT: usize = 16 * 1024;
@@ -690,7 +868,7 @@ pub(crate) fn sample_event(body: ThreadEventBody) -> Followed {
 
 #[cfg(test)]
 mod tests {
-    use kratos_protocol::{ReplySoFar, TurnId};
+    use kratos_protocol::{ApprovalRequest, ReplySoFar, TurnId};
 
     use super::*;
 

@@ -686,6 +686,14 @@ impl Shell {
         }
     }
 
+    pub(super) fn is_chat_covered(&self, window: &Window) -> bool {
+        let RightDock::Column(column) = self.panes.dock else {
+            return false;
+        };
+        let panel_width = f32::from(panel_size(window, self.sidebar_open()).width);
+        self.width_of(column, panel_width) + PANE_GAP * 2. >= panel_width
+    }
+
     pub(super) fn wrap_with_panes(
         &mut self,
         content: AnyElement,

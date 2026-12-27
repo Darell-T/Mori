@@ -95,7 +95,8 @@ impl Line {
             .map(|call| call.facts.took())
             .sum::<Option<Duration>>()
             .filter(|_| shows != LineShows::ItsCommands);
-        [what, took.map(short_time)]
+        let allowed = first.allowed.map(|answer| answer.said().to_lowercase());
+        [what, took.map(short_time), allowed]
             .into_iter()
             .flatten()
             .collect::<Vec<_>>()
@@ -357,7 +358,7 @@ fn step_line(line: &Line, turn: &Turn, entry: usize, scope: &Scope) -> Div {
         .iter()
         .filter_map(|call| {
             let part = &turn.live.parts[call.step];
-            work_of(part, scope.folder).map(|work| work.ended(call))
+            work_of(part, scope.thread.folder).map(|work| work.ended(call))
         })
         .collect();
     let can_open = boxes.len() > 1 || boxes.iter().any(|work| work.body != Body::Nothing);
@@ -544,7 +545,7 @@ pub(super) fn work_on_now(turn: &Turn, entry: usize, scope: &Scope) -> Option<An
         return None;
     }
     let step = step_on_now(&turn.live)?;
-    let mut work = work_of(&turn.live.parts[step], scope.folder)?;
+    let mut work = work_of(&turn.live.parts[step], scope.thread.folder)?;
     if let Body::Output(output) = &mut work.body {
         *output = newest_lines(output);
         work.ending = Some(Ending {
@@ -727,6 +728,7 @@ mod tests {
             tool,
             target: target.into(),
             end: StepEnd::Done,
+            allowed: None,
             facts: StepFacts {
                 reason: reason.into(),
                 ..StepFacts::default()

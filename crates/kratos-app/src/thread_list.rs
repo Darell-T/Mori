@@ -21,6 +21,10 @@ impl ThreadList {
         self.threads.iter_mut()
     }
 
+    pub(crate) fn split_at(&self, row: usize) -> (&[Thread], &[Thread]) {
+        self.threads.split_at(row)
+    }
+
     pub(crate) fn get(&self, id: ThreadId) -> Option<&Thread> {
         self.threads.iter().find(|thread| thread.id == id)
     }

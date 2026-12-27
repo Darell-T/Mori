@@ -413,7 +413,6 @@ pub(crate) fn focus_ring() -> StyleRefinement {
     }])
 }
 
-#[expect(dead_code, reason = "question rows use this rule")]
 pub(crate) fn rule() -> Rgba {
     let palette = current();
     mix(palette.text_faint, palette.background, 0.45)

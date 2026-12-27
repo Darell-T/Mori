@@ -117,7 +117,6 @@ pub(crate) fn path(path: &str, folder: &Path) -> SharedString {
         .into()
 }
 
-#[cfg(test)]
 pub(crate) fn is_same_folder(path: &str, folder: &Path) -> bool {
     is_same_place(&forward(path), &forward(&folder.to_string_lossy()))
 }

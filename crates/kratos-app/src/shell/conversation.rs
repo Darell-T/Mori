@@ -1,7 +1,7 @@
 use std::{rc::Rc, time::Duration};
 
 use gpui::{
-    AnyElement, AppContext, ClipboardItem, Context, Div, ElementId, Entity, Focusable,
+    AnyElement, App, AppContext, ClipboardItem, Context, Div, ElementId, Entity, Focusable,
     InteractiveElement, IntoElement, ParentElement, SharedString, Stateful,
     StatefulInteractiveElement, Styled, Window, div, px,
 };
@@ -24,6 +24,7 @@ use crate::{
     viewer::Pictures,
 };
 
+pub(super) const REPLY_HINT: &str = "Reply, or steer the agent while it works";
 const COPIED_FEEDBACK_DURATION: Duration = Duration::from_millis(1500);
 
 impl Shell {
@@ -53,16 +54,38 @@ impl Shell {
             .update(cx, |line, _| line.wait_for_icon(icon));
     }
 
-    fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn take_message(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<QueuedMessage> {
         let input = self.active_input().clone();
         let text: SharedString = input.read(cx).value().trim().to_owned().into();
-        if text.is_empty() && self.attached_files().is_empty() {
-            return;
+        if !self.has_message(cx) {
+            return None;
         }
         input.update(cx, |state, cx| state.clean(window, cx));
         let files = std::mem::take(self.attached_files_mut());
+        self.keep_draft(cx);
+        Some((text, files))
+    }
+
+    fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.current().map(|thread| thread.id)
+            && self.deny_with_message(id, window, cx)
+        {
+            return;
+        }
+        let Some((text, files)) = self.take_message(window, cx) else {
+            return;
+        };
         match self.place() {
-            Place::Thread(id) => self.send_to_thread(id, text, files, cx),
+            Place::Thread(id) => {
+                if self.answer_with_message(id, &text, &files, cx) {
+                    return;
+                }
+                self.send_to_thread(id, text, files, cx);
+            }
             Place::Home | Place::Settings | Place::PullRequests | Place::PullRequest(_) => {
                 self.start_new_thread(text, files, window, cx);
             }
@@ -153,6 +176,18 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(id) = self.current().map(|thread| thread.id) {
+            self.act_in_thread(id, (entry_index, action), window, cx);
+        }
+    }
+
+    pub(super) fn act_in_thread(
+        &mut self,
+        id: ThreadId,
+        (entry_index, action): (usize, Act),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match action {
             Act::OpenLink(link) => self.open_link(link, cx),
             Act::SeePictures(pictures) => self.see_pictures(pictures, window, cx),
@@ -160,10 +195,10 @@ impl Shell {
             Act::Copy => self.copy_entry(entry_index, cx),
             Act::Edit => self.edit_message(entry_index, window, cx),
             Act::Retry => self.retry_turn(entry_index, cx),
+            Act::TakeBack(question) => self.take_back_answer(id, &question, cx),
+            Act::Answer(Answer::Deny) => self.deny_with_note(id, entry_index, window, cx),
             Act::Toggle(_) | Act::Fold | Act::Answer(_) => {
-                if let Place::Thread(id) = self.place() {
-                    self.handle_turn_action(id, entry_index, action, cx);
-                }
+                self.handle_turn_action(id, entry_index, action, cx);
             }
         }
         cx.notify();
@@ -395,13 +430,32 @@ impl Shell {
         }
     }
 
-    pub(super) fn composer_banner(thread: &Thread, cx: &Context<Self>) -> Option<AnyElement> {
+    pub(super) fn composer_banner(
+        &self,
+        thread: &Thread,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
         match &thread.reply_mode {
             ReplyMode::Editing(_) => Some(edit_banner(cx)),
             ReplyMode::Queue(queued) if !queued.is_empty() => Some(queued_banner(queued, cx)),
-            ReplyMode::Normal | ReplyMode::Queue(_) => None,
+            ReplyMode::Normal | ReplyMode::Queue(_) => self.hidden_question_line(thread, cx),
         }
     }
+}
+
+pub(super) fn note_line(
+    text: SharedString,
+    id: &'static str,
+    label: &'static str,
+    on_press: impl Fn(&mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    banner_row()
+        .child(div().flex_1().min_w_0().truncate().child(text))
+        .child(
+            banner_button(id, label)
+                .debug_selector(move || id.to_owned())
+                .on_click(move |_, window, cx| on_press(window, cx)),
+        )
 }
 
 fn edit_banner(cx: &Context<Shell>) -> AnyElement {
@@ -471,6 +525,9 @@ pub(super) fn composer_input(
             InputEvent::Change => {
                 shell.keep_draft(cx);
                 shell.get_agent_ready(cx);
+                if let Some(id) = shell.current().map(|thread| thread.id) {
+                    shell.write_own_answer(id, cx);
+                }
                 cx.notify();
             }
             InputEvent::Focus | InputEvent::Blur => cx.notify(),

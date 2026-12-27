@@ -3,16 +3,17 @@ use std::path::{Path, PathBuf};
 use gpui::SharedString;
 use kratos_api_client::Followed;
 use kratos_protocol::{
-    MessageId, MessageInput, MessageOrigin, MessageStatus, Seq, ThreadEvent, ThreadEventBody,
-    TurnId, TurnOrigin,
+    Approval, MessageId, MessageInput, MessageOrigin, MessageStatus, QuestionId, Seq, ThreadEvent,
+    ThreadEventBody, TurnId, TurnOrigin,
 };
 
 use crate::{
     access::Access,
-    agent::{LiveStep, Status, Turn},
+    agent::{LiveStep, Status, Turn, WaitingFor},
+    answers::{AnswerSheet, SheetPlace},
     attached,
     effort::Effort,
-    live::{self, Live, Note},
+    live::{self, Live, Note, QuestionStage},
     motion::Glide,
     nearby::NearbyEntries,
     provider::Model,
@@ -235,6 +236,10 @@ impl ReplyMode {
             *self = Self::Normal;
         }
     }
+
+    pub(crate) fn is_editing(&self) -> bool {
+        matches!(self, Self::Editing(_))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -395,6 +400,9 @@ impl Thread {
     }
 
     pub(crate) fn follow(&mut self, followed: Followed) -> bool {
+        if self.follow_answer(&followed) {
+            return true;
+        }
         if let Some(used) = live::context_used(&followed) {
             self.context = ContextLevel::Used(used);
         }
@@ -403,7 +411,37 @@ impl Thread {
         {
             return changed;
         }
-        self.running_live().is_some_and(|live| live.apply(followed))
+        let asks = matches!(
+            &followed,
+            Followed::Event(event) if matches!(event.event, ThreadEventBody::QuestionAsked { .. })
+        );
+        let changed = self.running_live().is_some_and(|live| live.apply(followed));
+        if asks {
+            self.keep_question_behind_draft();
+        }
+        changed
+    }
+
+    fn follow_answer(&mut self, followed: &Followed) -> bool {
+        let Followed::Event(event) = followed else {
+            return false;
+        };
+        let (ThreadEventBody::QuestionAnswered { question_id }
+        | ThreadEventBody::QuestionClosed { question_id, .. }) = &event.event
+        else {
+            return false;
+        };
+        self.put_answer_last(question_id);
+        self.live_asking(question_id)
+            .is_some_and(|live| live.question_event(event.event.clone()))
+    }
+
+    fn keep_question_behind_draft(&mut self) {
+        if !self.draft.text.trim().is_empty()
+            && let Some(sheet) = self.open_sheet_mut()
+        {
+            sheet.place = SheetPlace::Hidden;
+        }
     }
     fn follow_message(&mut self, event: &ThreadEvent) -> Option<bool> {
         match &event.event {
@@ -547,16 +585,95 @@ impl Thread {
     }
 
     pub(crate) fn needs_you(&self) -> bool {
-        self.status() == Status::Waiting
+        self.status() == Status::Waiting || self.open_question().is_some()
     }
 
-    pub(crate) fn question(&self) -> Option<SharedString> {
-        self.turns().last().and_then(Turn::question)
+    pub(crate) fn asked(&self) -> Option<(Asked, &AnswerSheet)> {
+        self.open_question()
+            .map(|(id, sheet)| (Asked::ByAgent(id.clone()), sheet))
+    }
+
+    pub(crate) fn asked_sheet_mut(&mut self) -> Option<&mut AnswerSheet> {
+        self.open_sheet_mut()
+    }
+
+    pub(crate) fn waiting_approvals(&self) -> Option<(usize, Vec<&Approval>)> {
+        let (entry, turn) = self
+            .entries
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(index, entry)| match entry {
+                Entry::Agent(turn) => Some((index, turn)),
+                Entry::You { .. } => None,
+            })?;
+        let approvals = turn.waiting_approvals();
+        (!approvals.is_empty()).then_some((entry, approvals))
+    }
+
+    pub(crate) fn waiting_for(&self) -> Option<WaitingFor> {
+        let folder = self.workspace.working_folder();
+        let turn_waits = self
+            .turns()
+            .last()
+            .and_then(|turn| turn.waiting_for(folder));
+        let question = || {
+            self.open_question()
+                .map(|(_, sheet)| WaitingFor::Answer(sheet.headline()))
+        };
+        turn_waits.or_else(question)
+    }
+
+    pub(crate) fn open_question(&self) -> Option<(&QuestionId, &AnswerSheet)> {
+        self.entries.iter().rev().find_map(|entry| match entry {
+            Entry::Agent(turn) => turn.open_question(),
+            Entry::You { .. } => None,
+        })
+    }
+
+    pub(crate) fn replaced_questions(&self) -> impl Iterator<Item = &QuestionId> {
+        self.turns().flat_map(|turn| turn.live.replaced_questions())
+    }
+
+    pub(crate) fn open_sheet_mut(&mut self) -> Option<&mut AnswerSheet> {
+        let id = self.open_question()?.0.clone();
+        self.live_asking(&id)?.open_sheet_mut()
+    }
+
+    fn live_asking(&mut self, id: &QuestionId) -> Option<&mut Live> {
+        self.entries.iter_mut().rev().find_map(|entry| match entry {
+            Entry::Agent(turn) => turn
+                .live
+                .question_stage_mut(id)
+                .is_some()
+                .then_some(&mut turn.live),
+            Entry::You { .. } => None,
+        })
+    }
+
+    pub(crate) fn put_answer_last(&mut self, id: &QuestionId) {
+        for entry in &mut self.entries {
+            if let Entry::Agent(turn) = entry {
+                turn.put_answer_last(id);
+            }
+        }
+    }
+
+    pub(crate) fn question_stage_mut(&mut self, id: &QuestionId) -> Option<&mut QuestionStage> {
+        self.entries.iter_mut().rev().find_map(|entry| match entry {
+            Entry::Agent(turn) => turn.live.question_stage_mut(id),
+            Entry::You { .. } => None,
+        })
     }
 
     pub(crate) fn is_busy(&self) -> bool {
         matches!(self.status(), Status::Working | Status::Waiting)
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Asked {
+    ByAgent(QuestionId),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -904,9 +1021,7 @@ mod tests {
         let mut waiting = Thread::new(1, "Waiting".into(), Model::default());
         let mut turn = Turn::live();
         turn.live.parts.push(live::Part::Ask {
-            approval: kratos_protocol::ApprovalId::new("a1".into()),
-            command: "git push".into(),
-            reason: "Push branch".into(),
+            approval: crate::approval_box::sample_command("git push"),
             decided: None,
         });
         waiting.entries.push(Entry::Agent(turn));

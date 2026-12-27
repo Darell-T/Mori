@@ -11,6 +11,7 @@ use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, T
 
 use crate::{
     agent::{Act, OnAct},
+    approval_box::ThreadRules,
     assets::Icon,
     code::{self, CodeStyle},
     file_icon::FileIcon,
@@ -40,8 +41,8 @@ pub(crate) struct Scope<'a> {
     pub(crate) copied: Option<&'a SharedString>,
     pub(crate) code: InlineCode,
     pub(crate) text_size: f32,
-    pub(crate) folder: &'a std::path::Path,
     pub(crate) files: &'a ProjectFileLinks,
+    pub(crate) thread: ThreadRules<'a>,
     pub(crate) selection: Option<&'a TextSelection>,
 }
 

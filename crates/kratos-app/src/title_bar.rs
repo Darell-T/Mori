@@ -61,6 +61,11 @@ pub(crate) enum NavButton {
     Enabled(WindowAction),
 }
 
+pub(crate) enum Waiting {
+    Nothing,
+    Threads { count: usize, jump: WindowAction },
+}
+
 pub(crate) enum PullDrop {
     Disabled,
     Active(OnDropPull),
@@ -79,6 +84,7 @@ pub(crate) struct TitleBarProps {
     pub(crate) back: NavButton,
     pub(crate) forward: NavButton,
     pub(crate) sidebar: Toggle,
+    pub(crate) waiting: Waiting,
     pub(crate) panel: Toggle,
     pub(crate) session: Option<Toggle>,
     pub(crate) terminal: Toggle,
@@ -95,6 +101,7 @@ pub(crate) fn title_bar(props: TitleBarProps) -> impl IntoElement {
         back,
         forward,
         sidebar,
+        waiting,
         panel,
         session,
         terminal,
@@ -191,6 +198,7 @@ pub(crate) fn title_bar(props: TitleBarProps) -> impl IntoElement {
                 )
                 .child(div().flex_1().min_w(px(24.))),
         )
+        .children(waiting_button(waiting))
         .children(session.map(|toggle| {
             pane_toggle_button(
                 "session-toggle",
@@ -263,6 +271,31 @@ fn nav_button(id: &'static str, icon: Icon, button: NavButton) -> impl IntoEleme
                 theme::text_faint()
             },
         ))
+}
+
+fn waiting_button(waiting: Waiting) -> Option<impl IntoElement> {
+    let Waiting::Threads { count, jump } = waiting else {
+        return None;
+    };
+    Some(
+        div()
+            .id("waiting")
+            .debug_selector(|| "waiting".to_owned())
+            .occlude()
+            .h(px(26.))
+            .px(px(9.))
+            .mr(px(4.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .rounded(px(7.))
+            .text_size(px(12.5))
+            .text_color(theme::text_soft())
+            .hover(|style| style.bg(theme::hover()).text_color(theme::text()))
+            .tooltip(hint("Go to the next thread that needs you"))
+            .on_click(move |_, window, cx| jump(window, cx))
+            .child(format!("{count} waiting")),
+    )
 }
 
 fn pane_toggle_button(id: &'static str, icon: Svg, toggle: Toggle) -> Stateful<Div> {

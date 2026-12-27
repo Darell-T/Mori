@@ -3,7 +3,7 @@ use std::time::Duration;
 use gpui::ElementId;
 
 use super::*;
-use crate::{ui, viewer::Pictures};
+use crate::{markdown::without_backticks, ui, viewer::Pictures};
 
 pub(crate) type OpenFile = Rc<dyn Fn(SharedString, &mut Window, &mut App)>;
 
@@ -14,6 +14,7 @@ pub(crate) enum Act {
     Toggle(usize),
     Fold,
     Answer(Answer),
+    TakeBack(QuestionId),
     Copy,
     CopyText {
         key: SharedString,
@@ -50,7 +51,7 @@ pub(crate) fn turn(
     }: Position,
     scope: &Scope,
 ) -> impl IntoElement {
-    let (shown, status) = turn.progress(scope.folder);
+    let (shown, status) = turn.progress(scope.thread.folder);
     let group: SharedString = format!("turn-{entry}").into();
     let parts = steps::rows(turn, shown, entry, scope);
     let over = matches!(status, Status::Done | Status::Stopped);
@@ -103,11 +104,23 @@ pub(super) fn part(
             .into_any_element(),
         Shown::Thinking { done: false, .. } => div().into_any_element(),
         Shown::Call(_) => div().into_any_element(),
-        Shown::Ask {
-            command,
-            reason,
-            answer,
-        } => ask(command, reason, answer, (entry, index), scope.act),
+        Shown::Answered { summary, answer } => answered(summary, answer),
+        Shown::Decided {
+            step,
+            question,
+            decisions,
+            undo,
+        } => decided(
+            &decisions,
+            (question, undo),
+            turn.is_step_open(step),
+            (entry, step),
+            scope.act,
+        ),
+        Shown::Unanswered => status_row(Icon::X.render(12., theme::text_muted()))
+            .text_color(theme::text_muted())
+            .child("The question closed without an answer")
+            .into_any_element(),
         Shown::Trouble { step, trouble } => crate::trouble::trouble_pill(
             &trouble,
             crate::trouble::Fold::of(turn.is_step_open(step)),
@@ -238,70 +251,102 @@ fn answered(summary: SharedString, answer: Answer) -> AnyElement {
         .into_any_element()
 }
 
-fn ask(
-    command: SharedString,
-    reason: SharedString,
-    answer: Option<Answer>,
-    (entry, index): (usize, usize),
+const TREE_INSET: f32 = ICON_COLUMN / 2. - 0.5;
+const BRANCH_REACH: f32 = 22.;
+
+fn one_line(text: &str) -> SharedString {
+    text.lines().next().unwrap_or_default().to_owned().into()
+}
+
+fn decided(
+    decisions: &[Decision],
+    (question, undo): (QuestionId, Undo),
+    open: bool,
+    (entry, step): (usize, usize),
     act: &OnAct,
 ) -> AnyElement {
-    if let Some(answer) = answer {
-        return answered(command, answer);
-    }
-    let button = |label: &'static str, answer: Answer, primary: bool| {
-        let act = act.clone();
-        let id = (
-            SharedString::from(format!("answer-{entry}-{index}")),
-            answer as usize,
-        );
-        if primary {
-            ui::primary_button(id, label)
-        } else {
-            ui::wide_button(id, label)
+    let answers: Vec<SharedString> = decisions
+        .iter()
+        .filter(|decision| decision.answer != DecidedAnswer::NotKept)
+        .map(|decision| without_backticks(&decision.answer.label()))
+        .collect();
+    let gist = if answers.is_empty() {
+        match decisions.len() {
+            1 => "1 question".to_owned(),
+            count => format!("{count} questions"),
         }
-        .on_click(move |_, window, cx| act(entry, Act::Answer(answer), window, cx))
+    } else {
+        answers.join(", ")
     };
+    let chevron = if open {
+        Icon::CHEVRON_DOWN
+    } else {
+        Icon::CHEVRON_RIGHT
+    };
+    let toggle = act.clone();
+    let take_back = act.clone();
+    let line = status_row(chevron.render(12., theme::text_muted()))
+        .id((SharedString::from(format!("decided-{entry}")), step))
+        .debug_selector(|| "decided".to_owned())
+        .cursor_pointer()
+        .text_color(theme::text_muted())
+        .hover(|style| style.text_color(theme::text_soft()))
+        .on_click(move |_, window, cx| toggle(entry, Act::Toggle(step), window, cx))
+        .child(
+            div()
+                .flex_none()
+                .text_color(theme::text_soft())
+                .child("Decided"),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .child(format!("· {}", one_line(&gist))),
+        )
+        .when(undo == Undo::Offered, |line| {
+            line.child(
+                ui::text_button(("undo-answer", entry), "Undo")
+                    .debug_selector(|| "undo-answer".to_owned())
+                    .h(px(22.))
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        take_back(entry, Act::TakeBack(question.clone()), window, cx);
+                    }),
+            )
+        });
+    let rows = decisions.iter().map(|decision| {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .text_size(px(13.))
+            .line_height(px(19.))
+            .child(
+                div()
+                    .text_color(theme::text_muted())
+                    .child(without_backticks(&decision.item.question)),
+            )
+            .child(without_backticks(&decision.answer.label()))
+    });
     div()
-        .my(px(4.))
-        .p(px(14.))
         .flex()
         .flex_col()
-        .gap(px(10.))
-        .rounded(px(12.))
-        .border_1()
-        .border_color(theme::ink(0.12))
-        .bg(theme::card())
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .text_size(px(13.))
-                .child(Icon::SHIELD.render(14., theme::text_soft()))
-                .child(div().text_color(theme::text()).child("Run this command?"))
-                .child(div().text_color(theme::text_muted()).child(reason)),
-        )
-        .child(
-            div()
-                .px(px(12.))
-                .py(px(9.))
-                .rounded(px(8.))
-                .bg(theme::well(0.7))
-                .font_family(theme::MONO_FONT)
-                .text_size(px(12.5))
-                .text_color(theme::text())
-                .child(format!("$ {command}")),
-        )
-        .child(
-            ui::button_row()
-                .child(button("Allow", Answer::Allow, true))
-                .child(button(
-                    "Always allow in this thread",
-                    Answer::AlwaysAllow,
-                    false,
-                ))
-                .child(button("Deny", Answer::Deny, false)),
-        )
+        .child(line)
+        .when(open, |shown| {
+            shown.child(
+                div()
+                    .ml(px(TREE_INSET))
+                    .pl(px(BRANCH_REACH))
+                    .py(px(4.))
+                    .border_l_1()
+                    .border_color(theme::rule())
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .children(rows),
+            )
+        })
         .into_any_element()
 }
 
@@ -341,7 +386,7 @@ mod tests {
                 code: markdown::InlineCode::Plain,
                 text_size: markdown::TEXT_SIZE,
                 files: &ProjectFileLinks::nowhere(),
-                folder: Path::new(""),
+                thread: approval_box::ThreadRules::nowhere(),
                 selection: None,
             };
             div().w(px(self.1)).child(turn(

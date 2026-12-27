@@ -55,6 +55,24 @@ pub(crate) enum SendButton {
     Stop,
 }
 
+impl SendButton {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Send => "send",
+            Self::Stop => "stop",
+            Self::Disabled => "send-dimmed",
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) enum PromptSlot {
+    #[default]
+    Empty,
+    WorkingLine(AnyElement),
+    Request(AnyElement),
+}
+
 pub(crate) struct ComposerControls {
     pub(crate) focused: bool,
     pub(crate) button: SendButton,
@@ -231,6 +249,7 @@ pub(crate) fn send_button(
     let was_bg = if ready { theme::ink(0.1) } else { bg_color };
     let button = div()
         .id("send")
+        .debug_selector(move || kind.name().to_owned())
         .size(px(size))
         .ml(px(4.))
         .flex_none()
@@ -274,6 +293,7 @@ pub(crate) fn send_button(
 pub(crate) fn reply_composer(
     reply: &Entity<TextareaState>,
     controls: ComposerControls,
+    prompt: PromptSlot,
     banner: Option<AnyElement>,
     backdrop_dim: f32,
 ) -> impl IntoElement {
@@ -291,23 +311,15 @@ pub(crate) fn reply_composer(
         drop,
         paste,
     } = controls;
-    div()
-        .flex()
-        .flex_col()
-        .items_end()
-        .gap(px(6.))
-        .children(banner.map(|banner| div().w_full().px(px(14.)).child(banner)))
-        .when(!attachments.is_empty(), |reply| {
-            reply.child(
-                div()
-                    .w_full()
-                    .px(px(14.))
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(6.))
-                    .children(attachments),
-            )
-        })
+    let prompt = match prompt {
+        PromptSlot::Empty => None,
+        PromptSlot::WorkingLine(line) => Some(div().w_full().px(px(16.)).child(line)),
+        PromptSlot::Request(request) => Some(div().w_full().px(px(14.)).child(request)),
+    };
+    let field = div()
+        .debug_selector(|| "reply-field".to_owned())
+        .w_full()
+        .rounded(px(REPLY_HEIGHT / 2.))
         .when(backdrop_dim > 0., |shown| {
             shown.shadow(vec![backdrop_dim_shadow(dim)])
         })
@@ -349,19 +361,38 @@ pub(crate) fn reply_composer(
                     reply.clone(),
                 ))
                 .child(send_button(REPLY_BUTTON, button, send, stop)),
-        ))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .pr(px(14.))
-                .text_size(px(12.))
-                .text_color(theme::text_soft())
-                .child(picker)
-                .child(access)
-                .child(div().ml(px(2.)).flex().child(context_ring(context))),
-        )
+        ));
+    let tray = div()
+        .debug_selector(|| "reply-tray".to_owned())
+        .flex()
+        .justify_end()
+        .items_center()
+        .gap(px(4.))
+        .pt(px(6.))
+        .pr(px(14.))
+        .text_size(px(12.))
+        .text_color(theme::text_soft())
+        .child(picker)
+        .child(access)
+        .child(div().ml(px(2.)).flex().child(context_ring(context)));
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .children(prompt)
+        .children(banner.map(|banner| div().w_full().px(px(14.)).child(banner)))
+        .when(!attachments.is_empty(), |reply| {
+            reply.child(
+                div()
+                    .w_full()
+                    .px(px(14.))
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .children(attachments),
+            )
+        })
+        .child(div().w_full().flex().flex_col().child(field).child(tray))
 }
 
 fn with_file_drop_and_paste(surface: Div, drop: OnDropFiles, paste: OnPasteFiles) -> Div {

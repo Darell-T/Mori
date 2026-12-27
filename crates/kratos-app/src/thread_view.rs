@@ -53,7 +53,7 @@ pub(crate) fn thread(
     scope: &Scope,
     jumps: &Jumps,
     left_of_chat: f32,
-    (find_bar, live_line, composer): (Option<AnyElement>, Option<AnyElement>, AnyElement),
+    (find_bar, composer): (Option<AnyElement>, AnyElement),
 ) -> impl IntoElement {
     let entries = &thread.entries;
     let transcript = &thread.transcript;
@@ -151,7 +151,7 @@ pub(crate) fn thread(
         .flex_col()
         .children(find_bar.map(above_chat))
         .child(transcript_view)
-        .child(composer_place(live_line, composer))
+        .child(composer_place(composer))
 }
 fn above_chat(find_bar: AnyElement) -> impl IntoElement {
     div()
@@ -170,23 +170,14 @@ fn above_chat(find_bar: AnyElement) -> impl IntoElement {
         )
 }
 
-pub(crate) fn composer_place(
-    live_line: Option<AnyElement>,
-    composer: AnyElement,
-) -> impl IntoElement {
+pub(crate) fn composer_place(composer: AnyElement) -> impl IntoElement {
     div()
         .flex()
         .justify_center()
         .pt(px(12.))
         .pb(px(20.))
         .px(px(24.))
-        .child(
-            div()
-                .w_full()
-                .max_w(px(WIDTH))
-                .children(live_line)
-                .child(composer),
-        )
+        .child(div().w_full().max_w(px(WIDTH)).child(composer))
 }
 
 fn new_since_line() -> impl IntoElement {

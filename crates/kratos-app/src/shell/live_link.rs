@@ -4,6 +4,7 @@ use gpui::{AppContext as _, Context, SharedString};
 use kratos_api_client::{ClientError, Followed};
 use kratos_protocol::{
     ApprovalDecision, ApprovalId, GetReady, Provider as EngineProvider, SetToolRule,
+    ThreadEventBody,
 };
 
 use super::{Shell, conversation::append_message, engine_connection::EngineState};
@@ -203,11 +204,25 @@ impl Shell {
         if changed && thread.transcript.is_at_end() {
             thread.transcript.scroll_to_bottom();
         }
-        if thread.status() == Status::Done {
+        let is_done = thread.status() == Status::Done;
+        self.follow_questions(id, &batch, cx);
+        if is_done {
             self.drain_queued(id, cx);
         }
         if changed {
             self.find_in_new_words(id, cx);
+        }
+    }
+
+    fn follow_questions(&mut self, id: ThreadId, batch: &[Followed], cx: &mut Context<Self>) {
+        let is_question = |followed: &Followed| match followed {
+            Followed::Event(event) => {
+                matches!(event.event, ThreadEventBody::QuestionAsked { .. })
+            }
+            _ => false,
+        };
+        if batch.iter().any(is_question) {
+            self.close_replaced_questions(id, cx);
         }
     }
 

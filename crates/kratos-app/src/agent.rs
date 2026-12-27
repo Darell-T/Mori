@@ -1,4 +1,4 @@
-use std::{path::Path, rc::Rc};
+use std::{cmp::Ordering, path::Path, rc::Rc, sync::Arc};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -7,13 +7,17 @@ use gpui::{
     percentage, px,
 };
 
-use kratos_protocol::{ApprovalDecision, CommandPurpose};
+use kratos_protocol::{Approval, ApprovalDecision, CommandPurpose, QuestionId, Todo};
 
 use crate::{
-    as_shown,
+    answers::{AnswerSheet, DecidedAnswer, Decision},
+    approval_box, as_shown,
     assets::Icon,
     file_link::{FileLink, ProjectFileLinks},
-    live::{End, Lines, Live, Moment, Note, Part, StepFacts, StepState, WorkClock, part_id},
+    live::{
+        End, Lines, Live, Moment, Note, Part, QuestionStage, StepFacts, StepState, WorkClock,
+        part_id,
+    },
     markdown::{self, Passage, Scope},
     motion,
     text_size::scaled,
@@ -90,6 +94,18 @@ pub(crate) enum Answer {
     Deny,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum WaitingFor {
+    Permission(SharedString),
+    Answer(SharedString),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Undo {
+    Offered,
+    Over,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Status {
     Working,
@@ -104,6 +120,7 @@ struct Call {
     tool: Tool,
     target: SharedString,
     end: StepEnd,
+    allowed: Option<Answer>,
     facts: StepFacts,
     lines: Lines,
 }
@@ -115,11 +132,17 @@ enum Shown {
         done: bool,
     },
     Call(Call),
-    Ask {
-        command: SharedString,
-        reason: SharedString,
-        answer: Option<Answer>,
+    Answered {
+        summary: SharedString,
+        answer: Answer,
     },
+    Decided {
+        step: usize,
+        question: QuestionId,
+        decisions: Vec<Decision>,
+        undo: Undo,
+    },
+    Unanswered,
     Trouble {
         step: usize,
         trouble: crate::trouble::Trouble,
@@ -268,20 +291,32 @@ impl Turn {
         live_status(&self.live, self.stopped)
     }
 
+    fn now(&self, folder: &Path) -> Option<Now> {
+        match self.status() {
+            Status::Done | Status::Stopped => None,
+            Status::Waiting => Some(self.waiting_line(folder)),
+            Status::Working => working_line(&self.live, folder),
+        }
+    }
+
+    fn waiting_line(&self, folder: &Path) -> Now {
+        let words = match self.waiting_for(folder) {
+            Some(WaitingFor::Permission(_)) => "Waiting for your approval",
+            Some(WaitingFor::Answer(_)) | None => "Waiting for your answer",
+        };
+        Now {
+            words: words.into(),
+            target: SharedString::default(),
+            pace: Pace::Waiting,
+        }
+    }
+
     pub(crate) fn live_step(&self, folder: &Path) -> Option<LiveStep> {
         let status = self.status();
         if matches!(status, Status::Done | Status::Stopped) {
             return None;
         }
-        let now = match status {
-            Status::Waiting => Some(Now {
-                words: "Waiting for your approval".into(),
-                target: SharedString::default(),
-                pace: Pace::Waiting,
-            }),
-            _ => working_line(&self.live, folder),
-        };
-        let (words, pace) = match now {
+        let (words, pace) = match self.now(folder) {
             Some(now) => (format!("{} {}", now.words, now.target), now.pace),
             None => (String::new(), Pace::Working),
         };
@@ -289,24 +324,47 @@ impl Turn {
             words: words.trim().to_owned().into(),
             pace,
             clock: self.live.clock,
+            todos: self.live.todos.clone(),
         })
     }
 
-    pub(crate) fn question(&self) -> Option<SharedString> {
-        let (shown, status) = self.progress(Path::new(""));
-        if status != Status::Waiting {
+    pub(crate) fn waiting_for(&self, folder: &Path) -> Option<WaitingFor> {
+        if self.status() != Status::Waiting {
             return None;
         }
-        shown.into_iter().rev().find_map(|shown| match shown {
-            Shown::Ask {
-                command,
-                answer: None,
-                ..
-            } => Some(crate::as_shown::one_line(&crate::as_shown::command(
-                &command,
-            ))),
-            _ => None,
+        let permission = self
+            .undecided()
+            .next()
+            .map(|approval| approval_box::summary(&approval.request, folder));
+        permission.map(WaitingFor::Permission).or_else(|| {
+            self.open_question()
+                .map(|(_, sheet)| WaitingFor::Answer(sheet.headline()))
         })
+    }
+
+    pub(crate) fn open_question(&self) -> Option<(&QuestionId, &AnswerSheet)> {
+        if self.stopped {
+            return None;
+        }
+        self.live.open_question()
+    }
+
+    pub(crate) fn put_answer_last(&mut self, id: &QuestionId) {
+        let Some(from) = self.live.parts.iter().position(|part| {
+            matches!(part, Part::Questions { id: own, stage: QuestionStage::Asking(_) } if own == id)
+        }) else {
+            return;
+        };
+        let answered = self.live.parts.remove(from);
+        self.live.parts.push(answered);
+        let last = self.live.parts.len() - 1;
+        for open in &mut self.open {
+            *open = match (*open).cmp(&from) {
+                Ordering::Less => *open,
+                Ordering::Equal => last,
+                Ordering::Greater => *open - 1,
+            };
+        }
     }
 
     pub(crate) fn stop(&mut self) {
@@ -387,6 +445,7 @@ pub(crate) struct LiveStep {
     pub(crate) words: SharedString,
     pub(crate) pace: Pace,
     pub(crate) clock: WorkClock,
+    pub(crate) todos: Arc<[Todo]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -417,7 +476,7 @@ fn working_line(live: &Live, folder: &Path) -> Option<Now> {
                 pace: Pace::Compacting,
             });
         }
-        Moment::Starting | Moment::Thinking { heading: None } => {
+        Moment::Starting | Moment::Thinking { heading: None } | Moment::OnStep { .. } => {
             let step = step_on_now(live);
             if let Some(reason) = step.and_then(|step| reason_for(live, step)) {
                 return Some(Now {
@@ -456,9 +515,14 @@ fn live_status(live: &Live, stopped: bool) -> Status {
 }
 
 fn step_on_now(live: &Live) -> Option<usize> {
-    live.parts
-        .iter()
-        .rposition(|part| part_end(part) == Some(StepEnd::Running))
+    match live.moment {
+        Moment::OnStep { .. } => live.step_on_now(),
+        Moment::Starting => live
+            .parts
+            .iter()
+            .rposition(|part| part_end(part) == Some(StepEnd::Running)),
+        Moment::Thinking { .. } | Moment::Compacting | Moment::Replying => None,
+    }
 }
 
 fn shown_parts(live: &Live, status: Status, folder: &Path) -> Vec<Shown> {
@@ -561,6 +625,25 @@ fn part_end(part: &Part) -> Option<StepEnd> {
     }
 }
 
+enum Said {
+    NotAsked,
+    Waiting,
+    Decided(ApprovalDecision),
+}
+
+fn said_about(live: &Live, step: &str) -> Said {
+    live.parts
+        .iter()
+        .rev()
+        .find_map(|part| match part {
+            Part::Ask { approval, decided } if approval.item_id.as_deref() == Some(step) => {
+                Some(decided.map_or(Said::Waiting, Said::Decided))
+            }
+            _ => None,
+        })
+        .unwrap_or(Said::NotAsked)
+}
+
 fn part_row(live: &Live, step: usize, part: &Part, folder: &Path) -> Option<Shown> {
     Some(match part {
         Part::Said(note) => Shown::Said {
@@ -571,16 +654,8 @@ fn part_row(live: &Live, step: usize, part: &Part, folder: &Path) -> Option<Show
         Part::Command { id, .. } | Part::Changes { id, .. } | Part::Used { id, .. } => {
             return call_row(live, step, (id, part), folder);
         }
-        Part::Ask {
-            command,
-            reason,
-            decided,
-            ..
-        } => Shown::Ask {
-            command: command.clone(),
-            reason: reason.clone(),
-            answer: decided.map(Answer::from),
-        },
+        Part::Ask { approval, decided } => return ask_row(live, approval, *decided, folder),
+        Part::Questions { id, stage } => return question_row(step, id, stage),
         Part::Trouble(trouble) => Shown::Trouble {
             step,
             trouble: trouble.clone(),
@@ -589,18 +664,67 @@ fn part_row(live: &Live, step: usize, part: &Part, folder: &Path) -> Option<Show
 }
 
 fn call_row(live: &Live, step: usize, (id, part): (&str, &Part), folder: &Path) -> Option<Shown> {
+    let allowed = match said_about(live, id) {
+        Said::NotAsked => None,
+        Said::Decided(
+            decision @ (ApprovalDecision::Accept | ApprovalDecision::AcceptForSession),
+        ) => Some(decision.into()),
+        Said::Waiting | Said::Decided(ApprovalDecision::Decline | ApprovalDecision::Cancel) => {
+            return None;
+        }
+    };
+    if matches!(part, Part::Used { tool, .. } if tool == ASKS_A_QUESTION) {
+        return None;
+    }
     let Step { tool, target } = step_of(part, folder)?;
     Some(Shown::Call(Call {
         step,
         tool,
         target,
         end: part_end(part)?,
+        allowed,
         facts: live.steps.get(id).cloned().unwrap_or_default(),
         lines: match part {
             Part::Changes { edits, .. } => edits.lines,
             _ => Lines::Unknown,
         },
     }))
+}
+
+fn ask_row(
+    live: &Live,
+    approval: &Approval,
+    decided: Option<ApprovalDecision>,
+    folder: &Path,
+) -> Option<Shown> {
+    let answer = Answer::from(decided?);
+    let step = approval.item_id.as_deref();
+    if answer != Answer::Deny && step.is_some_and(|step| live.part_with_id(step).is_some()) {
+        return None;
+    }
+    Some(Shown::Answered {
+        summary: approval_box::summary(&approval.request, folder),
+        answer,
+    })
+}
+
+const ASKS_A_QUESTION: &str = "AskUserQuestion";
+
+fn question_row(step: usize, id: &QuestionId, stage: &QuestionStage) -> Option<Shown> {
+    let decided = |decisions, undo| Shown::Decided {
+        step,
+        question: id.clone(),
+        decisions,
+        undo,
+    };
+    Some(match stage {
+        QuestionStage::Asking(_)
+        | QuestionStage::AnsweredInMessage(_)
+        | QuestionStage::Replaced(_) => return None,
+        QuestionStage::SendingSoon(sheet) => decided(sheet.decisions(), Undo::Offered),
+        QuestionStage::Answered(decisions) => decided(decisions.clone(), Undo::Over),
+        QuestionStage::Withdrawn => Shown::Unanswered,
+    })
 }
 
 impl Answer {
@@ -636,12 +760,22 @@ fn tool_named(name: &str) -> Tool {
 
 impl Turn {
     pub(crate) fn live_request(&self) -> Option<kratos_protocol::ApprovalId> {
-        self.live.parts.iter().find_map(|part| match part {
+        self.undecided().next().map(|approval| approval.id.clone())
+    }
+
+    pub(crate) fn waiting_approvals(&self) -> Vec<&Approval> {
+        match self.status() {
+            Status::Waiting => self.undecided().collect(),
+            Status::Working | Status::Done | Status::Stopped => Vec::new(),
+        }
+    }
+
+    fn undecided(&self) -> impl Iterator<Item = &Approval> {
+        self.live.parts.iter().filter_map(|part| match part {
             Part::Ask {
                 approval,
                 decided: None,
-                ..
-            } => Some(approval.clone()),
+            } => Some(approval),
             _ => None,
         })
     }
@@ -657,6 +791,7 @@ mod tests {
             tool,
             target: target.into(),
             end: StepEnd::Done,
+            allowed: None,
             facts: StepFacts::default(),
             lines: Lines::Unknown,
         })
@@ -753,16 +888,17 @@ mod tests {
     fn a_stopped_live_turn_becomes_stopped_and_asks_nothing() {
         let mut turn = Turn::live();
         turn.live.parts.push(Part::Ask {
-            approval: kratos_protocol::ApprovalId::new("a1".into()),
-            command: "rm -rf target".into(),
-            reason: "Clear the build.".into(),
+            approval: approval_box::sample_command("rm -rf target"),
             decided: None,
         });
         assert_eq!(turn.status(), Status::Waiting);
-        assert_eq!(turn.question().as_deref(), Some("rm -rf target"));
+        assert_eq!(
+            turn.waiting_for(Path::new("")),
+            Some(WaitingFor::Permission("rm -rf target".into()))
+        );
         turn.stop();
         assert_eq!(turn.status(), Status::Stopped);
-        assert_eq!(turn.question(), None);
+        assert_eq!(turn.waiting_for(Path::new("")), None);
     }
 
     #[test]
@@ -778,7 +914,7 @@ mod tests {
     mod steps {
         use kratos_api_client::Followed;
         use kratos_protocol::{
-            AgentItem, CappedText, FileChange, FileChangeKind, ItemStatus, LiveUpdate,
+            AgentItem, ApprovalId, CappedText, FileChange, FileChangeKind, ItemStatus, LiveUpdate,
             ThreadEventBody, TurnId, TurnOutcome,
         };
 
@@ -832,6 +968,26 @@ mod tests {
             })
         }
 
+        fn asks_for(id: &str) -> Followed {
+            let mut approval = approval_box::sample_command(SHELL);
+            approval.item_id = Some(id.into());
+            sample_event(ThreadEventBody::ApprovalRequested { approval })
+        }
+
+        fn decided(decision: ApprovalDecision) -> Followed {
+            sample_event(ThreadEventBody::ApprovalDecided {
+                approval_id: ApprovalId::new("a1".into()),
+                decision,
+            })
+        }
+
+        fn thinks(heading: Option<&str>) -> Followed {
+            Followed::Live(LiveUpdate::Thinking {
+                turn_id: turn_id(),
+                heading: heading.map(str::to_owned),
+            })
+        }
+
         fn ended() -> Followed {
             sample_event(ThreadEventBody::TurnCompleted {
                 turn_id: turn_id(),
@@ -853,13 +1009,27 @@ mod tests {
             Path::new("/work")
         }
 
+        fn line(turn: &Turn) -> String {
+            turn.now(folder()).map_or_else(String::new, |now| {
+                format!("{} {}", now.words, now.target).trim().to_owned()
+            })
+        }
+
         fn rows(turn: &Turn) -> Vec<String> {
             let described = |shown: &Shown| match shown {
                 Shown::Call(Call {
-                    tool, target, end, ..
+                    tool,
+                    target,
+                    end,
+                    allowed,
+                    ..
                 }) => {
-                    format!("{} {target}", tool.verb(*end))
+                    let allowed = allowed.map_or("", Answer::said);
+                    format!("{} {target} {allowed}", tool.verb(*end))
+                        .trim()
+                        .to_owned()
                 }
+                Shown::Answered { summary, answer } => format!("{} {summary}", answer.said()),
                 other => format!("{other:?}"),
             };
             let (shown, _) = turn.progress(folder());
@@ -870,12 +1040,72 @@ mod tests {
                 .collect()
         }
 
+        #[test]
+        fn the_line_follows_the_step_the_agent_is_on() {
+            let mut turn = Turn::live();
+            let mut said = vec![line(&turn)];
+            for happens in [
+                thinks(Some("Reading the parser")),
+                started(run("c1", ItemStatus::InProgress)),
+                finished(run("c1", ItemStatus::Completed)),
+                started(edit("e1", ItemStatus::InProgress)),
+                thinks(None),
+                finished(edit("e1", ItemStatus::Completed)),
+                ended(),
+            ] {
+                turn.live.apply(happens);
+                said.push(line(&turn));
+            }
+            assert_eq!(
+                said,
+                [
+                    "Thinking",
+                    "Reading the parser",
+                    "Running python -m unittest",
+                    "Thinking",
+                    "Editing src/convert.py",
+                    "Thinking",
+                    "Thinking",
+                    "",
+                ]
+            );
+            assert_eq!(
+                rows(&turn),
+                ["Ran python -m unittest", "Edited src/convert.py"]
+            );
+        }
+
         fn because(item: AgentItem, reason: &str) -> Followed {
             Followed::Live(LiveUpdate::ItemStarted {
                 turn_id: turn_id(),
                 item,
                 reason: Some(reason.into()),
             })
+        }
+
+        #[test]
+        fn the_live_line_says_why_and_what_is_left_to_do() {
+            let todo = |text: &str, status| Todo {
+                text: text.into(),
+                status,
+            };
+            let mut turn = after(vec![
+                because(run("c1", ItemStatus::InProgress), "Check that it works"),
+                Followed::Live(LiveUpdate::Todos {
+                    turn_id: turn_id(),
+                    todos: vec![
+                        todo("Find it", kratos_protocol::TodoStatus::Completed),
+                        todo("Fix it", kratos_protocol::TodoStatus::InProgress),
+                        todo("Say so", kratos_protocol::TodoStatus::Pending),
+                    ],
+                }),
+            ]);
+            let step = turn.live_step(folder()).expect("the agent works");
+            assert_eq!(step.words, "Check that it works");
+            assert_eq!(step.todos.len(), 3);
+            assert_eq!(step.todos[1].text, "Fix it");
+            turn.live.apply(ended());
+            assert_eq!(turn.live_step(folder()), None);
         }
 
         #[test]
@@ -941,6 +1171,67 @@ mod tests {
         }
 
         #[test]
+        fn a_heading_stays_when_the_step_before_it_is_written_down_late() {
+            let turn = after(vec![
+                started(run("c1", ItemStatus::InProgress)),
+                thinks(Some("Planning the fix")),
+                finished(run("c1", ItemStatus::Completed)),
+            ]);
+            assert_eq!(line(&turn), "Planning the fix");
+        }
+
+        #[test]
+        fn a_step_that_waits_is_not_counted_as_done() {
+            let turn = after(vec![
+                started(run("c1", ItemStatus::InProgress)),
+                asks_for("c1"),
+            ]);
+            assert_eq!(line(&turn), "Waiting for your approval");
+            assert!(rows(&turn).is_empty());
+            assert_eq!(turn.waiting_approvals().len(), 1);
+        }
+
+        #[test]
+        fn the_request_that_is_named_is_the_one_that_gets_the_answer() {
+            let asks = |id: &str, command: &str| {
+                let mut approval = approval_box::sample_command(command);
+                approval.id = ApprovalId::new(id.into());
+                sample_event(ThreadEventBody::ApprovalRequested { approval })
+            };
+            let turn = after(vec![asks("a1", "cargo test"), asks("a2", "cargo doc")]);
+            assert_eq!(turn.live_request(), Some(ApprovalId::new("a1".into())));
+            assert_eq!(
+                turn.waiting_for(folder()),
+                Some(WaitingFor::Permission("cargo test".into()))
+            );
+        }
+
+        #[test]
+        fn an_allowed_step_is_shown_once() {
+            let mut turn = after(vec![
+                started(run("c1", ItemStatus::InProgress)),
+                asks_for("c1"),
+                decided(ApprovalDecision::AcceptForSession),
+            ]);
+            assert_eq!(line(&turn), "Running python -m unittest");
+            assert!(rows(&turn).is_empty());
+            turn.live.apply(finished(run("c1", ItemStatus::Completed)));
+            turn.live.apply(ended());
+            assert_eq!(rows(&turn), ["Ran python -m unittest Always allowed"]);
+        }
+
+        #[test]
+        fn an_allowed_step_read_back_later_is_shown_once_too() {
+            let turn = after(vec![
+                asks_for("c1"),
+                decided(ApprovalDecision::Accept),
+                finished(run("c1", ItemStatus::Completed)),
+                ended(),
+            ]);
+            assert_eq!(rows(&turn), ["Ran python -m unittest Allowed"]);
+        }
+
+        #[test]
         fn an_error_that_ends_the_turn_is_shown_once_and_not_as_a_quote() {
             let error = "windows sandbox failed: setup refresh had errors";
             let turn = after(vec![
@@ -964,6 +1255,18 @@ mod tests {
         }
 
         #[test]
+        fn a_denied_step_never_says_it_ran() {
+            let turn = after(vec![
+                started(run("c1", ItemStatus::InProgress)),
+                asks_for("c1"),
+                decided(ApprovalDecision::Decline),
+                finished(run("c1", ItemStatus::Declined)),
+                ended(),
+            ]);
+            assert_eq!(rows(&turn), ["Denied python -m unittest"]);
+        }
+
+        #[test]
         fn only_steps_that_happened_are_counted() {
             let turn = after(vec![
                 finished(run("c1", ItemStatus::Failed)),
@@ -983,6 +1286,21 @@ mod tests {
             );
             let (shown, _) = turn.progress(folder());
             assert_eq!(said_of(&shown), "ran 1 command");
+        }
+
+        #[test]
+        fn a_step_claude_announces_is_the_step_it_is_on_until_it_thinks_again() {
+            let read = AgentItem::Other {
+                id: "t1".into(),
+                provider_type: "tool_use:Read".into(),
+                target: Some("/work/src/convert.py".into()),
+            };
+            let mut turn = after(vec![finished(read)]);
+            assert_eq!(line(&turn), "Reading src/convert.py");
+            assert!(rows(&turn).is_empty());
+            turn.live.apply(thinks(None));
+            assert_eq!(line(&turn), "Thinking");
+            assert_eq!(rows(&turn), ["Read src/convert.py"]);
         }
     }
 }

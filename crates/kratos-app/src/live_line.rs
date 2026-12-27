@@ -5,9 +5,9 @@ use std::{
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, Bounds, Context, Corners, Div, EventEmitter, InteractiveElement, IntoElement,
-    ParentElement, Render, RenderImage, Rgba, Styled, Task, Window, canvas, div, ease_in_out,
-    point, px, size,
+    AnyElement, AppContext as _, Bounds, Context, Corners, Div, Entity, EventEmitter,
+    InteractiveElement, IntoElement, ParentElement, Render, RenderImage, Rgba, Styled, Task,
+    Window, canvas, div, ease_in_out, point, px, size,
 };
 
 use crate::{
@@ -15,6 +15,7 @@ use crate::{
     assets::Icon,
     block_row::Spot,
     blocks::{self, Move, Reel},
+    checklist::Checklist,
     compacting_blocks::Squeeze,
     loading_animation::swept,
     motion,
@@ -42,6 +43,7 @@ pub(crate) struct LiveLine {
     blocks: Reel,
     squeeze: Squeeze,
     next_second: Task<()>,
+    checklist: Entity<Checklist>,
 }
 
 pub(crate) struct LoopOver;
@@ -49,7 +51,7 @@ pub(crate) struct LoopOver;
 impl EventEmitter<LoopOver> for LiveLine {}
 
 impl LiveLine {
-    pub(crate) fn new(_cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(cx: &mut Context<Self>) -> Self {
         Self {
             icon: WorkingIcon::Here,
             icon_feet: Spot::default(),
@@ -59,6 +61,7 @@ impl LiveLine {
             blocks: Reel::default(),
             squeeze: Squeeze::NotCompacting,
             next_second: Task::ready(()),
+            checklist: cx.new(|cx| Checklist::new(cx)),
         }
     }
 
@@ -81,6 +84,14 @@ impl LiveLine {
         if !matches!(self.squeeze, Squeeze::Finishing { .. }) {
             self.step = step;
         }
+        let steps = self.step.as_ref().map(|step| step.todos.clone());
+        self.checklist.update(cx, |list, _| {
+            list.show(chat, steps.unwrap_or_default(), backing);
+        });
+    }
+
+    pub(crate) fn close_checklist(&self, cx: &mut Context<Self>) {
+        self.checklist.update(cx, |list, _| list.close());
     }
 
     pub(crate) fn icon_feet(&self) -> Spot {
@@ -167,6 +178,9 @@ impl LiveLine {
             })
             .child(words)
             .child(div().flex_1())
+            .when(!step.todos.is_empty(), |line| {
+                line.child(self.checklist.clone())
+            })
     }
 }
 
@@ -271,7 +285,8 @@ fn rolling_letter(was: char, letter: char, rolled: f32) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{AppContext as _, TestAppContext};
+    use gpui::TestAppContext;
+    use kratos_protocol::{Todo, TodoStatus};
 
     use super::*;
     use crate::live::WorkClock;
@@ -281,7 +296,38 @@ mod tests {
             words: words.into(),
             pace: Pace::Working,
             clock: WorkClock::default(),
+            todos: [
+                ("Fix it", TodoStatus::Completed),
+                ("Check it works", TodoStatus::InProgress),
+            ]
+            .map(|(text, status)| Todo {
+                text: text.into(),
+                status,
+            })
+            .into(),
         }
+    }
+
+    #[gpui::test]
+    fn a_long_step_leaves_room_for_the_to_do_list(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, cx| {
+            let mut line = LiveLine::new(cx);
+            let words = "Checking that every single pane keeps its own width whenever the \
+                         window gets smaller, and that nothing in the sidebar moves when the \
+                         terminal opens under the chat or closes again";
+            line.show(
+                Some(0),
+                Some(working(words)),
+                (theme::text(), Backing::Glass),
+                cx,
+            );
+            line
+        });
+        cx.simulate_resize(size(px(500.), px(200.)));
+        let line = cx.debug_bounds("live-line").expect("the live line");
+        let todo = cx.debug_bounds("live-todo").expect("the to-do list");
+        assert!(todo.right() <= line.right(), "{todo:?} {line:?}");
+        assert!(todo.size.width >= px(120.), "{todo:?}");
     }
 
     #[test]

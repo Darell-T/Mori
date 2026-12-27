@@ -5,6 +5,7 @@ use gpui_base::input::InputEvent;
 
 use super::{Overlay, Shell};
 use crate::{
+    agent::WaitingFor,
     assets::Icon,
     pull_page::PullPage,
     pulls::PullRequest,
@@ -18,7 +19,7 @@ use crate::{
     threads::{Place, Thread, ThreadId},
     title_bar::{
         NavButton, OnDropPull, PullDrop, TabAction, TabIcon, TabItem, ThreadActivity,
-        TitleBarProps, Toggle, WindowChrome,
+        TitleBarProps, Toggle, Waiting, WindowChrome,
     },
     ui,
 };
@@ -36,6 +37,29 @@ impl Shell {
         let left = self.place();
         self.tabs.go_to(place);
         self.sync_after_navigation(left, window, cx);
+    }
+
+    fn is_in_front_of_you(&self, id: ThreadId, window: &Window) -> bool {
+        self.place() == Place::Thread(id) && !self.is_chat_covered(window)
+    }
+
+    fn jump_to_waiting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let here = self
+            .threads
+            .iter()
+            .position(|thread| self.place() == Place::Thread(thread.id));
+        let after_here = here.map_or(0, |here| here + 1);
+        let (before, after) = self.threads.split_at(after_here);
+        let next = after
+            .iter()
+            .chain(before)
+            .find(|thread| thread.needs_you() && !self.is_in_front_of_you(thread.id, window))
+            .map(|thread| thread.id);
+        let Some(id) = next else {
+            return;
+        };
+        self.navigate_to(Place::Thread(id), window, cx);
+        self.show_newest();
     }
 
     pub(super) fn sync_after_navigation(
@@ -315,6 +339,21 @@ impl Shell {
         }
     }
 
+    fn waiting_elsewhere(&self, window: &Window, cx: &Context<Self>) -> Waiting {
+        let waiting = self.threads.iter().filter(|thread| {
+            thread.needs_you()
+                && !self.sidebar_open()
+                && !self.is_in_front_of_you(thread.id, window)
+        });
+        match waiting.count() {
+            0 => Waiting::Nothing,
+            count => Waiting::Threads {
+                count,
+                jump: Self::action(cx, Self::jump_to_waiting),
+            },
+        }
+    }
+
     pub(super) fn title_bar_props(&self, window: &Window, cx: &Context<Self>) -> TitleBarProps {
         let tabs = self
             .tabs
@@ -362,6 +401,7 @@ impl Shell {
                 active: self.sidebar_open(),
                 action: Self::action(cx, |shell, _, cx| shell.toggle_sidebar(cx)),
             },
+            waiting: self.waiting_elsewhere(window, cx),
             panel: Toggle {
                 active: self.panes.dock.is_panel_open(),
                 action: Self::action(cx, |shell, _, _| shell.toggle_panel()),
@@ -397,16 +437,16 @@ impl Shell {
             .threads
             .iter()
             .map(|thread| {
-                let activity = if let Some(question) = thread.question() {
-                    RowActivity::Waiting(question)
-                } else if thread.is_working() {
-                    RowActivity::Working(
+                let activity = match thread.waiting_for() {
+                    Some(WaitingFor::Permission(text) | WaitingFor::Answer(text)) => {
+                        RowActivity::Waiting(text)
+                    }
+                    None if thread.is_working() => RowActivity::Working(
                         self.appearance
                             .agent_colors
                             .rgb(thread.defaults.model.maker),
-                    )
-                } else {
-                    RowActivity::Idle
+                    ),
+                    None => RowActivity::Idle,
                 };
                 ThreadRow {
                     id: thread.id,

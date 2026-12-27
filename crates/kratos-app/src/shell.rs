@@ -1,6 +1,15 @@
-use std::{collections::BTreeMap, path::PathBuf, rc::Rc, time::SystemTime};
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::PathBuf,
+    rc::Rc,
+    time::SystemTime,
+};
 
+mod approving;
+mod asking;
 mod attaching;
+#[cfg(test)]
+mod checking_off;
 mod conversation;
 mod engine_connection;
 mod engine_watch;
@@ -30,8 +39,10 @@ use gpui::{
     StyleRefinement, Styled, Subscription, Task, Window, div, px,
 };
 use gpui_base::input::TextareaState;
+use kratos_protocol::ApprovalId;
 
 use self::{
+    asking::QuestionBox,
     conversation::composer_input,
     engine_connection::EngineConnection,
     panes::{DragState, FRAME_MARGIN, PaneState, panel_origin, panel_size},
@@ -46,7 +57,7 @@ use crate::{
     assets::Icon,
     block_row::BlockRow,
     code::CodeStyle,
-    composer::{self, reply_composer},
+    composer::{self, PromptSlot, reply_composer},
     environment::{Environment, EnvironmentEvent},
     home::home,
     keys::{self, AppCommand, HistoryStep, PaneCommand, TabCommand},
@@ -121,6 +132,8 @@ pub(crate) struct Shell {
     tabs: Tabs,
     message: Entity<TextareaState>,
     reply: Entity<TextareaState>,
+    folded_approvals: HashSet<ApprovalId>,
+    question_box: QuestionBox,
     closed_alerts: ClosedAlerts,
     updates: Entity<UpdateBanner>,
     engine: EngineConnection,
@@ -255,12 +268,7 @@ impl Shell {
             cx.set_global(crate::usage::Subscriptions(cached));
         }
         let message = composer_input(composer::ROWS, "Ask anything", window, cx);
-        let reply = composer_input(
-            composer::REPLY_ROWS,
-            "Reply, or steer the agent while it works",
-            window,
-            cx,
-        );
+        let reply = composer_input(composer::REPLY_ROWS, conversation::REPLY_HINT, window, cx);
         message.update(cx, |state, cx| state.focus(window, cx));
         let system_appearance = map_window_appearance(window.appearance());
         text_size::set(saved.text_size);
@@ -334,6 +342,8 @@ impl Shell {
             tabs: Tabs::new(Place::Home),
             message,
             reply,
+            folded_approvals: HashSet::new(),
+            question_box: QuestionBox::new(window, cx),
             closed_alerts: saved.closed_alerts.clone(),
             updates: cx.new(UpdateBanner::new),
             engine: EngineConnection::new(),
@@ -658,20 +668,12 @@ impl Shell {
                     return div().into_any_element();
                 };
                 let on_action = Self::callback2(cx, Self::handle_entry_action);
-                let scope = Scope {
-                    style: &self.code_style,
-                    act: &on_action,
-                    copied: self.copied.key(),
-                    folder: &self.project,
-                    files: &self.panes.file_links,
-                    selection: Some(&current.selection),
-                    code: InlineCode::Tinted,
-                    text_size: scaled(crate::markdown::TEXT_SIZE),
-                };
+                let scope = self.scope_of(current, &on_action);
                 let composer = theme::on_card(|| {
                     reply_composer(
                         &self.reply,
                         self.composer_controls(window, cx),
+                        self.prompt_slot(current, window, cx),
                         self.thread_banner(current, cx),
                         self.wallpaper.dim_in_chats(),
                     )
@@ -681,17 +683,54 @@ impl Shell {
                     &scope,
                     &Self::jumps_in(current.id, cx),
                     left_of_chat,
-                    (
-                        self.find_bar(id, cx),
-                        self.live_line
-                            .read(cx)
-                            .is_shown()
-                            .then(|| self.live_line.clone().into_any_element()),
-                        composer.into_any_element(),
-                    ),
+                    (self.find_bar(id, cx), composer.into_any_element()),
                 )
                 .into_any_element()
             }
+        }
+    }
+
+    fn prompt_slot(&self, thread: &Thread, window: &Window, cx: &Context<Self>) -> PromptSlot {
+        let ask = self
+            .approval_at_composer(thread.id, cx)
+            .or_else(|| self.question_at_composer(thread.id, window, cx));
+        match ask {
+            Some(ask) => PromptSlot::Request(ask),
+            None if self.live_line.read(cx).is_shown() => {
+                PromptSlot::WorkingLine(self.live_line.clone().into_any_element())
+            }
+            None => PromptSlot::Empty,
+        }
+    }
+
+    fn scope_of<'a>(&'a self, thread: &'a Thread, act: &'a crate::agent::OnAct) -> Scope<'a> {
+        Scope {
+            style: &self.code_style,
+            act,
+            copied: self.copied.key(),
+            code: InlineCode::Tinted,
+            text_size: scaled(crate::markdown::TEXT_SIZE),
+            files: &self.panes.file_links,
+            thread: crate::approval_box::ThreadRules {
+                folder: &self.panes.folder,
+                access: thread.defaults.access,
+                agent: thread.defaults.model.subscription,
+            },
+            selection: Some(&thread.selection),
+        }
+    }
+
+    fn show_message_hints(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let hint = self
+            .current()
+            .and_then(|thread| match thread.waiting_approvals() {
+                Some(_) => Some(approving::DENY_HINT),
+                None => self.answer_hint(thread.id),
+            })
+            .unwrap_or(conversation::REPLY_HINT);
+        if *self.reply.read(cx).presentation().placeholder() != hint {
+            self.reply
+                .update(cx, |input, cx| input.set_placeholder(hint, window, cx));
         }
     }
 
@@ -706,7 +745,7 @@ impl Shell {
     }
 
     fn thread_banner(&self, current: &Thread, cx: &Context<Self>) -> Option<AnyElement> {
-        Self::composer_banner(current, cx).or_else(|| {
+        self.composer_banner(current, cx).or_else(|| {
             let provider = current.defaults.model.subscription;
             (!current.is_busy())
                 .then(|| plan_used_up(provider, cx))
@@ -717,7 +756,7 @@ impl Shell {
     }
 
     pub(super) fn focus_typing(&self, window: &mut Window, cx: &mut Context<Self>) {
-        self.active_input().focus_handle(cx).focus(window, cx);
+        self.typing_focus(cx).focus(window, cx);
     }
 
     fn back_to_typing(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -796,6 +835,8 @@ impl Focusable for Shell {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.show_message_hints(window, cx);
+        self.settle_question_box(window, cx);
         self.sync_pickers(cx);
         self.sync_pulls_in_tabs(cx);
         self.watch_git(cx);
@@ -808,8 +849,12 @@ impl Render for Shell {
             self.appearance.agent_colors.rgb(chat.defaults.model.maker)
         });
         let chat = thread.map(|thread| thread.id);
+        let is_asking = thread.is_some_and(|thread| self.asks_at_composer(thread));
         self.live_line.update(cx, |line, cx| {
-            line.show(chat, step, (color, backdrop.behind_chat()), cx)
+            line.show(chat, step, (color, backdrop.behind_chat()), cx);
+            if is_asking {
+                line.close_checklist(cx);
+            }
         });
         let sidebar_progress = self.sidebar_motion.progress(window);
         let layout = self.lay_out_panes(window, cx);

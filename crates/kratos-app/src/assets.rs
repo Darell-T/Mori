@@ -262,8 +262,14 @@ impl Icon {
         path: "icons/alert.svg",
         bytes: include_bytes!("../assets/icons/alert.svg"),
     };
-    const ALL: [Self; 58] = [
+    pub(crate) const QUESTION: Self = Self {
+        path: "icons/question.svg",
+        bytes: include_bytes!("../assets/icons/question.svg"),
+    };
+
+    const ALL: [Self; 59] = [
         Self::ALERT,
+        Self::QUESTION,
         Self::ARROW_UP,
         Self::BRANCH,
         Self::CHEVRON_DOWN,

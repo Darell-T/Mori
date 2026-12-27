@@ -1,5 +1,6 @@
 use std::{
     cmp::Reverse,
+    collections::BTreeMap,
     env, fs,
     path::{Path, PathBuf},
     thread,
@@ -9,12 +10,12 @@ use std::{
 use gpui::SharedString;
 use kratos_api_client::{Client, ClientError, EventSocket, Followed, Incoming};
 use kratos_protocol::{
-    ApprovalDecision, ApprovalId, ArchiveThread, ClientMessage, CreateThread, CreateWorkspace,
-    DEFAULT_PORT, DecideApproval, Effort as EngineEffort, GetReady, HOME_VAR, HandOffThread,
-    Message, MessageInput, Permission, Place, PlaceRequest, Provider as EngineProvider,
-    RequiredText, SavedToolRule, SendMessage, Seq, ServerMessage, SetToolRule,
-    Thread as EngineThread, ThreadDetails, ThreadId, ThreadSettings, UsageReport, Workspace,
-    engine_home, routes,
+    AnswerQuestion, ApprovalDecision, ApprovalId, ArchiveThread, ClientMessage, CreateThread,
+    CreateWorkspace, DEFAULT_PORT, DecideApproval, Effort as EngineEffort, GetReady, HOME_VAR,
+    HandOffThread, Message, MessageInput, Permission, Place, PlaceRequest,
+    Provider as EngineProvider, QuestionId, RequiredText, SavedToolRule, SendMessage, Seq,
+    ServerMessage, SetToolRule, Thread as EngineThread, ThreadDetails, ThreadId, ThreadSettings,
+    UsageReport, Workspace, engine_home, routes,
 };
 
 use crate::{
@@ -163,6 +164,27 @@ impl Engine {
 
     pub(crate) fn send(&self, thread: &ThreadId, text: &str) -> Result<(), ClientError> {
         self.post_message(thread, text).map(drop)
+    }
+
+    pub(crate) fn steer(&self, thread: &ThreadId, text: &str) -> Result<(), ClientError> {
+        let message = self.post_message(thread, text)?;
+        self.client
+            .post(
+                &routes::message_steer(thread, &message.id),
+                &serde_json::json!({}),
+            )
+            .map(drop)
+    }
+
+    pub(crate) fn answer(
+        &self,
+        question: &QuestionId,
+        answers: BTreeMap<String, Vec<String>>,
+    ) -> Result<(), ClientError> {
+        self.client
+            .post(&routes::question(question), &AnswerQuestion { answers })?
+            .parse::<serde_json::Value>()
+            .map(drop)
     }
 
     fn post_message(&self, thread: &ThreadId, text: &str) -> Result<Message, ClientError> {

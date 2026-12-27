@@ -6,7 +6,9 @@ use gpui::{
 
 use super::{DiffScope, Prompt, PullPage, Section, act::Send, since};
 use crate::{
+    approval_box::ThreadRules,
     assets::Icon,
+    file_link::ProjectFileLinks,
     github,
     markdown::{self, InlineCode, Scope},
     pulls::{Commit, Details, PullRequest, SaidKind, State, Verdict},
@@ -177,11 +179,11 @@ impl PullPage {
             style: &self.style,
             act: &self.copy,
             copied: None,
-            folder: self.folder(),
-            files: &crate::file_link::ProjectFileLinks::nowhere(),
-            selection: None,
             code: InlineCode::Plain,
             text_size: TEXT_SIZE,
+            files: &ProjectFileLinks::nowhere(),
+            thread: ThreadRules::nowhere(),
+            selection: None,
         };
         let mut written = 0;
         let mut groups = 0;
