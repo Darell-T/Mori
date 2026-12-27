@@ -16,7 +16,7 @@ pub(super) fn line(event: &ThreadEventBody) -> Option<String> {
         }
         ThreadEventBody::ThreadPaused { reason } => Some(format!("paused: {}", pause_text(reason))),
         ThreadEventBody::ThreadArchived => Some("archived".to_owned()),
-        ThreadEventBody::HandedOff { from, to } => {
+        ThreadEventBody::HandedOff { from, to, .. } => {
             Some(format!("moved from {} to {}", from.as_str(), to.as_str()))
         }
         other => waiting_line(other),
@@ -68,6 +68,18 @@ fn waiting_line(event: &ThreadEventBody) -> Option<String> {
         | ThreadEventBody::ThreadPaused { .. }
         | ThreadEventBody::ThreadResumed
         | ThreadEventBody::ThreadArchived
+        | ThreadEventBody::ThreadRestored
+        | ThreadEventBody::WorkProven { .. }
+        | ThreadEventBody::ReviewChanged { .. }
+        | ThreadEventBody::ReviewChoiceChanged { .. }
+        | ThreadEventBody::AdvisorChanged { .. }
+        | ThreadEventBody::ContextCompacted { .. }
+        | ThreadEventBody::CompactFailed { .. }
+        | ThreadEventBody::HelperStarted { .. }
+        | ThreadEventBody::HelperModelKnown { .. }
+        | ThreadEventBody::HelperMessaged { .. }
+        | ThreadEventBody::HelperStep { .. }
+        | ThreadEventBody::HelperEnded { .. }
         | ThreadEventBody::SettingsChanged { .. }
         | ThreadEventBody::ProviderError { .. }
         | ThreadEventBody::ContinuationChanged { .. }
@@ -105,6 +117,7 @@ fn writer(origin: &MessageOrigin) -> String {
         MessageOrigin::Thread { thread_id, .. } => format!("thread {}", thread_id.as_str()),
         MessageOrigin::Handoff { from } => format!("Kratos handoff from {}", from.as_str()),
         MessageOrigin::User | MessageOrigin::Continuation { .. } => "user".to_owned(),
+        _ => "Kratos".to_owned(),
     }
 }
 
@@ -214,6 +227,7 @@ mod tests {
             slot_id: slot_id.clone(),
             thread_id: thread_id.clone(),
             approval: Box::new(kratos_protocol::Approval {
+                item_id: None,
                 id: kratos_protocol::ApprovalId::new("a-1".to_owned()),
                 turn_id: TurnId::new("turn".to_owned()),
                 request: kratos_protocol::ApprovalRequest::Permissions {
@@ -233,6 +247,7 @@ mod tests {
             slot_id,
             thread_id,
             question: Box::new(kratos_protocol::Question {
+                asked_in: Default::default(),
                 id: kratos_protocol::QuestionId::new("q-1".to_owned()),
                 turn_id: TurnId::new("turn".to_owned()),
                 items: Vec::new(),

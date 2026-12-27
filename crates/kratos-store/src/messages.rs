@@ -86,7 +86,8 @@ impl ThreadWrite<'_> {
             self.transaction.query_row(
                 &format!(
                     "SELECT
-                       (SELECT COUNT(*) FROM thread_messages WHERE thread_id = ?1 AND status IN ({PENDING})),
+                       (SELECT COUNT(*) FROM thread_messages WHERE thread_id = ?1 AND status IN ({PENDING})
+                          AND json_extract(origin, '$.by') <> 'helperReport'),
                        (SELECT MIN(position) FROM thread_messages WHERE thread_id = ?1),
                        (SELECT MAX(position) FROM thread_messages WHERE thread_id = ?1)"
                 ),
@@ -144,15 +145,17 @@ impl ThreadWrite<'_> {
     }
 
     pub fn draft_queued_messages(&mut self) -> Result<Vec<Message>, StoreError> {
-        let queued: Vec<MessageId> = self
+        let (compacts, written): (Vec<Message>, Vec<Message>) = self
             .pending_messages()?
             .into_iter()
             .filter(|message| message.status == MessageStatus::Queued)
-            .map(|message| message.id)
-            .collect();
-        queued
+            .partition(|message| message.origin == MessageOrigin::Compact);
+        for compact in compacts {
+            self.set_message_status(&compact.id, MessageStatus::Cancelled)?;
+        }
+        written
             .iter()
-            .map(|id| self.set_message_status(id, MessageStatus::Draft))
+            .map(|message| self.set_message_status(&message.id, MessageStatus::Draft))
             .collect()
     }
 

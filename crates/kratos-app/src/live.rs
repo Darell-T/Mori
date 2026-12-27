@@ -116,7 +116,7 @@ impl Live {
                 true
             }
             LiveUpdate::ItemStarted { item, .. } => self.item(item, false),
-            LiveUpdate::Context { .. } | LiveUpdate::Waiting { .. } => false,
+            _ => false,
         }
     }
 
@@ -243,7 +243,9 @@ impl Live {
                     .into(),
                 done: finished || status != ItemStatus::InProgress,
             },
-            AgentItem::Other { id, provider_type } => Part::Used {
+            AgentItem::Other {
+                id, provider_type, ..
+            } => Part::Used {
                 id,
                 tool: provider_type
                     .strip_prefix("tool_use:")
@@ -388,6 +390,7 @@ mod tests {
         assert!(live.apply(delta("m1", "bar shrinks")));
         assert_eq!(texts(&live), ["The sidebar shrinks"]);
         live.apply(event(ThreadEventBody::ItemCompleted {
+            reason: None,
             turn_id: turn(),
             item: AgentItem::Message {
                 id: "m1".into(),
@@ -426,6 +429,7 @@ mod tests {
         let mut live = Live::new();
         live.apply(event(ThreadEventBody::ApprovalRequested {
             approval: kratos_protocol::Approval {
+                item_id: None,
                 id: ApprovalId::new("a1".into()),
                 turn_id: turn(),
                 request: ApprovalRequest::Command {

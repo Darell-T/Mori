@@ -105,6 +105,7 @@ fn approval(name: &str) -> Approval {
     Approval {
         id: ApprovalId::new(name.into()),
         turn_id: TurnId::new("turn-1".into()),
+        item_id: None,
         request: ApprovalRequest::Command {
             command: "rm -rf build".into(),
             cwd: None,
@@ -424,6 +425,7 @@ fn an_answered_question_keeps_no_answer_text() {
         turn_id: TurnId::new("turn-1".into()),
         items: Vec::new(),
         blocking: true,
+        asked_in: kratos_protocol::AskedIn::Request,
     };
     let mut write = store.write_thread(&thread).unwrap();
     write.ask_question(question).unwrap();

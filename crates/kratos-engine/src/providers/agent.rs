@@ -77,6 +77,7 @@ impl Providers {
 
     pub(crate) fn agent(&self, provider: Provider) -> Result<Agent<'_>, String> {
         match provider {
+            Provider::Antigravity => return Err("Antigravity is not supported".into()),
             Provider::Codex => self.codex.as_ref().map(Agent::Codex),
             Provider::Claude => self.claude.as_ref().map(Agent::Claude),
         }

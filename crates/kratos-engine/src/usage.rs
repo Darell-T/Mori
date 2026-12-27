@@ -22,7 +22,7 @@ pub struct LimitStop {
 
 #[derive(Clone)]
 pub struct UsageTracker {
-    accounts: Arc<Mutex<[Tracked; 2]>>,
+    accounts: Arc<Mutex<[Tracked; 3]>>,
     changes: watch::Sender<u64>,
     clock: Arc<dyn Clock>,
 }
@@ -37,6 +37,7 @@ fn provider_index(provider: Provider) -> usize {
     match provider {
         Provider::Codex => 0,
         Provider::Claude => 1,
+        Provider::Antigravity => 2,
     }
 }
 
@@ -171,7 +172,7 @@ impl UsageTracker {
         self.changes.send_modify(|count| *count += 1);
     }
 
-    fn accounts(&self) -> MutexGuard<'_, [Tracked; 2]> {
+    fn accounts(&self) -> MutexGuard<'_, [Tracked; 3]> {
         self.accounts.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }

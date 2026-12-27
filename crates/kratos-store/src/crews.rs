@@ -922,7 +922,7 @@ fn finding_id_column(row: &Row<'_>, index: usize) -> rusqlite::Result<FindingId>
         .map_err(|error| unreadable(index, format!("column finding_id: {error}")))
 }
 
-fn seq_column(row: &Row<'_>, index: usize) -> rusqlite::Result<Seq> {
+pub(crate) fn seq_column(row: &Row<'_>, index: usize) -> rusqlite::Result<Seq> {
     let raw: i64 = row.get(index)?;
     u64::try_from(raw)
         .map(Seq::new)

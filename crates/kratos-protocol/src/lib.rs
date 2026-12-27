@@ -22,35 +22,51 @@ macro_rules! string_id {
     };
 }
 
+mod advisor;
 mod api;
 mod approvals;
 mod cli;
+mod context;
 mod context_limit;
 pub mod crews;
 mod events;
+mod helper_threads;
+mod helpers;
 mod messages;
 mod places;
 mod report_format;
+mod reviews;
 pub mod routes;
 mod skills;
 mod socket;
+mod test_runs;
 mod text;
 mod threads;
 mod time;
+mod todos;
 mod tool_rules;
 mod turns;
 mod usage;
 mod workspaces;
 
+pub use advisor::*;
 pub use api::{CLIENT_TOKEN_FILE, DEFAULT_PORT, ErrorBody, HOME_VAR, Health, engine_home};
 pub use approvals::{
     AnswerQuestion, Approval, ApprovalDecision, ApprovalId, ApprovalOutcome, ApprovalRequest,
-    AskReason, DecideApproval, ExtraAccess, NetworkAccess, PathAccess, PathAccessMode, Question,
-    QuestionId, QuestionItem, QuestionOption, QuestionOutcome,
+    AskReason, AskedIn, DecideApproval, ExtraAccess, NetworkAccess, PathAccess, PathAccessMode,
+    Question, QuestionId, QuestionItem, QuestionOption, QuestionOutcome,
 };
 pub use cli::{CliRelease, CliUpdate};
+pub use context::{
+    CompactStart, CompactedSize, Compaction, ContextItem, ContextPart, ContextReport,
+};
 pub use context_limit::ContextLimit;
 pub use events::{PauseReason, Seq, ThreadEvent, ThreadEventBody, TurnOrigin};
+pub use helper_threads::{
+    ChosenModel, HelperKind, HelperModel, HelperModels, HelperOf, OfferedModel, ProviderModels,
+    ProviderOffer, SetHelperModel, StartHelper,
+};
+pub use helpers::{Helper, HelperEnd, HelperId, HelperMessageDirection};
 pub use messages::{
     Message, MessageId, MessageInput, MessageOrigin, MessageStatus, QueueFull, SendMessage,
 };
@@ -59,18 +75,30 @@ pub use places::{
     Ownership, Place, PlaceRequest, ProjectWorktree, PullRequest, ThreadDiff, Worktree, WorktreeId,
 };
 pub use report_format::{ReportFormat, ReportFormatError};
+pub use reviews::{
+    AfterFinding, AfterReview, AskForReview, ChatReviewChoice, ChatReviews, MostRounds, Problem,
+    ProblemPlace, ProjectReviewFile, Review, ReviewDecision, ReviewId, ReviewOverview,
+    ReviewResult, ReviewSettings, ReviewStep, ReviewWhen, SetChatReviewChoice,
+    SetProjectReviewFile,
+};
 pub use skills::{Skill, SlashCommand, ThreadSkills};
 pub use socket::{ClientMessage, LiveUpdate, ReplySoFar, ServerMessage};
+pub use test_runs::{
+    ProjectTests, RunTests, RunTestsWhen, RunningTests, SetProjectTests, TestCommand, TestProof,
+    TestReport, TestRun, TestRunEnd, TestRunId, TestRunner, UnclearResult, VanishedTests,
+    WorkProof,
+};
 pub use text::{RequiredText, is_javascript_whitespace};
 pub use threads::{
-    AccessLimit, CreateThread, Effort, HandOffThread, ListEvents, ListThreads, Permission,
-    Provider, Thread, ThreadDetails, ThreadId, ThreadSettings,
+    AccessLimit, CreateThread, Effort, GetReady, HandOffThread, ListEvents, ListThreads,
+    Permission, Provider, StartSideChat, Thread, ThreadDetails, ThreadId, ThreadSettings,
 };
 pub use time::{Timestamp, TimestampError};
+pub use todos::{Todo, TodoStatus};
 pub use tool_rules::{SavedToolRule, SetToolRule, ToolKind, ToolRule};
 pub use turns::{
-    AgentItem, CappedText, CommandResult, ContextUsage, EditActivity, FileChange, FileChangeKind,
-    ItemStatus, TurnChanges, TurnId, TurnOutcome,
+    AgentItem, CappedText, CommandPurpose, CommandResult, ContextUsage, EditActivity, FileChange,
+    FileChangeKind, ItemStatus, TurnChanges, TurnId, TurnOutcome,
 };
 pub use usage::{
     AccountUsage, Allowance, Continuation, ContinuationId, ContinuationState, UsageBucket,

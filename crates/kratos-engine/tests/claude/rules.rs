@@ -422,6 +422,7 @@ async fn each_completed_assistant_message_is_saved_whole_and_its_text_streams_li
                 text: "pong".into()
             },
             AgentItem::Other {
+                target: None,
                 id: "toolu_1".into(),
                 provider_type: "tool_use:Read".into()
             },

@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::TestReport;
+
 string_id! {
     #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
     TurnId
@@ -104,6 +106,22 @@ impl CappedText {
             omitted_bytes: (text.len() - end) as u64,
         }
     }
+
+    pub fn keeping_both_ends(text: &str, max_bytes: usize) -> CappedText {
+        if text.len() <= max_bytes {
+            return CappedText::new(text, max_bytes);
+        }
+        let start = CappedText::new(text, max_bytes / 4).text;
+        let mut tail_at = text.len() - (max_bytes - max_bytes / 4);
+        while !text.is_char_boundary(tail_at) {
+            tail_at += 1;
+        }
+        let omitted = tail_at - start.len();
+        CappedText {
+            text: format!("{start}\n[{omitted} bytes left out]\n{}", &text[tail_at..]),
+            omitted_bytes: omitted as u64,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,10 +176,14 @@ pub enum AgentItem {
     Command {
         id: String,
         command: String,
+        #[serde(default, skip_serializing_if = "CommandPurpose::is_run")]
+        purpose: CommandPurpose,
         cwd: Option<String>,
         status: ItemStatus,
         exit_code: Option<i32>,
         output: CappedText,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tests: Option<TestReport>,
     },
     FileChanges {
         id: String,
@@ -171,7 +193,32 @@ pub enum AgentItem {
     Other {
         id: String,
         provider_type: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
     },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum CommandPurpose {
+    #[default]
+    Run,
+    Read {
+        path: String,
+    },
+    Search {
+        query: String,
+    },
+}
+
+impl CommandPurpose {
+    pub fn is_run(&self) -> bool {
+        *self == Self::Run
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -210,6 +210,18 @@ async fn handle_lifecycle_event(
         | ThreadEventBody::QuestionAsked { .. }
         | ThreadEventBody::QuestionAnswered { .. }
         | ThreadEventBody::QuestionClosed { .. }
+        | ThreadEventBody::ThreadRestored
+        | ThreadEventBody::WorkProven { .. }
+        | ThreadEventBody::ReviewChanged { .. }
+        | ThreadEventBody::ReviewChoiceChanged { .. }
+        | ThreadEventBody::AdvisorChanged { .. }
+        | ThreadEventBody::ContextCompacted { .. }
+        | ThreadEventBody::CompactFailed { .. }
+        | ThreadEventBody::HelperStarted { .. }
+        | ThreadEventBody::HelperModelKnown { .. }
+        | ThreadEventBody::HelperMessaged { .. }
+        | ThreadEventBody::HelperStep { .. }
+        | ThreadEventBody::HelperEnded { .. }
         | ThreadEventBody::SettingsChanged { .. }
         | ThreadEventBody::ProviderError { .. }
         | ThreadEventBody::ProviderSession { .. }

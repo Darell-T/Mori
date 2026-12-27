@@ -84,6 +84,8 @@ mod tests {
         changes.record(&patch("a.rs", Some("b.rs")));
         changes.record(&patch("a.rs", None));
         changes.record(&AgentItem::Command {
+            purpose: Default::default(),
+            tests: None,
             id: "c".into(),
             command: "cargo test".into(),
             cwd: Some("/w".into()),

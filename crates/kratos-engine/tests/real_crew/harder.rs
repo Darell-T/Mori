@@ -124,6 +124,7 @@ fn model_of(provider: Provider) -> String {
     match provider {
         Provider::Claude => claude_model(),
         Provider::Codex => codex_model(),
+        Provider::Antigravity => panic!("Antigravity is not supported in real crew tests"),
     }
 }
 
@@ -191,6 +192,9 @@ async fn accept_every_approval(rig: &RealRig, accepted: &AtomicUsize) {
                 let accept = ApprovalDecision::Accept;
                 let providers = &rig.ctx.providers;
                 let decided = match provider {
+                    Provider::Antigravity => {
+                        panic!("Antigravity is not supported in real crew tests")
+                    }
                     Provider::Claude => {
                         let claude = providers.claude.as_ref().unwrap();
                         claude.decide(approval.id, accept).await

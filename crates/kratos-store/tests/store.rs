@@ -5,8 +5,9 @@ use std::thread;
 use std::time::Duration;
 
 use kratos_protocol::{
-    CreateThread, CreateWorkspace, RequiredText, Seq, SetToolRule, Thread, ThreadEvent,
-    ThreadEventBody, ThreadId, ToolRule, WorkspaceId,
+    ChosenModel, CreateThread, CreateWorkspace, Effort, HelperKind, HelperModel, HelperModels,
+    Provider, RequiredText, Seq, SetHelperModel, SetToolRule, Thread, ThreadEvent, ThreadEventBody,
+    ThreadId, ToolRule, WorkspaceId,
 };
 use kratos_store::{
     BackupId, Checkout, DirectoryError, NewPlace, OpenError, Removal, RemovalEnd, RestoreError,
@@ -32,6 +33,13 @@ const STEPS: [&str; SCHEMA_VERSION as usize] = [
     include_str!("../migrations/0012_thread_effort_ultra.sql"),
     include_str!("../migrations/0013_tool_rules.sql"),
     include_str!("../migrations/0014_crews.sql"),
+    include_str!("../migrations/0015_side_chats.sql"),
+    include_str!("../migrations/0016_antigravity.sql"),
+    include_str!("../migrations/0017_working_helpers.sql"),
+    include_str!("../migrations/0018_helper_threads.sql"),
+    include_str!("../migrations/0019_project_tests.sql"),
+    include_str!("../migrations/0020_reviews.sql"),
+    include_str!("../migrations/0021_advisor.sql"),
 ];
 
 fn home() -> TempDir {
@@ -1200,4 +1208,35 @@ fn a_tool_rule_is_replaced_and_removed_whatever_the_case_of_its_name() {
     let reopened = Store::open(home.path()).unwrap();
     assert_eq!(reopened.tool_rules().unwrap().len(), 1);
     assert!(set(&reopened, "BASH", None).is_empty());
+}
+
+#[test]
+fn each_helper_kind_keeps_its_own_model_until_it_is_changed() {
+    let home = home();
+    let chosen = HelperModel::Chosen(ChosenModel {
+        provider: Provider::Antigravity,
+        model: RequiredText::new("claude-sonnet-5-5"),
+        effort: Some(Effort::Low),
+    });
+    let set = |store: &Store, model: &HelperModel| {
+        store
+            .set_helper_model(&SetHelperModel {
+                kind: HelperKind::Reader,
+                model: model.clone(),
+            })
+            .unwrap()
+    };
+    let store = Store::open(home.path()).unwrap();
+    assert_eq!(store.helper_models().unwrap(), HelperModels::default());
+    set(&store, &chosen);
+    drop(store);
+
+    let reopened = Store::open(home.path()).unwrap();
+    let saved = reopened.helper_models().unwrap();
+    assert_eq!(saved.reader, chosen);
+    assert_eq!(saved.builder, HelperModel::SameAsChat);
+    assert_eq!(
+        set(&reopened, &HelperModel::SameAsChat),
+        HelperModels::default()
+    );
 }

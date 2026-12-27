@@ -70,6 +70,7 @@ fn approval(name: &str) -> Approval {
     Approval {
         id: ApprovalId::new(name.into()),
         turn_id: turn("turn-1"),
+        item_id: None,
         request: ApprovalRequest::Command {
             command: "rm -rf build".into(),
             cwd: None,
@@ -86,6 +87,7 @@ fn question(name: &str) -> Question {
         turn_id: turn("turn-1"),
         items: Vec::new(),
         blocking: true,
+        asked_in: kratos_protocol::AskedIn::Request,
     }
 }
 

@@ -124,8 +124,10 @@ impl Shell {
                 continue;
             }
             let id = self.next_id;
+            let Some(mut thread) = engine::saved_thread(id, saved) else {
+                continue;
+            };
             self.next_id += 1;
-            let mut thread = engine::saved_thread(id, saved);
             if let Some(look) = thread
                 .remote()
                 .and_then(|remote| self.looks.get(remote.as_str()))

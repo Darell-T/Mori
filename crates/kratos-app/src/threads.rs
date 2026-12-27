@@ -465,6 +465,7 @@ mod tests {
 
     fn said(text: &str) -> Followed {
         event(ThreadEventBody::ItemCompleted {
+            reason: None,
             turn_id: TurnId::new("turn".into()),
             item: AgentItem::Message {
                 id: format!("i-{text}"),

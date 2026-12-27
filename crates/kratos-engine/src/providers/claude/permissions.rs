@@ -260,6 +260,7 @@ fn question(input: &Value, turn_id: kratos_protocol::TurnId) -> Option<Question>
         return None;
     }
     Some(Question {
+        asked_in: Default::default(),
         id: QuestionId::new(Uuid::new_v4().to_string()),
         turn_id,
         blocking: true,
@@ -313,6 +314,7 @@ impl Actor {
             return;
         };
         let question = Question {
+            asked_in: Default::default(),
             id: QuestionId::new(Uuid::new_v4().to_string()),
             turn_id,
             blocking: true,

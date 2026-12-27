@@ -2,9 +2,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::crews::{CrewRole, CrewRunId, RosterSlotId};
 use crate::{
-    AgentItem, Approval, ApprovalDecision, ApprovalId, ContextUsage, Continuation, MessageId,
-    MessageInput, MessageOrigin, MessageStatus, Provider, Question, QuestionId, ThreadId,
-    ThreadSettings, Timestamp, TurnChanges, TurnId, TurnOutcome,
+    AdvisorStatus, AgentItem, Approval, ApprovalDecision, ApprovalId, CappedText, ChatReviewChoice,
+    Compaction, ContextUsage, Continuation, Helper, HelperEnd, HelperId, HelperMessageDirection,
+    MessageId, MessageInput, MessageOrigin, MessageStatus, Provider, Question, QuestionId,
+    RequiredText, Review, ThreadId, ThreadSettings, Timestamp, TurnChanges, TurnId, TurnOutcome,
+    WorkProof,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -48,7 +50,12 @@ pub enum ThreadEventBody {
         origin: TurnOrigin,
     },
     #[serde(rename = "item.completed", rename_all = "camelCase")]
-    ItemCompleted { turn_id: TurnId, item: AgentItem },
+    ItemCompleted {
+        turn_id: TurnId,
+        item: AgentItem,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     #[serde(rename = "turn.completed", rename_all = "camelCase")]
     TurnCompleted {
         turn_id: TurnId,
@@ -57,6 +64,14 @@ pub enum ThreadEventBody {
         changes: TurnChanges,
         context: Option<ContextUsage>,
     },
+    #[serde(rename = "work.proof")]
+    WorkProven { proof: WorkProof },
+    #[serde(rename = "review.changed")]
+    ReviewChanged { review: Review },
+    #[serde(rename = "review.choice.changed")]
+    ReviewChoiceChanged { choice: ChatReviewChoice },
+    #[serde(rename = "advisor.changed")]
+    AdvisorChanged { status: AdvisorStatus },
     #[serde(rename = "approval.requested")]
     ApprovalRequested { approval: Approval },
     #[serde(rename = "approval.decided", rename_all = "camelCase")]
@@ -87,6 +102,8 @@ pub enum ThreadEventBody {
     ThreadResumed,
     #[serde(rename = "thread.archived")]
     ThreadArchived,
+    #[serde(rename = "thread.restored")]
+    ThreadRestored,
     #[serde(rename = "settings.changed")]
     SettingsChanged { settings: ThreadSettings },
     #[serde(rename = "provider.error", rename_all = "camelCase")]
@@ -102,8 +119,48 @@ pub enum ThreadEventBody {
         provider: Provider,
         plan: Option<String>,
     },
-    #[serde(rename = "thread.handedOff")]
-    HandedOff { from: Provider, to: Provider },
+    #[serde(rename = "thread.handedOff", rename_all = "camelCase")]
+    HandedOff {
+        from: Provider,
+        to: Provider,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_model: Option<RequiredText>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_model: Option<RequiredText>,
+    },
+    #[serde(rename = "context.compacted")]
+    ContextCompacted {
+        #[serde(flatten)]
+        compaction: Compaction,
+    },
+    #[serde(rename = "context.compactFailed")]
+    CompactFailed { error: String },
+    #[serde(rename = "helper.started")]
+    HelperStarted { helper: Helper },
+    #[serde(rename = "helper.model", rename_all = "camelCase")]
+    HelperModelKnown {
+        helper_id: HelperId,
+        model: RequiredText,
+    },
+    #[serde(rename = "helper.message", rename_all = "camelCase")]
+    HelperMessaged {
+        helper_id: HelperId,
+        direction: HelperMessageDirection,
+        text: CappedText,
+    },
+    #[serde(rename = "helper.step", rename_all = "camelCase")]
+    HelperStep {
+        helper_id: HelperId,
+        item: AgentItem,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    #[serde(rename = "helper.ended", rename_all = "camelCase")]
+    HelperEnded {
+        helper_id: HelperId,
+        #[serde(flatten)]
+        end: HelperEnd,
+    },
     #[serde(rename = "crew.approvalRequested", rename_all = "camelCase")]
     CrewApprovalRequested {
         run_id: CrewRunId,

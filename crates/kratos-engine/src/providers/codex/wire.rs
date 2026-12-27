@@ -60,6 +60,8 @@ pub(super) fn agent_item(item: &types::ThreadItem) -> Option<AgentItem> {
             aggregated_output,
             ..
         } => AgentItem::Command {
+            purpose: Default::default(),
+            tests: None,
             id: id.clone(),
             command: command.clone(),
             cwd: Some(cwd.0.clone()),
@@ -82,6 +84,7 @@ pub(super) fn agent_item(item: &types::ThreadItem) -> Option<AgentItem> {
         other => {
             let value = serde_json::to_value(other).expect("Codex items serialize");
             AgentItem::Other {
+                target: None,
                 id: value["id"].as_str().unwrap_or_default().to_owned(),
                 provider_type: value["type"].as_str().unwrap_or_default().to_owned(),
             }
@@ -152,6 +155,7 @@ pub(super) fn context_usage(usage: &types::ThreadTokenUsage) -> ContextUsage {
 
 pub(super) fn question(id: QuestionId, params: &types::ToolRequestUserInputParams) -> Question {
     Question {
+        asked_in: Default::default(),
         id,
         turn_id: TurnId::new(params.turn_id.clone()),
         items: params
@@ -573,6 +577,7 @@ mod tests {
         assert_eq!(
             agent_item(&search),
             Some(AgentItem::Other {
+                target: None,
                 id: "w-1".into(),
                 provider_type: "webSearch".into()
             })

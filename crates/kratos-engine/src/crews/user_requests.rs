@@ -39,6 +39,18 @@ pub(super) async fn handle_user_input_event(
         | ThreadEventBody::ThreadPaused { .. }
         | ThreadEventBody::ThreadResumed
         | ThreadEventBody::ThreadArchived
+        | ThreadEventBody::ThreadRestored
+        | ThreadEventBody::WorkProven { .. }
+        | ThreadEventBody::ReviewChanged { .. }
+        | ThreadEventBody::ReviewChoiceChanged { .. }
+        | ThreadEventBody::AdvisorChanged { .. }
+        | ThreadEventBody::ContextCompacted { .. }
+        | ThreadEventBody::CompactFailed { .. }
+        | ThreadEventBody::HelperStarted { .. }
+        | ThreadEventBody::HelperModelKnown { .. }
+        | ThreadEventBody::HelperMessaged { .. }
+        | ThreadEventBody::HelperStep { .. }
+        | ThreadEventBody::HelperEnded { .. }
         | ThreadEventBody::SettingsChanged { .. }
         | ThreadEventBody::ProviderError { .. }
         | ThreadEventBody::ContinuationChanged { .. }
@@ -451,6 +463,7 @@ mod tests {
         };
         let approval_id = ApprovalId::new("apr-unclosed".to_owned());
         let approval = Approval {
+            item_id: None,
             id: approval_id.clone(),
             turn_id: kratos_protocol::TurnId::new("turn-1".to_owned()),
             request: kratos_protocol::ApprovalRequest::FileChanges {

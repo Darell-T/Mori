@@ -252,7 +252,7 @@ impl Record {
                 thread_id.as_str(),
                 input_text(input)
             )),
-            MessageOrigin::Continuation { .. } | MessageOrigin::Handoff { .. } => {}
+            _ => {}
         }
     }
 
@@ -561,6 +561,7 @@ mod tests {
 
     fn agent(item: AgentItem) -> ThreadEventBody {
         ThreadEventBody::ItemCompleted {
+            reason: None,
             turn_id: TurnId::new("t".to_owned()),
             item,
         }
@@ -575,6 +576,8 @@ mod tests {
 
     fn command(text: &str, exit_code: Option<i32>) -> ThreadEventBody {
         agent(AgentItem::Command {
+            purpose: Default::default(),
+            tests: None,
             id: "c".into(),
             command: text.into(),
             cwd: None,

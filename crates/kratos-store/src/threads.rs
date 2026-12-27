@@ -1,10 +1,10 @@
 use kratos_protocol::{
-    ContextLimit, ContextUsage, ContinuationState, CreateThread, Effort, Message, MessageId,
-    MessageInput, MessageOrigin, PauseReason, Permission, Place, Provider, RequiredText, Thread,
-    ThreadDetails, ThreadEventBody, ThreadId, ThreadSettings, Timestamp, TurnChanges, TurnId,
-    TurnOrigin, TurnOutcome, WorkspaceId, WorktreeId,
+    ContextLimit, ContextUsage, ContinuationState, CreateThread, Effort, HelperOf, Message,
+    MessageId, MessageInput, MessageOrigin, PauseReason, Permission, Place, Provider, RequiredText,
+    Thread, ThreadDetails, ThreadEventBody, ThreadId, ThreadSettings, Timestamp, TurnChanges,
+    TurnId, TurnOrigin, TurnOutcome, WorkspaceId, WorktreeId,
 };
-use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use uuid::Uuid;
 
 use crate::columns::{
@@ -24,6 +24,8 @@ pub struct ProviderThread {
     pub native_id: Option<String>,
     pub ended_sessions: u32,
 }
+
+const COMPACT_COMMAND: &str = "/compact";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ThreadLifecycle {
@@ -64,9 +66,24 @@ impl ThreadLifecycle {
     }
 }
 
+pub enum NewThread<'a> {
+    OnItsOwn,
+    SideChatOf(&'a ThreadId),
+    HelperOf(&'a HelperOf),
+}
+
 impl Store {
     pub fn create_thread(
         &mut self,
+        request: &CreateThread,
+        place: &NewPlace,
+    ) -> Result<Thread, StoreError> {
+        self.insert_thread(&NewThread::OnItsOwn, request, place)
+    }
+
+    pub fn insert_thread(
+        &mut self,
+        kind: &NewThread<'_>,
         request: &CreateThread,
         place: &NewPlace,
     ) -> Result<Thread, StoreError> {
@@ -108,6 +125,7 @@ impl Store {
         if inserted == 0 {
             return Err(StoreError::UnknownWorkspace(thread.workspace_id));
         }
+        link_to_parent(&transaction, &thread.id, kind)?;
         transaction.commit()?;
         Ok(thread)
     }
@@ -141,6 +159,8 @@ impl Store {
             running_turn: thread.lifecycle.running_turn().cloned(),
             thread: thread.thread,
             place: thread.place,
+            side_chat_of: self.side_chat_of(thread_id)?,
+            helper_of: self.helper_of(thread_id)?,
             settings: thread.settings,
             queue: self.pending_messages(thread_id)?,
             drafts: self.drafts(thread_id)?,
@@ -273,15 +293,26 @@ impl ThreadWrite<'_> {
         self.provider_thread()
     }
 
+    pub fn restore(&mut self) -> Result<ProviderThread, StoreError> {
+        let restored = self.transaction.execute(
+            "UPDATE threads SET archived_at = NULL WHERE id = ?1 AND archived_at IS NOT NULL",
+            [self.thread_id().as_str()],
+        )?;
+        if restored > 0 {
+            self.append(ThreadEventBody::ThreadRestored)?;
+        }
+        self.provider_thread()
+    }
+
     pub fn hand_off(
         &mut self,
         to: Provider,
         model: Option<RequiredText>,
+        effort: Option<Effort>,
         message_id: &MessageId,
-        text: RequiredText,
+        input: Vec<MessageInput>,
     ) -> Result<Message, StoreError> {
-        let from = self.apply_handoff_switch(to, model)?;
-        let input = vec![MessageInput::Text { text }];
+        let from = self.apply_handoff_switch(to, model, effort)?;
         let origin = MessageOrigin::Handoff { from };
         match self.enqueue_message(message_id, input, origin, QueuePlace::Back, 1)? {
             Enqueued::Added(message) | Enqueued::Existing(message) => Ok(message),
@@ -297,7 +328,8 @@ impl ThreadWrite<'_> {
         to: Provider,
         model: Option<RequiredText>,
     ) -> Result<(), StoreError> {
-        self.apply_handoff_switch(to, model)?;
+        let kept_effort = self.provider_thread()?.settings.effort;
+        self.apply_handoff_switch(to, model, kept_effort)?;
         Ok(())
     }
 
@@ -305,6 +337,7 @@ impl ThreadWrite<'_> {
         &mut self,
         to: Provider,
         model: Option<RequiredText>,
+        effort: Option<Effort>,
     ) -> Result<Provider, StoreError> {
         let thread = self.thread_to_hand_off(to)?;
         let from = thread.thread.provider;
@@ -319,11 +352,13 @@ impl ThreadWrite<'_> {
             "UPDATE threads SET provider = ?1 WHERE id = ?2",
             params![to.as_str(), self.thread_id().as_str()],
         )?;
-        self.append(ThreadEventBody::HandedOff { from, to })?;
-        self.set_settings(ThreadSettings {
-            model,
-            ..thread.settings
+        self.append(ThreadEventBody::HandedOff {
+            from,
+            to,
+            from_model: thread.settings.model.clone(),
+            to_model: model.clone(),
         })?;
+        self.set_settings(thread.settings.handed_to(model, effort))?;
         Ok(from)
     }
 
@@ -355,6 +390,33 @@ impl ThreadWrite<'_> {
             )?;
         }
         Ok(())
+    }
+
+    pub fn enqueue_compact(&mut self, id: &MessageId) -> Result<(), StoreError> {
+        if let Some(why) = self.compact_refusal()? {
+            return Err(StoreError::CompactRefused {
+                thread_id: self.thread_id().clone(),
+                why,
+            });
+        }
+        let command = RequiredText::new(COMPACT_COMMAND).expect("the command is not blank");
+        let input = vec![MessageInput::Text { text: command }];
+        self.enqueue_message(id, input, MessageOrigin::Compact, QueuePlace::Back, 1)?;
+        Ok(())
+    }
+
+    fn compact_refusal(&self) -> Result<Option<&'static str>, StoreError> {
+        let thread = self.provider_thread()?;
+        if thread.lifecycle.is_archived() {
+            return Err(StoreError::ThreadArchived(self.thread_id().clone()));
+        }
+        if thread.native_id.is_none() {
+            return Ok(Some("its agent has not replied yet"));
+        }
+        if thread.lifecycle.pause_reason().is_some() {
+            return Ok(Some("it is paused; resume it first"));
+        }
+        self.busy_reason()
     }
 
     fn busy_reason(&self) -> Result<Option<&'static str>, StoreError> {
@@ -393,6 +455,7 @@ impl ThreadWrite<'_> {
             "UPDATE threads SET running_turn = ?1 WHERE id = ?2",
             params![turn_id.as_str(), self.thread_id().as_str()],
         )?;
+        self.close_questions_asked_in_replies("A new turn started before an answer")?;
         self.append(ThreadEventBody::TurnStarted { turn_id, origin })?;
         Ok(())
     }
@@ -538,6 +601,18 @@ fn context_limit_from_row(row: &Row<'_>, index: usize) -> rusqlite::Result<Optio
                 .ok_or_else(|| unreadable(index, format!("context limit {tokens} out of range")))
         })
         .transpose()
+}
+
+fn link_to_parent(
+    transaction: &Transaction<'_>,
+    thread_id: &ThreadId,
+    kind: &NewThread<'_>,
+) -> Result<(), StoreError> {
+    match kind {
+        NewThread::OnItsOwn => Ok(()),
+        NewThread::SideChatOf(parent) => crate::side_chats::link(transaction, thread_id, parent),
+        NewThread::HelperOf(parent) => crate::helper_threads::link(transaction, thread_id, parent),
+    }
 }
 
 fn report_format_text(settings: &ThreadSettings) -> Option<String> {

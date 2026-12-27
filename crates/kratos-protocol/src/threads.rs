@@ -2,8 +2,8 @@ use serde::de::Deserializer;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Approval, ContextLimit, Message, PauseReason, Place, PlaceRequest, Question, ReportFormat,
-    RequiredText, Seq, Timestamp, TurnId, WorkspaceId,
+    Approval, ContextLimit, HelperOf, Message, MessageInput, PauseReason, Place, PlaceRequest,
+    Question, ReportFormat, RequiredText, Seq, Timestamp, TurnId, WorkspaceId,
 };
 
 string_id! {
@@ -27,15 +27,17 @@ pub struct Thread {
 pub enum Provider {
     Codex,
     Claude,
+    Antigravity,
 }
 
 impl Provider {
-    pub const ALL: [Provider; 2] = [Provider::Codex, Provider::Claude];
+    pub const ALL: [Provider; 3] = [Provider::Codex, Provider::Claude, Provider::Antigravity];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Provider::Codex => "codex",
             Provider::Claude => "claude",
+            Provider::Antigravity => "antigravity",
         }
     }
 }
@@ -65,6 +67,24 @@ pub struct HandOffThread {
     pub provider: Provider,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<RequiredText>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<Effort>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub input: Vec<MessageInput>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StartSideChat {
+    pub title: RequiredText,
+    pub input: Vec<MessageInput>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "for", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum GetReady {
+    NewChat { provider: Provider },
+    Chat { thread_id: ThreadId },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -116,6 +136,12 @@ pub enum Effort {
 }
 
 impl Effort {
+    pub fn named(name: &str) -> Option<Effort> {
+        Effort::ALL
+            .into_iter()
+            .find(|effort| effort.as_str() == name)
+    }
+
     pub const ALL: [Effort; 6] = [
         Effort::Low,
         Effort::Medium,
@@ -151,6 +177,15 @@ impl Default for ThreadSettings {
 }
 
 impl ThreadSettings {
+    pub fn handed_to(self, model: Option<RequiredText>, effort: Option<Effort>) -> ThreadSettings {
+        ThreadSettings {
+            model,
+            effort,
+            context_limit_tokens: None,
+            ..self
+        }
+    }
+
     pub fn access(&self) -> AccessLimit {
         AccessLimit {
             permission: self.permission,
@@ -239,6 +274,10 @@ pub struct ThreadDetails {
     #[serde(flatten)]
     pub thread: Thread,
     pub place: Place,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side_chat_of: Option<ThreadId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub helper_of: Option<HelperOf>,
     pub archived_at: Option<Timestamp>,
     pub settings: ThreadSettings,
     pub paused: Option<PauseReason>,
@@ -248,4 +287,23 @@ pub struct ThreadDetails {
     pub approvals: Vec<Approval>,
     pub questions: Vec<Question>,
     pub last_seq: Seq,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handing_off_with_no_effort_clears_the_previous_agents_effort() {
+        let claude = ThreadSettings {
+            model: RequiredText::new("opus"),
+            effort: Some(Effort::High),
+            ..ThreadSettings::default()
+        };
+        let handed = claude.handed_to(None, None);
+        assert_eq!(
+            handed.effort, None,
+            "handing off to a model with no effort leaked the previous agent's effort"
+        );
+    }
 }

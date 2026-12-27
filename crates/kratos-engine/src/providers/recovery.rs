@@ -37,6 +37,7 @@ pub(crate) fn write_completed_turn(
 ) -> Result<(), StoreError> {
     if let Some(report) = report {
         write.append(ThreadEventBody::ItemCompleted {
+            reason: None,
             item: report_item(&turn_id, report),
             turn_id: turn_id.clone(),
         })?;

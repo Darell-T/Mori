@@ -299,11 +299,14 @@ impl TryFrom<Provider> for EngineProvider {
     }
 }
 
-impl From<EngineProvider> for Provider {
-    fn from(provider: EngineProvider) -> Self {
+impl TryFrom<EngineProvider> for Provider {
+    type Error = ();
+
+    fn try_from(provider: EngineProvider) -> Result<Self, Self::Error> {
         match provider {
-            EngineProvider::Claude => Self::Claude,
-            EngineProvider::Codex => Self::OpenAi,
+            EngineProvider::Claude => Ok(Self::Claude),
+            EngineProvider::Codex => Ok(Self::OpenAi),
+            EngineProvider::Antigravity => Err(()),
         }
     }
 }
@@ -400,9 +403,9 @@ fn engine_program() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(name))
 }
 
-pub(crate) fn saved_thread(id: threads::ThreadId, saved: Saved) -> Thread {
+pub(crate) fn saved_thread(id: threads::ThreadId, saved: Saved) -> Option<Thread> {
     let details = &saved.details;
-    let subscription = details.thread.provider.into();
+    let subscription = Provider::try_from(details.thread.provider).ok()?;
     let model = saved_model(subscription, details);
     let mut thread = Thread::new(id, details.thread.title.clone().into(), model);
     thread.defaults = ThreadDefaults::new(
@@ -418,7 +421,7 @@ pub(crate) fn saved_thread(id: threads::ThreadId, saved: Saved) -> Thread {
     thread.workspace = workspace_from_saved(&saved);
     thread.when = "earlier";
     thread.set_remote(details.thread.id.clone());
-    thread
+    Some(thread)
 }
 
 fn saved_model(subscription: Provider, details: &ThreadDetails) -> Model {
@@ -461,6 +464,7 @@ fn model_alias(provider: EngineProvider, name: &str) -> Option<String> {
             .find(|alias| name.contains(alias))
             .map(str::to_owned),
         EngineProvider::Codex => Some(name),
+        EngineProvider::Antigravity => None,
     }
 }
 
@@ -534,6 +538,8 @@ mod tests {
             project: String::new(),
             folder: "/tmp/kratos/no-project".into(),
             details: ThreadDetails {
+                helper_of: None,
+                side_chat_of: None,
                 thread: EngineThread {
                     id: ThreadId::new("t1".into()),
                     workspace_id: WorkspaceId::new("w1".into()),
@@ -555,7 +561,12 @@ mod tests {
             },
         };
         assert_eq!(workspace_from_saved(&saved), WorkspaceTarget::NoProject);
-        assert_eq!(saved_thread(1, saved).workspace, WorkspaceTarget::NoProject);
+        assert_eq!(
+            saved_thread(1, saved)
+                .expect("supported provider")
+                .workspace,
+            WorkspaceTarget::NoProject
+        );
     }
 
     fn settle(
@@ -646,7 +657,7 @@ mod tests {
             .into_iter()
             .find(|saved| saved.details.thread.id == id)
             .expect("the new thread is saved");
-        let mut reopened = saved_thread(1, saved);
+        let mut reopened = saved_thread(1, saved).expect("supported provider");
         assert_eq!(reopened.defaults.model.name, chosen.name);
         let replay = engine.follow(id.clone());
         settle(&mut reopened, &replay, |thread| {
@@ -701,7 +712,12 @@ mod tests {
             .find(|saved| saved.details.thread.id == id)
             .expect("the new thread is saved");
         assert_eq!(Path::new(&saved.folder), folder);
-        assert_eq!(saved_thread(1, saved).workspace, WorkspaceTarget::NoProject);
+        assert_eq!(
+            saved_thread(1, saved)
+                .expect("supported provider")
+                .workspace,
+            WorkspaceTarget::NoProject
+        );
         engine.archive(&id).expect("the thread is archived");
     }
 

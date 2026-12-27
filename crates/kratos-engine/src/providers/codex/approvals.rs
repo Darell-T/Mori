@@ -201,6 +201,7 @@ impl Actor {
             Verdict::Ask(why) => why,
         };
         let approval = Approval {
+            item_id: None,
             id: ApprovalId::new(Uuid::new_v4().to_string()),
             turn_id: turn_id.clone(),
             request: shown,

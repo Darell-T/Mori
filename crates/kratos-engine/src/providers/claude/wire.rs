@@ -57,6 +57,7 @@ pub(super) fn assistant_items(assistant: &Assistant) -> Vec<AgentItem> {
                 items.push(AgentItem::Message { id, text });
             }
             Some("tool_use") => items.push(AgentItem::Other {
+                target: None,
                 id: block["id"]
                     .as_str()
                     .map_or_else(|| format!("{message_id}:{index}"), str::to_owned),

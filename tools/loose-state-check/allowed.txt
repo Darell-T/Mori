@@ -19,5 +19,6 @@ crates/kratos-engine/src/providers/claude/threads.rs::OpenSession: the account's
 crates/kratos-engine/src/providers/claude/threads.rs::SessionConfig: the model and the report format are separate launch options
 crates/kratos-engine/src/providers/codex/recovery.rs::EndingTurn: whether the user stopped the turn and its last context report are unrelated
 crates/kratos-engine/src/providers/codex/threads.rs::TurnWork: the context report and the last reply arrive separately, and either may be missing
+crates/kratos-store/src/reviews.rs::TaskToReview: git may fail to copy the tree, whether or not a review has started
 crates/kratos-store/src/threads.rs::ActiveThreadState: a turn may run while the queue is paused, and the queue may pause with no turn
 tools/fake-agents/src/bin/fake-codex.rs::Fake: test double stubs combining independent protocol endpoint responses

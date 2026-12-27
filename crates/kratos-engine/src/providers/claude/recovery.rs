@@ -368,6 +368,7 @@ mod tests {
         hub.write(thread_id.clone(), move |write| {
             write.start_turn(turn_id.clone(), TurnOrigin::Messages)?;
             write.request_approval(Approval {
+                item_id: None,
                 id: expected_id,
                 turn_id: turn_id.clone(),
                 request: ApprovalRequest::Permissions {

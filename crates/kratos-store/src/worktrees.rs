@@ -260,6 +260,41 @@ impl Store {
         Ok(())
     }
 
+    pub fn removed_worktree(
+        &self,
+        id: &WorktreeId,
+    ) -> Result<Option<WorktreeReservation>, StoreError> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT path, repository, branch FROM worktrees
+                 WHERE id = ?1 AND ownership = 'createdByKratos' AND state = ?2
+                   AND branch IS NOT NULL",
+                [id.as_str(), WorktreeState::Removed.as_sql_str()],
+                |row| {
+                    Ok(WorktreeReservation {
+                        path: row.get(0)?,
+                        repository: row.get(1)?,
+                        branch: row.get(2)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn take_removed_worktree_back(&self, id: &WorktreeId) -> Result<bool, StoreError> {
+        let taken = self.connection.execute(
+            "UPDATE OR IGNORE worktrees SET state = ?2
+             WHERE id = ?1 AND ownership = 'createdByKratos' AND state = ?3",
+            [
+                id.as_str(),
+                WorktreeState::Ready.as_sql_str(),
+                WorktreeState::Removed.as_sql_str(),
+            ],
+        )?;
+        Ok(taken > 0)
+    }
+
     pub fn release_reservation(&self, id: &WorktreeId) -> Result<(), StoreError> {
         self.connection.execute(
             "DELETE FROM worktrees WHERE id = ?1 AND state = ?2",

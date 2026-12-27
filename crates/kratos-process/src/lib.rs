@@ -1,9 +1,12 @@
 pub mod output;
+mod search_path;
 pub mod transport;
 
 pub use output::MAX_LINE_BYTES;
+pub use search_path::search_path;
 pub use transport::{ChildExit, StdoutReader, Transport, TransportLease, WriteQueue};
 
+use std::ffi::OsStr;
 use std::future::Future;
 use std::io;
 use std::path::Path;
@@ -24,6 +27,13 @@ use windows::Tree;
 
 #[cfg(windows)]
 pub use windows::contain_current_process;
+
+pub fn command_without_window(program: impl AsRef<OsStr>) -> Command {
+    let command = Command::new(program);
+    #[cfg(windows)]
+    let command = windows::without_window(command);
+    command
+}
 
 #[derive(Debug)]
 pub struct OwnedChild {

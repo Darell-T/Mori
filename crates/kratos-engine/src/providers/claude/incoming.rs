@@ -121,6 +121,7 @@ impl Actor {
             .write(thread_id, move |write| {
                 for item in items {
                     write.append(ThreadEventBody::ItemCompleted {
+                        reason: None,
                         turn_id: turn_id.clone(),
                         item,
                     })?;

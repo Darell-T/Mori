@@ -138,6 +138,8 @@ fn a_codex_thread_moves_to_claude_which_gets_the_task_and_the_changes_from_krato
     );
     assert!(
         events(&client, &thread).contains(&ThreadEventBody::HandedOff {
+            from_model: None,
+            to_model: None,
             from: Provider::Codex,
             to: Provider::Claude,
         })

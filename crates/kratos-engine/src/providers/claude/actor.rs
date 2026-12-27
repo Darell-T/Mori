@@ -673,6 +673,8 @@ mod tests {
             .and_then(ThreadState::running_turn_mut)
         {
             turn.changes.record(&kratos_protocol::AgentItem::Command {
+                purpose: Default::default(),
+                tests: None,
                 id: "cmd-1".into(),
                 command: "echo hi".into(),
                 cwd: None,

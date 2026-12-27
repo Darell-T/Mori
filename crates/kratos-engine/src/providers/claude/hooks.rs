@@ -82,6 +82,8 @@ fn item(hook: &HookCallback) -> Option<AgentItem> {
     let failed = hook.callback_id == FAILED;
     if Shell::of(name).is_some() {
         return Some(AgentItem::Command {
+            purpose: Default::default(),
+            tests: None,
             id,
             command: command_text(&hook.input["tool_input"])?.into(),
             cwd: None,
@@ -174,7 +176,11 @@ impl Actor {
         if let Some((turn_id, item)) = finished {
             let _ = self
                 .write(thread_id, move |write| {
-                    write.append(ThreadEventBody::ItemCompleted { turn_id, item })?;
+                    write.append(ThreadEventBody::ItemCompleted {
+                        reason: None,
+                        turn_id,
+                        item,
+                    })?;
                     Ok(())
                 })
                 .await;

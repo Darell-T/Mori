@@ -153,6 +153,7 @@ async fn report_is_recorded_once(report_turn_wait: Duration) {
             ThreadEventBody::ItemCompleted {
                 turn_id,
                 item: AgentItem::Message { text, .. },
+                ..
             } if text == REPORT => Some(turn_id),
             _ => None,
         })
@@ -196,7 +197,7 @@ async fn a_turn_claude_starts_after_a_background_command_is_recorded_with_its_re
         .wait_for(|event| matches!(event, ThreadEventBody::ItemCompleted { .. }))
         .await;
     assert!(
-        matches!(&replied, ThreadEventBody::ItemCompleted { turn_id: replied_in, item: AgentItem::Message { text, .. } }
+        matches!(&replied, ThreadEventBody::ItemCompleted { turn_id: replied_in, item: AgentItem::Message { text, .. }, .. }
             if *replied_in == turn_id && text == "The build finished cleanly."),
         "{replied:?}"
     );

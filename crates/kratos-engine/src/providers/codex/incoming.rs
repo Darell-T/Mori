@@ -121,6 +121,7 @@ impl Actor {
             self.hub.publish(
                 &thread_id,
                 LiveUpdate::ItemStarted {
+                    reason: None,
                     turn_id: TurnId::new(started.turn_id),
                     item,
                 },
@@ -148,7 +149,11 @@ impl Actor {
         let turn_id = TurnId::new(completed.turn_id);
         let _ = self
             .write(&thread_id, move |write| {
-                write.append(ThreadEventBody::ItemCompleted { turn_id, item })?;
+                write.append(ThreadEventBody::ItemCompleted {
+                    reason: None,
+                    turn_id,
+                    item,
+                })?;
                 Ok(())
             })
             .await;

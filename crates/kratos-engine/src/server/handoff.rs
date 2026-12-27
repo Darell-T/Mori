@@ -6,8 +6,8 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::Response;
 use kratos_protocol::{
-    HandOffThread, MessageId, Place, Provider, RequiredText, Seq, ThreadEventBody, ThreadId,
-    ThreadSettings,
+    HandOffThread, MessageId, MessageInput, Place, Provider, RequiredText, Seq, ThreadEventBody,
+    ThreadId, ThreadSettings,
 };
 use kratos_store::ProviderThread;
 use uuid::Uuid;
@@ -24,7 +24,9 @@ pub(super) async fn hand_off(
     body: Body,
 ) -> Result<Response, ApiError> {
     let thread_id = path(id)?;
-    let HandOffThread { provider, model } = read_json(body).await?;
+    let HandOffThread {
+        provider, model, ..
+    } = read_json(body).await?;
     let crew_member = match crate::crews::thread_kind(&state.store, &thread_id).await? {
         crate::crews::ThreadKind::Crew(member) => Some(member),
         crate::crews::ThreadKind::Normal => None,
@@ -80,7 +82,13 @@ async fn hand_off_with_packet(
         .hub
         .write(thread_id.clone(), move |write| {
             let message_id = MessageId::new(Uuid::new_v4().to_string());
-            write.hand_off(provider, model, &message_id, text)
+            write.hand_off(
+                provider,
+                model,
+                None,
+                &message_id,
+                vec![MessageInput::Text { text }],
+            )
         })
         .await?
         .value;

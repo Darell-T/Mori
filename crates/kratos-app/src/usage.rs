@@ -11,7 +11,7 @@ use std::{
     time::SystemTime,
 };
 
-use kratos_protocol::{Allowance, Provider as EngineProvider, UsageBucket, UsageReport};
+use kratos_protocol::{Allowance, UsageBucket, UsageReport};
 
 use crate::{
     frost::{drop_shadow, floating_card},
@@ -75,12 +75,9 @@ pub(crate) fn subscriptions(report: &UsageReport) -> Vec<Subscription> {
     report
         .accounts
         .iter()
-        .map(|account| {
-            let provider = match account.provider {
-                EngineProvider::Claude => Provider::Claude,
-                EngineProvider::Codex => Provider::OpenAi,
-            };
-            Subscription {
+        .filter_map(|account| {
+            let provider = Provider::try_from(account.provider).ok()?;
+            Some(Subscription {
                 provider,
                 plan: account
                     .plan
@@ -89,7 +86,7 @@ pub(crate) fn subscriptions(report: &UsageReport) -> Vec<Subscription> {
                     .unwrap_or_default(),
                 blocked: matches!(account.allowance, Allowance::Blocked),
                 limits: account.buckets.iter().flat_map(limits).collect(),
-            }
+            })
         })
         .filter(|subscription| {
             !subscription.plan.is_empty() || !subscription.limits.is_empty() || subscription.blocked

@@ -201,6 +201,7 @@ fn recorded_changes(
             if let ThreadEventBody::ItemCompleted {
                 turn_id: item_turn,
                 item,
+                ..
             } = &event.event
                 && item_turn == turn_id
             {

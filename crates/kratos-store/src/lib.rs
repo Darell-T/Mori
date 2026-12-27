@@ -1,12 +1,19 @@
+mod advisor;
 mod backups;
 mod columns;
 mod continuations;
 mod crews;
 mod data_directory;
 mod events;
+mod helper_threads;
+mod helpers;
 mod messages;
 mod migrations;
+mod plans;
+mod project_tests;
 mod requests;
+mod reviews;
+mod side_chats;
 mod threads;
 mod tool_rules;
 mod workspaces;
@@ -33,10 +40,13 @@ pub use crews::{
     UnreadableCrewRun,
 };
 pub use data_directory::DirectoryError;
+pub use helper_threads::{EndHelperThread, HelperThreadEnded, HelperThreadStarted};
 pub use messages::{Enqueued, QueuePlace};
 pub use migrations::SCHEMA_VERSION;
 pub use requests::{Settle, StoredRequest};
-pub use threads::{ActiveThreadState, ProviderThread, ThreadLifecycle};
+pub use reviews::TaskToReview;
+pub use side_chats::Promoted;
+pub use threads::{ActiveThreadState, NewThread, ProviderThread, ThreadLifecycle};
 pub use worktrees::{
     Checkout, KratosWorktree, NewPlace, Removal, RemovalEnd, WorktreeClaim, WorktreeReservation,
     WorktreeState,
@@ -167,6 +177,11 @@ pub enum StoreError {
         thread_id: ThreadId,
         why: &'static str,
     },
+    #[error("Thread {thread_id} cannot be compacted while {why}")]
+    CompactRefused {
+        thread_id: ThreadId,
+        why: &'static str,
+    },
     #[error("Thread {0} already runs on that provider")]
     AlreadyOnProvider(ThreadId),
     #[error(
@@ -230,6 +245,7 @@ impl StoreError {
             | StoreError::TurnNotRunning { .. }
             | StoreError::ArchiveRefused { .. }
             | StoreError::HandoffRefused { .. }
+            | StoreError::CompactRefused { .. }
             | StoreError::AlreadyOnProvider(_) => Some(Refusal::Conflict),
             StoreError::UnreadableEvent { .. }
             | StoreError::UnreadableFinding { .. }
