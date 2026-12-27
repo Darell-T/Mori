@@ -221,7 +221,6 @@ impl Helper {
             .unwrap_or_default()
     }
 
-    #[expect(dead_code, reason = "the reviewer line shows its agent next")]
     pub(crate) fn agent(&self) -> Provider {
         self.agent
     }
@@ -256,6 +255,7 @@ impl Helper {
             found: found.unwrap_or_default(),
             edited: self.turn.lines_changed(),
             waits: Waits::Nothing,
+            advisor: None,
         }
     }
 }
@@ -310,7 +310,6 @@ impl Helpers {
         }
     }
 
-    #[expect(dead_code, reason = "advice shows the agent of its advisor next")]
     pub(crate) fn own_agent(&self, id: &HelperId) -> Option<Provider> {
         self.own_agents.get(id).copied()
     }

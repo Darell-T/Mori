@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod access;
+mod advisor;
+mod advisor_settings;
 mod agent;
 mod alert;
 mod answers;
@@ -46,7 +48,6 @@ mod helper_panel;
 mod helper_tiles;
 mod helpers;
 mod home;
-#[expect(dead_code, reason = "reviewer and advisor settings are kept next")]
 mod kept;
 mod keys;
 mod language;
@@ -76,6 +77,10 @@ mod pulls;
 mod pulls_page;
 mod question_box;
 mod refresh;
+mod review;
+mod review_line;
+mod review_menu;
+mod reviewer_settings;
 mod ring;
 mod saved;
 mod selection;
@@ -106,7 +111,6 @@ mod tree;
 mod trouble;
 mod turn_marks;
 mod ui;
-#[expect(dead_code)]
 mod unfolding_row;
 mod updates;
 mod usage;

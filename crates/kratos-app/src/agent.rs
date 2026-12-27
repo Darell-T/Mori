@@ -25,6 +25,7 @@ use crate::{
     plan::{PlanStage, Proposal, StartedBy},
     proof::CheckedWork,
     proof_line::ProofAct,
+    review::{ReviewAct, ShownReview},
     text_size::scaled,
     theme,
 };
@@ -272,6 +273,7 @@ pub(crate) struct Turn {
     folds: Vec<(usize, bool)>,
     steps: StepsFold,
     pub(crate) checked: Option<Box<CheckedWork>>,
+    pub(crate) review: Option<Box<ShownReview>>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -290,6 +292,7 @@ impl Turn {
             folds: Vec::new(),
             steps: StepsFold::Folded,
             checked: None,
+            review: None,
         }
     }
 

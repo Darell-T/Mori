@@ -32,6 +32,7 @@ pub(crate) enum Act {
     Retry,
     Edit,
     Proof(ProofAct),
+    Review(ReviewAct),
 }
 
 pub(crate) fn copy_key(entry: usize) -> SharedString {

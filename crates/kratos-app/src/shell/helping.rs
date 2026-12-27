@@ -50,7 +50,7 @@ impl Shell {
         let current = self.current();
         let tiles = current.map(|thread| {
             let tiles = thread.helpers.above_message_box(folder);
-            self.with_what_they_wait_for(tiles)
+            self.with_reviewer_waiting(thread, self.with_what_they_wait_for(tiles))
         });
         let room = current.map_or(Room::Plenty, |thread| self.helper_room(thread, window));
         let color = current.map_or_else(theme::text, |thread| self.agent_color(thread));
@@ -110,6 +110,7 @@ impl Shell {
                     Waits::Approval(_) if in_panel == Some(chat.id) => Waits::ApprovalInPanel,
                     waits => waits,
                 };
+                tile.advisor = self.advisor_display_for(chat);
             }
         }
         tiles

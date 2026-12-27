@@ -132,6 +132,7 @@ impl Shell {
             *from = main_agent;
         }
         self.threads.add_last(thread);
+        self.ask_about_advisor(id, cx);
         self.follow_live(id, engine.follow(remote), cx);
         self.bring_back_queue(id, cx);
         cx.notify();
@@ -263,6 +264,7 @@ impl Shell {
                 }
                 let followed = engine.follow(started.thread.clone());
                 self.follow_live(id, followed, cx);
+                self.ask_about_advisor(id, cx);
                 self.keep_early_look(id, &started.title, cx);
                 self.keep_queue(id, cx);
                 self.stop_if_asked_early(id, cx);

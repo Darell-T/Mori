@@ -11,6 +11,7 @@ use kratos_protocol::{
 use crate::{
     as_shown,
     assets::Icon,
+    reviewer_settings::{ReviewerSettings, project_file_row},
     settings_page::{Change, OnChange, label, on_pick, option_button, row, section, segmented},
     text_box::TextBox,
     theme,
@@ -28,6 +29,8 @@ pub(crate) struct Project {
 pub(crate) enum ProjectChange {
     OpenOrClose(usize),
     RunWhen(RunTestsWhen),
+    SharedReviewFile,
+    ChooseReviewFile,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -121,6 +124,7 @@ fn chosen_command(command: &TestCommand) -> Option<RequiredText> {
 
 pub(crate) fn projects_section(
     projects: &Projects,
+    reviewer: &ReviewerSettings,
     command: &Entity<TextareaState>,
     on_change: &OnChange,
 ) -> Div {
@@ -132,7 +136,8 @@ pub(crate) fn projects_section(
         }
         Notice::Nothing => None,
     };
-    let said = said.into_iter().map(|said| {
+    let said = said.into_iter().chain(reviewer.problem().cloned());
+    let said = said.map(|said| {
         div()
             .debug_selector(|| "projects-notice".to_owned())
             .text_color(theme::text_muted())
@@ -141,11 +146,17 @@ pub(crate) fn projects_section(
     });
     let rows = projects.listed.iter().enumerate().map(|(index, project)| {
         let is_open = projects.open.as_ref() == Some(&project.tests.workspace_id);
-        project_row(index, project, is_open.then_some(command), on_change).into_any_element()
+        let review_file = is_open.then(|| {
+            let own = reviewer.file_of(&project.tests.workspace_id);
+            project_file_row(index, own, on_change)
+        });
+        project_row(index, project, is_open.then_some(command), on_change)
+            .children(review_file)
+            .into_any_element()
     });
     section(
         "Projects",
-        "How Kratos tests each project.",
+        "How Kratos tests and reviews each project.",
         said.chain(rows).collect(),
     )
 }

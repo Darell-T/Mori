@@ -5,12 +5,13 @@ use std::{
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, AppContext as _, Bounds, Context, Corners, Div, Entity, EventEmitter,
+    AnyElement, App, AppContext as _, Bounds, Context, Corners, Div, Entity, EventEmitter,
     InteractiveElement, IntoElement, ParentElement, Render, RenderImage, Rgba, Styled, Task,
     Window, canvas, div, ease_in_out, point, px, size,
 };
 
 use crate::{
+    advisor::{AdvisorLabel, ChatAdvisorDisplay},
     agent::{LiveStep, Pace},
     assets::Icon,
     block_row::Spot,
@@ -44,6 +45,7 @@ pub(crate) struct LiveLine {
     squeeze: Squeeze,
     next_second: Task<()>,
     checklist: Entity<Checklist>,
+    advisor: Entity<AdvisorLabel>,
 }
 
 pub(crate) struct LoopOver;
@@ -62,6 +64,7 @@ impl LiveLine {
             squeeze: Squeeze::NotCompacting,
             next_second: Task::ready(()),
             checklist: cx.new(|cx| Checklist::new(cx)),
+            advisor: cx.new(AdvisorLabel::new),
         }
     }
 
@@ -102,8 +105,16 @@ impl LiveLine {
         self.icon = icon;
     }
 
-    pub(crate) fn is_shown(&self) -> bool {
-        self.step.is_some()
+    pub(crate) fn advisor(&self) -> &Entity<AdvisorLabel> {
+        &self.advisor
+    }
+
+    pub(crate) fn show_advisor(&self, shown: Option<ChatAdvisorDisplay>, cx: &mut Context<Self>) {
+        self.advisor.update(cx, |label, _| label.show(shown));
+    }
+
+    pub(crate) fn is_shown(&self, cx: &App) -> bool {
+        self.step.is_some() || self.advisor.read(cx).is_shown()
     }
 
     fn moves_at(&mut self, pace: Pace, now: f32, cx: &mut Context<Self>) -> (Move, f32) {
@@ -137,7 +148,7 @@ impl LiveLine {
     fn line(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let Some(step) = self.step.clone() else {
             self.next_second = Task::ready(());
-            return div();
+            return row().child(div().flex_1()).child(self.advisor.clone());
         };
         let still = cx.reduce_motion();
         let mark = match step.pace {
@@ -178,6 +189,7 @@ impl LiveLine {
             })
             .child(words)
             .child(div().flex_1())
+            .child(self.advisor.clone())
             .when(!step.todos.is_empty(), |line| {
                 line.child(self.checklist.clone())
             })

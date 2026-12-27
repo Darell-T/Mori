@@ -20,6 +20,7 @@ use crate::{
     picker::ModelPicker,
     picture,
     project_chip::WorksOn,
+    review_menu::ReviewMenu,
     text_box::{Tag, TextBox},
     text_size::scaled,
     theme,
@@ -92,6 +93,11 @@ pub(crate) struct ShownMentions {
     pub(crate) menu: Option<AnyElement>,
 }
 
+pub(crate) enum ReviewSlot {
+    Hidden,
+    Shown(Entity<ReviewMenu>),
+}
+
 pub(crate) struct ComposerControls {
     pub(crate) focused: bool,
     pub(crate) button: SendButton,
@@ -102,6 +108,7 @@ pub(crate) struct ComposerControls {
     pub(crate) picker: Entity<ModelPicker>,
     pub(crate) access: Entity<AccessPicker>,
     pub(crate) context: Entity<ContextMeter>,
+    pub(crate) review: ReviewSlot,
     pub(crate) attachments: Vec<AnyElement>,
     pub(crate) mentions: ShownMentions,
     pub(crate) drop: OnDropFiles,
@@ -516,8 +523,13 @@ pub(crate) fn side_reply_composer(
 }
 
 fn controls_row(controls: &ComposerControls, works_on: WorksOn) -> Div {
+    let review = match &controls.review {
+        ReviewSlot::Hidden => None,
+        ReviewSlot::Shown(menu) => Some(menu.clone()),
+    };
     shelf("reply-tray")
         .child(works_on.render())
+        .children(review)
         .child(div().flex_none().child(controls.access.clone()))
         .child(
             div()

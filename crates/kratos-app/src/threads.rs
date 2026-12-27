@@ -6,26 +6,29 @@ use std::{
 use gpui::SharedString;
 use kratos_api_client::Followed;
 use kratos_protocol::{
-    AgentItem, Approval, ContextLimit, ContinuationState, HelperId, LiveUpdate, MessageId,
-    MessageInput, MessageOrigin, MessageStatus, PauseReason, QuestionId, Seq, ThreadDetails,
-    ThreadEvent, ThreadEventBody, ThreadSettings, Timestamp, TurnId, TurnOrigin, WorkProof,
+    AgentItem, Approval, ChatReviewChoice, ContextLimit, ContinuationState, HelperId, LiveUpdate,
+    MessageId, MessageInput, MessageOrigin, MessageStatus, PauseReason, QuestionId, Review,
+    ReviewId, Seq, ThreadDetails, ThreadEvent, ThreadEventBody, ThreadSettings, Timestamp, TurnId,
+    TurnOrigin, WorkProof,
 };
 
 use crate::{
     access::Access,
+    advisor::{ADVISOR, AdvisorInChat},
     agent::{LiveStep, Status, Turn, WaitingFor},
     answers::{AnswerSheet, DecidedAnswer, Decision, SheetPlace},
     attached,
     compacted::{CompactEnd, ContextSize},
     effort::Effort,
     engine,
-    helpers::{Helpers, News, Talk},
+    helpers::{Helpers, News, Talk, TalkKind},
     live::{self, Live, Note, Part, QuestionStage},
     motion::Glide,
     nearby::NearbyEntries,
     plan::{self, PlanStage, PlanWork, Proposal, StartedBy},
     proof::CheckedWork,
     provider::{Model, Provider},
+    review::ShownReview,
     takeover::{AgentName, Takeover},
     test_runs::{RunningTest, TestsNow},
 };
@@ -331,6 +334,7 @@ pub(crate) struct ThreadBackend {
     pub(crate) compacting: CompactAsk,
     pub(crate) own_limit: OwnLimit,
     heard: Vec<Talk>,
+    advice: Vec<(MessageId, Talk)>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -426,6 +430,10 @@ pub(crate) enum CompactAsk {
     OnItsWay,
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a turn gets smaller when its run folds go next"
+)]
 pub(crate) enum Entry {
     You {
         text: SharedString,
@@ -496,6 +504,8 @@ pub(crate) struct Thread {
     pub(crate) helpers: Helpers,
     pub(crate) tests: TestsNow,
     pub(crate) projects_test_command: Option<String>,
+    pub(crate) review_choice: ChatReviewChoice,
+    pub(crate) advisor: AdvisorInChat,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -601,6 +611,8 @@ impl Thread {
             helpers: Helpers::default(),
             tests: TestsNow::default(),
             projects_test_command: None,
+            review_choice: ChatReviewChoice::default(),
+            advisor: AdvisorInChat::default(),
         }
     }
 
@@ -761,7 +773,9 @@ impl Thread {
 
     fn follow_one(&mut self, followed: Followed) -> bool {
         let followed = self.kind.reads(followed);
-        let follows: [fn(&mut Self, &Followed) -> bool; 7] = [
+        let follows: [fn(&mut Self, &Followed) -> bool; 9] = [
+            Self::follow_review,
+            Self::follow_advisor,
             Self::follow_tests,
             Self::follow_helper,
             Self::follow_report,
@@ -835,6 +849,102 @@ impl Thread {
         }
     }
 
+    fn follow_review(&mut self, followed: &Followed) -> bool {
+        let Followed::Event(event) = followed else {
+            return false;
+        };
+        match &event.event {
+            ThreadEventBody::ReviewChanged { review } => {
+                self.review_changed(review.clone());
+                true
+            }
+            ThreadEventBody::ReviewChoiceChanged { choice } => {
+                self.review_choice = *choice;
+                true
+            }
+            ThreadEventBody::MessageQueued {
+                origin: MessageOrigin::Review { .. },
+                ..
+            } => true,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn review_changed(&mut self, review: Review) {
+        let known = self.entry_of_review(&review.id);
+        let newest = || {
+            let is_turn = |entry: &Entry| matches!(entry, Entry::Agent(_));
+            self.entries.iter().rposition(is_turn)
+        };
+        let Some(at) = known.or_else(newest) else {
+            return;
+        };
+        if let Some(Entry::Agent(turn)) = self.entries.get_mut(at) {
+            match &mut turn.review {
+                Some(shown) if known.is_some() => shown.changed(review),
+                shown => *shown = Some(Box::new(ShownReview::new(review))),
+            }
+            self.nearby.changed_from(at);
+        }
+    }
+
+    pub(crate) fn review_submission_finished(&mut self, id: &ReviewId) {
+        let at = self.entry_of_review(id);
+        if let Some(review) = at.and_then(|at| self.review_at(at)) {
+            review.submission_finished();
+        }
+    }
+
+    pub(crate) fn review_submission_failed(&mut self, id: &ReviewId, problem: SharedString) {
+        let at = self.entry_of_review(id);
+        if let Some(review) = at.and_then(|at| self.review_at(at)) {
+            review.submission_failed(problem);
+        }
+    }
+
+    pub(crate) fn review_at(&mut self, entry: usize) -> Option<&mut ShownReview> {
+        match self.entries.get_mut(entry)? {
+            Entry::Agent(turn) => turn.review.as_deref_mut(),
+            Entry::You { .. } | Entry::TookOver(_) => None,
+        }
+    }
+
+    fn reviews(&self) -> impl DoubleEndedIterator<Item = (usize, &ShownReview)> {
+        let entries = self.entries.iter().enumerate();
+        entries.filter_map(|(at, entry)| match entry {
+            Entry::Agent(turn) => Some((at, turn.review.as_deref()?)),
+            Entry::You { .. } | Entry::TookOver(_) => None,
+        })
+    }
+
+    fn entry_of_review(&self, id: &ReviewId) -> Option<usize> {
+        let known = self.reviews().rev().find(|(_, review)| review.id() == id);
+        known.map(|(at, _)| at)
+    }
+
+    pub(crate) fn newest_review(&self) -> Option<(usize, &ShownReview)> {
+        self.reviews().next_back()
+    }
+
+    fn is_reviewer(&self, helper: &HelperId) -> bool {
+        self.reviews()
+            .any(|(_, review)| review.reviewer().as_ref() == Some(helper))
+    }
+
+    pub(crate) fn review_after_fixes(&self) -> Option<(HelperId, u8)> {
+        let (at, review) = self.newest_review()?;
+        let you_spoke = self.entries[at..].iter().any(|entry| match entry {
+            Entry::You { .. } => true,
+            Entry::Agent(turn) => {
+                let parts = turn.live.parts.iter();
+                turn.live.end.is_none() && parts.clone().any(|part| matches!(part, Part::Said(_)))
+            }
+            Entry::TookOver(_) => false,
+        });
+        let is_waiting = review.is_being_fixed() && self.is_busy() && !you_spoke;
+        is_waiting.then(|| Some((review.reviewer()?, review.round())))?
+    }
+
     fn turn_with_id(&mut self, id: &TurnId) -> Option<(usize, &mut Turn)> {
         let entries = self.entries.iter_mut().enumerate().rev();
         entries
@@ -866,6 +976,7 @@ impl Thread {
         match self.helpers.follow(event, in_charge) {
             News::NotAboutHelpers => false,
             News::Changed => true,
+            News::Talked(talk) if self.is_reviewer(&talk.helper) => true,
             News::Talked(talk) => {
                 if let Some(turn) = self.last_turn() {
                     turn.live.talk(talk);
@@ -890,6 +1001,7 @@ impl Thread {
         };
         let id = HelperId::new(helper.as_str().to_owned());
         let news = self.helpers.reported(&id, after_note(&words_in(input)));
+        let news = news.filter(|_| !self.is_reviewer(&id));
         if let (Some(talk), Some(turn)) = (news, self.last_turn()) {
             turn.live.talk(talk);
         }
@@ -914,6 +1026,63 @@ impl Thread {
             Some(live) => live.talk(heard),
             None => self.backend.heard.push(heard),
         }
+    }
+
+    fn follow_advisor(&mut self, followed: &Followed) -> bool {
+        let Followed::Event(event) = followed else {
+            return false;
+        };
+        match &event.event {
+            ThreadEventBody::AdvisorChanged { status } => {
+                self.advisor.status.clone_from(status);
+                true
+            }
+            ThreadEventBody::MessageQueued {
+                message_id,
+                input,
+                origin: MessageOrigin::Advisor { advisor, weight },
+            } => {
+                let helper = HelperId::new(advisor.as_str().to_owned());
+                let agent = self
+                    .helpers
+                    .own_agent(&helper)
+                    .or(self.advisor.runs_on())
+                    .unwrap_or(self.in_charge().model.subscription);
+                let advice = Talk {
+                    helper,
+                    name: ADVISOR.into(),
+                    agent,
+                    kind: TalkKind::Advised(*weight),
+                    text: words_in(input).into(),
+                };
+                self.backend.advice.push((message_id.clone(), advice));
+                true
+            }
+            ThreadEventBody::MessageStatusChanged { message_id, status } => {
+                self.advice_moved_on(message_id, status)
+            }
+            _ => false,
+        }
+    }
+
+    fn advice_moved_on(&mut self, id: &MessageId, status: &MessageStatus) -> bool {
+        let waiting = &mut self.backend.advice;
+        let Some(at) = waiting.iter().position(|(message, _)| message == id) else {
+            return false;
+        };
+        match status {
+            MessageStatus::Queued | MessageStatus::Draft | MessageStatus::Submitting => {}
+            MessageStatus::Accepted { .. } => {
+                let (_, advice) = waiting.remove(at);
+                self.hear(advice);
+            }
+            MessageStatus::Failed { .. }
+            | MessageStatus::Unknown { .. }
+            | MessageStatus::Cancelled => {
+                waiting.remove(at);
+            }
+        }
+        true
     }
 
     fn follow_takeover(&mut self, followed: &Followed) -> bool {

@@ -13,7 +13,7 @@ use super::{
     conversation::{append_message, send_button},
 };
 use crate::{
-    composer::{AboveReply, Attaching, ComposerControls, side_reply_composer},
+    composer::{AboveReply, Attaching, ComposerControls, ReviewSlot, side_reply_composer},
     live::{Part, Trouble},
     side_panel::{PanelTab, SideChatTab},
     theme,
@@ -334,6 +334,7 @@ impl Shell {
             picker: self.picker.clone(),
             access: self.access_picker.clone(),
             context: self.context_meter.clone(),
+            review: ReviewSlot::Hidden,
             attachments: Vec::new(),
             mentions: self.shown_mentions(&self.side_reply, window, cx),
             drop: Rc::new(|_, _, _| {}),

@@ -5,6 +5,7 @@ crates/kratos-app/src/agent.rs::Turn: work you stopped may still have test resul
 crates/kratos-app/src/composer.rs::AboveReply: running tests and an alert come and go on their own
 crates/kratos-app/src/diff/view.rs::Review: the picked lines and whether a change can be undone do not depend on each other
 crates/kratos-app/src/editors.rs::Places: independent PATH and LOCALAPPDATA environment variable lookups
+crates/kratos-app/src/helper_tiles.rs::Tile: the lines a helper changed and whether an advisor watches it do not depend on each other
 crates/kratos-app/src/live.rs::Live: how a turn ended and the name the provider gave it arrive in separate events
 crates/kratos-app/src/markdown.rs::Scope: which text was just copied and which text is selected do not depend on each other
 crates/kratos-app/src/proof_line.rs::ProofPlace: a project may have a saved test command, whether or not its last run gave a result

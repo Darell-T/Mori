@@ -4,6 +4,7 @@ use gpui::{Context, SharedString, Window};
 
 use super::{ProjectFiles, Shell};
 use crate::{
+    advisor::Switched,
     file_link::ProjectFileLinks,
     threads::{Place, ThreadId, WorkspaceTarget},
     tree::FileTree,
@@ -36,6 +37,10 @@ impl Shell {
 
     fn read_what_is_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.ask_about_tests(cx);
+        if let Place::Thread(id) = self.place() {
+            self.ask_about_reviews(id, cx);
+            self.ask_about_advisor(id, cx);
+        }
         if self.place() == Place::Settings {
             self.load_projects(window, cx);
         }
@@ -44,6 +49,9 @@ impl Shell {
     pub(super) fn keep_draft(&mut self, cx: &Context<Self>) {
         let text = self.reply.read(cx).value();
         if let Some(thread) = self.current_mut() {
+            if !text.is_empty() {
+                thread.advisor.switched = Switched::NotLately;
+            }
             thread.draft.text = text;
         }
     }

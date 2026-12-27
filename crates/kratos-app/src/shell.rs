@@ -4,6 +4,9 @@ use std::{
     rc::Rc,
 };
 
+mod advising;
+#[cfg(test)]
+mod advisor_in_a_chat;
 mod alerts;
 mod approving;
 mod asking;
@@ -49,6 +52,9 @@ mod pull_requests;
 mod queueing;
 mod recalling;
 mod renaming;
+mod reviewing;
+#[cfg(test)]
+mod reviews_in_a_chat;
 #[cfg(test)]
 mod selecting;
 mod session_card;
@@ -86,6 +92,7 @@ use self::{
 };
 use crate::{
     access::{AccessPicker, Pick},
+    advisor::{Switch, TurnAdvisorOff},
     antigravity_models,
     appearance::ThemeSettings,
     block_row::BlockRow,
@@ -103,6 +110,7 @@ use crate::{
     palette::{self as command_palette, Palette},
     picker::{ChipPlace, ModelPicker, PickerEvent},
     pulls_page::{OpenPull, PullsPage},
+    review_menu::ReviewMenu,
     saved::{Look, Saved, WindowPlace},
     settings_page::{Settings, settings_page},
     side_panel::PanelTab,
@@ -197,6 +205,7 @@ pub(crate) struct Shell {
     side_live_line: Entity<LiveLine>,
     test_row: Entity<TestRow>,
     side_test_row: Entity<TestRow>,
+    review_menu: Entity<ReviewMenu>,
     helper_tiles: Entity<HelperTiles>,
     helper_panel: Entity<HelperPanel>,
     environment: Entity<Environment>,
@@ -305,6 +314,11 @@ impl Shell {
         for line in &live_lines {
             cx.subscribe(line, |_, _, _: &LoopOver, cx| cx.notify())
                 .detach();
+            let label = line.read(cx).advisor().clone();
+            cx.subscribe(&label, |shell, _, TurnAdvisorOff(chat), cx| {
+                shell.switch_advisor(*chat, Switch::Off, cx);
+            })
+            .detach();
         }
         let [live_line, side_live_line] = live_lines;
         let icon_feet = live_line.read(cx).icon_feet();
@@ -365,6 +379,7 @@ impl Shell {
             side_live_line,
             test_row,
             side_test_row,
+            review_menu: reviewing::review_menu(cx),
             helper_tiles,
             helper_panel,
             environment,
@@ -599,8 +614,10 @@ impl Shell {
             let color = thread.map_or_else(theme::text, |thread| self.agent_color(thread));
             let chat = thread.map(|thread| thread.id);
             let is_asking = thread.is_some_and(|thread| self.asks_at_composer(thread));
+            let advisor = thread.and_then(|thread| self.advisor_on_the_line(thread));
             line.update(cx, |line, cx| {
                 line.show(chat, step, (color, backing), cx);
+                line.show_advisor(advisor, cx);
                 if is_asking {
                     line.close_checklist(cx);
                 }
@@ -665,6 +682,8 @@ impl Shell {
                         projects: self.settings.projects.clone(),
                         test_command: self.settings.test_command.clone(),
                         helpers: self.settings.helpers.clone(),
+                        reviewer: self.settings.reviewer.clone(),
+                        advisor: self.settings.advisor.clone(),
                         wallpaper: self.wallpaper.path().map(ui::file_name),
                         wallpaper_settings: self.wallpaper.settings,
                         shells: terminal.shell_names(),
@@ -739,7 +758,7 @@ impl Shell {
             .or_else(|| self.question_at_composer(thread.id, window, cx));
         let prompt = match ask {
             Some(ask) => PromptSlot::Request(ask),
-            None if live_line.read(cx).is_shown() => {
+            None if live_line.read(cx).is_shown(cx) => {
                 PromptSlot::WorkingLine(live_line.clone().into_any_element())
             }
             None => PromptSlot::Empty,
@@ -884,6 +903,7 @@ impl Render for Shell {
         self.sync_blocks(cx);
         self.sync_live_lines(backdrop.behind_chat(), cx);
         self.sync_test_rows(backdrop.behind_chat(), cx);
+        self.sync_review_menu(cx);
         self.sync_helpers(backdrop.behind_chat(), window, cx);
         let sidebar_progress = self.sidebar.progress(window);
         let layout = self.lay_out_panes(window, cx);

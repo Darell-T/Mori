@@ -6,10 +6,12 @@ use gpui::{
 use kratos_protocol::{ChosenModel, HelperKind, HelperModel, HelperModels, RequiredText};
 
 use crate::{
+    advisor_settings::{AdvisorChoices, advisor_row},
     effort::{Colors, Effort},
     engine,
     picker::{Chip, ChipPlace, ModelPicker},
     provider::Model,
+    reviewer_settings::{ReviewerSettings, reviewer_row},
     settings_page::{Change, OnChange, on_pick, option_button, row, section, segmented},
     theme,
 };
@@ -118,11 +120,37 @@ pub(crate) fn picked((model, effort): (Model, Effort)) -> Option<HelperModel> {
     }))
 }
 
-pub(crate) fn helpers_section(settings: &HelperSettings, on_change: &OnChange) -> Div {
+fn summary(model: &HelperModel) -> AnyElement {
+    let Some((model, effort)) = chosen(model) else {
+        return "Same model as the chat".into_any_element();
+    };
+    let effort = (!model.efforts.is_empty()).then(|| effort.name());
+    div()
+        .flex()
+        .items_center()
+        .gap(px(7.))
+        .child(model.subscription.logo(14.))
+        .child(model.name)
+        .children(effort)
+        .into_any_element()
+}
+
+pub(crate) struct RunsOn {
+    pub(crate) summary: AnyElement,
+    pub(crate) choices: Div,
+}
+
+pub(crate) fn helpers_section(
+    settings: &HelperSettings,
+    (reviewer, advisor): (&ReviewerSettings, &AdvisorChoices),
+    on_change: &OnChange,
+) -> Div {
     let mut rows: Vec<AnyElement> = settings
         .saved
         .message()
         .into_iter()
+        .chain(reviewer.problem().cloned())
+        .chain(advisor.problem().cloned())
         .map(|message| {
             div()
                 .text_color(theme::text_muted())
@@ -133,14 +161,21 @@ pub(crate) fn helpers_section(settings: &HelperSettings, on_change: &OnChange) -
     if let Some(saved) = settings.saved.models() {
         rows.extend(settings.pickers.iter().filter_map(|(kind, picker)| {
             let model = saved.of(*kind);
+            let choices = choices(*kind, model, picker, on_change);
             let (title, detail) = match kind {
                 HelperKind::Reader => ("Readers", "Look things up and report back."),
                 HelperKind::Builder => {
                     ("Builders", "Change files in their own copy of the project.")
                 }
-                HelperKind::Advisor | HelperKind::Reviewer => return None,
+                HelperKind::Advisor => {
+                    let summary = summary(model);
+                    return advisor_row(advisor, RunsOn { summary, choices }, on_change);
+                }
+                HelperKind::Reviewer => {
+                    let summary = summary(model);
+                    return reviewer_row(reviewer, RunsOn { summary, choices }, on_change);
+                }
             };
-            let choices = choices(*kind, model, picker, on_change);
             Some(row(title, detail, choices))
         }));
     }

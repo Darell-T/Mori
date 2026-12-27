@@ -31,7 +31,10 @@ impl Shell {
             Some(PlanWork::WaitsForYou) => PLAN_HINT,
             _ => REPLY_HINT,
         };
-        self.hint_while_asked(thread).unwrap_or(usual)
+        let switched = || thread.and_then(|thread| thread.advisor.switched.hint());
+        self.hint_while_asked(thread)
+            .or_else(switched)
+            .unwrap_or(usual)
     }
 
     fn side_hint(&self) -> &'static str {

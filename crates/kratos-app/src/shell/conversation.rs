@@ -35,6 +35,9 @@ impl Shell {
             self.ask_from_composer(question, window, cx);
             return;
         }
+        if self.switch_advisor_from_composer(window, cx) {
+            return;
+        }
         if let Some(id) = self.current().map(|thread| thread.id)
             && self.deny_with_message(id, window, cx)
         {
@@ -198,9 +201,12 @@ impl Shell {
             Act::TakeBack(question) => self.take_back_answer(id, &question, cx),
             Act::Answer(Answer::Deny) => self.deny_with_note(id, entry_index, window, cx),
             Act::Proof(act) => self.act_on_proof(id, entry_index, act, window, cx),
-            Act::OpenPlan | Act::OpenHelper(_) | Act::Toggle(_) | Act::Fold | Act::Answer(_) => {
-                self.handle_turn_action(id, entry_index, action, cx)
-            }
+            Act::OpenPlan
+            | Act::OpenHelper(_)
+            | Act::Review(_)
+            | Act::Toggle(_)
+            | Act::Fold
+            | Act::Answer(_) => self.handle_turn_action(id, entry_index, action, cx),
         }
         cx.notify();
     }
@@ -275,6 +281,7 @@ impl Shell {
     ) {
         match action {
             Act::OpenPlan => return self.show_tab(PanelTab::Plan),
+            Act::Review(act) => return self.act_on_review(id, entry_index, act, cx),
             Act::OpenHelper(helper) => return self.show_helpers(PanelView::Helper(helper), cx),
             _ => {}
         }
@@ -436,6 +443,7 @@ impl Shell {
             picker: self.picker.clone(),
             access: self.access_picker.clone(),
             context: self.context_meter.clone(),
+            review: self.review_slot(),
             attachments,
             mentions: self.shown_mentions(input, window, cx),
             drop: Rc::new(move |paths: &gpui::ExternalPaths, _, cx| {

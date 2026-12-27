@@ -68,6 +68,16 @@ impl Shell {
                     .update(cx, |input, cx| input.set_value(command, window, cx));
             }
             ProjectChange::RunWhen(when) => self.save_project_row(Some(when), window, cx),
+            ProjectChange::SharedReviewFile => {
+                if let Some(project) = self.settings.projects.opened_project().cloned() {
+                    self.save_projects_review_file(project, None, cx);
+                }
+            }
+            ProjectChange::ChooseReviewFile => {
+                if let Some(project) = self.settings.projects.opened_project().cloned() {
+                    self.choose_projects_review_file(project, cx);
+                }
+            }
         }
     }
 

@@ -10,14 +10,15 @@ use std::{
 use gpui::SharedString;
 use kratos_api_client::{Client, ClientError, EventSocket, Followed, Incoming};
 use kratos_protocol::{
-    AnswerQuestion, ApprovalDecision, ApprovalId, ArchiveThread, ClientMessage, ContextLimit,
-    ContextReport, CreateThread, CreateWorkspace, DEFAULT_PORT, DecideApproval,
-    Effort as EngineEffort, GetReady, HOME_VAR, HandOffThread, HelperModels, Message, MessageInput,
-    Permission, Place, PlaceRequest, ProjectTests, Provider as EngineProvider, QuestionId,
-    RequiredText, RunTests, RunningTests, SavedToolRule, SendMessage, Seq, ServerMessage,
-    SetHelperModel, SetProjectTests, SetToolRule, StartSideChat, Thread as EngineThread,
-    ThreadDetails, ThreadId, ThreadSettings, Timestamp, UsageReport, Workspace, WorkspaceId,
-    engine_home, routes,
+    AdvisorSettings, AnswerQuestion, ApprovalDecision, ApprovalId, ArchiveThread, ChatAdvisor,
+    ChatReviewChoice, ChatReviews, ClientMessage, ContextLimit, ContextReport, CreateThread,
+    CreateWorkspace, DEFAULT_PORT, DecideApproval, Effort as EngineEffort, GetReady, HOME_VAR,
+    HandOffThread, HelperModels, Message, MessageInput, Permission, Place, PlaceRequest,
+    ProjectTests, Provider as EngineProvider, QuestionId, RequiredText, ReviewDecision, ReviewId,
+    ReviewOverview, ReviewSettings, RunTests, RunningTests, SavedToolRule, SendMessage, Seq,
+    ServerMessage, SetChatAdvisor, SetChatReviewChoice, SetHelperModel, SetProjectReviewFile,
+    SetProjectTests, SetToolRule, StartSideChat, Thread as EngineThread, ThreadDetails, ThreadId,
+    ThreadSettings, Timestamp, UsageReport, Workspace, WorkspaceId, engine_home, routes,
 };
 
 use crate::{
@@ -170,6 +171,80 @@ impl Engine {
         request: &SetHelperModel,
     ) -> Result<HelperModels, ClientError> {
         self.client.put(routes::HELPER_MODELS, request)?.parse()
+    }
+
+    pub(crate) fn reviews(&self) -> Result<ReviewOverview, ClientError> {
+        self.client.get(routes::REVIEW_SETTINGS)?.parse()
+    }
+
+    pub(crate) fn set_review_settings(
+        &self,
+        settings: &ReviewSettings,
+    ) -> Result<ReviewOverview, ClientError> {
+        self.client.put(routes::REVIEW_SETTINGS, settings)?.parse()
+    }
+
+    pub(crate) fn set_project_review_file(
+        &self,
+        project: &WorkspaceId,
+        request: &SetProjectReviewFile,
+    ) -> Result<ReviewOverview, ClientError> {
+        self.client
+            .put(&routes::workspace_review_file(project), request)?
+            .parse()
+    }
+
+    pub(crate) fn advisor_settings(&self) -> Result<AdvisorSettings, ClientError> {
+        self.client.get(routes::ADVISOR_SETTINGS)?.parse()
+    }
+
+    pub(crate) fn set_advisor_settings(
+        &self,
+        settings: &AdvisorSettings,
+    ) -> Result<AdvisorSettings, ClientError> {
+        self.client.put(routes::ADVISOR_SETTINGS, settings)?.parse()
+    }
+
+    pub(crate) fn chat_advisor(&self, thread: &ThreadId) -> Result<ChatAdvisor, ClientError> {
+        self.client.get(&routes::thread_advisor(thread))?.parse()
+    }
+
+    pub(crate) fn set_chat_advisor(
+        &self,
+        thread: &ThreadId,
+        is_on: bool,
+    ) -> Result<ChatAdvisor, ClientError> {
+        self.client
+            .put(&routes::thread_advisor(thread), &SetChatAdvisor { is_on })?
+            .parse()
+    }
+
+    pub(crate) fn chat_reviews(&self, thread: &ThreadId) -> Result<ChatReviews, ClientError> {
+        self.client.get(&routes::thread_reviews(thread))?.parse()
+    }
+
+    pub(crate) fn set_review_choice(
+        &self,
+        thread: &ThreadId,
+        choice: ChatReviewChoice,
+    ) -> Result<ChatReviews, ClientError> {
+        self.client
+            .put(
+                &routes::thread_reviews(thread),
+                &SetChatReviewChoice { choice },
+            )?
+            .parse()
+    }
+
+    pub(crate) fn decide_review(
+        &self,
+        thread: &ThreadId,
+        review: &ReviewId,
+        decision: &ReviewDecision,
+    ) -> Result<ChatReviews, ClientError> {
+        self.client
+            .post(&routes::review(thread, review), decision)?
+            .parse()
     }
 
     pub(crate) fn start(

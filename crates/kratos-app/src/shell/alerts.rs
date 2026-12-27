@@ -49,7 +49,13 @@ impl Shell {
         if thread.is_asking() {
             return None;
         }
-        self.not_sent(thread)
+        let not_sent = self.not_sent(thread);
+        if not_sent.is_none()
+            && let Some(alert) = self.missing_review_file(thread, cx)
+        {
+            return Some(alert);
+        }
+        not_sent
             .or_else(|| {
                 let provider = thread.defaults.model.subscription;
                 (thread.kind == ThreadKind::OnItsOwn)

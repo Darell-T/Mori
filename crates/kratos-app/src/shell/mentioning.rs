@@ -10,6 +10,7 @@ use gpui_base::input::TextareaState;
 
 use super::{ProjectFiles, Shell};
 use crate::{
+    advisor::Switch,
     composer::ShownMentions,
     mention::{self, Choice, Picked, Sign, Typing},
     menu,
@@ -83,7 +84,12 @@ impl Shell {
 
     fn look_again_for(&mut self, sign: Sign, cx: &mut Context<Self>) {
         match sign {
-            Sign::Skill => self.find_skills(cx),
+            Sign::Skill => {
+                self.find_skills(cx);
+                if let Some(chat) = self.current().map(|thread| thread.id) {
+                    self.ask_about_advisor(chat, cx);
+                }
+            }
             Sign::File => self.ensure_project_files(cx),
         }
     }
@@ -121,7 +127,9 @@ impl Shell {
     }
 
     fn commands(&self) -> Option<Vec<Choice>> {
-        self.can_ask_aside().then(|| vec![Choice::Aside])
+        let advisor = self.current()?.advisor.other();
+        self.can_ask_aside()
+            .then(|| vec![Choice::Aside, Choice::Advisor(advisor)])
     }
 
     pub(super) fn find_skills(&mut self, cx: &mut Context<Self>) {
@@ -213,7 +221,9 @@ impl Shell {
         }
         let word = match open.choices.swap_remove(index) {
             Choice::Path { path, kind } => self.mentions.picked.tag_for(&path, kind),
-            choice @ (Choice::Aside | Choice::Skill(_)) => format!("/{}", choice.name()),
+            choice @ (Choice::Aside | Choice::Advisor(_) | Choice::Skill(_)) => {
+                format!("/{}", choice.name())
+            }
         };
         open.input.update(cx, |state, cx| {
             state.set_selected_range(open.typing.range, cx);
@@ -338,12 +348,19 @@ fn row(choice: &Choice, query: &str) -> Vec<AnyElement> {
             .child(name)
     };
     match choice {
-        Choice::Aside => vec![
-            named(format!("/{}", choice.name()))
-                .min_w(px(NAME_COLUMN))
-                .into_any_element(),
-            about("Ask about this chat without interrupting it".into()),
-        ],
+        Choice::Aside | Choice::Advisor(_) => {
+            let does = match choice {
+                Choice::Advisor(Switch::On) => "Turn the advisor on in this chat",
+                Choice::Advisor(Switch::Off) => "Turn the advisor off in this chat",
+                _ => "Ask about this chat without interrupting it",
+            };
+            vec![
+                named(format!("/{}", choice.name()))
+                    .min_w(px(NAME_COLUMN))
+                    .into_any_element(),
+                about(does.into()),
+            ]
+        }
         Choice::Skill(skill) => vec![
             named(format!("/{}", skill.name))
                 .min_w(px(NAME_COLUMN))

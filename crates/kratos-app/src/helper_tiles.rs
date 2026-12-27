@@ -12,6 +12,7 @@ use gpui::{
 use kratos_protocol::HelperId;
 
 use crate::{
+    advisor::{self, AdvisorDisplay},
     agent::{Answer, StepWords, in_two_units},
     approval_box::Wish,
     assets::Icon,
@@ -56,6 +57,7 @@ pub(crate) struct Tile {
     pub(crate) found: SharedString,
     pub(crate) edited: Option<Lines>,
     pub(crate) waits: Waits,
+    pub(crate) advisor: Option<AdvisorDisplay>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,11 +66,7 @@ pub(crate) enum Waits {
     Approval(Wish),
     ApprovalInPanel,
     Answer,
-    #[expect(dead_code, reason = "the reviewer waits for fixes next")]
-    Fixes {
-        round: u8,
-        most: u8,
-    },
+    Fixes { round: u8, most: u8 },
 }
 
 impl Waits {
@@ -591,7 +589,10 @@ fn big_tile(tile: &Tile, pulse: Pulse, now: SystemTime) -> Stateful<Div> {
                 .h(px(LINE))
                 .text_size(px(DETAIL))
                 .text_color(theme::text_muted())
-                .child(div().flex_1().min_w_0().truncate().child(last)),
+                .child(div().flex_1().min_w_0().truncate().child(last))
+                .children(tile.advisor.as_ref().map(|display| {
+                    advisor::mark(display).debug_selector(|| "tile-advisor".to_owned())
+                })),
         )
 }
 

@@ -8,13 +8,14 @@ use crate::{
     attached,
     file_link::ProjectFileLinks,
     frost::{floating_shadow, frosted},
-    helpers::{Talk, TalkKind},
+    helpers::{Helper, Talk, TalkKind},
     live::Note,
     markdown::{self, Passage, Scope},
     motion,
     nearby::{ABOVE_EACH, ABOVE_FIRST, BESIDE},
     picture,
     proof_line::{Offers, ProofPlace, proof_line},
+    review_line::{Newest, ReviewPlace, review_line},
     skills,
     takeover::takeover_line,
     text_size::scaled,
@@ -87,7 +88,9 @@ pub(crate) fn thread(
                     prompt,
                 };
                 let proof = proof_under(thread, turn, index, last_turn, scope);
-                agent::turn(turn, position, proof, scope).into_any_element()
+                let review = review_under(thread, turn, index, scope);
+                let below = below_answer([proof, review]);
+                agent::turn(turn, position, below, scope).into_any_element()
             }
             Entry::TookOver(takeover) => takeover_line(takeover).into_any_element(),
         };
@@ -184,6 +187,28 @@ fn proof_under(
         problem: thread.tests.why_no_result().filter(|_| is_last),
     };
     proof_line(work, work.rows(&turn.live.parts), &place, scope)
+}
+
+fn review_under(thread: &Thread, turn: &Turn, entry: usize, scope: &Scope) -> Option<AnyElement> {
+    let review = turn.review.as_deref()?;
+    let newest = thread.newest_review().map(|(at, _)| at);
+    let reviewer = review.reviewer().and_then(|id| thread.helpers.get(&id));
+    let place = ReviewPlace {
+        entry,
+        newest: if newest == Some(entry) {
+            Newest::Yes
+        } else {
+            Newest::No
+        },
+        runs_on: reviewer.map(Helper::agent),
+        act: scope.act,
+    };
+    review_line(review, &place)
+}
+
+fn below_answer(lines: [Option<AnyElement>; 2]) -> Option<AnyElement> {
+    let lines: Vec<AnyElement> = lines.into_iter().flatten().collect();
+    (!lines.is_empty()).then(|| div().children(lines).into_any_element())
 }
 
 fn above_chat(find_bar: AnyElement) -> impl IntoElement {

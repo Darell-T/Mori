@@ -2,7 +2,7 @@ use std::{collections::BTreeMap, ops::Range};
 
 use gpui::SharedString;
 
-use crate::{file_icon::FileIcon, skills::Skill, text_box::Tag};
+use crate::{advisor::Switch, file_icon::FileIcon, skills::Skill, text_box::Tag};
 
 const MOST: usize = 50;
 const ENDS_A_NAME: [char; 9] = ['.', ',', ':', ';', '!', '?', ')', '\'', '"'];
@@ -53,6 +53,7 @@ pub(crate) enum PathKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Choice {
     Aside,
+    Advisor(Switch),
     Skill(Skill),
     Path { path: SharedString, kind: PathKind },
 }
@@ -73,6 +74,7 @@ impl Choice {
     pub(crate) fn name(&self) -> &str {
         match self {
             Self::Aside => ASIDE,
+            Self::Advisor(_) => ADVISOR,
             Self::Skill(skill) => &skill.name,
             Self::Path { path, .. } => split(path).1,
         }
@@ -80,7 +82,7 @@ impl Choice {
 
     pub(crate) fn icon(&self) -> Option<FileIcon> {
         match self {
-            Self::Aside | Self::Skill(_) => None,
+            Self::Aside | Self::Advisor(_) | Self::Skill(_) => None,
             Self::Path { path, kind } => Some(icon(path, *kind)),
         }
     }
@@ -261,9 +263,9 @@ mod tests {
             names(&skills(Vec::new(), &all, "re")),
             ["review", "code-review"]
         );
-        let commands = vec![Choice::Aside];
+        let commands = vec![Choice::Aside, Choice::Advisor(Switch::On)];
         let with_commands = skills(commands, &all, "");
-        assert_eq!(names(&with_commands)[0], ASIDE);
+        assert_eq!(names(&with_commands)[..2], [ASIDE, ADVISOR]);
         let files = ["docs/inside.md", "src/sidebar.rs", "side/x.rs"].map(SharedString::from);
         let folders = ["side"].map(SharedString::from);
         assert_eq!(

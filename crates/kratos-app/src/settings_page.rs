@@ -11,6 +11,7 @@ use kratos_protocol::HelperKind;
 
 use crate::{
     access::{self, Access},
+    advisor_settings::{AdvisorChange, AdvisorChoices},
     appearance::{ThemeSettings, theme_dropdown},
     assets::Icon,
     deleted::{DeletedChats, deleted_section},
@@ -20,6 +21,7 @@ use crate::{
     motion::Glide,
     projects::{ProjectChange, Projects, projects_section},
     provider::{AgentColors, Model, Provider, SWATCHES},
+    reviewer_settings::{ReviewerChange, ReviewerSettings},
     slider::stepped_slider,
     text_box::TextBox,
     text_size::TextSize,
@@ -47,6 +49,8 @@ pub(crate) enum Change {
     TextSize(TextSize),
     ToolRule(ToolRuleChange),
     HelperSameAsChat(HelperKind),
+    Reviewer(ReviewerChange),
+    Advisor(AdvisorChange),
     BringBack(usize),
     Project(ProjectChange),
 }
@@ -89,6 +93,8 @@ pub(crate) struct Settings {
     pub(crate) text_size: TextSize,
     pub(crate) deleted: DeletedChats,
     pub(crate) helpers: HelperSettings,
+    pub(crate) reviewer: ReviewerSettings,
+    pub(crate) advisor: AdvisorChoices,
     pub(crate) projects: Projects,
     pub(crate) test_command: Entity<TextareaState>,
 }
@@ -182,10 +188,15 @@ pub(crate) fn settings_page(settings: &Settings, on_change: &OnChange) -> Div {
                 )
                 .child(projects_section(
                     &settings.projects,
+                    &settings.reviewer,
                     &settings.test_command,
                     on_change,
                 ))
-                .child(helpers_section(&settings.helpers, on_change))
+                .child(helpers_section(
+                    &settings.helpers,
+                    (&settings.reviewer, &settings.advisor),
+                    on_change,
+                ))
                 .child(appearance_section(&settings.themes, settings.text_size, on_change))
                 .child(section(
                     "New threads",

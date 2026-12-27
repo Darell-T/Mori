@@ -12,6 +12,7 @@ use kratos_protocol::HelperModel;
 
 use super::{Shell, helper_picking, project_settings};
 use crate::{
+    advisor_settings::AdvisorChoices,
     appearance,
     deleted::DeletedChats,
     desktop,
@@ -20,6 +21,7 @@ use crate::{
     motion::Glide,
     projects::Projects,
     provider::{AgentColors, Provider},
+    reviewer_settings::ReviewerSettings,
     saved::{self, Layout, Saved},
     settings_page::{Change, ThemeChange, WallpaperChange},
     text_size::TextSize,
@@ -120,6 +122,8 @@ impl AppearanceState {
 
 pub(super) struct SettingsState {
     pub(super) helpers: HelperSettings,
+    pub(super) reviewer: ReviewerSettings,
+    pub(super) advisor: AdvisorChoices,
     pub(super) deleted_chats: DeletedChats,
     pub(super) projects: Projects,
     pub(super) test_command: Entity<TextareaState>,
@@ -129,6 +133,8 @@ impl SettingsState {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Shell>) -> Self {
         Self {
             helpers: helper_picking::helper_settings(window, cx),
+            reviewer: ReviewerSettings::default(),
+            advisor: AdvisorChoices::default(),
             deleted_chats: DeletedChats::default(),
             projects: Projects::default(),
             test_command: project_settings::command_input(window, cx),
@@ -276,6 +282,10 @@ impl Shell {
     ) {
         if let Change::BringBack(row) = change {
             self.bring_back(row, window, cx);
+        } else if let Change::Reviewer(change) = change {
+            self.handle_reviewer_change(change, cx);
+        } else if let Change::Advisor(change) = change {
+            self.handle_advisor_change(change, cx);
         } else if !self.apply_default_change(change, cx) {
             self.apply_appearance_change(change, window, cx);
         }
@@ -307,6 +317,8 @@ impl Shell {
             | Change::ToolRule(_)
             | Change::BringBack(_)
             | Change::Project(_)
+            | Change::Reviewer(_)
+            | Change::Advisor(_)
             | Change::AgentColor(..) => {
                 return false;
             }
@@ -348,6 +360,8 @@ impl Shell {
             | Change::Plan(_)
             | Change::Shell(_)
             | Change::HelperSameAsChat(_)
+            | Change::Reviewer(_)
+            | Change::Advisor(_)
             | Change::BringBack(_)
             | Change::Wallpaper(_) => {}
         }
