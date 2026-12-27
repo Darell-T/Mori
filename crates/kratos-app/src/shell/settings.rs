@@ -444,6 +444,7 @@ impl Shell {
             text_size: self.appearance.text_size,
             window: Some(self.window_place),
             looks: self.looks.clone(),
+            missing_tests_said: self.missing_tests_said.clone(),
             layout: Layout {
                 sidebar_open: self.sidebar_open(),
                 card_width: self.panes.card_width,

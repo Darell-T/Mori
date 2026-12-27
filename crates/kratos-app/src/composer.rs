@@ -464,6 +464,7 @@ pub(crate) enum HelperSlot {
 #[derive(Default)]
 pub(crate) struct AboveReply {
     pub(crate) prompt: PromptSlot,
+    pub(crate) tests: Option<AnyElement>,
     pub(crate) helpers: HelperSlot,
     pub(crate) banner: Option<AnyElement>,
 }
@@ -543,6 +544,7 @@ fn above_the_box(above: AboveReply) -> (Div, Option<AnyElement>) {
         .flex_col()
         .gap(px(6.))
         .children(prompt)
+        .children(above.tests.map(|tests| inset().child(tests)))
         .children(above_box)
         .children(above.banner.map(|banner| inset().child(banner)));
     (shown, behind_box)

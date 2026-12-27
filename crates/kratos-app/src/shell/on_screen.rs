@@ -31,6 +31,7 @@ impl Shell {
                 .update(cx, |reply, cx| reply.set_value(draft, window, cx));
         }
         self.sync_panes_folder(window, cx);
+        self.ask_about_tests(cx);
     }
 
     pub(super) fn keep_draft(&mut self, cx: &Context<Self>) {

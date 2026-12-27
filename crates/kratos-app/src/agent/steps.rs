@@ -557,7 +557,7 @@ pub(super) fn work_on_now(turn: &Turn, entry: usize, scope: &Scope) -> Option<An
     if turn.status() != Status::Working {
         return None;
     }
-    let step = step_on_now(&turn.live).filter(|&step| !is_told_by_a_message(&turn.live, step))?;
+    let step = step_on_now(&turn.live).filter(|&step| !turn.is_step_shown_elsewhere(step))?;
     let mut work = work_of(&turn.live.parts[step], scope.thread.folder)?;
     if let Body::Output(output) = &mut work.body {
         *output = newest_lines(output);

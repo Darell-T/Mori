@@ -13,10 +13,11 @@ use kratos_protocol::{
     AnswerQuestion, ApprovalDecision, ApprovalId, ArchiveThread, ClientMessage, ContextLimit,
     ContextReport, CreateThread, CreateWorkspace, DEFAULT_PORT, DecideApproval,
     Effort as EngineEffort, GetReady, HOME_VAR, HandOffThread, HelperModels, Message, MessageInput,
-    Permission, Place, PlaceRequest, Provider as EngineProvider, QuestionId, RequiredText,
-    SavedToolRule, SendMessage, Seq, ServerMessage, SetHelperModel, SetToolRule, StartSideChat,
-    Thread as EngineThread, ThreadDetails, ThreadId, ThreadSettings, UsageReport, Workspace,
-    engine_home, routes,
+    Permission, Place, PlaceRequest, ProjectTests, Provider as EngineProvider, QuestionId,
+    RequiredText, RunTests, RunningTests, SavedToolRule, SendMessage, Seq, ServerMessage,
+    SetHelperModel, SetProjectTests, SetToolRule, StartSideChat, Thread as EngineThread,
+    ThreadDetails, ThreadId, ThreadSettings, UsageReport, Workspace, WorkspaceId, engine_home,
+    routes,
 };
 
 use crate::{
@@ -358,6 +359,76 @@ impl Engine {
             .post(&routes::thread_stop(thread), &serde_json::json!({}))?
             .parse::<serde_json::Value>()
             .map(drop)
+    }
+
+    pub(crate) fn set_project_tests(
+        &self,
+        project: &WorkspaceId,
+        request: &SetProjectTests,
+    ) -> Result<ProjectTests, ClientError> {
+        self.client
+            .put(&routes::workspace_tests(project), request)?
+            .parse()
+    }
+
+    fn project_tests_of(
+        &self,
+        thread: &ThreadId,
+    ) -> Result<(WorkspaceId, Option<ProjectTests>), ClientError> {
+        let workspace = self.details(thread)?.thread.workspace_id;
+        let projects: Vec<ProjectTests> = self.client.get(routes::PROJECT_TESTS)?.parse()?;
+        let known = projects
+            .into_iter()
+            .find(|tests| tests.workspace_id == workspace);
+        Ok((workspace, known))
+    }
+
+    pub(crate) fn projects_test_command(
+        &self,
+        thread: &ThreadId,
+    ) -> Result<Option<String>, ClientError> {
+        let (_, known) = self.project_tests_of(thread)?;
+        Ok(known.and_then(|tests| tests.test_command.command().map(str::to_owned)))
+    }
+
+    pub(crate) fn count_as_test(
+        &self,
+        thread: &ThreadId,
+        command: &str,
+    ) -> Result<ProjectTests, ClientError> {
+        let (workspace, known) = self.project_tests_of(thread)?;
+        let request = SetProjectTests {
+            test_command: RequiredText::new(command),
+            run_when: known.map(|tests| tests.run_when).unwrap_or_default(),
+        };
+        self.set_project_tests(&workspace, &request)
+    }
+
+    pub(crate) fn run_tests(
+        &self,
+        thread: &ThreadId,
+        command: &str,
+    ) -> Result<RunningTests, ClientError> {
+        let request = RunTests {
+            command: RequiredText::new(command),
+        };
+        self.client
+            .post(&routes::thread_tests(thread), &request)?
+            .parse()
+    }
+
+    pub(crate) fn stop_tests(&self, thread: &ThreadId) -> Result<(), ClientError> {
+        self.client
+            .delete(&routes::thread_tests(thread))?
+            .parse::<Option<RunningTests>>()
+            .map(drop)
+    }
+
+    pub(crate) fn running_tests(
+        &self,
+        thread: &ThreadId,
+    ) -> Result<Option<RunningTests>, ClientError> {
+        self.client.get(&routes::thread_tests(thread))?.parse()
     }
 
     pub(crate) fn compact(&self, thread: &ThreadId) -> Result<(), ClientError> {

@@ -31,6 +31,7 @@ pub(crate) enum Act {
     },
     Retry,
     Edit,
+    Proof(ProofAct),
 }
 
 pub(crate) fn copy_key(entry: usize) -> SharedString {
@@ -58,6 +59,7 @@ pub(crate) fn turn(
         is_last,
         prompt,
     }: Position,
+    proof: Option<AnyElement>,
     scope: &Scope,
 ) -> impl IntoElement {
     let (shown, status) = turn.progress(scope.thread.folder);
@@ -79,6 +81,7 @@ pub(crate) fn turn(
         .children(parts)
         .children(steps::work_on_now(turn, entry, scope))
         .when(status == Status::Stopped, |turn| turn.child(stopped()))
+        .children(proof)
         .when(over && !only_compacted, |turn| {
             turn.child(actions(entry, offered, is_last, group, scope))
         })
@@ -493,6 +496,7 @@ mod tests {
                     is_last: true,
                     prompt: Prompt::YourMessage,
                 },
+                None,
                 &scope,
             ))
         }

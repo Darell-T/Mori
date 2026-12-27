@@ -5,7 +5,7 @@ use std::{
 };
 
 use gpui::{Bounds, Pixels, WindowBounds, point, px, size};
-use kratos_protocol::{HOME_VAR, engine_home};
+use kratos_protocol::{HOME_VAR, TurnId, engine_home};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeStruct as _};
 
 use crate::{
@@ -53,6 +53,7 @@ pub(crate) struct Saved {
     pub(crate) window: Option<WindowPlace>,
     #[serde(rename = "threads")]
     pub(crate) looks: BTreeMap<String, Look>,
+    pub(crate) missing_tests_said: BTreeMap<String, TurnId>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -523,6 +524,10 @@ mod tests {
                     pinned: true,
                     queued: Vec::new(),
                 },
+            )]),
+            missing_tests_said: BTreeMap::from([(
+                "C:/code/app".to_owned(),
+                TurnId::new("turn-1".into()),
             )]),
         }
     }

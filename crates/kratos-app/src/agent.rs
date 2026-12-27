@@ -23,13 +23,15 @@ use crate::{
     markdown::{self, Passage, Scope},
     motion,
     plan::{PlanStage, Proposal, StartedBy},
+    proof::CheckedWork,
+    proof_line::ProofAct,
     text_size::scaled,
     theme,
 };
 
 mod steps;
 mod view;
-pub(crate) use steps::in_two_units;
+pub(crate) use steps::{in_two_units, lines_changed, newest_lines};
 pub(crate) use view::*;
 
 const OUTPUT_HEIGHT: f32 = 220.;
@@ -269,6 +271,7 @@ pub(crate) struct Turn {
     open: Vec<usize>,
     folds: Vec<(usize, bool)>,
     steps: StepsFold,
+    pub(crate) checked: Option<Box<CheckedWork>>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -286,6 +289,7 @@ impl Turn {
             open: Vec::new(),
             folds: Vec::new(),
             steps: StepsFold::Folded,
+            checked: None,
         }
     }
 
@@ -330,6 +334,10 @@ impl Turn {
     fn progress(&self, folder: &Path) -> (Vec<Shown>, Status) {
         let status = self.status();
         (shown_parts(&self.live, status, folder), status)
+    }
+
+    pub(crate) fn is_working(&self) -> bool {
+        self.status() == Status::Working
     }
 
     pub(crate) fn status(&self) -> Status {
@@ -443,6 +451,12 @@ impl Turn {
 
     pub(crate) fn fold_or_unfold(&mut self) {
         self.set_open(0, !self.steps_are_open());
+    }
+
+    fn is_step_shown_elsewhere(&self, step: usize) -> bool {
+        let has_test_row = self.steps != StepsFold::AlwaysOpen;
+        is_told_by_a_message(&self.live, step)
+            || has_test_row && self.live.running_test(&self.live.parts[step]).is_some()
     }
 
     fn steps_are_open(&self) -> bool {

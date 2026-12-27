@@ -71,6 +71,11 @@ impl Shell {
         self.show_change_at(path, cx);
     }
 
+    pub(super) fn show_change(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.show_tab(PanelTab::Changes);
+        self.show_change_at(self.path_in_folder(path), cx);
+    }
+
     fn show_change_at(&mut self, path: String, cx: &mut Context<Self>) {
         if self.panes.git.read(cx).is_unreadable() {
             self.open_file(path.into(), cx);

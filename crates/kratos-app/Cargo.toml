@@ -18,6 +18,7 @@ image.workspace = true
 kratos-api-client.workspace = true
 kratos-process.workspace = true
 kratos-protocol.workspace = true
+kratos-test-runs.workspace = true
 pulldown-cmark.workspace = true
 reqwest_client.workspace = true
 serde.workspace = true

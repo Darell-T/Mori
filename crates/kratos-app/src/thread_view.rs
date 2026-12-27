@@ -3,7 +3,7 @@ use std::rc::Rc;
 use kratos_protocol::AdviceWeight;
 
 use crate::{
-    agent::{self, Act},
+    agent::{self, Act, Turn},
     assets::Icon,
     attached,
     file_link::ProjectFileLinks,
@@ -13,7 +13,9 @@ use crate::{
     markdown::{self, Passage, Scope},
     motion,
     nearby::{ABOVE_EACH, ABOVE_FIRST, BESIDE},
-    picture, skills,
+    picture,
+    proof_line::{Offers, ProofPlace, proof_line},
+    skills,
     takeover::takeover_line,
     text_size::scaled,
     theme,
@@ -84,7 +86,8 @@ pub(crate) fn thread(
                     is_last: last_turn == Some(index),
                     prompt,
                 };
-                agent::turn(turn, position, scope).into_any_element()
+                let proof = proof_under(thread, turn, index, last_turn, scope);
+                agent::turn(turn, position, proof, scope).into_any_element()
             }
             Entry::TookOver(takeover) => takeover_line(takeover).into_any_element(),
         };
@@ -160,6 +163,29 @@ pub(crate) fn thread(
         .child(transcript_view)
         .child(composer_place(composer))
 }
+fn proof_under(
+    thread: &Thread,
+    turn: &Turn,
+    entry: usize,
+    last_turn: Option<usize>,
+    scope: &Scope,
+) -> Option<AnyElement> {
+    let work = turn.checked.as_deref()?;
+    let is_last = last_turn == Some(entry);
+    let offers = if is_last && thread.tests.can_start() {
+        Offers::Shown
+    } else {
+        Offers::Hidden
+    };
+    let place = ProofPlace {
+        entry,
+        offers,
+        projects_command: thread.projects_test_command.as_deref(),
+        problem: thread.tests.why_no_result().filter(|_| is_last),
+    };
+    proof_line(work, work.rows(&turn.live.parts), &place, scope)
+}
+
 fn above_chat(find_bar: AnyElement) -> impl IntoElement {
     div()
         .flex_none()

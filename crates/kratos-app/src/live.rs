@@ -15,11 +15,13 @@ use kratos_protocol::{
 pub(crate) use crate::trouble::Trouble;
 use crate::{
     answers::{AnswerSheet, AnsweredBy, Decision},
+    as_shown,
     compacted::{CompactEnd, ContextSize},
     diff::{Diff, Line},
     helpers::{Talk, TalkKind},
     plan::{PlanStage, Proposal},
     provider::Provider,
+    test_runs::{AgentsTests, Counts, RunningTest, StartedBy},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -239,6 +241,7 @@ pub(crate) struct Live {
     pub(crate) parts: Vec<Part>,
     pub(crate) todos: Arc<[Todo]>,
     pub(crate) end: Option<End>,
+    tests: Box<AgentsTests>,
 }
 
 pub(crate) fn edited_file(followed: &Followed) -> Option<&str> {
@@ -309,6 +312,7 @@ impl Live {
             parts: Vec::new(),
             todos: Arc::default(),
             end: None,
+            tests: Box::default(),
         }
     }
 
@@ -506,6 +510,43 @@ impl Live {
         true
     }
 
+    pub(crate) fn running_tests(&self) -> Vec<RunningTest> {
+        if self.end.is_some() || self.waiting() {
+            return Vec::new();
+        }
+        self.parts
+            .iter()
+            .filter_map(|part| self.running_test(part))
+            .collect()
+    }
+
+    pub(crate) fn running_test(&self, part: &Part) -> Option<RunningTest> {
+        let Part::Command {
+            id,
+            command,
+            output,
+            state: StepState::Running,
+            ..
+        } = part
+        else {
+            return None;
+        };
+        let since = match self.steps.get(id).map(|facts| facts.time) {
+            Some(StepTime::Since(since)) => since,
+            Some(StepTime::Unknown | StepTime::Took(_)) | None => SystemTime::now(),
+        };
+        let counter = self.tests.counter_of(id)?;
+        Some(RunningTest {
+            started_by: StartedBy::Agent { step: id.clone() },
+            command: as_shown::short_command(command),
+            since,
+            counts: Counts::of(counter),
+            failed_tests: counter.failed_tests().to_vec(),
+            output: output.clone(),
+            why_not_stopped: None,
+        })
+    }
+
     pub(crate) fn step_on_now(&self) -> Option<usize> {
         let Moment::OnStep { id } = &self.moment else {
             return None;
@@ -623,7 +664,10 @@ impl Live {
                 }
                 true
             }
-            LiveUpdate::ItemStarted { item, .. } => self.item(item, false),
+            LiveUpdate::ItemStarted { item, .. } => {
+                self.tests.step_began(&item);
+                self.item(item, false)
+            }
             LiveUpdate::Thinking { heading, .. } => {
                 self.moment = Moment::Thinking {
                     heading: heading.map(SharedString::from),
@@ -638,7 +682,10 @@ impl Live {
                 self.moment = Moment::Compacting;
                 true
             }
-            LiveUpdate::OutputDelta { item_id, delta, .. } => self.output_grew(&item_id, &delta),
+            LiveUpdate::OutputDelta { item_id, delta, .. } => {
+                self.tests.output_grew(&item_id, &delta);
+                self.output_grew(&item_id, &delta)
+            }
             _ => false,
         }
     }

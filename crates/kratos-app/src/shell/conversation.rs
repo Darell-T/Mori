@@ -197,6 +197,7 @@ impl Shell {
             Act::Retry => self.retry_turn(id, entry_index, cx),
             Act::TakeBack(question) => self.take_back_answer(id, &question, cx),
             Act::Answer(Answer::Deny) => self.deny_with_note(id, entry_index, window, cx),
+            Act::Proof(act) => self.act_on_proof(id, entry_index, act, window, cx),
             Act::OpenPlan | Act::OpenHelper(_) | Act::Toggle(_) | Act::Fold | Act::Answer(_) => {
                 self.handle_turn_action(id, entry_index, action, cx)
             }

@@ -42,6 +42,7 @@ mod own_helpers;
 mod palette;
 mod panes;
 mod planning;
+mod project_settings;
 mod pull_requests;
 mod queueing;
 mod recalling;
@@ -50,6 +51,9 @@ mod selecting;
 mod settings;
 mod side_chat;
 mod stopping;
+mod testing;
+#[cfg(test)]
+mod tests_in_a_chat;
 mod text_sizing;
 mod viewing;
 
@@ -61,7 +65,7 @@ use gpui::{
     Window, div, px,
 };
 use gpui_base::input::TextareaState;
-use kratos_protocol::ApprovalId;
+use kratos_protocol::{ApprovalId, TurnId};
 
 use self::{
     asking::QuestionBox,
@@ -97,6 +101,7 @@ use crate::{
     side_panel::PanelTab,
     sidebar,
     tabs::Tabs,
+    test_row::{StopTests, TestRow},
     text_size::{self, SizeStep, scaled},
     theme::{self, Backing},
     theme_catalog,
@@ -165,6 +170,7 @@ pub(crate) struct Shell {
     side_reply: Entity<TextareaState>,
     question_box: QuestionBox,
     closed_alerts: ClosedAlerts,
+    missing_tests_said: BTreeMap<String, TurnId>,
     updates: Entity<UpdateBanner>,
     engine: EngineConnection,
     tree: FileTree,
@@ -183,6 +189,8 @@ pub(crate) struct Shell {
     blocks: Entity<BlockRow>,
     live_line: Entity<LiveLine>,
     side_live_line: Entity<LiveLine>,
+    test_row: Entity<TestRow>,
+    side_test_row: Entity<TestRow>,
     helper_tiles: Entity<HelperTiles>,
     helper_panel: Entity<HelperPanel>,
     environment: Entity<Environment>,
@@ -295,6 +303,14 @@ impl Shell {
         let [live_line, side_live_line] = live_lines;
         let icon_feet = live_line.read(cx).icon_feet();
         let blocks = cx.new(|_| BlockRow::new(icon_feet));
+        let [test_row, side_test_row] = [(); 2].map(|()| {
+            let row = cx.new(|_| TestRow::new());
+            cx.subscribe(&row, |shell, _, stop: &StopTests, cx| {
+                shell.stop_tests(stop.chat, cx);
+            })
+            .detach();
+            row
+        });
         let helper_tiles = cx.new(|_| HelperTiles::new());
         cx.subscribe(&helper_tiles, |shell, _, act, cx| {
             shell.hear_helpers(act, cx)
@@ -315,6 +331,7 @@ impl Shell {
             side_reply,
             question_box: QuestionBox::new(window, cx),
             closed_alerts: saved.closed_alerts.clone(),
+            missing_tests_said: saved.missing_tests_said.clone(),
             updates: cx.new(UpdateBanner::new),
             engine: EngineConnection::new(),
             tree: FileTree::new(project.clone()),
@@ -340,6 +357,8 @@ impl Shell {
             blocks,
             live_line,
             side_live_line,
+            test_row,
+            side_test_row,
             helper_tiles,
             helper_panel,
             environment,
@@ -687,7 +706,7 @@ impl Shell {
                     reply_composer(
                         &self.reply,
                         self.composer_controls(window, cx),
-                        self.above_reply(current, &self.live_line, window, cx),
+                        self.above_reply(current, (&self.live_line, &self.test_row), window, cx),
                         self.wallpaper.dim_in_chats(),
                     )
                 });
@@ -706,7 +725,7 @@ impl Shell {
     fn above_reply(
         &self,
         thread: &Thread,
-        live_line: &Entity<LiveLine>,
+        (live_line, test_row): (&Entity<LiveLine>, &Entity<TestRow>),
         window: &Window,
         cx: &Context<Self>,
     ) -> AboveReply {
@@ -731,6 +750,10 @@ impl Shell {
         };
         AboveReply {
             prompt,
+            tests: test_row
+                .read(cx)
+                .is_shown()
+                .then(|| test_row.clone().into_any_element()),
             helpers,
             banner: self.composer_banner(thread, cx),
         }
@@ -855,6 +878,7 @@ impl Render for Shell {
         let backdrop = self.backdrop(window);
         self.sync_blocks(cx);
         self.sync_live_lines(backdrop.behind_chat(), cx);
+        self.sync_test_rows(backdrop.behind_chat(), cx);
         self.sync_helpers(backdrop.behind_chat(), window, cx);
         let sidebar_progress = self.sidebar_motion.progress(window);
         let layout = self.lay_out_panes(window, cx);

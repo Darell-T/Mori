@@ -332,6 +332,7 @@ impl Shell {
         if changed {
             self.find_in_new_words(id, cx);
         }
+        self.say_once_that_tests_are_missing(id, cx);
         for helper in self.helpers_at_work(id, &batch) {
             self.load_helper_chat(&helper, cx);
         }

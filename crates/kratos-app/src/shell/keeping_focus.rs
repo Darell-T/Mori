@@ -17,14 +17,33 @@ impl Shell {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use gpui::{Entity, TestAppContext, VisualTestContext};
 
     use super::super::long_thread::{open_threads, settle};
     use super::*;
     use crate::side_panel::PanelTab;
 
-    fn assert_shortcuts_work(shell: &Entity<Shell>, after: &str, cx: &mut VisualTestContext) {
+    pub(in crate::shell) fn assert_keyboard_works(
+        shell: &Entity<Shell>,
+        after: &str,
+        cx: &mut VisualTestContext,
+    ) {
+        settle(cx);
+        cx.simulate_input("typed");
+        settle(cx);
+        shell.update_in(cx, |shell, window, cx| {
+            let input = shell.reply.clone();
+            assert_eq!(input.read(cx).value(), "typed", "typing after {after}");
+            input.update(cx, |input, cx| input.set_value("", window, cx));
+        });
+    }
+
+    pub(in crate::shell) fn assert_shortcuts_work(
+        shell: &Entity<Shell>,
+        after: &str,
+        cx: &mut VisualTestContext,
+    ) {
         settle(cx);
         cx.simulate_keystrokes("secondary-n");
         settle(cx);

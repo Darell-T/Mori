@@ -369,7 +369,12 @@ impl Shell {
         cx: &Context<Self>,
     ) -> AnyElement {
         let above = chat.map_or_else(AboveReply::default, |chat| {
-            self.above_reply(chat, &self.side_live_line, window, cx)
+            self.above_reply(
+                chat,
+                (&self.side_live_line, &self.side_test_row),
+                window,
+                cx,
+            )
         });
         side_reply_composer(&self.side_reply, self.side_chat_controls(window, cx), above)
             .into_any_element()

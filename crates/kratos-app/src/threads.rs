@@ -3,9 +3,9 @@ use std::path::{Path, PathBuf};
 use gpui::SharedString;
 use kratos_api_client::Followed;
 use kratos_protocol::{
-    AgentItem, Approval, ContextLimit, ContinuationState, HelperId, MessageId, MessageInput,
-    MessageOrigin, MessageStatus, PauseReason, QuestionId, Seq, ThreadDetails, ThreadEvent,
-    ThreadEventBody, ThreadSettings, Timestamp, TurnId, TurnOrigin,
+    AgentItem, Approval, ContextLimit, ContinuationState, HelperId, LiveUpdate, MessageId,
+    MessageInput, MessageOrigin, MessageStatus, PauseReason, QuestionId, Seq, ThreadDetails,
+    ThreadEvent, ThreadEventBody, ThreadSettings, Timestamp, TurnId, TurnOrigin, WorkProof,
 };
 
 use crate::{
@@ -21,8 +21,10 @@ use crate::{
     motion::Glide,
     nearby::NearbyEntries,
     plan::{self, PlanStage, PlanWork, Proposal, StartedBy},
+    proof::CheckedWork,
     provider::{Model, Provider},
     takeover::{AgentName, Takeover},
+    test_runs::{RunningTest, TestsNow},
 };
 
 const TEST_NEWS: &str = "[Kratos ran `";
@@ -479,6 +481,8 @@ pub(crate) struct Thread {
     pub(crate) kind: ThreadKind,
     pub(crate) unsent_side_chat: SharedString,
     pub(crate) helpers: Helpers,
+    pub(crate) tests: TestsNow,
+    pub(crate) projects_test_command: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -579,6 +583,8 @@ impl Thread {
             kind: ThreadKind::OnItsOwn,
             unsent_side_chat: SharedString::default(),
             helpers: Helpers::default(),
+            tests: TestsNow::default(),
+            projects_test_command: None,
         }
     }
 
@@ -705,7 +711,8 @@ impl Thread {
 
     pub(crate) fn follow(&mut self, followed: Followed) -> bool {
         let followed = self.kind.reads(followed);
-        let follows: [fn(&mut Self, &Followed) -> bool; 6] = [
+        let follows: [fn(&mut Self, &Followed) -> bool; 7] = [
+            Self::follow_tests,
             Self::follow_helper,
             Self::follow_report,
             Self::follow_main_agent,
@@ -736,6 +743,69 @@ impl Thread {
             self.keep_question_behind_draft();
         }
         changed
+    }
+
+    fn follow_tests(&mut self, followed: &Followed) -> bool {
+        match followed {
+            Followed::Live(LiveUpdate::TestsStarted { run }) => {
+                self.tests.started(run.clone());
+                true
+            }
+            Followed::Live(LiveUpdate::TestOutput { run_id, delta }) => {
+                self.tests.output_grew(run_id, delta)
+            }
+            Followed::Live(LiveUpdate::TestsEnded { run_id, end }) => {
+                self.tests.ended(run_id, end.clone())
+            }
+            Followed::Live(_) => false,
+            Followed::Event(event) => match &event.event {
+                ThreadEventBody::WorkProven { proof } => self.work_proven(proof),
+                ThreadEventBody::TurnStarted { .. } => {
+                    self.tests.forget_problem();
+                    false
+                }
+                _ => false,
+            },
+        }
+    }
+
+    fn work_proven(&mut self, proof: &WorkProof) -> bool {
+        let Some((entry, turn)) = self.turn_with_id(&proof.turn_id) else {
+            return false;
+        };
+        turn.checked = Some(Box::new(CheckedWork::new(proof.clone())));
+        self.nearby.changed_from(entry);
+        true
+    }
+
+    pub(crate) fn checked_work_at(&mut self, entry: usize) -> Option<&mut CheckedWork> {
+        match self.entries.get_mut(entry)? {
+            Entry::Agent(turn) => turn.checked.as_deref_mut(),
+            Entry::You { .. } | Entry::TookOver(_) => None,
+        }
+    }
+
+    fn turn_with_id(&mut self, id: &TurnId) -> Option<(usize, &mut Turn)> {
+        let entries = self.entries.iter_mut().enumerate().rev();
+        entries
+            .filter_map(|(at, entry)| match entry {
+                Entry::Agent(turn) => Some((at, turn)),
+                Entry::You { .. } | Entry::TookOver(_) => None,
+            })
+            .find(|(_, turn)| turn.live.turn.as_ref() == Some(id))
+    }
+
+    pub(crate) fn running_tests(&self) -> Vec<RunningTest> {
+        let agents = self.turns().last().filter(|turn| turn.is_working());
+        self.tests
+            .running()
+            .into_iter()
+            .chain(
+                agents
+                    .into_iter()
+                    .flat_map(|turn| turn.live.running_tests()),
+            )
+            .collect()
     }
 
     fn follow_helper(&mut self, followed: &Followed) -> bool {

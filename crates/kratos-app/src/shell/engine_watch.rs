@@ -76,6 +76,7 @@ impl Shell {
             Ok(saved) => self.show_saved_threads(saved, cx),
             Err(error) => eprintln!("kratos: the engine's threads were not loaded: {error}"),
         }
+        self.ask_about_tests(cx);
         cx.notify();
     }
 
@@ -94,6 +95,9 @@ impl Shell {
 
     pub(super) fn engine_stopped(&mut self, cx: &mut Context<Self>) {
         self.engine.restart();
+        for thread in self.threads.iter_mut() {
+            thread.tests.engine_stopped();
+        }
         for live in self.threads.iter_mut().filter_map(|thread| {
             thread.remote()?;
             thread.running_live()

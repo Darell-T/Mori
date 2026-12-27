@@ -3370,6 +3370,7 @@ dependencies = [
  "kratos-api-client",
  "kratos-process",
  "kratos-protocol",
+ "kratos-test-runs",
  "pulldown-cmark",
  "reqwest_client",
  "serde",
