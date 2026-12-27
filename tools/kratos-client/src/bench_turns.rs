@@ -143,7 +143,7 @@ fn warm_up(
     Ok((fake, observer))
 }
 
-fn started_fake(
+pub(crate) fn started_fake(
     control_file: &Path,
     known: &[u16],
     message_id: &str,
@@ -211,7 +211,10 @@ fn measure_turn(
     ))
 }
 
-fn started_thread<'a>(request: &'a Value, message_id: &str) -> Result<&'a str, BenchError> {
+pub(crate) fn started_thread<'a>(
+    request: &'a Value,
+    message_id: &str,
+) -> Result<&'a str, BenchError> {
     let expected =
         request["method"] == "turn/start" && request["params"]["input"][0]["text"] == message_id;
     match request["params"]["threadId"].as_str() {
@@ -281,7 +284,7 @@ fn await_completion(
     Err(ClientError::TimedOut(WAIT).into())
 }
 
-struct Control(BufReader<TcpStream>);
+pub(crate) struct Control(BufReader<TcpStream>);
 
 impl Control {
     fn at(port: u16) -> Result<Self, BenchError> {
@@ -292,7 +295,7 @@ impl Control {
         Ok(Self(BufReader::new(stream)))
     }
 
-    fn call(
+    pub(crate) fn call(
         &mut self,
         ControlRequest { method, params }: ControlRequest,
     ) -> Result<Value, BenchError> {

@@ -1,10 +1,12 @@
 mod bench;
+mod bench_stream;
 mod bench_turns;
 mod normalize;
 
 use kratos_api_client::ClientError;
 
 pub use bench::BenchReport;
+pub use bench_stream::{StreamPlan, StreamReport, bench_stream};
 pub use bench_turns::{TurnBenchReport, bench_turns};
 pub use normalize::Normalizer;
 

@@ -63,6 +63,8 @@ pub(crate) fn thread(
     left_of_chat: f32,
     (find_bar, composer): (Option<AnyElement>, AnyElement),
 ) -> impl IntoElement {
+    #[cfg(test)]
+    crate::perf::count(crate::perf::Counted::TranscriptRender);
     let entries = &thread.entries;
     let transcript = &thread.transcript;
     let first_unseen = thread.first_unseen();

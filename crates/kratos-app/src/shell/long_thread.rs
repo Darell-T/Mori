@@ -40,7 +40,7 @@ Run `cargo test -p kratos-app` to see it. The next step is the [title bar](https
 const GLIDE_FRAMES: usize = 45;
 const GLIDE_FRAME: Duration = Duration::from_millis(12);
 
-fn thread_with(id: ThreadId, messages: usize) -> Thread {
+pub(super) fn thread_with(id: ThreadId, messages: usize) -> Thread {
     let mut thread = Thread::new(id, format!("Thread {id}").into(), Model::default());
     for number in 0..messages / 2 {
         thread.entries.push(Entry::You {
@@ -70,7 +70,7 @@ fn thread_with(id: ThreadId, messages: usize) -> Thread {
     thread
 }
 
-fn word(item: &str, text: &str) -> Followed {
+pub(super) fn word(item: &str, text: &str) -> Followed {
     Followed::Live(LiveUpdate::ReplyDelta {
         turn_id: TurnId::new("turn".into()),
         item_id: item.into(),
@@ -107,7 +107,7 @@ pub(super) fn open_threads(
     (shell, cx)
 }
 
-fn open(shell: &Entity<Shell>, id: ThreadId, cx: &mut VisualTestContext) {
+pub(super) fn open(shell: &Entity<Shell>, id: ThreadId, cx: &mut VisualTestContext) {
     shell.update_in(cx, |shell, window, cx| {
         shell.navigate_to(Place::Thread(id), window, cx);
     });
@@ -204,11 +204,13 @@ fn stream(shell: &Entity<Shell>, id: ThreadId, words: usize, cx: &mut VisualTest
     cx.run_until_parked();
 }
 
-fn start_turn(shell: &Entity<Shell>, id: ThreadId, cx: &mut VisualTestContext) {
-    shell.update(cx, |shell, _| {
-        let thread = shell.thread_mut(id).expect("the thread exists");
-        thread.entries.push(Entry::Agent(Turn::live()));
-    });
+pub(super) fn start_turn(shell: &Entity<Shell>, id: ThreadId, cx: &mut VisualTestContext) {
+    shell.update(cx, |shell, _| start_turn_in(shell, id));
+}
+
+pub(super) fn start_turn_in(shell: &mut Shell, id: ThreadId) {
+    let thread = shell.thread_mut(id).expect("the thread exists");
+    thread.entries.push(Entry::Agent(Turn::live()));
 }
 
 fn entry_top(entry: usize, cx: &mut VisualTestContext) -> Pixels {

@@ -3,7 +3,7 @@ use std::thread;
 use std::time::Duration;
 
 use kratos_api_client::{ApiReply, ApiRequest, Client, ClientError, Followed, Incoming};
-use kratos_client::{BenchError, Normalizer, bench_turns};
+use kratos_client::{BenchError, Normalizer, StreamPlan, bench_stream, bench_turns};
 use kratos_protocol::{
     ApprovalId, ContinuationId, DEFAULT_PORT, HOME_VAR, MessageId, QuestionId, Seq, ServerMessage,
     ThreadId, WorkspaceId, engine_home, routes,
@@ -49,6 +49,7 @@ usage: kratos-client [--url <url>] [--normalize] <command>
   request <METHOD> <path> [--header <name:value>]... [--json <body> | --body-bytes <n>]
   socket-send <bytes> [--header <name:value>]...
   bench-turns <fake-control-file>
+  bench-stream <fake-control-file> --thread <id>... [--seconds <n>] [--per-second <n>]
 
 create-thread's --settings sets a thread's model, permission, planMode, and reportFormat (a JSON
 Schema object the final reply must match), such as
@@ -109,7 +110,7 @@ struct Command {
 }
 
 #[rustfmt::skip]
-const COMMANDS: [Command; 35] = [
+const COMMANDS: [Command; 36] = [
     Command { name: "health", positional: 0, options: &[], run: health },
     Command { name: "workspaces", positional: 0, options: &[], run: workspaces },
     Command { name: "create-workspace", positional: 2, options: &[], run: create_workspace },
@@ -155,6 +156,10 @@ const COMMANDS: [Command; 35] = [
     },
     Command { name: "socket-send", positional: 1, options: &["--header"], run: socket_send },
     Command { name: "bench-turns", positional: 1, options: &[], run: turns_bench },
+    Command {
+        name: "bench-stream", positional: 1,
+        options: &["--thread", "--seconds", "--per-second"], run: stream_bench,
+    },
 ];
 
 pub(crate) fn run(arguments: &[String]) -> Result<(), Failure> {
@@ -587,6 +592,26 @@ fn socket_send(session: &mut Session, args: &Args) -> Result<(), Failure> {
 fn turns_bench(session: &mut Session, args: &Args) -> Result<(), Failure> {
     let report = bench_turns(&session.client, std::path::Path::new(&args.positional[0]))?;
     session.print(serde_json::to_value(report).expect("a bench report serializes"));
+    Ok(())
+}
+
+fn stream_bench(session: &mut Session, args: &Args) -> Result<(), Failure> {
+    let threads: Vec<ThreadId> = args
+        .options_named("--thread")
+        .map(|id| ThreadId::new(id.to_owned()))
+        .collect();
+    if threads.is_empty() {
+        return usage("bench-stream needs at least one --thread");
+    }
+    let plan = StreamPlan {
+        lasts: Duration::from_secs(args.number("--seconds")?.unwrap_or(10)),
+        deltas_per_second: args.number("--per-second")?.unwrap_or(60),
+    };
+    let control = std::path::Path::new(&args.positional[0]);
+    let report = bench_stream(&session.client, control, &threads, plan, || {
+        println!("{}", json!({ "streaming": threads.len() }));
+    })?;
+    session.print(serde_json::to_value(report).expect("a stream report serializes"));
     Ok(())
 }
 

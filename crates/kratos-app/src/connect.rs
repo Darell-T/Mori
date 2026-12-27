@@ -455,6 +455,8 @@ fn paint_card(bounds: Bounds<Pixels>, tilt: f32, window: &mut Window) {
         path.rotate(tilt);
         path.translate(bounds.center());
         if let Ok(path) = path.build() {
+            #[cfg(test)]
+            crate::perf::count(crate::perf::Counted::PaintedPath);
             window.paint_path(path, color);
         }
     }

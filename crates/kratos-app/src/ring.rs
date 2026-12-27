@@ -74,6 +74,8 @@ fn stroke_arc(
         );
     }
     if let Ok(path) = path.build() {
+        #[cfg(test)]
+        crate::perf::count(crate::perf::Counted::PaintedPath);
         window.paint_path(path, color);
     }
 }

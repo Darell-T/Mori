@@ -238,6 +238,8 @@ impl NearbyEntries {
     }
 
     fn measured(&self, entry: usize, height: f32) {
+        #[cfg(test)]
+        crate::perf::count(crate::perf::Counted::OffscreenMeasure);
         let mut state = self.state.borrow_mut();
         let Some(known) = state.heights.get_mut(entry) else {
             return;

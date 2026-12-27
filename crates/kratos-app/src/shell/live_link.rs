@@ -270,7 +270,7 @@ impl Shell {
         cx.notify();
     }
 
-    fn follow_live(
+    pub(super) fn follow_live(
         &mut self,
         id: ThreadId,
         followed: async_channel::Receiver<Followed>,

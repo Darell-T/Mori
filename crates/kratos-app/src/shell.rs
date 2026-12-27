@@ -52,6 +52,8 @@ mod on_screen;
 mod own_helpers;
 mod palette;
 mod panes;
+#[cfg(test)]
+mod perf;
 mod planning;
 mod project_settings;
 mod pull_requests;
@@ -860,6 +862,8 @@ impl Focusable for Shell {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        crate::perf::count(crate::perf::Counted::ShellRender);
         self.sync_panes_folder(window, cx);
         self.settle_side_box(window, cx);
         self.panes.panel.keep_to(self.thread_plan());

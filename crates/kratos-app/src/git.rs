@@ -13,6 +13,8 @@ use crate::{
 const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 fn git(folder: &Path, args: &[&str]) -> Result<String, CommandError> {
+    #[cfg(test)]
+    crate::perf::count(crate::perf::Counted::GitProcess);
     run("git", folder, args)
 }
 
@@ -238,6 +240,8 @@ impl Snapshot {
 }
 
 pub(crate) fn snapshot(folder: &Path, scope: Scope) -> Result<Snapshot, CommandError> {
+    #[cfg(test)]
+    crate::perf::count(crate::perf::Counted::GitSnapshot);
     let history = history(folder);
     let status = status(folder, &history)?;
     let diffs = match (scope, &history) {

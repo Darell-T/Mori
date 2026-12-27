@@ -366,6 +366,8 @@ pub(crate) fn lines_changed(lines: Lines) -> Option<Div> {
 }
 
 fn step_line(line: &Line, turn: &Turn, entry: usize, scope: &Scope) -> Div {
+    #[cfg(test)]
+    crate::perf::count(crate::perf::Counted::TurnPart);
     let step = line.first().step;
     let boxes: Vec<Work> = line
         .calls

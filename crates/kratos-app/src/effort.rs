@@ -432,6 +432,8 @@ impl Strand {
             line.line_to(middle + point(px(x), px(self.sway(x, width))));
         }
         if let Ok(line) = line.build() {
+            #[cfg(test)]
+            crate::perf::count(crate::perf::Counted::PaintedPath);
             window.paint_path(line, color);
         }
     }
