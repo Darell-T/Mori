@@ -463,14 +463,28 @@ mod tests {
         cx.deactivate_window();
         finish(&shell, 0, cx);
         finish(&shell, 1, cx);
-        assert_eq!(pills(cx), 1);
+        assert_eq!(pills(cx), usize::from(cfg!(windows)));
         shell.read_with(cx, |shell, cx| {
-            let pill = shell.notices.pills[0].read(cx).expect("the pill");
-            assert_eq!(pill.notice.who, "2 chats");
-            assert_eq!(pill.notice.what, "finished in Kratos");
+            let notice = if cfg!(windows) {
+                shell.notices.pills[0]
+                    .read(cx)
+                    .expect("the pill")
+                    .notice
+                    .clone()
+            } else {
+                assert_eq!(shell.notices.on_desktop.told.len(), 1);
+                shell
+                    .notice(&shell.notices.on_desktop.told[0])
+                    .expect("the notice")
+                    .outside_kratos()
+            };
+            assert_eq!(notice.who, "2 chats");
+            assert_eq!(notice.what, "finished in Kratos");
         });
-        wait(ON_DESKTOP_FOR, cx);
-        assert_eq!(pills(cx), 0);
+        if cfg!(windows) {
+            wait(ON_DESKTOP_FOR, cx);
+            assert_eq!(pills(cx), 0);
+        }
     }
 
     #[gpui::test]
@@ -534,7 +548,7 @@ mod tests {
         let (shell, cx) = open_chats(cx);
         cx.deactivate_window();
         finish(&shell, 1, cx);
-        assert_eq!(pills(cx), 1);
+        assert_eq!(pills(cx), usize::from(cfg!(windows)));
         assert!(cx.simulate_close());
         cx.run_until_parked();
         assert!(cx.windows().len() <= 1, "only the closing window is left");
@@ -545,9 +559,15 @@ mod tests {
         let (shell, cx) = open_chats(cx);
         cx.deactivate_window();
         finish(&shell, 1, cx);
-        assert_eq!(pills(cx), 1);
+        assert_eq!(pills(cx), usize::from(cfg!(windows)));
+        shell.read_with(cx, |shell, _| {
+            assert!(!shell.notices.on_desktop.told.is_empty());
+        });
         cx.update(|window, _| window.activate_window());
         cx.run_until_parked();
         assert_eq!(pills(cx), 0);
+        shell.read_with(cx, |shell, _| {
+            assert!(shell.notices.on_desktop.told.is_empty());
+        });
     }
 }

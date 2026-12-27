@@ -29,9 +29,17 @@ struct Chat {
 }
 
 fn chat(settings: ThreadSettings, place: PlaceRequest) -> Chat {
+    chat_with(settings, place, RunningEngine::start_with_answering_claude)
+}
+
+fn chat_with(
+    settings: ThreadSettings,
+    place: PlaceRequest,
+    start_engine: impl FnOnce(&std::path::Path) -> RunningEngine,
+) -> Chat {
     let root = TempDir::new().unwrap();
     let repository = new_repository(&root);
-    let engine = RunningEngine::start_with_answering_claude(&root.path().join("kratos"));
+    let engine = start_engine(&root.path().join("kratos"));
     let workspace = workspace_at(&engine, &repository);
     let client = engine.client();
     let parent = client
@@ -459,7 +467,15 @@ fn messaging_an_active_helper_after_its_parent_is_archived_succeeds() {
         .post(&routes::thread_stop(&chat.parent.id), &json!({}))
         .unwrap();
     assert_eq!(stopped.status, 200, "{}", stopped.body);
-    wait_for_turn(&chat.client, &chat.parent, false);
+    let deadline = Instant::now() + WAIT;
+    while !thread_details(&chat.client, &chat.parent).queue.is_empty()
+        || thread_details(&chat.client, &chat.parent)
+            .running_turn
+            .is_some()
+    {
+        assert!(Instant::now() < deadline, "parent never became idle");
+        std::thread::sleep(Duration::from_millis(5));
+    }
 
     let archived = chat
         .client
@@ -717,7 +733,9 @@ fn retrying_a_draft_on_a_helper_reports_the_result_back_to_the_parent() {
 
 #[test]
 fn stopping_a_helper_before_its_turn_starts_marks_it_stopped() {
-    let chat = chat(yolo(), PlaceRequest::ProjectFolder);
+    let chat = chat_with(yolo(), PlaceRequest::ProjectFolder, |home| {
+        RunningEngine::start_with_slow_codex(home, 5_000)
+    });
     let reply = chat.ask_as(
         &chat.parent.id,
         &json!({

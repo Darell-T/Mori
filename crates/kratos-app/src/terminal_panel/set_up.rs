@@ -76,6 +76,7 @@ impl TerminalPanel {
         };
         let prompt = cursor_row(&self.tabs[index].session.borrow());
         if prompt.is_empty() {
+            self.type_soon(index, set_up, cx);
             return;
         }
         let Some(command) = self.command_in(index, set_up) else {

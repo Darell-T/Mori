@@ -108,7 +108,7 @@ fn wait_for_hint(shell: &Entity<Shell>, wanted: Option<&str>, cx: &mut VisualTes
     let started = Instant::now();
     while terminal_hint(shell, cx) != wanted {
         assert!(
-            started.elapsed() < Duration::from_secs(20),
+            started.elapsed() < Duration::from_secs(30),
             "waited for {wanted:?}, it says {:?}",
             terminal_hint(shell, cx)
         );

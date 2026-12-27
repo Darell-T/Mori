@@ -106,7 +106,7 @@ fn a_second_press_on_a_button_closes_its_menu_and_keeps_you_typing(cx: &mut Test
 fn tab_goes_through_the_box_from_top_to_bottom(cx: &mut TestAppContext) {
     let (shell, cx) = open_new_thread(cx);
     let from_attach_to_picker = 2;
-    let from_picker_to_folder = 2;
+    let from_picker_to_folder = if crate::dictation::AVAILABLE { 2 } else { 1 };
     let folder = from_attach_to_picker + from_picker_to_folder;
     for (tabs, button) in [
         (from_attach_to_picker, "model-picker"),

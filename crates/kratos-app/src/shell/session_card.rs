@@ -361,7 +361,7 @@ pub(super) mod tests {
             let review = drawn("review-choice", cx);
             let message_box = drawn("message-box", cx);
             assert!(model.bottom() <= message_box.bottom() && message_box.bottom() <= tray.top());
-            let action = drawn(if AVAILABLE { "dictate" } else { "send" }, cx);
+            let action = drawn(if AVAILABLE { "dictate" } else { "send-dimmed" }, cx);
             assert!(model.right() <= action.left(), "at {width}");
             assert!(action.right() <= message_box.right(), "at {width}");
             assert!(model.size.width > px(150.), "at {width}: {model:?}");

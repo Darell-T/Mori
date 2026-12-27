@@ -100,6 +100,14 @@ impl RunningEngine {
         Self::from_child(home, command.spawn().unwrap())
     }
 
+    pub(crate) fn start_with_slow_codex(home: &Path, delay_ms: u64) -> RunningEngine {
+        let mut command = command(home, "0");
+        command
+            .env_remove("FAKE_CLAUDE_SILENT")
+            .env("FAKE_CODEX_START_DELAY_MS", delay_ms.to_string());
+        Self::from_child(home, command.spawn().unwrap())
+    }
+
     pub(crate) fn start_with_claude(home: &Path, claude_exe: &Path) -> RunningEngine {
         let mut command = command(home, "0");
         command.env("CLAUDE_EXE", claude_exe);
