@@ -6,8 +6,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::Response;
 use kratos_protocol::{
-    Effort, HandOffThread, MessageId, MessageInput, Place, Provider, RequiredText, Seq,
-    ThreadEventBody, ThreadId,
+    HandOffThread, MessageId, MessageInput, Place, RequiredText, Seq, ThreadEventBody, ThreadId,
 };
 use kratos_store::ProviderThread;
 use uuid::Uuid;
@@ -27,63 +26,7 @@ pub(super) async fn hand_off(
 ) -> Result<Response, ApiError> {
     let thread_id = path(id)?;
     let request: HandOffThread = read_json(body).await?;
-    match crate::crews::thread_kind(&state.store, &thread_id).await? {
-        crate::crews::ThreadKind::Crew(member) => {
-            hand_off_crew_role(&state, thread_id, member, request).await
-        }
-        crate::crews::ThreadKind::Normal => hand_off_with_packet(&state, thread_id, request).await,
-    }
-}
-
-fn refuse_what_a_crew_role_cannot_take(request: &HandOffThread) -> Result<(), ApiError> {
-    if request.model.is_none() {
-        return Err(ApiError::conflict("Crew threads must specify a model."));
-    }
-    if request.provider == Provider::Antigravity {
-        return Err(ApiError::conflict(
-            "Antigravity cannot take a role in a crew yet.",
-        ));
-    }
-    if request.effort.is_some() || !request.input.is_empty() {
-        return Err(ApiError::conflict(
-            "A crew thread's handoff takes a provider and a model only.",
-        ));
-    }
-    Ok(())
-}
-
-async fn hand_off_crew_role(
-    state: &ServerState,
-    thread_id: ThreadId,
-    member: kratos_store::CrewMemberRecord,
-    request: HandOffThread,
-) -> Result<Response, ApiError> {
-    refuse_what_a_crew_role_cannot_take(&request)?;
-    let stored = state.active_provider_thread(&thread_id).await?;
-    let kept_effort = stored.settings.effort;
-    let checked = CheckedHandoff::check(state, stored, &request, kept_effort).await?;
-    let HandOffThread {
-        provider, model, ..
-    } = request;
-    let codex_warning = (provider == Provider::Codex).then(|| kratos_store::NewFeedEntry {
-        slot_id: member.slot_id,
-        role: member.role,
-        kind: kratos_protocol::crews::CrewFeedKind::McpIsolationWarning,
-        summary: crate::crews::runner::CODEX_MCP_WARNING.to_owned(),
-    });
-    let run_id = member.run_id;
-    state
-        .hub
-        .write(thread_id.clone(), move |write| {
-            write.hand_off_between_turns(provider, model)?;
-            if let Some(entry) = &codex_warning {
-                write.append_crew_feed(&run_id, entry)?;
-            }
-            Ok(())
-        })
-        .await?;
-    close(checked.source.as_ref(), &thread_id).await?;
-    details(state, thread_id, None).await
+    hand_off_with_packet(&state, thread_id, request).await
 }
 
 async fn hand_off_with_packet(
@@ -92,7 +35,7 @@ async fn hand_off_with_packet(
     request: HandOffThread,
 ) -> Result<Response, ApiError> {
     let stored = state.active_provider_thread(&thread_id).await?;
-    let checked = CheckedHandoff::check(state, stored, &request, request.effort).await?;
+    let checked = CheckedHandoff::check(state, stored, &request).await?;
     let HandOffThread {
         provider,
         model,
@@ -137,7 +80,6 @@ impl<'a> CheckedHandoff<'a> {
         state: &'a ServerState,
         stored: ProviderThread,
         request: &HandOffThread,
-        effort: Option<Effort>,
     ) -> Result<CheckedHandoff<'a>, ApiError> {
         let destination = state.agent_of(request.provider)?;
         destination
@@ -145,7 +87,7 @@ impl<'a> CheckedHandoff<'a> {
                 stored
                     .settings
                     .clone()
-                    .handed_to(request.model.clone(), effort),
+                    .handed_to(request.model.clone(), request.effort),
             )
             .await?;
         let source = state.providers.agent(stored.thread.provider).ok();

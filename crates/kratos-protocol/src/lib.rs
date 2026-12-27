@@ -28,7 +28,6 @@ mod approvals;
 mod cli;
 mod context;
 mod context_limit;
-pub mod crews;
 mod events;
 mod helper_threads;
 mod helpers;

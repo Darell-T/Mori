@@ -22,7 +22,6 @@ use kratos_engine::config::{
     ConfigError, agent_key_from_env, codex_home_from_env, home_from_env, mcp_thread_from_env,
     non_empty_var, port_from_env,
 };
-use kratos_engine::crews::{CrewRunContext, CrewRuns, CrewToolRouter};
 use kratos_engine::hub::Hub;
 use kratos_engine::mcp::{self, McpServer};
 use kratos_engine::providers::antigravity::AntigravitySettings;
@@ -183,16 +182,7 @@ fn run_server(
         )
         .await?;
         providers.search_later_with(search).await;
-        let (worktrees, crew_tools) = (Arc::new(worktrees), Arc::new(CrewToolRouter::new()));
-        let crew_runs = Arc::new(CrewRuns::new(CrewRunContext {
-            kratos_home: home.to_path_buf(),
-            store: store.clone(),
-            hub: hub.clone(),
-            providers: providers.clone(),
-            worktrees: worktrees.clone(),
-            crew_tools: crew_tools.clone(),
-        }));
-        crew_runs.pause_after_restart().await?;
+        let worktrees = Arc::new(worktrees);
         let scheduler = scheduler::start(
             hub.clone(),
             store.clone(),
@@ -212,14 +202,11 @@ fn run_server(
             usage,
             token,
             worktrees,
-            crew_tools,
-            crew_runs,
             chat_stops: server::ChatStops::default(),
         };
         let (sweep_worktrees, sweep_store) = (state.worktrees.clone(), state.store.clone());
         tokio::spawn(async move { sweep_worktrees.sweep(&sweep_store, unfinished).await });
         server::serve(listener, state.clone(), shutdown_signal()).await?;
-        state.crew_runs.stop().await;
         state.providers.shutdown().await;
         Ok(())
     })

@@ -234,7 +234,7 @@ fn is_ready(store: &Store, work: &FinishedWork) -> Result<bool, StoreError> {
 }
 
 fn is_users_own_chat(store: &Store, chat: &ThreadId) -> Result<bool, StoreError> {
-    Ok(store.helper_of(chat)?.is_none() && store.crew_member_by_thread(chat)?.is_none())
+    Ok(store.helper_of(chat)?.is_none())
 }
 
 fn has_nothing_to_do(store: &Store, chat: &ThreadId) -> Result<bool, StoreError> {

@@ -10,7 +10,6 @@ use tokio::sync::{mpsc, oneshot};
 use super::actor::{Actor, AgentEvent, Connected, Done};
 use super::threads::{OpenSession, Session, SessionConfig, ThreadState, Work};
 use super::{AntigravitySettings, NAME, PROVIDER};
-use crate::crews::{ThreadKind, thread_kind};
 use crate::providers::commands::{Reply, forward_frames};
 use crate::providers::queue::QueueHost;
 use crate::providers::{ProviderError, load_stored_thread};
@@ -31,14 +30,6 @@ impl Actor {
             return Ok(());
         }
         let stored = load_stored_thread(&self.store, thread_id, PROVIDER, NAME).await?;
-        if matches!(
-            thread_kind(&self.store, thread_id).await?,
-            ThreadKind::Crew(_)
-        ) {
-            return Err(ProviderError::Unsupported(
-                "Antigravity cannot take a role in a crew yet".into(),
-            ));
-        }
         let lookup = thread_id.clone();
         let context_tokens = self
             .store

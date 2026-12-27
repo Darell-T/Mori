@@ -67,8 +67,7 @@ fn settings_to_build_with(
     if !settings.plan_mode || settings.permission == Permission::AskMe {
         return Ok(None);
     }
-    let has_nothing_else_to_do = store.crew_member_by_thread(thread_id)?.is_none()
-        && store.pending_messages(thread_id)?.is_empty();
+    let has_nothing_else_to_do = store.pending_messages(thread_id)?.is_empty();
     let starts_now = has_nothing_else_to_do && has_a_plan_to_build(store, thread_id, turn_id)?;
     Ok(starts_now.then_some(ThreadSettings {
         plan_mode: false,

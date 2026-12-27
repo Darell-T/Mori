@@ -14,7 +14,6 @@ use kratos_test_runs::{find_test_command, same_command, vanished_tests};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
-use crate::crews::{ThreadKind, thread_kind};
 use crate::hub::Hub;
 use crate::store_thread::StoreThread;
 use crate::test_runs::TestRuns;
@@ -110,9 +109,6 @@ impl WorkProofs {
         turn_id: TurnId,
         mut steps: mpsc::UnboundedReceiver<ThreadEventBody>,
     ) -> Result<(), StoreError> {
-        if thread_kind(&self.store, &thread_id).await? != ThreadKind::Normal {
-            return Ok(());
-        }
         let mut turn = self.begin(thread_id, turn_id).await?;
         while let Some(step) = steps.recv().await {
             match step {

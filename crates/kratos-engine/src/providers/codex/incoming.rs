@@ -205,10 +205,7 @@ impl Actor {
         if let Some(work) = self.turn_work_mut(&thread_id) {
             work.commands.add(&started.item);
         }
-        if self
-            .asks_in_reply(&thread_id, &started.item, &started.turn_id)
-            .is_some()
-        {
+        if asks_in_reply(&started.item, &started.turn_id).is_some() {
             return;
         }
         if talks_with_helper(&started.item) {
@@ -253,8 +250,7 @@ impl Actor {
             self.on_talk_with_helper(&thread_id, &completed).await;
             return;
         }
-        if let Some(question) = self.asks_in_reply(&thread_id, &completed.item, &completed.turn_id)
-        {
+        if let Some(question) = asks_in_reply(&completed.item, &completed.turn_id) {
             let _ = self
                 .write(&thread_id, move |write| write.ask_question(question))
                 .await;
@@ -286,23 +282,6 @@ impl Actor {
                 Ok(())
             })
             .await;
-    }
-
-    fn asks_in_reply(
-        &self,
-        thread_id: &ThreadId,
-        item: &types::ThreadItem,
-        turn_id: &str,
-    ) -> Option<Question> {
-        let thread = self.threads.get(thread_id)?;
-        if thread.kind.is_crew() {
-            return None;
-        }
-        wire::questions_in_reply(
-            QuestionId::new(Uuid::new_v4().to_string()),
-            TurnId::new(turn_id.to_owned()),
-            item,
-        )
     }
 
     async fn on_error(&mut self, key: &ServerKey, error: types::ErrorNotification) {
@@ -346,4 +325,12 @@ impl Actor {
             context,
         );
     }
+}
+
+fn asks_in_reply(item: &types::ThreadItem, turn_id: &str) -> Option<Question> {
+    wire::questions_in_reply(
+        QuestionId::new(Uuid::new_v4().to_string()),
+        TurnId::new(turn_id.to_owned()),
+        item,
+    )
 }

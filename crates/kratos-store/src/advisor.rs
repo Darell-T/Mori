@@ -56,7 +56,7 @@ impl Store {
     }
 
     fn has_chat_advisor_on(&self, chat: &ThreadId) -> Result<bool, StoreError> {
-        if self.crew_member_by_thread(chat)?.is_some() || self.side_chat_of(chat)?.is_some() {
+        if self.side_chat_of(chat)?.is_some() {
             return Ok(false);
         }
         let settings = self.advisor_settings()?;

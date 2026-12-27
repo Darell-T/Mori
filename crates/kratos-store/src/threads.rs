@@ -323,16 +323,6 @@ impl ThreadWrite<'_> {
         }
     }
 
-    pub fn hand_off_between_turns(
-        &mut self,
-        to: Provider,
-        model: Option<RequiredText>,
-    ) -> Result<(), StoreError> {
-        let kept_effort = self.provider_thread()?.settings.effort;
-        self.apply_handoff_switch(to, model, kept_effort)?;
-        Ok(())
-    }
-
     fn apply_handoff_switch(
         &mut self,
         to: Provider,

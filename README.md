@@ -34,7 +34,7 @@ These pictures show real prompts and real answers in a small demo project.
 - **Usage limits.** When a plan runs out, Mori pauses the chat and continues at the reset.
 - **Your own wallpaper** behind it all.
 
-Mori is under active development. Crews, where several agents plan, build and review one change, and opening chats from another computer are planned.
+Mori is under active development. Opening chats from another computer is planned.
 
 ## Requirements
 
@@ -206,7 +206,6 @@ The workspace tests drive fake Codex and Claude Code binaries in `tools/fake-age
 | `crates/kratos-claude-client`  | Typed client for the Claude Code stream-json protocol and explicit CLI updater                               |
 | `crates/kratos-process`        | Child process management that terminates the whole process tree with its owner                               |
 | `crates/kratos-command-safety` | Dangerous-command checks for Bash and PowerShell, based on `openai/codex`                                    |
-| `crates/kratos-crews`          | Crew rules without I/O: run states, contracts, findings, and test results                                    |
 | `crates/kratos-api-client`     | HTTP and WebSocket client shared by `kratos-engine mcp`, `kratos-client`, and integration tests              |
 | `tools/kratos-client`          | Command-line client that drives the engine and prints JSON lines                                             |
 | `crates/kratos-app`           | The desktop app                                                                                              |

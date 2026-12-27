@@ -12,7 +12,6 @@ use super::actor::Reply;
 use super::context::Compacting;
 use super::requests::WaitingRequests;
 use super::todos::TodoList;
-use crate::crews::ThreadKind;
 use crate::providers::changes::ChangesRecorder;
 use crate::providers::restarts::backoff_wait;
 pub(super) use crate::providers::stops::StopId;
@@ -634,7 +633,6 @@ enum TurnKind {
 pub(super) struct ThreadState {
     pub folder: String,
     pub settings: ThreadSettings,
-    pub kind: ThreadKind,
     pub session_record: NativeSession,
     pub session: Session,
     pub epoch: u64,
@@ -646,13 +644,11 @@ impl ThreadState {
     pub(super) fn new(
         folder: String,
         settings: ThreadSettings,
-        kind: ThreadKind,
         session_record: NativeSession,
     ) -> ThreadState {
         ThreadState {
             folder,
             settings,
-            kind,
             session_record,
             session: Session::Closed,
             epoch: 0,

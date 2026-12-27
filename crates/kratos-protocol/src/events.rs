@@ -1,6 +1,5 @@
 use serde::{Deserialize, Serialize};
 
-use crate::crews::CrewMember;
 use crate::{
     AdvisorStatus, AgentItem, Approval, ApprovalDecision, ApprovalId, CappedText, ChatReviewChoice,
     Compaction, ContextUsage, Continuation, Helper, HelperEnd, HelperId, HelperMessageDirection,
@@ -160,36 +159,6 @@ pub enum ThreadEventBody {
         helper_id: HelperId,
         #[serde(flatten)]
         end: HelperEnd,
-    },
-    #[serde(rename = "crew.approvalRequested", rename_all = "camelCase")]
-    CrewApprovalRequested {
-        #[serde(flatten)]
-        member: CrewMember,
-        approval: Box<Approval>,
-    },
-    #[serde(rename = "crew.approvalResolved", rename_all = "camelCase")]
-    CrewApprovalResolved {
-        #[serde(flatten)]
-        member: CrewMember,
-        approval_id: ApprovalId,
-    },
-    #[serde(rename = "crew.questionAsked", rename_all = "camelCase")]
-    CrewQuestionAsked {
-        #[serde(flatten)]
-        member: CrewMember,
-        question: Box<Question>,
-    },
-    #[serde(rename = "crew.questionResolved", rename_all = "camelCase")]
-    CrewQuestionResolved {
-        #[serde(flatten)]
-        member: CrewMember,
-        question_id: QuestionId,
-    },
-    #[serde(rename = "crew.continuationChanged", rename_all = "camelCase")]
-    CrewContinuationChanged {
-        #[serde(flatten)]
-        member: CrewMember,
-        continuation: Box<Continuation>,
     },
 }
 

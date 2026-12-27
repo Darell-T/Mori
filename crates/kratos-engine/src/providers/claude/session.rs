@@ -2,10 +2,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use kratos_claude_client::{
-    BuiltInTools, Launch, McpConfig, SessionId, SessionStart, SettingSource, connect,
-};
-use kratos_protocol::crews::CrewRole;
+use kratos_claude_client::{Launch, McpConfig, SessionId, SessionStart, SettingSource, connect};
 use kratos_protocol::{Provider, ThreadId};
 use tokio::sync::{mpsc, oneshot};
 
@@ -16,23 +13,12 @@ use super::threads::{
 };
 use super::{ClaudeSettings, ProviderError, hooks, permissions, wire};
 
-use crate::crews::{ThreadKind, builder_build_dir, thread_kind};
-
 use crate::providers::commands::forward_frames;
 use crate::providers::load_stored_thread;
 use crate::providers::queue::QueueHost;
 use crate::providers::stops::answer_stops;
 
 const DISALLOWED_TOOLS: [&str; 2] = ["Monitor", "ReportFindings"];
-const CREW_TOOLS: [&str; 7] = [
-    "Bash",
-    "Read",
-    "Edit",
-    "Write",
-    "Glob",
-    "Grep",
-    "AskUserQuestion",
-];
 
 impl Actor {
     pub(super) async fn load(&mut self, thread_id: &ThreadId) -> Result<(), ProviderError> {
@@ -52,10 +38,9 @@ impl Actor {
             Some(stored) => NativeSession::Recorded(stored),
             None => NativeSession::Unrecorded(wire::new_session(thread_id, stored.ended_sessions)),
         };
-        let kind = thread_kind(&self.store, thread_id).await?;
         self.threads.insert(
             thread_id.clone(),
-            ThreadState::new(stored.folder, stored.settings, kind, session),
+            ThreadState::new(stored.folder, stored.settings, session),
         );
         Ok(())
     }
@@ -470,31 +455,9 @@ pub(super) fn fail_all(waiters: Vec<Waiter>, why: &str) {
 
 const COMPACT_WINDOW_VAR: &str = "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
 
-fn chat_environment(
-    settings: &ClaudeSettings,
-    kind: &ThreadKind,
-    config: &SessionConfig,
-) -> impl Iterator<Item = (OsString, OsString)> {
-    let build_folder = match kind {
-        ThreadKind::Crew(member) if member.role == CrewRole::Builder => Some(builder_build_dir(
-            settings.protected.kratos_home(),
-            &member.run_id,
-            &member.slot_id,
-        )),
-        ThreadKind::Crew(_) | ThreadKind::Normal => None,
-    };
-    let compact_window = config
-        .compacts_within
-        .map(|limit| limit.get().to_string().into());
-    [
-        (
-            "CARGO_TARGET_DIR",
-            build_folder.map(PathBuf::into_os_string),
-        ),
-        (COMPACT_WINDOW_VAR, compact_window),
-    ]
-    .into_iter()
-    .filter_map(|(name, value)| Some((name.into(), value?)))
+fn compact_window(config: &SessionConfig) -> Option<(OsString, OsString)> {
+    let limit = config.compacts_within?;
+    Some((COMPACT_WINDOW_VAR.into(), limit.get().to_string().into()))
 }
 
 fn launch(
@@ -523,21 +486,11 @@ fn launch(
     launch.env_set = settings.env_set.clone();
     if let Some(mcp) = &settings.mcp {
         launch.env_set.push(mcp.claude_env(thread_id));
-        launch.mcp_config = match thread.kind {
-            ThreadKind::Normal => McpConfig::Add(mcp.claude_config(thread_id)),
-            ThreadKind::Crew(_) => McpConfig::Only(mcp.claude_crew_config(thread_id)),
-        };
+        launch.mcp_config = McpConfig::Add(mcp.claude_config(thread_id));
     }
-    launch.built_in_tools = match thread.kind {
-        ThreadKind::Normal => BuiltInTools::All,
-        ThreadKind::Crew(_) => BuiltInTools::Only(CREW_TOOLS.map(str::to_owned).to_vec()),
-    };
-    launch.added_instructions =
-        (!thread.kind.is_crew()).then(|| crate::providers::plans::INTRODUCE_PLANS.to_owned());
+    launch.added_instructions = Some(crate::providers::plans::INTRODUCE_PLANS.to_owned());
     launch.disallowed_tools = DISALLOWED_TOOLS.map(str::to_owned).to_vec();
-    launch
-        .env_set
-        .extend(chat_environment(settings, &thread.kind, config));
+    launch.env_set.extend(compact_window(config));
     launch.control_timeout = settings.control_timeout;
     launch.max_line_bytes = settings.max_line_bytes;
     Ok(launch)
@@ -549,9 +502,7 @@ mod tests {
     use crate::mcp::McpServer;
     use crate::providers::ProtectedFolders;
     use crate::server::ClientToken;
-    use kratos_protocol::crews::{CrewRunId, RosterSlotId};
-    use kratos_protocol::{ThreadSettings, Timestamp};
-    use kratos_store::CrewMemberRecord;
+    use kratos_protocol::ThreadSettings;
 
     fn test_settings(kratos_home: PathBuf, claude_home: PathBuf) -> ClaudeSettings {
         ClaudeSettings {
@@ -571,16 +522,6 @@ mod tests {
         }
     }
 
-    fn member(role: CrewRole) -> ThreadKind {
-        ThreadKind::Crew(CrewMemberRecord {
-            run_id: CrewRunId::new("run-1".to_owned()),
-            slot_id: RosterSlotId::new("slot-1".to_owned()),
-            role,
-            thread_id: ThreadId::new("t-1".to_owned()),
-            created_at: Timestamp::try_from("2026-12-20T00:00:00.000Z".to_owned()).unwrap(),
-        })
-    }
-
     #[test]
     fn a_chat_with_its_own_compact_mark_starts_claude_with_it() {
         let root = tempfile::tempdir().unwrap();
@@ -595,7 +536,6 @@ mod tests {
             let mut state = ThreadState::new(
                 root.path().to_string_lossy().into_owned(),
                 thread_settings,
-                ThreadKind::Normal,
                 NativeSession::Unrecorded(wire::new_session(&thread_id, 0)),
             );
             launch(&settings, &thread_id, &mut state, &config)
@@ -614,34 +554,6 @@ mod tests {
     }
 
     #[test]
-    fn crew_threads_load_only_the_tools_a_crew_uses() {
-        let root = tempfile::tempdir().unwrap();
-        let settings = test_settings(root.path().join("kratos"), root.path().join("claude"));
-        let thread_settings = ThreadSettings::default();
-        let config = SessionConfig::of(&thread_settings);
-        let thread_id = ThreadId::new("t-1".to_owned());
-        let tools_for = |kind| {
-            let mut state = ThreadState::new(
-                root.path().to_string_lossy().into_owned(),
-                thread_settings.clone(),
-                kind,
-                NativeSession::Unrecorded(wire::new_session(&thread_id, 0)),
-            );
-            launch(&settings, &thread_id, &mut state, &config)
-                .unwrap()
-                .built_in_tools
-        };
-
-        assert_eq!(tools_for(ThreadKind::Normal), BuiltInTools::All);
-        for role in CrewRole::ALL {
-            assert_eq!(
-                tools_for(member(role)),
-                BuiltInTools::Only(CREW_TOOLS.map(str::to_owned).to_vec())
-            );
-        }
-    }
-
-    #[test]
     fn claude_gets_its_thread_s_key_without_showing_it_on_the_command_line() {
         let root = tempfile::tempdir().unwrap();
         let token = ClientToken::issue(root.path()).unwrap();
@@ -656,72 +568,20 @@ mod tests {
         let thread_id = ThreadId::new("t-1".to_owned());
         let key = token.agent_key(&thread_id);
 
-        for kind in [ThreadKind::Normal, member(CrewRole::Builder)] {
-            let mut state = ThreadState::new(
-                root.path().to_string_lossy().into_owned(),
-                thread_settings.clone(),
-                kind,
-                NativeSession::Unrecorded(wire::new_session(&thread_id, 0)),
-            );
-            let launched = launch(&settings, &thread_id, &mut state, &config).unwrap();
-            assert!(
-                launched
-                    .env_set
-                    .contains(&("KRATOS_AGENT_KEY".into(), key.clone().into()))
-            );
-            let (McpConfig::Add(shown) | McpConfig::Only(shown)) = launched.mcp_config else {
-                panic!("Claude was started without Kratos's tools");
-            };
-            assert!(!shown.contains(&key), "{shown}");
-        }
-    }
-
-    #[test]
-    fn only_builder_claude_threads_get_cargo_target_dir() {
-        let root = tempfile::tempdir().unwrap();
-        let home = root.path().join("kratos");
-        let claude_home = root.path().join("claude");
-        let work = root.path().join("work");
-        std::fs::create_dir_all(&work).unwrap();
-        let settings = test_settings(home.clone(), claude_home);
-        let thread_settings = ThreadSettings::default();
-        let config = SessionConfig::of(&thread_settings);
-        let thread_id = ThreadId::new("t-1".to_owned());
-
-        let mut builder_state = ThreadState::new(
-            work.to_string_lossy().into_owned(),
-            thread_settings.clone(),
-            member(CrewRole::Builder),
+        let mut state = ThreadState::new(
+            root.path().to_string_lossy().into_owned(),
+            thread_settings,
             NativeSession::Unrecorded(wire::new_session(&thread_id, 0)),
         );
-        let launched = launch(&settings, &thread_id, &mut builder_state, &config).unwrap();
-        let expected = builder_build_dir(
-            &home,
-            &CrewRunId::new("run-1".to_owned()),
-            &RosterSlotId::new("slot-1".to_owned()),
+        let launched = launch(&settings, &thread_id, &mut state, &config).unwrap();
+        assert!(
+            launched
+                .env_set
+                .contains(&("KRATOS_AGENT_KEY".into(), key.clone().into()))
         );
-        assert!(launched.env_set.iter().any(|(key, value)| {
-            key == "CARGO_TARGET_DIR" && Path::new(value) == expected.as_path()
-        }));
-
-        for kind in [
-            ThreadKind::Normal,
-            member(CrewRole::Orchestrator),
-            member(CrewRole::Reviewer),
-        ] {
-            let mut state = ThreadState::new(
-                work.to_string_lossy().into_owned(),
-                thread_settings.clone(),
-                kind,
-                NativeSession::Unrecorded(wire::new_session(&thread_id, 0)),
-            );
-            let launched = launch(&settings, &thread_id, &mut state, &config).unwrap();
-            assert!(
-                launched
-                    .env_set
-                    .iter()
-                    .all(|(key, _)| key != "CARGO_TARGET_DIR")
-            );
-        }
+        let McpConfig::Add(shown) = launched.mcp_config else {
+            panic!("Claude was started without Kratos's tools");
+        };
+        assert!(!shown.contains(&key), "{shown}");
     }
 }

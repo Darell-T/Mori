@@ -6,7 +6,6 @@ pub(super) use crate::providers::writes::Destination;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Action {
-    OwnCrewPlan,
     File(Destination),
     Command { flagged: bool },
     Read,
@@ -33,7 +32,7 @@ pub(super) fn decide_under_rule(
     action: Action,
     saved: Option<&SavedToolRule>,
 ) -> Decision {
-    let Some(saved) = saved.filter(|_| action != Action::OwnCrewPlan) else {
+    let Some(saved) = saved else {
         return decide(settings, action);
     };
     let is_allowed_by_name =
@@ -57,7 +56,7 @@ pub(super) fn decide_under_rule(
 pub(super) fn decide(settings: &ThreadSettings, action: Action) -> Decision {
     match action {
         Action::Question => Decision::Question,
-        Action::Free | Action::OwnCrewPlan => Decision::Allow,
+        Action::Free => Decision::Allow,
         Action::Invalid => Decision::Deny,
         _ if settings.runs_without_asking() => Decision::Allow,
         Action::Unchecked => Decision::Ask(AskReason::Unchecked),
@@ -191,12 +190,6 @@ mod tests {
                 blocked.clone(),
             ),
             (Permission::FullAccess, &plain, ToolRule::Block, blocked),
-            (
-                Permission::FullAccess,
-                &Action::OwnCrewPlan,
-                ToolRule::Block,
-                Decision::Allow,
-            ),
         ] {
             let settings = ThreadSettings {
                 permission,

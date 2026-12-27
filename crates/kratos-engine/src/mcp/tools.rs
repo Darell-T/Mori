@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use kratos_api_client::{ApiReply, ClientError};
-use kratos_protocol::crews::{CrewToolOutcome, CrewToolRequest, McpToolCatalog};
 use kratos_protocol::{
     AnswerQuestion, ApprovalDecision, ApprovalId, AskForReview, CreateThread, DecideApproval,
     Effort, ErrorBody, HelperKind, MessageInput, Permission, Provider, QuestionId, RequiredText,
@@ -13,7 +12,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{CREW_INSTRUCTIONS, Call, INSTRUCTIONS, MAX_WAIT_SECONDS, transcript, wait};
+use super::{Call, MAX_WAIT_SECONDS, transcript, wait};
 
 type Answer = Result<Value, String>;
 
@@ -62,25 +61,7 @@ pub(super) fn is_known(name: &str) -> bool {
     TOOLS.iter().any(|tool| tool.name == name)
 }
 
-pub(super) fn list(call: &Call) -> Result<Vec<Value>, String> {
-    let catalog: McpToolCatalog = parse(call.get(routes::CREW_MCP_TOOLS)?)?;
-    match catalog {
-        McpToolCatalog::Normal => Ok(normal_tools()),
-        McpToolCatalog::Crew { tools, .. } => Ok(tools),
-    }
-}
-
-pub(super) fn instructions(call: &Call) -> &'static str {
-    let catalog = call
-        .get(routes::CREW_MCP_TOOLS)
-        .and_then(parse::<McpToolCatalog>);
-    match catalog {
-        Ok(McpToolCatalog::Crew { .. }) => CREW_INSTRUCTIONS,
-        Ok(McpToolCatalog::Normal) | Err(_) => INSTRUCTIONS,
-    }
-}
-
-fn normal_tools() -> Vec<Value> {
+pub(super) fn list() -> Vec<Value> {
     TOOLS
         .iter()
         .map(|tool| {
@@ -100,8 +81,6 @@ pub(super) fn call(call: &Call, ToolCall { name, arguments }: ToolCall) -> Value
     let arguments = arguments.unwrap_or_else(|| json!({}));
     let answer = if let Some(tool) = TOOLS.iter().find(|tool| tool.name == name) {
         (tool.run)(call, arguments)
-    } else if crate::crews::is_crew_tool(&name) {
-        crew_tool(call, name, arguments)
     } else {
         Err(format!("Kratos has no tool named {name}"))
     };
@@ -110,27 +89,6 @@ pub(super) fn call(call: &Call, ToolCall { name, arguments }: ToolCall) -> Value
         Err(refusal) => (refusal, true),
     };
     json!({ "content": [{ "type": "text", "text": text }], "isError": refused })
-}
-
-fn crew_tool(call: &Call, name: String, arguments: Value) -> Answer {
-    let outcome: CrewToolOutcome =
-        parse(call.post(routes::CREW_MCP_CALL, &CrewToolRequest { name, arguments })?)?;
-    match outcome {
-        CrewToolOutcome::Accepted { result } => Ok(result),
-        CrewToolOutcome::RetryMalformed { error } => Err(json!({
-            "status": "retry_malformed",
-            "retriesRemaining": 1,
-            "error": error,
-        })
-        .to_string()),
-        CrewToolOutcome::FailedMalformed { error } => Err(json!({
-            "status": "failed_malformed",
-            "retriesRemaining": 0,
-            "error": error,
-        })
-        .to_string()),
-        CrewToolOutcome::Refused { error } => Err(error),
-    }
 }
 
 #[derive(Deserialize)]

@@ -5,8 +5,7 @@ use kratos_protocol::{
 };
 use rusqlite::{Connection, OptionalExtension as _, params};
 
-use crate::columns::{enum_column, required_column, to_column};
-use crate::crews::seq_column;
+use crate::columns::{enum_column, required_column, seq_column, to_column};
 use crate::events::sql_seq;
 use crate::{Store, StoreError, ThreadWrite};
 

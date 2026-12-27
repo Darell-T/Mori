@@ -24,7 +24,7 @@ pub const MAX_WAIT_SECONDS: u64 = 1800;
 pub const SUBCOMMAND: &str = "mcp";
 
 pub(crate) fn is_kratos_tool(name: &str) -> bool {
-    tools::is_known(name) || crate::crews::is_crew_tool(name)
+    tools::is_known(name)
 }
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -41,8 +41,6 @@ changes files in its own copy of the project. The user has chosen the model of e
 a provider, model or effort only when the user asked for one. You can start several at once. Each \
 helper's result comes to you as a message when it finishes, so do not wait for it or check on it. \
 End your turn when only their results are left.";
-
-const CREW_INSTRUCTIONS: &str = "Tools for your role in the current Kratos crew run.";
 
 #[derive(Clone, Debug)]
 pub struct McpServer {
@@ -75,12 +73,6 @@ impl McpServer {
 
     pub fn claude_config(&self, thread_id: &ThreadId) -> String {
         json!({ "mcpServers": { "kratos": self.claude_launch(thread_id) } }).to_string()
-    }
-
-    pub fn claude_crew_config(&self, thread_id: &ThreadId) -> String {
-        let mut server = self.claude_launch(thread_id);
-        server["alwaysLoad"] = json!(true);
-        json!({ "mcpServers": { "kratos": server } }).to_string()
     }
 
     pub fn claude_env(&self, thread_id: &ThreadId) -> (OsString, OsString) {
@@ -255,13 +247,10 @@ fn answer(call: &Call, request: RpcRequest) -> Value {
             "protocolVersion": params["protocolVersion"].as_str().unwrap_or(PROTOCOL_VERSION),
             "capabilities": { "tools": {} },
             "serverInfo": { "name": "kratos", "version": env!("CARGO_PKG_VERSION") },
-            "instructions": tools::instructions(call),
+            "instructions": INSTRUCTIONS,
         }),
         "ping" => json!({}),
-        "tools/list" => match tools::list(call) {
-            Ok(tools) => json!({ "tools": tools }),
-            Err(error) => return failure(id, INVALID_REQUEST, &error),
-        },
+        "tools/list" => json!({ "tools": tools::list() }),
         "tools/call" => match serde_json::from_value(params) {
             Ok(tool_call) => tools::call(call, tool_call),
             Err(error) => return failure(id, INVALID_PARAMS, &error.to_string()),

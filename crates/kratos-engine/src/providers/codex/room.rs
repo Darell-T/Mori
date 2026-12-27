@@ -1,4 +1,3 @@
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 use kratos_codex_client::{Codex, methods, types};
@@ -8,7 +7,6 @@ use super::ProviderError;
 use super::actor::{Actor, DeferrableCommand, Reply, ServerDone};
 use super::approvals::WaitingRequests;
 use super::connection::launch;
-use super::profiles::CrewSandboxAccess;
 use super::servers::{
     CloseReason, MAX_SERVERS, OutstandingRequest, RunningServer, ServerKey, ServerState,
     TerminalCheck,
@@ -63,20 +61,10 @@ impl Actor {
 
     fn start_server(&mut self, key: &ServerKey) {
         self.servers.begin_start(key);
-        let crew_access = match key {
-            ServerKey::Thread(thread_id) => self.threads.get(thread_id).and_then(|thread| {
-                CrewSandboxAccess::for_thread(
-                    &thread.kind,
-                    Path::new(&thread.folder),
-                    self.settings.protected.kratos_home(),
-                )
-            }),
-            ServerKey::Account => None,
-        };
-        let launch = launch(&self.settings, crew_access.as_ref());
+        let launch = launch(&self.settings);
         let spare = match key {
-            ServerKey::Thread(_) if crew_access.is_none() => self.spare.take(),
-            ServerKey::Thread(_) | ServerKey::Account => None,
+            ServerKey::Thread(_) => self.spare.take(),
+            ServerKey::Account => None,
         };
         self.spawn(key, async move {
             let result = match spare {
@@ -92,7 +80,7 @@ impl Actor {
         match (chat, &mut self.spare) {
             (None, Some(spare)) => spare.keep(),
             (None, None) if has_room => {
-                self.spare = Some(SpareServer::start(launch(&self.settings, None)));
+                self.spare = Some(SpareServer::start(launch(&self.settings)));
             }
             (Some(thread_id), _) if has_room => {
                 self.reconcile.push(thread_id);

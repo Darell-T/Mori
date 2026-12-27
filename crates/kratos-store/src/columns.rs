@@ -1,4 +1,4 @@
-use kratos_protocol::Timestamp;
+use kratos_protocol::{Seq, Timestamp};
 use rusqlite::Row;
 use rusqlite::types::Type;
 use serde::Serialize;
@@ -72,6 +72,13 @@ pub(crate) fn timestamp_column(
     ))
 }
 
+pub(crate) fn seq_column(row: &Row<'_>, index: usize) -> rusqlite::Result<Seq> {
+    let raw: i64 = row.get(index)?;
+    u64::try_from(raw)
+        .map(Seq::new)
+        .map_err(|_| unreadable(index, format!("column seq: invalid sequence {raw}")))
+}
+
 pub(crate) fn to_column<T: Serialize>(value: &T) -> String {
     serde_json::to_string(value).expect("protocol values serialize")
 }
@@ -101,7 +108,6 @@ pub(crate) fn required_column<T: DeserializeOwned>(
 
 #[cfg(test)]
 mod tests {
-    use kratos_protocol::crews::CrewRole;
     use kratos_protocol::{ApprovalDecision, Effort, Ownership, Permission, Provider};
 
     use super::*;
@@ -123,6 +129,5 @@ mod tests {
         reads_back(ApprovalDecision::ALL, ApprovalDecision::as_str);
         reads_back(Ownership::ALL, Ownership::as_str);
         reads_back(Effort::ALL, Effort::as_str);
-        reads_back(CrewRole::ALL, CrewRole::as_str);
     }
 }

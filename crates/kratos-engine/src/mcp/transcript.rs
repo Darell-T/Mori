@@ -31,34 +31,9 @@ fn waiting_line(event: &ThreadEventBody) -> Option<String> {
         ThreadEventBody::ApprovalRequested { approval } => {
             Some(format!("waiting for approval {}", approval.id))
         }
-        ThreadEventBody::CrewApprovalRequested { member, approval } => Some(format!(
-            "crew {} waiting for approval {}",
-            member.role.as_str(),
-            approval.id
-        )),
         ThreadEventBody::QuestionAsked { question } => {
             Some(format!("waiting for an answer to question {}", question.id))
         }
-        ThreadEventBody::CrewQuestionAsked { member, question } => Some(format!(
-            "crew {} waiting for an answer to question {}",
-            member.role.as_str(),
-            question.id
-        )),
-        ThreadEventBody::CrewContinuationChanged {
-            member,
-            continuation,
-        } => match &continuation.state {
-            kratos_protocol::ContinuationState::AwaitingUser { why } => Some(format!(
-                "crew {} usage limit needs user: {why}",
-                member.role.as_str()
-            )),
-            kratos_protocol::ContinuationState::Cancelled { reason } => Some(format!(
-                "crew {} usage limit continuation cancelled: {reason}",
-                member.role.as_str()
-            )),
-            kratos_protocol::ContinuationState::Scheduled
-            | kratos_protocol::ContinuationState::Sent { .. } => None,
-        },
         ThreadEventBody::UserMessage { .. }
         | ThreadEventBody::MessageQueued { .. }
         | ThreadEventBody::MessageStatusChanged { .. }
@@ -88,9 +63,7 @@ fn waiting_line(event: &ThreadEventBody) -> Option<String> {
         | ThreadEventBody::WorkProven { .. }
         | ThreadEventBody::ReviewChanged { .. }
         | ThreadEventBody::ReviewChoiceChanged { .. }
-        | ThreadEventBody::AdvisorChanged { .. }
-        | ThreadEventBody::CrewApprovalResolved { .. }
-        | ThreadEventBody::CrewQuestionResolved { .. } => None,
+        | ThreadEventBody::AdvisorChanged { .. } => None,
     }
 }
 
@@ -216,43 +189,6 @@ mod tests {
         assert_eq!(
             line(&paused).as_deref(),
             Some("paused: usage limit until 2026-10-30T12:00:00.000Z")
-        );
-        let member = kratos_protocol::crews::CrewMember {
-            run_id: kratos_protocol::crews::CrewRunId::new("run-1".to_owned()),
-            role: kratos_protocol::crews::CrewRole::Builder,
-            slot_id: kratos_protocol::crews::RosterSlotId::new("builder".to_owned()),
-            thread_id: kratos_protocol::ThreadId::new("t-1".to_owned()),
-        };
-        let crew_approval = ThreadEventBody::CrewApprovalRequested {
-            member: member.clone(),
-            approval: Box::new(kratos_protocol::Approval {
-                id: kratos_protocol::ApprovalId::new("a-1".to_owned()),
-                turn_id: TurnId::new("turn".to_owned()),
-                item_id: None,
-                request: kratos_protocol::ApprovalRequest::Permissions {
-                    reason: None,
-                    access: kratos_protocol::ExtraAccess::default(),
-                },
-                why: kratos_protocol::AskReason::AskEveryAction,
-            }),
-        };
-        assert_eq!(
-            line(&crew_approval).as_deref(),
-            Some("crew builder waiting for approval a-1")
-        );
-        let crew_question = ThreadEventBody::CrewQuestionAsked {
-            member,
-            question: Box::new(kratos_protocol::Question {
-                id: kratos_protocol::QuestionId::new("q-1".to_owned()),
-                turn_id: TurnId::new("turn".to_owned()),
-                items: Vec::new(),
-                blocking: true,
-                asked_in: kratos_protocol::AskedIn::Request,
-            }),
-        };
-        assert_eq!(
-            line(&crew_question).as_deref(),
-            Some("crew builder waiting for an answer to question q-1")
         );
     }
 
