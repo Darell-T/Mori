@@ -103,6 +103,7 @@ pub(super) async fn archive_thread(
         agent.refuse_while_running(thread_id.clone()).await?;
     }
     let thread = archive_without_helpers(&state, &thread_id).await?;
+    state.test_runs.stop(&thread_id).await;
     if let Some(agent) = &agent {
         agent.close_thread(thread_id).await?;
     }

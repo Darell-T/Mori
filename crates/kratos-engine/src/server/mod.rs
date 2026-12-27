@@ -15,6 +15,7 @@ mod local_only;
 mod private_file;
 mod side_chats;
 mod socket;
+mod test_runs;
 mod threads;
 mod tool_rules;
 mod work;
@@ -37,16 +38,17 @@ use kratos_protocol::routes::{
     AGENTS_GET_READY, APPROVAL, CLAUDE_CLI, CLAUDE_CLI_UPDATE, CONTINUATION_SCHEDULE,
     CREW_CONTRACT_ANSWER, CREW_DISPUTE_RULING, CREW_MCP_CALL, CREW_MCP_TOOLS, CREW_RESUME, EVENTS,
     HEALTH, HELPER_MODELS, HELPERS, MESSAGE, MESSAGE_DISCARD, MESSAGE_RETRY, MESSAGE_STEER, MODELS,
-    QUESTION, THREAD, THREAD_ARCHIVE, THREAD_COMMIT, THREAD_COMPACT, THREAD_CONTEXT, THREAD_DIFF,
-    THREAD_EVENTS, THREAD_HANDOFF, THREAD_MESSAGES, THREAD_PROMOTE, THREAD_PULL_REQUEST,
-    THREAD_RESTORE, THREAD_RESUME, THREAD_SETTINGS, THREAD_SIDE_CHATS, THREAD_SKILLS, THREAD_STOP,
-    THREADS, TOOL_RULES, USAGE, WORKSPACE_WORKTREES, WORKSPACES,
+    PROJECT_TESTS, QUESTION, THREAD, THREAD_ARCHIVE, THREAD_COMMIT, THREAD_COMPACT, THREAD_CONTEXT,
+    THREAD_DIFF, THREAD_EVENTS, THREAD_HANDOFF, THREAD_MESSAGES, THREAD_PROMOTE,
+    THREAD_PULL_REQUEST, THREAD_RESTORE, THREAD_RESUME, THREAD_SETTINGS, THREAD_SIDE_CHATS,
+    THREAD_SKILLS, THREAD_STOP, THREAD_TESTS, THREADS, TOOL_RULES, USAGE, WORKSPACE_TESTS,
+    WORKSPACE_WORKTREES, WORKSPACES,
 };
 use kratos_protocol::{ErrorBody, Health, MessageId, Provider, ThreadId};
 use kratos_store::{ProviderThread, Refusal, StoreError};
 use serde::Serialize;
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::crews::{CrewRunnerError, CrewRuns, CrewToolRouter};
 use crate::hub::Hub;
@@ -54,7 +56,9 @@ use crate::providers::codex::CodexProvider;
 use crate::providers::{Agent, ProviderError, Providers};
 use crate::scheduler::{SchedulerError, SchedulerHandle};
 use crate::store_thread::StoreThread;
+use crate::test_runs::{StartTestsError, TestRuns};
 use crate::usage::UsageTracker;
+use crate::work_proof::WorkProofs;
 use crate::worktrees::{PlaceError, Worktrees};
 
 pub use auth::ClientToken;
@@ -76,6 +80,7 @@ pub struct ServerState {
     pub crew_tools: Arc<CrewToolRouter>,
     pub crew_runs: Arc<CrewRuns>,
     pub chat_stops: ChatStops,
+    pub test_runs: TestRuns,
 }
 
 impl ServerState {
@@ -137,6 +142,16 @@ pub async fn serve(
     state: ServerState,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> io::Result<()> {
+    let test_runs = state.test_runs.clone();
+    let (finished, _) = mpsc::unbounded_channel();
+    let _watching = WorkProofs {
+        hub: state.hub.clone(),
+        store: state.store.clone(),
+        worktrees: state.worktrees.clone(),
+        test_runs: state.test_runs.clone(),
+        finished,
+    }
+    .watch();
     let (draining, drain_started) = oneshot::channel();
     let serving = axum::serve(listener, router(state))
         .with_graceful_shutdown(async move {
@@ -145,13 +160,15 @@ pub async fn serve(
         })
         .into_future();
     tokio::pin!(serving);
-    tokio::select! {
+    let served = tokio::select! {
         result = &mut serving => result,
         _ = drain_started => match tokio::time::timeout(HTTP_DRAIN_TIMEOUT, serving).await {
             Ok(result) => result,
             Err(_) => Ok(()),
         },
-    }
+    };
+    test_runs.stop_all().await;
+    served
 }
 
 fn router(state: ServerState) -> Router {
@@ -257,8 +274,6 @@ fn user_routes() -> Router<ServerState> {
             }),
         )
         .route(AGENTS_GET_READY, post(agents::get_ready))
-        .route(THREAD_CONTEXT, get(agents::context))
-        .route(THREAD_COMPACT, post(agents::compact))
         .route(THREAD_RESUME, post(agents::resume))
         .route(CREW_RESUME, post(crews::resume))
         .route(CREW_CONTRACT_ANSWER, post(crews::answer_contract))
@@ -272,6 +287,16 @@ fn user_routes() -> Router<ServerState> {
         .route(THREAD_COMMIT, post(work::commit))
         .route(THREAD_PULL_REQUEST, post(work::pull_request))
         .route(THREAD_SETTINGS, put(agents::put_settings))
+        .route(
+            THREAD_TESTS,
+            get(test_runs::running)
+                .post(test_runs::start)
+                .delete(test_runs::stop),
+        )
+        .route(PROJECT_TESTS, get(test_runs::of_every_project))
+        .route(WORKSPACE_TESTS, put(test_runs::set_for_project))
+        .route(THREAD_CONTEXT, get(agents::context))
+        .route(THREAD_COMPACT, post(agents::compact))
         .route(THREAD_SKILLS, get(agents::skills))
         .route(
             CONTINUATION_SCHEDULE,
@@ -443,6 +468,17 @@ impl From<CrewRunnerError> for ApiError {
             | CrewRunnerError::Git(_)
             | CrewRunnerError::Protocol(_)
             | CrewRunnerError::TurnFailed(_)) => ApiError::internal(&failed),
+        }
+    }
+}
+
+impl From<StartTestsError> for ApiError {
+    fn from(error: StartTestsError) -> ApiError {
+        match error {
+            StartTestsError::Store(error) => error.into(),
+            conflict @ (StartTestsError::AlreadyRunning
+            | StartTestsError::NoCommand
+            | StartTestsError::NoWorkYet) => ApiError::conflict(conflict.to_string()),
         }
     }
 }

@@ -32,6 +32,7 @@ use kratos_engine::providers::{AgentSearch, FindSettings, Providers};
 use kratos_engine::scheduler;
 use kratos_engine::server::{self, ClientToken, ServerState};
 use kratos_engine::store_thread::{self, StoreThread};
+use kratos_engine::test_runs::TestRuns;
 use kratos_engine::usage::UsageTracker;
 use kratos_engine::worktrees::Worktrees;
 
@@ -201,7 +202,9 @@ fn run_server(
             stops,
         )
         .await?;
+        let test_runs = TestRuns::new(hub.clone(), store.clone(), worktrees.clone());
         let state = ServerState {
+            test_runs,
             hub,
             store,
             providers,

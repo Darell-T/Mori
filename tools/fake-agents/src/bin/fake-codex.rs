@@ -320,6 +320,13 @@ impl Fake {
                 let data = Value::Array(self.background_terminals.clone());
                 self.reply(id, json!({ "data": data }));
             }
+            "thread/backgroundTerminals/terminate" => {
+                let before = self.background_terminals.len();
+                self.background_terminals
+                    .retain(|terminal| terminal["processId"] != params["processId"]);
+                let terminated = self.background_terminals.len() < before;
+                self.reply(id, json!({ "terminated": terminated }));
+            }
             _ => self.fail(id, -32601, &format!("Method not found: {method}")),
         }
     }

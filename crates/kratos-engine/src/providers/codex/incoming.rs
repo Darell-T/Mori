@@ -202,6 +202,9 @@ impl Actor {
                 .file_items
                 .insert(id.clone(), wire::file_changes(changes));
         }
+        if let Some(work) = self.turn_work_mut(&thread_id) {
+            work.commands.add(&started.item);
+        }
         if self
             .asks_in_reply(&thread_id, &started.item, &started.turn_id)
             .is_some()

@@ -682,16 +682,21 @@ impl Actor {
             }
             return;
         };
+        let commands = self
+            .turn_work_mut(thread_id)
+            .map(|work| work.commands.clone())
+            .unwrap_or_default();
         let thread_id = thread_id.clone();
         self.spawn(&ServerKey::Thread(thread_id.clone()), async move {
             let params = types::TurnInterruptParams {
-                thread_id: native_id,
+                thread_id: native_id.clone(),
                 turn_id: turn_id.as_str().to_owned(),
             };
             let result = codex
                 .request_within::<methods::TurnInterrupt>(&params, INTERRUPT_TIMEOUT)
                 .await
                 .map(|_| ());
+            commands.end_after_stop(&codex, &native_id).await;
             TurnDone::Interrupted {
                 thread_id,
                 turn_id,

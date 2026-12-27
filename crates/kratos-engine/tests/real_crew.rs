@@ -215,6 +215,11 @@ impl RealRig {
         .await
         .unwrap();
         let state = ServerState {
+            test_runs: kratos_engine::test_runs::TestRuns::new(
+                hub.clone(),
+                store.clone(),
+                worktrees.clone(),
+            ),
             store: store.clone(),
             hub: hub.clone(),
             providers: providers.clone(),

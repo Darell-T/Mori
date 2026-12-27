@@ -134,6 +134,11 @@ impl Harness {
             crew_tools: std::sync::Arc::new(kratos_engine::crews::CrewToolRouter::new()),
         };
         let state = ServerState {
+            test_runs: kratos_engine::test_runs::TestRuns::new(
+                hub.clone(),
+                store.clone(),
+                ctx.worktrees.clone(),
+            ),
             store,
             hub: hub.clone(),
             providers: ctx.providers.clone(),

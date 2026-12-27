@@ -4,11 +4,11 @@ use std::time::Duration;
 
 use kratos_process::OwnedChild;
 use tokio::io::AsyncReadExt;
-use tokio::process::Command;
 
 use crate::crews::folders::CheckFolder;
 use crate::crews::prompts::{CheckOutcome, CheckReceipt};
 use crate::crews::runner::CrewRunnerError;
+use crate::shell::shell_command;
 
 pub(super) const AUTO_CHECK_TIMEOUT: Duration = Duration::from_secs(600);
 const RECEIPT_PIPE_BYTES: usize = 64 * 1024;
@@ -112,22 +112,6 @@ fn receipt_output(stdout: &[u8], stderr: &[u8]) -> String {
 
 fn last_bytes(bytes: &[u8]) -> &[u8] {
     &bytes[bytes.len().saturating_sub(RECEIPT_PIPE_BYTES)..]
-}
-
-#[cfg(windows)]
-fn shell_command(command: &str) -> Command {
-    let mut c = Command::new("cmd");
-    c.raw_arg("/S")
-        .raw_arg("/C")
-        .raw_arg(format!("\"{command}\""));
-    c
-}
-
-#[cfg(not(windows))]
-fn shell_command(command: &str) -> Command {
-    let mut c = Command::new("sh");
-    c.args(["-c", command]);
-    c
 }
 
 async fn read_pipe<R: tokio::io::AsyncRead + Unpin>(pipe: Option<R>, limit: usize) -> Vec<u8> {

@@ -20,4 +20,5 @@ mod running_engine;
 mod server;
 mod side_chats;
 mod startup;
+mod test_runs;
 mod thread_places;

@@ -16,6 +16,7 @@ mod sandbox;
 mod servers;
 mod settings;
 mod spare;
+mod started_commands;
 mod threads;
 mod turns;
 mod wire;

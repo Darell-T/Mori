@@ -25,6 +25,7 @@ use crate::helper_threads::WorkGiver;
 use crate::providers::claude::ClaudeProvider;
 use crate::providers::{Agent, MAX_PENDING_MESSAGES, Sent};
 use crate::scheduler::SchedulerHandle;
+use crate::test_runs::with_test_news;
 
 const USAGE_REFRESH_WAIT: Duration = Duration::from_secs(10);
 
@@ -51,7 +52,7 @@ pub(super) async fn post_message(
     let agent = state.agent_of(target_thread.thread.provider)?;
     let origin = actor.authorize_target_thread(&target_thread)?;
     let giving = ChatGivingWork::by_agent(&state, &actor)?;
-    let message = read_json(body).await?;
+    let message = read_message(&state, &thread_id, &origin, body).await?;
     let sent = send_and_follow(&state, &agent, &thread_id, message, origin).await?;
     let kept = match giving {
         Some(giving) => {
@@ -62,6 +63,20 @@ pub(super) async fn post_message(
         None => sent,
     };
     Ok(sent_reply(kept))
+}
+
+async fn read_message(
+    state: &ServerState,
+    thread_id: &ThreadId,
+    origin: &MessageOrigin,
+    body: Body,
+) -> Result<SendMessage, ApiError> {
+    let mut message: SendMessage = read_json(body).await?;
+    let message_id = message.message_id.get_or_insert_with(new_message_id);
+    if *origin == MessageOrigin::User {
+        message.input = with_test_news(&state.store, thread_id, message_id, message.input).await?;
+    }
+    Ok(message)
 }
 
 async fn send_and_follow(

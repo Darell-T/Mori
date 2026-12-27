@@ -12,6 +12,7 @@ use super::approvals::WaitingRequests;
 use super::compact::{ContextWatch, TurnPurpose};
 use super::profiles::Profile;
 use super::recovery::{EndingTurn, RecordedTurnEnd, SettlingTurn};
+use super::started_commands::StartedCommands;
 use crate::crews::ThreadKind;
 use crate::providers::changes::ChangesRecorder;
 use crate::providers::stops::{StopRequest, answer_stops};
@@ -288,6 +289,7 @@ pub(super) struct TurnWork {
     pub last_reply: Option<String>,
     pub thinking: ThinkingSummary,
     pub output: CommandOutput,
+    pub commands: StartedCommands,
     pub requests: WaitingRequests,
 }
 

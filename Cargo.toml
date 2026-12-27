@@ -23,6 +23,7 @@ kratos-crews = { path = "crates/kratos-crews" }
 kratos-process = { path = "crates/kratos-process" }
 kratos-protocol = { path = "crates/kratos-protocol" }
 kratos-store = { path = "crates/kratos-store" }
+kratos-test-runs = { path = "crates/kratos-test-runs" }
 
 # The client token's 256 random bits. The version uuid already uses.
 getrandom = "0.4.3"

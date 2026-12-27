@@ -60,6 +60,11 @@ impl TestServer {
             crew_tools: crew_tools.clone(),
         };
         let state = ServerState {
+            test_runs: kratos_engine::test_runs::TestRuns::new(
+                ctx.hub.clone(),
+                store.clone(),
+                ctx.worktrees.clone(),
+            ),
             store: store.clone(),
             hub: ctx.hub.clone(),
             providers: ctx.providers.clone(),

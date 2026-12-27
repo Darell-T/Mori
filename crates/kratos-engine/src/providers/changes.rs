@@ -1,6 +1,7 @@
 use kratos_protocol::{
     AgentItem, CappedText, EditActivity, FileChangeKind, ItemStatus, TestReport, TurnChanges,
 };
+use kratos_test_runs::{CommandKind, read_command, read_report};
 
 pub(crate) const OUTPUT_BYTES: usize = 16 * 1024;
 pub(super) const DIFF_BYTES: usize = 32 * 1024;
@@ -9,8 +10,14 @@ pub(super) fn kept_output(output: &str) -> CappedText {
     CappedText::keeping_both_ends(output, OUTPUT_BYTES)
 }
 
-pub(super) fn tests_in(_: &str, _: &str) -> Option<TestReport> {
-    None
+pub(super) fn tests_in(command: &str, output: &str) -> Option<TestReport> {
+    match read_command(command) {
+        CommandKind::NotATest => None,
+        CommandKind::RunsTests
+        | CommandKind::ShowsResultOnlyInOutput
+        | CommandKind::HidesTestResult
+        | CommandKind::MayRunTests => read_report(output),
+    }
 }
 
 #[derive(Clone, Debug, Default)]
