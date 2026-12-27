@@ -1,79 +1,83 @@
-use std::{path::Path, time::Duration};
+use std::path::{Path, PathBuf};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, AppContext, Context, Div, Entity, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, Pixels, Point, SharedString, Size, Styled, Task, Window, div,
-    px, size,
+    AnyElement, App, AppContext, Context, Div, Entity, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, ParentElement, Pixels, Point, SharedString, Size,
+    StatefulInteractiveElement, Styled, Window, div, px, size,
 };
-use gpui_base::input::{InputEvent, TextareaState};
 
-use super::Shell;
+use super::{
+    Shell,
+    git_link::{ChangesView, OpenDiff, Undo},
+};
 use crate::{
-    code::CodeStyle,
-    diff::Diff,
+    code::{CodeStyle, Columns},
+    diff::{self, Diff, Review, Shape},
     file_link::{FileLink, ProjectFileLinks},
+    files_tab::{self, FileView},
     git_tab::{GitEvent, GitTab},
     motion::{Glide, Presence},
+    open_in::OpenIn,
+    project_search::ProjectSearch,
     saved::Saved,
-    search::{self, Results},
     session::{self, Section},
-    sheet::{self, Contents, OpenIn, Searched, Side, View, sheet},
+    side_panel::{self, PanelAct, PanelSize, PanelTab, SidePanel, Views},
     sidebar,
     terminal_panel::{self, TerminalEvent, TerminalPanel},
+    theme,
     threads::Place,
-    title_bar, ui,
+    title_bar,
+    ui::{self, text_button},
 };
 
 const PANE_GAP: f32 = 10.;
+const PANE_RADIUS: f32 = 12.;
 const MIN_CONTENT_WIDTH: f32 = 480.;
 const MAX_CONVERSATION_WIDTH: f32 = 768.;
 const RESIZE_HANDLE_WIDTH: f32 = 8.;
-const SEARCH_DEBOUNCE: Duration = Duration::from_millis(160);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum SheetSize {
-    Beside,
-    Full,
-}
+const CHANGES_LIST_NARROWEST: f32 = 170.;
+const CHANGES_LIST_WIDEST: f32 = 240.;
+const CHANGES_LIST_SHARE: f32 = 0.3;
+const CHANGES_NARROW: f32 = 460.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ColumnContent {
-    Sheet(SheetSize),
+    Panel(PanelSize),
     Terminal,
-    Both(SheetSize),
+    Both(PanelSize),
 }
 
 impl ColumnContent {
-    pub(super) fn has_sheet(self) -> bool {
-        matches!(self, Self::Sheet(_) | Self::Both(_))
+    fn has_panel(self) -> bool {
+        matches!(self, Self::Panel(_) | Self::Both(_))
     }
 
-    pub(super) fn has_terminal(self) -> bool {
+    fn has_terminal(self) -> bool {
         matches!(self, Self::Terminal | Self::Both(_))
     }
 
-    fn is_full_sheet(self) -> bool {
+    fn is_full_panel(self) -> bool {
         matches!(
             self,
-            Self::Sheet(SheetSize::Full) | Self::Both(SheetSize::Full)
+            Self::Panel(PanelSize::Full) | Self::Both(PanelSize::Full)
         )
     }
 
     fn unfull(self) -> Self {
         match self {
-            Self::Sheet(_) => Self::Sheet(SheetSize::Beside),
-            Self::Both(_) => Self::Both(SheetSize::Beside),
+            Self::Panel(_) => Self::Panel(PanelSize::Beside),
+            Self::Both(_) => Self::Both(PanelSize::Beside),
             Self::Terminal => Self::Terminal,
         }
     }
 
     fn toggle_full(self) -> Self {
         match self {
-            Self::Sheet(SheetSize::Beside) => Self::Sheet(SheetSize::Full),
-            Self::Sheet(SheetSize::Full) => Self::Sheet(SheetSize::Beside),
-            Self::Both(SheetSize::Beside) => Self::Both(SheetSize::Full),
-            Self::Both(SheetSize::Full) => Self::Both(SheetSize::Beside),
+            Self::Panel(PanelSize::Beside) => Self::Panel(PanelSize::Full),
+            Self::Panel(PanelSize::Full) => Self::Panel(PanelSize::Beside),
+            Self::Both(PanelSize::Beside) => Self::Both(PanelSize::Full),
+            Self::Both(PanelSize::Full) => Self::Both(PanelSize::Beside),
             Self::Terminal => Self::Terminal,
         }
     }
@@ -88,45 +92,45 @@ pub(super) enum RightDock {
 }
 
 impl RightDock {
-    pub(super) fn is_sheet_open(self) -> bool {
-        matches!(self, Self::Column(content) if content.has_sheet())
+    pub(super) fn is_panel_open(self) -> bool {
+        matches!(self, Self::Column(content) if content.has_panel())
     }
 
     pub(super) fn is_terminal_open(self) -> bool {
         matches!(self, Self::Column(content) if content.has_terminal())
     }
 
-    pub(super) fn is_full_sheet(self) -> bool {
-        matches!(self, Self::Column(content) if content.is_full_sheet())
+    pub(super) fn is_full_panel(self) -> bool {
+        matches!(self, Self::Column(content) if content.is_full_panel())
     }
 
-    pub(super) fn open_sheet(&mut self) {
+    pub(super) fn open_panel(&mut self) {
         *self = match *self {
             Self::Closed | Self::SessionCard => {
-                Self::Column(ColumnContent::Sheet(SheetSize::Beside))
+                Self::Column(ColumnContent::Panel(PanelSize::Beside))
             }
             Self::Column(ColumnContent::Terminal) => {
-                Self::Column(ColumnContent::Both(SheetSize::Beside))
+                Self::Column(ColumnContent::Both(PanelSize::Beside))
             }
             Self::Column(content) => Self::Column(content),
         };
     }
 
-    pub(super) fn close_sheet(&mut self) {
+    pub(super) fn close_panel(&mut self) {
         *self = match *self {
             Self::Column(ColumnContent::Both(_)) => Self::Column(ColumnContent::Terminal),
-            Self::Column(ColumnContent::Sheet(_)) => Self::Closed,
+            Self::Column(ColumnContent::Panel(_)) => Self::Closed,
             other => other,
         };
     }
 
-    pub(super) fn unfull_sheet(&mut self) {
+    pub(super) fn unfull_panel(&mut self) {
         if let Self::Column(content) = *self {
             *self = Self::Column(content.unfull());
         }
     }
 
-    pub(super) fn toggle_sheet_full(&mut self) {
+    pub(super) fn toggle_panel_full(&mut self) {
         if let Self::Column(content) = *self {
             *self = Self::Column(content.toggle_full());
         }
@@ -135,14 +139,14 @@ impl RightDock {
     pub(super) fn open_terminal(&mut self) {
         *self = match *self {
             Self::Closed | Self::SessionCard => Self::Column(ColumnContent::Terminal),
-            Self::Column(ColumnContent::Sheet(size)) => Self::Column(ColumnContent::Both(size)),
+            Self::Column(ColumnContent::Panel(size)) => Self::Column(ColumnContent::Both(size)),
             Self::Column(content) => Self::Column(content),
         };
     }
 
     pub(super) fn close_terminal(&mut self) {
         *self = match *self {
-            Self::Column(ColumnContent::Both(size)) => Self::Column(ColumnContent::Sheet(size)),
+            Self::Column(ColumnContent::Both(size)) => Self::Column(ColumnContent::Panel(size)),
             Self::Column(ColumnContent::Terminal) => Self::Closed,
             other => other,
         };
@@ -152,8 +156,7 @@ impl RightDock {
 #[derive(Clone, Copy)]
 enum ResizeTarget {
     Card,
-    SheetColumn,
-    TerminalColumn,
+    ColumnWidth,
     TerminalHeight,
 }
 
@@ -171,44 +174,42 @@ pub(super) enum DragState {
     Active(ResizeDrag),
 }
 
-#[derive(Default)]
-pub(super) enum SearchState {
-    #[default]
-    Idle,
-    Searching {
-        query: String,
-        _task: Task<()>,
-    },
-    Found(Results),
-}
-
-pub(super) struct ProjectSearch {
-    input: Entity<TextareaState>,
-    pub(super) state: SearchState,
-}
-
 pub(super) struct PaneState {
+    pub(super) folder: PathBuf,
+    pub(super) file_links: ProjectFileLinks,
     pub(super) dock: RightDock,
-    pub(super) view: Option<View>,
-    pub(super) side: Side,
+    pub(super) panel: SidePanel,
+    pub(super) file: Option<FileView>,
+    pub(super) changes: ChangesView,
     pub(super) git: Entity<GitTab>,
     pub(super) terminal: Entity<TerminalPanel>,
     pub(super) terminal_height: f32,
     collapsed_sections: Vec<Section>,
     pub(super) card_width: f32,
     pub(super) column_width: f32,
-    pub(super) terminal_width: f32,
+    chat_widths: (f32, f32),
     pub(super) drag: DragState,
     pub(super) open_in: Entity<OpenIn>,
-    pub(super) file_links: ProjectFileLinks,
-    pub(super) search: ProjectSearch,
-    pub(super) sheet_scroll: Glide,
+    pub(super) search: Entity<ProjectSearch>,
+    pub(super) file_scroll: Glide,
     card_motion: Presence,
     column_motion: Presence,
     last_column: ColumnContent,
 }
 
 impl PaneState {
+    fn grab(&mut self, target: ResizeTarget, start_size: f32, at: Point<Pixels>) {
+        let start_pos = match target {
+            ResizeTarget::Card | ResizeTarget::ColumnWidth => at.x,
+            ResizeTarget::TerminalHeight => at.y,
+        };
+        self.drag = DragState::Active(ResizeDrag {
+            target,
+            start_pos,
+            start_size,
+        });
+    }
+
     pub(super) fn new(
         project: &Path,
         saved: &Saved,
@@ -216,17 +217,8 @@ impl PaneState {
         window: &mut Window,
         cx: &mut Context<Shell>,
     ) -> Self {
-        let search_input = cx.new(|cx| ui::textarea((1, 1), "Search files and code", window, cx));
-        cx.subscribe_in(
-            &search_input,
-            window,
-            |shell, _, event: &InputEvent, _, cx| {
-                if matches!(event, InputEvent::Change) {
-                    shell.run_search(cx);
-                }
-            },
-        )
-        .detach();
+        let search = cx.new(|cx| ProjectSearch::new(project, window, cx));
+        cx.observe(&search, |_, _, cx| cx.notify()).detach();
         let terminal = cx.new(|cx| {
             let mut panel = TerminalPanel::new(project.to_path_buf(), code_style, cx);
             if let Some(index) = panel
@@ -242,11 +234,8 @@ impl PaneState {
             &terminal,
             window,
             |shell, _, event: &TerminalEvent, window, cx| match event {
-                TerminalEvent::Empty => shell.hide_terminal(window, cx),
-                TerminalEvent::Open { path, line } => match line {
-                    Some(line) => shell.open_line(path.clone(), *line, cx),
-                    None => shell.open_file(path.clone(), cx),
-                },
+                TerminalEvent::Empty | TerminalEvent::Close => shell.hide_terminal(window, cx),
+                TerminalEvent::Open(link) => shell.open_link(link.clone(), cx),
             },
         )
         .detach();
@@ -255,78 +244,33 @@ impl PaneState {
             shell.show_change(event, cx);
         })
         .detach();
+        cx.observe(&git, |_, _, cx| cx.notify()).detach();
         Self {
+            folder: project.to_path_buf(),
+            file_links: ProjectFileLinks::new(project.to_path_buf()),
             dock: RightDock::Closed,
-            view: None,
-            side: Side::default(),
+            panel: SidePanel::default(),
+            file: None,
+            changes: ChangesView::new(cx.new(|_| OpenIn::new())),
             git,
             terminal,
             terminal_height: saved.layout.terminal_height,
             collapsed_sections: Vec::new(),
             card_width: saved.layout.card_width,
             column_width: saved.layout.column_width,
-            terminal_width: saved.layout.terminal_width,
+            chat_widths: (0., 0.),
             drag: DragState::Idle,
             open_in: cx.new(|_| OpenIn::new()),
-            file_links: ProjectFileLinks::new(project.to_path_buf()),
-            search: ProjectSearch {
-                input: search_input,
-                state: SearchState::Idle,
-            },
-            sheet_scroll: Glide::new(),
+            search,
+            file_scroll: Glide::new(),
             card_motion: Presence::new(false),
             column_motion: Presence::new(false),
-            last_column: ColumnContent::Sheet(SheetSize::Beside),
+            last_column: ColumnContent::Panel(PanelSize::Beside),
         }
     }
 }
 
 impl Shell {
-    fn search_state(&self) -> Searched<'_> {
-        match &self.panes.search.state {
-            SearchState::Idle => Searched::Idle,
-            SearchState::Searching { .. } => Searched::Searching,
-            SearchState::Found(results) => Searched::Found(results),
-        }
-    }
-
-    fn run_search(&mut self, cx: &mut Context<Self>) {
-        let query = self.panes.search.input.read(cx).value().trim().to_owned();
-        if query.is_empty() {
-            self.panes.search.state = SearchState::Idle;
-            cx.notify();
-            return;
-        }
-        let expected_root = self.project.clone();
-        let root = expected_root.clone();
-        let search_query = query.clone();
-        let task = cx.spawn(async move |shell, cx| {
-            cx.background_executor().timer(SEARCH_DEBOUNCE).await;
-            let (results_query, found) = cx
-                .background_executor()
-                .spawn(async move {
-                    let found = search::search(&root, &search_query);
-                    (search_query, found)
-                })
-                .await;
-            shell
-                .update(cx, |shell, cx| {
-                    let still_current = shell.project == expected_root
-                        && matches!(
-                            &shell.panes.search.state,
-                            SearchState::Searching { query, .. } if *query == results_query
-                        );
-                    if still_current {
-                        shell.panes.search.state = SearchState::Found(found);
-                        cx.notify();
-                    }
-                })
-                .ok();
-        });
-        self.panes.search.state = SearchState::Searching { query, _task: task };
-        cx.notify();
-    }
-
     pub(super) fn open_link(&mut self, link: FileLink, cx: &mut Context<Self>) {
         match link.line {
             Some(line) => self.open_line(link.path, line, cx),
@@ -338,30 +282,30 @@ impl Shell {
         self.open_at(path, Some(line), cx);
         let top_line = line.saturating_sub(6) as f32;
         self.panes
-            .sheet_scroll
+            .file_scroll
             .jump_to(top_line * self.code_style.line_height());
     }
 
     pub(super) fn open_file(&mut self, path: SharedString, cx: &mut Context<Self>) {
         self.open_at(path, None, cx);
-        self.panes.sheet_scroll.jump_to(0.);
+        self.panes.file_scroll.jump_to(0.);
     }
 
     fn open_at(&mut self, path: SharedString, line: Option<u32>, cx: &mut Context<Self>) {
-        let view = View::open(path.clone(), None, line, &self.project);
-        let target = self.project.join(path.as_ref());
-        let target_line = view.line();
+        let file = FileView::open(path.clone(), line, &self.panes.folder);
+        let target = self.panes.folder.join(path.as_ref());
+        let target_line = file.line();
         self.panes
             .open_in
             .update(cx, |open_in, _| open_in.aim(target, target_line));
         self.tree.reveal(&path);
-        self.panes.view = Some(view);
-        self.panes.dock.open_sheet();
+        self.panes.file = Some(file);
+        self.show_tab(PanelTab::Files);
         cx.notify();
     }
 
-    fn sheet_actions(cx: &Context<Self>) -> sheet::Actions {
-        sheet::Actions {
+    fn file_actions(cx: &Context<Self>) -> files_tab::Actions {
+        files_tab::Actions {
             open: Self::callback(cx, |shell, path, _, cx| shell.open_file(path, cx)),
             open_line: Self::callback2(cx, |shell, path, line, _, cx| {
                 shell.open_line(path, line, cx);
@@ -370,37 +314,44 @@ impl Shell {
                 shell.tree.toggle(&path);
                 cx.notify();
             }),
-            close: Self::action(cx, |shell, _, _| shell.panes.dock.close_sheet()),
-            full_screen: Self::action(cx, |shell, _, _| shell.panes.dock.toggle_sheet_full()),
             pick: Self::callback2(cx, |shell, line, extend, _, cx| {
-                if let Some(view) = shell.panes.view.as_mut() {
-                    view.pick(line, extend);
+                if let Some(file) = shell.panes.file.as_mut() {
+                    file.pick(line, extend);
                 }
-                cx.notify();
-            }),
-            side: Self::callback(cx, |shell, side, _, cx| {
-                shell.panes.side = side;
                 cx.notify();
             }),
             choose_folder: Self::action(cx, |shell, _, cx| shell.choose_folder(cx)),
-            undo: Self::callback(cx, |shell, hunk, _, cx| {
-                if let Some(View::Diff { diff, .. }) = &shell.panes.view {
-                    let diff = diff.clone();
-                    shell
-                        .panes
-                        .git
-                        .update(cx, |git, cx| git.undo(diff, hunk, cx));
-                }
-            }),
             add_to_chat: Self::action(cx, |shell, window, cx| {
-                if let Some(lines) = shell.panes.view.as_mut().and_then(View::take_picked) {
-                    shell.attached_files_mut().push(lines);
-                    shell
-                        .active_input()
-                        .update(cx, |input, cx| input.focus(window, cx));
+                if let Some(lines) = shell.panes.file.as_mut().and_then(FileView::take_picked) {
+                    shell.attach_lines(lines, window, cx);
                 }
             }),
         }
+    }
+
+    pub(super) fn attach_lines(
+        &mut self,
+        lines: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.attached_files_mut().push(lines);
+        self.active_input()
+            .clone()
+            .update(cx, |input, cx| input.focus(window, cx));
+    }
+
+    pub(super) fn toggle_panel(&mut self) {
+        if self.panes.dock.is_panel_open() {
+            self.panes.dock.close_panel();
+        } else {
+            self.panes.dock.open_panel();
+        }
+    }
+
+    pub(super) fn show_tab(&mut self, tab: PanelTab) {
+        self.panes.panel.show(tab);
+        self.panes.dock.open_panel();
     }
 
     pub(super) fn is_card_visible(&self) -> bool {
@@ -419,7 +370,7 @@ impl Shell {
     }
 
     fn toggle_section(&mut self, section: Section) {
-        crate::ui::toggle_item(&mut self.panes.collapsed_sections, section);
+        ui::toggle_item(&mut self.panes.collapsed_sections, section);
     }
 
     pub(super) fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -452,18 +403,11 @@ impl Shell {
                 let width = drag.start_size + f32::from(drag.start_pos - cursor.x);
                 self.panes.card_width = width.clamp(session::NARROWEST, session::WIDEST);
             }
-            ResizeTarget::SheetColumn => {
+            ResizeTarget::ColumnWidth => {
                 let width = drag.start_size + f32::from(drag.start_pos - cursor.x);
-                self.panes.dock.unfull_sheet();
+                self.panes.dock.unfull_panel();
                 self.panes.column_width =
-                    width.clamp(sheet::NARROWEST, max_width.max(sheet::NARROWEST));
-            }
-            ResizeTarget::TerminalColumn => {
-                let width = drag.start_size + f32::from(drag.start_pos - cursor.x);
-                self.panes.terminal_width = width.clamp(
-                    terminal_panel::NARROWEST,
-                    max_width.max(terminal_panel::NARROWEST),
-                );
+                    width.clamp(side_panel::NARROWEST, max_width.max(side_panel::NARROWEST));
             }
             ResizeTarget::TerminalHeight => {
                 let height = drag.start_size + f32::from(drag.start_pos - cursor.y);
@@ -476,132 +420,340 @@ impl Shell {
         }
     }
 
-    fn resize_handle(
+    fn start_resize(
         target: ResizeTarget,
         start_size: f32,
         cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let (id, is_row) = match target {
-            ResizeTarget::Card => ("card-edge", false),
-            ResizeTarget::SheetColumn | ResizeTarget::TerminalColumn => ("column-edge", false),
-            ResizeTarget::TerminalHeight => ("terminal-edge", true),
-        };
-        let strip = if is_row {
-            div()
-                .id(id)
-                .h(px(PANE_GAP))
-                .w_full()
-                .flex_none()
-                .cursor_row_resize()
-        } else {
-            div()
-                .id(id)
-                .w(px(RESIZE_HANDLE_WIDTH))
-                .flex_none()
-                .cursor_col_resize()
-        };
-        strip.on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |shell, event: &MouseDownEvent, _, cx| {
-                let start_pos = if is_row {
-                    event.position.y
-                } else {
-                    event.position.x
-                };
-                shell.panes.drag = DragState::Active(ResizeDrag {
-                    target,
-                    start_pos,
-                    start_size,
-                });
-                cx.stop_propagation();
-            }),
-        )
+    ) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
+        cx.listener(move |shell, event: &MouseDownEvent, _, cx| {
+            shell.panes.grab(target, start_size, event.position);
+            cx.stop_propagation();
+        })
     }
 
-    fn anchored_pane(
-        target: ResizeTarget,
-        width: f32,
-        target_right: f32,
-        progress: f32,
-        content: impl IntoElement,
-        cx: &Context<Self>,
-    ) -> Div {
-        div()
-            .occlude()
-            .absolute()
-            .opacity(progress)
-            .right(px(target_right - 24. * (1. - progress)))
-            .w(px(width + RESIZE_HANDLE_WIDTH))
+    fn changes_view(&self, width: f32, cx: &Context<Self>) -> AnyElement {
+        let list = self.panes.git.clone();
+        let Some(open) = self.panes.changes.open.as_ref() else {
+            return div()
+                .size_full()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(list)
+                .into_any_element();
+        };
+        let is_narrow = width < CHANGES_NARROW;
+        let list_side = div()
             .flex()
-            .child(Self::resize_handle(target, width, cx))
-            .child(div().flex_1().min_w_0().flex().flex_col().child(content))
+            .flex_none()
+            .flex_col()
+            .border_color(theme::divider());
+        div()
+            .size_full()
+            .min_h_0()
+            .flex()
+            .map(|tab| {
+                if is_narrow {
+                    tab.flex_col()
+                        .child(list_side.h(gpui::relative(0.4)).border_b_1().child(list))
+                } else {
+                    let list_width = (width * CHANGES_LIST_SHARE)
+                        .clamp(CHANGES_LIST_NARROWEST, CHANGES_LIST_WIDEST);
+                    tab.child(list_side.w(px(list_width)).border_r_1().child(list))
+                }
+            })
+            .child(self.diff_pane(open, cx))
+            .into_any_element()
+    }
+
+    fn diff_pane(&self, open: &OpenDiff, cx: &Context<Self>) -> Div {
+        let shape = self.panes.changes.shape;
+        let shown = open.shown();
+        let undo = (open.undo == Undo::Offered).then(|| {
+            Self::callback(cx, |shell, hunk, _, cx| {
+                if let Some(open) = &shell.panes.changes.open {
+                    let diff = open.diff.clone();
+                    shell
+                        .panes
+                        .git
+                        .update(cx, |git, cx| git.undo(diff, hunk, cx));
+                }
+            })
+        });
+        let mut under = |_| Vec::new();
+        let review = Review {
+            picked: open.picked(),
+            pick: Self::callback2(cx, |shell, line, extend, _, cx| {
+                if let Some(open) = shell.panes.changes.open.as_mut() {
+                    open.pick(line, extend);
+                }
+                cx.notify();
+            }),
+            undo,
+            show_more: Self::callback(cx, |shell, gap, _, cx| {
+                if let Some(open) = shell.panes.changes.open.as_mut() {
+                    open.show_more(gap);
+                }
+                cx.notify();
+            }),
+            file_length: open.file_length(),
+            under: &mut under,
+        };
+        let scroll = &self.panes.changes.scroll;
+        let content = match shape {
+            Shape::Unified => scroll
+                .over(diff::unified(&shown, &self.code_style, review).scrolling(&scroll.handle)),
+            Shape::SideBySide => {
+                let sides = diff::side_by_side(&shown, &self.code_style, review);
+                scroll.over(Columns::beside(sides.old, sides.new, &scroll.handle))
+            }
+        };
+        div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(self.diff_header(open, shape, cx))
+            .child(content)
+    }
+
+    fn diff_header(&self, open: &OpenDiff, shape: Shape, cx: &Context<Self>) -> Div {
+        let shape_button = |id: &'static str, label: &'static str, target: Shape| {
+            let active = shape == target;
+            div()
+                .id(id)
+                .h(px(24.))
+                .px(px(8.))
+                .flex()
+                .items_center()
+                .rounded(px(6.))
+                .text_size(px(12.))
+                .cursor_pointer()
+                .map(|button| {
+                    if active {
+                        button.bg(theme::on_glass()).text_color(theme::text())
+                    } else {
+                        button.text_color(theme::text_muted())
+                    }
+                })
+                .hover(|style| style.bg(theme::hover()).text_color(theme::text()))
+                .on_click(cx.listener(move |shell, _, _, cx| {
+                    shell.panes.changes.shape = target;
+                    cx.notify();
+                }))
+                .child(label)
+        };
+        let add_to_chat = open.picked().map(|_| {
+            text_button("add-diff-to-chat", "Add to chat").on_click(cx.listener(
+                |shell, _, window, cx| {
+                    if let Some(lines) = shell
+                        .panes
+                        .changes
+                        .open
+                        .as_mut()
+                        .and_then(OpenDiff::take_picked)
+                    {
+                        shell.attach_lines(lines, window, cx);
+                    }
+                },
+            ))
+        });
+        div()
+            .h(px(36.))
+            .flex_none()
+            .px(px(12.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .border_b_1()
+            .border_color(theme::divider())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.5))
+                    .text_color(theme::text())
+                    .child(SharedString::from(open.diff.path.as_ref().to_owned())),
+            )
+            .child(diff::counts(&open.diff))
+            .children(add_to_chat)
+            .child(shape_button("diff-unified", "Unified", Shape::Unified))
+            .child(shape_button("diff-split", "Split", Shape::SideBySide))
+            .child(self.panes.changes.open_in.clone())
+    }
+
+    fn panel_view(&self, tab: PanelTab, width: f32, cx: &Context<Self>) -> AnyElement {
+        match tab {
+            PanelTab::Changes => self.changes_view(width, cx),
+            PanelTab::Files => {
+                let git = self.panes.git.read(cx);
+                files_tab::files_tab(
+                    &files_tab::Contents {
+                        view: self.panes.file.as_ref(),
+                        rows: self.tree.rows(),
+                        change_to: &|path| git.counts_of(path),
+                        search: self.panes.search.read(cx),
+                        scroll: &self.panes.file_scroll,
+                        open_in: self.panes.open_in.clone(),
+                        width,
+                    },
+                    &self.code_style,
+                    &Self::file_actions(cx),
+                )
+                .into_any_element()
+            }
+        }
+    }
+
+    fn side_panel(&self, width: f32, content: ColumnContent, cx: &Context<Self>) -> Div {
+        let panel = self.panes.panel;
+        let second = panel.second();
+        let view_width = if second.is_some() { width / 2. } else { width };
+        let header = side_panel::Header {
+            panel,
+            changed: self.panes.git.read(cx).count().unwrap_or(0),
+            size: if content.is_full_panel() {
+                PanelSize::Full
+            } else {
+                PanelSize::Beside
+            },
+            width,
+        };
+        let actions = side_panel::Actions {
+            act: Self::callback(cx, |shell, act, _, cx| {
+                shell.panes.panel.act(act);
+                cx.notify();
+            }),
+            toggle_full: Self::action(cx, |shell, _, _| {
+                shell.panes.panel.act(PanelAct::CloseTools);
+                shell.panes.dock.toggle_panel_full();
+            }),
+            close: Self::action(cx, |shell, _, _| shell.panes.dock.close_panel()),
+        };
+        div()
+            .debug_selector(|| "side-panel".to_owned())
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(side_panel::header(&header, actions))
+            .child(side_panel::body(
+                self.panel_view(panel.tab, view_width, cx),
+                second.map(|tab| self.panel_view(tab, view_width, cx)),
+            ))
+    }
+
+    fn terminal(&self, content: ColumnContent, cx: &Context<Self>) -> Div {
+        let height = self.panes.terminal_height;
+        let terminal = div().debug_selector(|| "terminal".to_owned());
+        if !content.has_panel() {
+            return terminal
+                .flex_1()
+                .min_h_0()
+                .child(self.panes.terminal.clone());
+        }
+        terminal
+            .relative()
+            .h(px(height))
+            .flex_none()
+            .border_t_1()
+            .border_color(theme::divider())
+            .child(self.panes.terminal.clone())
+            .child(
+                div()
+                    .id("terminal-edge")
+                    .debug_selector(|| "terminal-edge".to_owned())
+                    .occlude()
+                    .absolute()
+                    .top(px(-RESIZE_HANDLE_WIDTH / 2.))
+                    .left_0()
+                    .w_full()
+                    .h(px(RESIZE_HANDLE_WIDTH))
+                    .cursor_row_resize()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        Self::start_resize(ResizeTarget::TerminalHeight, height, cx),
+                    ),
+            )
     }
 
     fn right_column(
         &self,
         width: f32,
         progress: f32,
-        panes: ColumnContent,
-        changes: &[&'static Diff],
+        content: ColumnContent,
         cx: &Context<Self>,
     ) -> Div {
-        let has_sheet = panes.has_sheet();
-        let has_terminal = panes.has_terminal();
-        let sheet_view = has_sheet.then(|| {
-            div().flex_1().min_h_0().child(sheet(
-                Contents {
-                    side: self.panes.side,
-                    git: &self.panes.git,
-                    changed: self.panes.git.read(cx).count(),
-                    view: self.panes.view.as_ref(),
-                    rows: self.tree.rows(),
-                    changes,
-                    search: &self.panes.search.input,
-                    search_state: self.search_state(),
-                    scroll: &self.panes.sheet_scroll,
-                    width,
-                    full: panes.is_full_sheet(),
-                },
-                self.panes.open_in.clone(),
-                &self.code_style,
-                &Self::sheet_actions(cx),
-            ))
-        });
-        let terminal_view = has_terminal.then(|| {
-            let container = if has_sheet {
-                div().h(px(self.panes.terminal_height)).flex_none()
-            } else {
-                div().flex_1().min_h_0()
-            };
-            container.child(self.panes.terminal.clone())
-        });
-        let column_target = if has_sheet {
-            ResizeTarget::SheetColumn
-        } else {
-            ResizeTarget::TerminalColumn
-        };
-        Self::anchored_pane(
-            column_target,
-            width,
-            PANE_GAP,
-            progress,
-            div()
-                .size_full()
-                .flex()
-                .flex_col()
-                .children(sheet_view)
-                .when(matches!(panes, ColumnContent::Both(_)), |column| {
-                    column.child(Self::resize_handle(
-                        ResizeTarget::TerminalHeight,
-                        self.panes.terminal_height,
-                        cx,
-                    ))
-                })
-                .children(terminal_view),
-            cx,
+        let frame = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .rounded(px(PANE_RADIUS))
+            .border_1()
+            .border_color(theme::ink(0.1))
+            .bg(theme::surface(1.))
+            .overflow_hidden()
+            .when(content.has_panel(), |frame| {
+                frame.child(self.side_panel(width, content, cx))
+            })
+            .when(content.has_terminal(), |frame| {
+                frame.child(self.terminal(content, cx))
+            });
+        div()
+            .occlude()
+            .absolute()
+            .top(px(PANE_GAP))
+            .bottom(px(PANE_GAP))
+            .right(px(PANE_GAP - 24. * (1. - progress)))
+            .w(px(width))
+            .opacity(progress)
+            .child(frame)
+            .child(
+                div()
+                    .id("column-edge")
+                    .debug_selector(|| "column-edge".to_owned())
+                    .occlude()
+                    .absolute()
+                    .top_0()
+                    .left(px(-RESIZE_HANDLE_WIDTH / 2.))
+                    .w(px(RESIZE_HANDLE_WIDTH))
+                    .h_full()
+                    .cursor_col_resize()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        Self::start_resize(ResizeTarget::ColumnWidth, width, cx),
+                    ),
+            )
+    }
+
+    fn narrowest_column(&self, content: ColumnContent) -> f32 {
+        match self.panes.panel.views {
+            Views::Two if content.has_panel() => side_panel::NARROWEST_WITH_TWO_VIEWS,
+            Views::One | Views::Two => side_panel::NARROWEST,
+        }
+    }
+
+    fn width_of(&self, column: ColumnContent, panel_width: f32) -> f32 {
+        let narrowest = self.narrowest_column(column);
+        column_width(
+            panel_width,
+            (self.panes.column_width.max(narrowest), narrowest),
+            column.is_full_panel(),
         )
-        .top(px(PANE_GAP))
-        .bottom(px(PANE_GAP))
+    }
+
+    fn keep_chats_at_end(&mut self, widths: (f32, f32)) {
+        if self.panes.chat_widths == widths {
+            return;
+        }
+        self.panes.chat_widths = widths;
+        if let Some(thread) = self.current()
+            && thread.transcript.is_at_end()
+        {
+            thread.transcript.scroll_to_bottom();
+        }
     }
 
     pub(super) fn lay_out_panes(&mut self, window: &mut Window) -> PaneLayout {
@@ -623,16 +775,12 @@ impl Shell {
         let column_progress = self.panes.column_motion.progress(window);
         let panel_width = f32::from(panel_size(window, self.sidebar_open()).width);
         let last_column = self.panes.last_column;
-        let preferred_and_min = if last_column.has_sheet() {
-            (self.panes.column_width, sheet::NARROWEST)
-        } else {
-            (self.panes.terminal_width, terminal_panel::NARROWEST)
-        };
-        let col_width = column_width(panel_width, preferred_and_min, last_column.is_full_sheet());
+        let col_width = self.width_of(last_column, panel_width);
         let covered_right = ((col_width + PANE_GAP * 2.) * column_progress)
             .max((self.panes.card_width + 24.) * card_progress);
         let (left_inset, right_inset) =
             content_insets(panel_width, max_content_width(self.place()), covered_right);
+        self.keep_chats_at_end((panel_width - left_inset - right_inset, col_width));
         PaneLayout {
             column: Column {
                 shows: last_column,
@@ -650,7 +798,6 @@ impl Shell {
         &mut self,
         content: AnyElement,
         layout: &PaneLayout,
-
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Column {
@@ -678,7 +825,7 @@ impl Shell {
                 container.child(self.session_card(layout.card_shown, &changes, cx))
             })
             .when(*progress > 0., |container| {
-                container.child(self.right_column(*width, *progress, *shows, &changes, cx))
+                container.child(self.right_column(*width, *progress, *shows, cx))
             })
             .into_any_element()
     }
@@ -703,29 +850,50 @@ impl Shell {
     fn session_card(&self, progress: f32, changes: &[&'static Diff], cx: &Context<Self>) -> Div {
         let actions = session::Actions {
             open: Self::callback(cx, |shell, path, _, cx| shell.open_file(path, cx)),
-            view_code: Self::action(cx, |shell, _, _| shell.panes.dock.open_sheet()),
+            view_code: Self::action(cx, |shell, _, _| shell.show_tab(PanelTab::Files)),
             toggle: Self::callback(cx, |shell, section, _, cx| {
                 shell.toggle_section(section);
                 cx.notify();
             }),
         };
-        Self::anchored_pane(
-            ResizeTarget::Card,
-            self.panes.card_width,
-            12.,
-            progress,
-            session::card(
-                &session::Contents {
-                    changes,
-                    context_used: self.current().and_then(|thread| thread.context.fraction()),
-                    hidden: &self.panes.collapsed_sections,
-                    facts: self.session_facts(cx),
-                },
-                &actions,
-            ),
-            cx,
-        )
-        .top(px(12.))
+        let width = self.panes.card_width;
+        div()
+            .occlude()
+            .absolute()
+            .top(px(12.))
+            .opacity(progress)
+            .right(px(12. - 24. * (1. - progress)))
+            .w(px(width + RESIZE_HANDLE_WIDTH))
+            .flex()
+            .child(
+                div()
+                    .id("card-edge")
+                    .w(px(RESIZE_HANDLE_WIDTH))
+                    .flex_none()
+                    .cursor_col_resize()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        Self::start_resize(ResizeTarget::Card, width, cx),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(session::card(
+                        &session::Contents {
+                            changes,
+                            context_used: self
+                                .current()
+                                .and_then(|thread| thread.context.fraction()),
+                            hidden: &self.panes.collapsed_sections,
+                            facts: self.session_facts(cx),
+                        },
+                        &actions,
+                    )),
+            )
     }
 }
 
@@ -826,13 +994,13 @@ mod tests {
     }
 
     #[test]
-    fn pull_request_pages_fill_panel_while_conversation_centers() {
+    fn pull_requests_fill_panel_while_conversation_centers() {
         assert_eq!(
             content_insets(1600., max_content_width(Place::PullRequests), 0.),
             (0., 0.)
         );
         assert_eq!(
-            content_insets(1600., max_content_width(Place::Settings), 0.),
+            content_insets(1600., max_content_width(Place::Thread(1)), 0.),
             (416., 416.)
         );
     }
@@ -847,13 +1015,13 @@ mod tests {
     #[test]
     fn column_fills_panel_when_fullscreen_or_too_narrow_beside_conversation() {
         let panel_width = 1600.;
-        let preferred = (700., sheet::NARROWEST);
+        let preferred = (700., side_panel::NARROWEST);
         assert_eq!(column_width(panel_width, preferred, false), 700.);
         assert_eq!(
             column_width(panel_width, preferred, true),
             panel_width - PANE_GAP * 2.
         );
-        let narrow = MIN_CONTENT_WIDTH + PANE_GAP * 2. + sheet::NARROWEST - 1.;
+        let narrow = MIN_CONTENT_WIDTH + PANE_GAP * 2. + side_panel::NARROWEST - 1.;
         assert_eq!(
             column_width(narrow, preferred, false),
             narrow - PANE_GAP * 2.

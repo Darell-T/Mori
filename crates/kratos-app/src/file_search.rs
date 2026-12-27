@@ -2,7 +2,7 @@ use std::{fs, ops::Range, path::Path};
 
 use gpui::SharedString;
 
-use crate::tree;
+use crate::{text_match::first_match, tree};
 
 const MOST_FILES: usize = 20_000;
 const MOST_NAMES: usize = 50;
@@ -36,7 +36,7 @@ pub(crate) fn search(root: &Path, query: &str) -> Results {
             results.files.push(path.clone().into());
         }
         if results.lines.len() < MOST_LINES {
-            search_file(root, &path, &needle, &mut results.lines);
+            search_file(root, &path, query, &mut results.lines);
         }
     }
     results
@@ -67,7 +67,7 @@ pub(crate) fn walk(root: &Path) -> Vec<String> {
     files
 }
 
-fn search_file(root: &Path, path: &str, needle: &str, hits: &mut Vec<Hit>) {
+fn search_file(root: &Path, path: &str, query: &str, hits: &mut Vec<Hit>) {
     let full = root.join(path);
     if fs::metadata(&full).map_or(true, |meta| meta.len() > LARGEST_FILE) {
         return;
@@ -79,7 +79,7 @@ fn search_file(root: &Path, path: &str, needle: &str, hits: &mut Vec<Hit>) {
         if hits.len() >= MOST_LINES {
             return;
         }
-        if let Some(found) = crate::text_match::first_match(line, needle) {
+        if let Some(found) = first_match(line, query) {
             let (text, range) = around(line, found);
             hits.push(Hit {
                 path: path.to_owned().into(),

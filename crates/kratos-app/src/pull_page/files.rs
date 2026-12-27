@@ -167,7 +167,7 @@ impl PullPage {
                 .into_any_element()
         } else {
             self.diff_scroll
-                .over(diff::body(diff, &self.style, None).scrolling(&self.diff_scroll.handle))
+                .over(diff::read_only(diff, &self.style).scrolling(&self.diff_scroll.handle))
                 .into_any_element()
         };
         div()

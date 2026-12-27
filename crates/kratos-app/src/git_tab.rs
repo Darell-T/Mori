@@ -156,6 +156,13 @@ impl GitTab {
         }
     }
 
+    pub(crate) fn counts_of(&self, path: &str) -> Option<&Diff> {
+        let Reading::Read(snapshot) = &self.read else {
+            return None;
+        };
+        snapshot.diffs.iter().find(|diff| diff.path == path)
+    }
+
     pub(crate) fn watch(&mut self, wanted: bool, cx: &mut Context<Self>) {
         if !wanted {
             self.watching = Watch::Off;

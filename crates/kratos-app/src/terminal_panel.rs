@@ -31,29 +31,24 @@ mod tests;
 use crate::{
     assets::Icon,
     code::CodeStyle,
-    frost::frosted,
+    file_link::FileLink,
     menu,
     terminal::{self, GridSize, Press, Session, ShellKind},
     terminal_panel::find::Search,
-    theme,
+    theme, ui,
 };
 
 const HEADER: f32 = 40.;
-const RADIUS: f32 = 14.;
 const FONT_SIZE: f32 = 13.;
 const LINE_HEIGHT: f32 = 18.;
 const INSET: f32 = 12.;
-pub(crate) const HEIGHT: f32 = 300.;
-pub(crate) const LOWEST: f32 = 140.;
-pub(crate) const WIDTH: f32 = 560.;
-pub(crate) const NARROWEST: f32 = 360.;
+pub(crate) const HEIGHT: f32 = 240.;
+pub(crate) const LOWEST: f32 = 120.;
 
 pub(crate) enum TerminalEvent {
     Empty,
-    Open {
-        path: SharedString,
-        line: Option<u32>,
-    },
+    Open(FileLink),
+    Close,
 }
 
 struct Tab {
@@ -397,27 +392,21 @@ impl TerminalPanel {
 impl Render for TerminalPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus.is_focused(window);
-        frosted(
-            RADIUS,
-            div()
-                .occlude()
-                .size_full()
-                .flex()
-                .flex_col()
-                .rounded(px(RADIUS))
-                .border_1()
-                .border_color(theme::glass_rim())
-                .bg(theme::well(0.93))
-                .overflow_hidden()
-                .child(self.header(cx))
-                .when_some(self.search.as_ref(), |panel, search| {
-                    panel.child(self.search_bar(search, cx))
-                })
-                .child(match self.session() {
-                    Some(session) => self.grid(session, focused, cx).into_any_element(),
-                    None => self.empty(cx).into_any_element(),
-                }),
-        )
+        div()
+            .occlude()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(theme::well(0.93))
+            .overflow_hidden()
+            .child(self.header(cx))
+            .when_some(self.search.as_ref(), |panel, search| {
+                panel.child(self.search_bar(search, cx))
+            })
+            .child(match self.session() {
+                Some(session) => self.grid(session, focused, cx).into_any_element(),
+                None => self.empty(cx).into_any_element(),
+            })
     }
 }
 
@@ -494,6 +483,12 @@ impl TerminalPanel {
             )
             .child(self.search_button(cx))
             .child(self.new_tab(cx))
+            .child(
+                ui::icon_button("close-terminal-panel", 26., 6.)
+                    .tooltip(ui::hint("Hide the terminal. What it runs keeps running."))
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(TerminalEvent::Close)))
+                    .child(Icon::X.render(13., theme::text_muted())),
+            )
     }
 
     fn new_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {

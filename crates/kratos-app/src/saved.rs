@@ -12,7 +12,7 @@ use crate::{
     access::Access,
     effort::{self, Colors, Effort},
     provider::{AgentColors, Model, Provider},
-    session, sheet, terminal_panel,
+    session, side_panel, terminal_panel,
     text_size::TextSize,
     theme::Glass,
     theme_catalog::{Mode, ThemeChoice},
@@ -113,7 +113,6 @@ pub(crate) struct Layout {
     pub(crate) sidebar_open: bool,
     pub(crate) card_width: f32,
     pub(crate) column_width: f32,
-    pub(crate) terminal_width: f32,
     pub(crate) terminal_height: f32,
 }
 
@@ -122,8 +121,7 @@ impl Default for Layout {
         Self {
             sidebar_open: true,
             card_width: session::WIDTH,
-            column_width: sheet::WIDTH,
-            terminal_width: terminal_panel::WIDTH,
+            column_width: side_panel::WIDTH,
             terminal_height: terminal_panel::HEIGHT,
         }
     }
@@ -473,7 +471,6 @@ mod tests {
                 sidebar_open: false,
                 card_width: 333.,
                 column_width: 777.,
-                terminal_width: 444.,
                 terminal_height: 222.,
             },
             text_size: TextSize::Large,

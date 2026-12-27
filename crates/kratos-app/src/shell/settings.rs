@@ -9,7 +9,7 @@ use gpui::{
 };
 use gpui_base::input::{InputEvent, TextareaState};
 
-use super::{ProjectFiles, Shell, panes::SearchState};
+use super::{ProjectFiles, Shell};
 use crate::{
     appearance, desktop,
     effort::{self, Colors, Slot},
@@ -178,9 +178,12 @@ impl Shell {
     pub(super) fn sync_project_panes(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
         self.tree = FileTree::new(folder.clone());
         self.panes.file_links = crate::file_link::ProjectFileLinks::new(folder.clone());
-        self.panes.search.state = SearchState::Idle;
+        self.panes
+            .search
+            .update(cx, |search, cx| search.set_folder(folder.clone(), cx));
         self.project_files = ProjectFiles::Unloaded;
-        self.panes.view = None;
+        self.panes.file = None;
+        self.panes.changes.open = None;
         self.panes
             .git
             .update(cx, |git, cx| git.set_folder(folder.clone(), cx));
@@ -189,6 +192,7 @@ impl Shell {
             .update(cx, |terminal, _| terminal.set_folder(folder.clone()));
         self.pulls
             .update(cx, |pulls, _| pulls.set_folder(folder.clone()));
+        self.panes.folder = folder.clone();
         self.project = folder;
         cx.notify();
     }
@@ -440,7 +444,6 @@ impl Shell {
                 sidebar_open: self.sidebar_open(),
                 card_width: self.panes.card_width,
                 column_width: self.panes.column_width,
-                terminal_width: self.panes.terminal_width,
                 terminal_height: self.panes.terminal_height,
             },
         }

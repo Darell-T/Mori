@@ -6,6 +6,7 @@ mod engine_connection;
 mod engine_watch;
 mod finding;
 mod git_link;
+mod keeping_focus;
 mod live_link;
 #[cfg(test)]
 mod long_thread;
@@ -17,14 +18,15 @@ mod panes;
 mod selecting;
 mod settings;
 mod text_sizing;
+mod viewing;
 
 use chrono::Local;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnimationExt as _, AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, Render, ScrollHandle, SharedString, Size,
-    StatefulInteractiveElement as _, StyleRefinement, Styled, Subscription, Task, Window, div, px,
+    ParentElement, Pixels, Render, SharedString, Size, StatefulInteractiveElement as _,
+    StyleRefinement, Styled, Subscription, Task, Window, div, px,
 };
 use gpui_base::input::TextareaState;
 
@@ -56,12 +58,14 @@ use crate::{
     pulls_page::{OpenPull, PullsPage},
     saved::{Look, Saved, WindowPlace},
     settings_page::{Settings, settings_page},
+    side_panel::PanelTab,
     sidebar,
+    tabs::Tabs,
     text_size::{self, SizeStep, scaled},
     theme, theme_catalog,
     thread_list::ThreadList,
     thread_view::{Jumps, thread},
-    threads::{Place, Tab, Thread, ThreadDefaults, ThreadId},
+    threads::{Place, Thread, ThreadDefaults, ThreadId},
     title_bar::{self, title_bar},
     tool_rules::ToolRuleList,
     tree::FileTree,
@@ -69,6 +73,7 @@ use crate::{
     updates::UpdateBanner,
     usage::{self, Limit, Outage},
     usage_alerts::{ClosedAlerts, nearly_out, nearly_out_title},
+    viewer::{self, Viewer},
     wallpaper::{Backdrop, Chosen, WallpaperState},
     zed,
 };
@@ -81,6 +86,7 @@ type Callback2<A, B> = Rc<dyn Fn(A, B, &mut Window, &mut App)>;
 pub(super) enum Overlay {
     None,
     Palette(Palette),
+    Pictures(Viewer),
     ThreadMenu(ThreadId),
     Renaming(ThreadId, Entity<TextareaState>),
 }
@@ -111,8 +117,7 @@ pub(super) enum ProjectFiles {
 pub(crate) struct Shell {
     wallpaper: WallpaperState,
     threads: ThreadList,
-    tabs: Vec<Tab>,
-    active: usize,
+    tabs: Tabs,
     message: Entity<TextareaState>,
     reply: Entity<TextareaState>,
     closed_alerts: ClosedAlerts,
@@ -137,7 +142,6 @@ pub(crate) struct Shell {
     attachments: Vec<SharedString>,
     find: finding::Find,
     copied: CopyFeedback,
-    tab_scroll: ScrollHandle,
     project_files: ProjectFiles,
     folded_sections: Vec<sidebar::Section>,
     overlay: Overlay,
@@ -324,8 +328,7 @@ impl Shell {
         let mut shell = Self {
             wallpaper: WallpaperState::new(wallpaper, saved.wallpaper_settings),
             threads: ThreadList::default(),
-            tabs: vec![Tab::new(Place::Home)],
-            active: 0,
+            tabs: Tabs::new(Place::Home),
             message,
             reply,
             closed_alerts: saved.closed_alerts.clone(),
@@ -357,7 +360,6 @@ impl Shell {
             attachments: Vec::new(),
             find: finding::Find::Closed,
             copied: CopyFeedback::None,
-            tab_scroll: ScrollHandle::new(),
             project_files: ProjectFiles::Unloaded,
             folded_sections: Vec::new(),
             overlay: Overlay::None,
@@ -380,6 +382,8 @@ impl Shell {
             }
         })
         .detach();
+        cx.on_focus_lost(window, Self::take_back_lost_focus)
+            .detach();
         let weak_close = cx.weak_entity();
         window.on_window_should_close(cx, move |_, cx| {
             weak_close.update(cx, |shell, cx| shell.save_now(cx)).ok();
@@ -400,7 +404,7 @@ impl Shell {
     }
 
     fn place(&self) -> Place {
-        self.tabs[self.active].place()
+        self.tabs.place()
     }
 
     fn thread(&self, id: ThreadId) -> Option<&Thread> {
@@ -708,16 +712,26 @@ impl Shell {
         })
     }
 
+    pub(super) fn focus_typing(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_input().focus_handle(cx).focus(window, cx);
+    }
+
+    fn back_to_typing(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.place(), Place::Home | Place::Thread(_)) {
+            self.focus_typing(window, cx);
+        }
+    }
+
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if event.keystroke.key != "escape" || !self.panes.dock.is_sheet_open() {
+        if event.keystroke.key != "escape" || !self.panes.dock.is_panel_open() {
             return;
         }
-        if self.panes.dock.is_full_sheet() {
-            self.panes.dock.unfull_sheet();
+        if self.panes.dock.is_full_panel() {
+            self.panes.dock.unfull_panel();
         } else {
-            self.panes.dock.close_sheet();
+            self.panes.dock.close_panel();
         }
-        let _ = window;
+        self.back_to_typing(window, cx);
         cx.notify();
     }
 
@@ -746,15 +760,15 @@ impl Shell {
     fn run_tab_command(&mut self, tab: TabCommand, window: &mut Window, cx: &mut Context<Self>) {
         match tab {
             TabCommand::New => self.new_tab(window, cx),
-            TabCommand::Close => self.close_tab(self.active, window, cx),
+            TabCommand::Close => self.close_tab(self.tabs.front_index(), window, cx),
         }
     }
 
     fn run_history_step(&mut self, step: HistoryStep, window: &mut Window, cx: &mut Context<Self>) {
         let left = self.place();
         match step {
-            HistoryStep::Back => self.tabs[self.active].back(),
-            HistoryStep::Forward => self.tabs[self.active].forward(),
+            HistoryStep::Back => self.tabs.front_mut().back(),
+            HistoryStep::Forward => self.tabs.front_mut().forward(),
         }
         self.sync_after_navigation(left, window, cx);
     }
@@ -764,7 +778,7 @@ impl Shell {
             PaneCommand::Sidebar => self.toggle_sidebar(cx),
             PaneCommand::Terminal => self.toggle_terminal(window, cx),
             PaneCommand::Details => self.toggle_card(),
-            PaneCommand::Code => self.panes.dock.open_sheet(),
+            PaneCommand::Code => self.show_tab(PanelTab::Files),
             PaneCommand::Changes => self.show_changes(),
         }
     }
@@ -801,7 +815,11 @@ impl Render for Shell {
                 self.content(layout.left_inset, window, cx)
             }))
             .with_animation(
-                SharedString::from(format!("screen-{}-{:?}", self.active, self.place())),
+                SharedString::from(format!(
+                    "screen-{}-{:?}",
+                    self.tabs.front_index(),
+                    self.place()
+                )),
                 motion::appear(motion::SCREEN_ENTER_DURATION),
                 |screen, progress| {
                     screen
@@ -821,6 +839,11 @@ impl Render for Shell {
                 )
                 .into_any_element(),
             ),
+            Overlay::Pictures(viewer) => Some(viewer::viewer(
+                viewer,
+                window.viewport_size(),
+                &Self::callback(cx, Self::handle_viewer_action),
+            )),
             Overlay::None | Overlay::ThreadMenu(_) | Overlay::Renaming(..) => None,
         };
         let root = div()

@@ -3,13 +3,17 @@ use std::rc::Rc;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, Div, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, Window,
-    WindowControlArea, div, px,
+    ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, Svg, Transformation,
+    Window, WindowControlArea, div, percentage, px,
 };
 
 use crate::{
-    assets::Icon, loading_animation::sheen, provider::Provider, pulls_page::DraggedPull, sidebar,
-    theme, ui::WindowAction,
+    assets::Icon,
+    loading_animation::sheen,
+    provider::Provider,
+    pulls_page::DraggedPull,
+    sidebar, theme,
+    ui::{WindowAction, hint},
 };
 
 pub(crate) const HEIGHT: f32 = 40.;
@@ -75,6 +79,7 @@ pub(crate) struct TitleBarProps {
     pub(crate) back: NavButton,
     pub(crate) forward: NavButton,
     pub(crate) sidebar: Toggle,
+    pub(crate) panel: Toggle,
     pub(crate) session: Option<Toggle>,
     pub(crate) terminal: Toggle,
     pub(crate) drop_pull: PullDrop,
@@ -90,6 +95,7 @@ pub(crate) fn title_bar(props: TitleBarProps) -> impl IntoElement {
         back,
         forward,
         sidebar,
+        panel,
         session,
         terminal,
         drop_pull,
@@ -185,12 +191,32 @@ pub(crate) fn title_bar(props: TitleBarProps) -> impl IntoElement {
                 )
                 .child(div().flex_1().min_w(px(24.))),
         )
-        .child(pane_toggle_button(
-            "terminal-toggle",
-            Icon::TERMINAL,
-            terminal,
-        ))
-        .children(session.map(|toggle| pane_toggle_button("session-toggle", Icon::DETAILS, toggle)))
+        .children(session.map(|toggle| {
+            pane_toggle_button(
+                "session-toggle",
+                Icon::DETAILS.render(16., theme::text_muted()),
+                toggle,
+            )
+        }))
+        .child(
+            pane_toggle_button(
+                "terminal-toggle",
+                Icon::TERMINAL.render(16., theme::text_muted()),
+                terminal,
+            )
+            .tooltip(hint("Terminal")),
+        )
+        .child(
+            pane_toggle_button(
+                "panel-toggle",
+                Icon::PANEL_LEFT
+                    .render(16., theme::text_muted())
+                    .with_transformation(Transformation::rotate(percentage(0.5))),
+                panel,
+            )
+            .debug_selector(|| "panel-toggle".to_owned())
+            .tooltip(hint("Side panel")),
+        )
         .child(div().w(px(6.)));
     let bar = if cfg!(target_os = "windows") {
         bar.window_control_area(WindowControlArea::Drag)
@@ -239,20 +265,17 @@ fn nav_button(id: &'static str, icon: Icon, button: NavButton) -> impl IntoEleme
         ))
 }
 
-fn pane_toggle_button(id: &'static str, icon: Icon, toggle: Toggle) -> Stateful<Div> {
+fn pane_toggle_button(id: &'static str, icon: Svg, toggle: Toggle) -> Stateful<Div> {
     let Toggle { active, action } = toggle;
     bar_icon_button(id)
         .when(active, |button| button.bg(theme::on_glass()))
         .hover(|style| style.bg(theme::hover()))
         .on_click(move |_, window, cx| action(window, cx))
-        .child(icon.render(
-            16.,
-            if active {
-                theme::text()
-            } else {
-                theme::text_muted()
-            },
-        ))
+        .child(icon.text_color(if active {
+            theme::text()
+        } else {
+            theme::text_muted()
+        }))
 }
 
 fn tab_element(index: usize, item: TabItem, on_tab: &OnTabAction) -> impl IntoElement {

@@ -9,11 +9,13 @@ use kratos_protocol::{LiveUpdate, TurnId};
 
 use super::{Overlay, Shell};
 use crate::{
-    agent::Turn,
+    agent::{Act, Turn},
+    files_tab::FileView,
     live::{End, Part},
     provider::Model,
     saved::Saved,
-    threads::{Entry, Place, Thread, ThreadId},
+    side_panel::PanelTab,
+    threads::{Entry, Place, ProjectPlace, Thread, ThreadId, WorkspaceTarget},
     wallpaper::{Chosen, InChats, WallpaperSettings, WallpaperSlider},
 };
 
@@ -520,4 +522,90 @@ fn a_chat_shows_the_wallpaper_only_when_asked_to(cx: &mut TestAppContext) {
     assert!(!has_picture(cx), "settings keep their own background");
     open(&shell, 0, cx);
     assert!(has_picture(cx));
+}
+
+#[gpui::test]
+fn opening_the_side_panel_keeps_the_newest_message_in_view(cx: &mut TestAppContext) {
+    let (shell, cx) = open_threads(cx, [12]);
+    let newest_bottom = |cx: &mut VisualTestContext| {
+        cx.debug_bounds("entry-11")
+            .expect("the newest message")
+            .bottom()
+    };
+    let before = newest_bottom(cx);
+    shell.update(cx, |shell, cx| {
+        shell.show_tab(PanelTab::Files);
+        cx.notify();
+    });
+    settle(cx);
+    let after = newest_bottom(cx);
+    assert!(same_place(after, before), "{after:?} instead of {before:?}");
+}
+
+#[gpui::test]
+fn the_panels_use_the_open_threads_worktree(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().expect("a temp folder");
+    let worktree = folder.path().join("worktree");
+    std::fs::create_dir(&worktree).expect("the worktree folder");
+    std::fs::write(worktree.join("only-here.rs"), "").expect("a file");
+    let (shell, cx) = open_threads(cx, [2, 2]);
+    shell.update(cx, |shell, _| {
+        shell.thread_mut(1).expect("the thread").workspace = WorkspaceTarget::Project {
+            name: "Kratos".into(),
+            folder: folder.path().to_path_buf(),
+            place: ProjectPlace::ExistingWorktree {
+                path: worktree.clone(),
+                label: "side-work".into(),
+            },
+        };
+    });
+    open(&shell, 1, cx);
+    shell.read_with(cx, |shell, _| {
+        assert_eq!(shell.panes.folder, worktree);
+        let names: Vec<_> = shell.tree.rows().into_iter().map(|row| row.name).collect();
+        assert_eq!(names, ["only-here.rs"]);
+    });
+    open(&shell, 0, cx);
+    shell.read_with(cx, |shell, _| assert_ne!(shell.panes.folder, worktree));
+}
+
+#[gpui::test]
+fn a_file_link_opens_the_side_panel_at_its_line(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().expect("a temp folder");
+    std::fs::write(folder.path().join("notes.md"), "line\n".repeat(40)).expect("a file");
+    let (shell, cx) = open_threads(cx, [2]);
+    shell.update_in(cx, |shell, window, cx| {
+        shell.thread_mut(0).expect("the thread").workspace = WorkspaceTarget::Project {
+            name: "Kratos".into(),
+            folder: folder.path().to_path_buf(),
+            place: ProjectPlace::LocalCheckout,
+        };
+        shell.sync_panes_folder(cx);
+        let link = shell.panes.file_links.find("notes.md:30").expect("a link");
+        shell.handle_entry_action(0, Act::OpenLink(link), window, cx);
+        assert!(shell.panes.dock.is_panel_open());
+        assert_eq!(shell.panes.file.as_ref().map(FileView::line), Some(30));
+    });
+}
+
+#[gpui::test]
+fn a_panel_over_the_whole_chat_leaves_none_of_it_showing(cx: &mut TestAppContext) {
+    let (shell, cx) = open_threads(cx, [12]);
+    cx.simulate_resize(size(px(980.), px(900.)));
+    settle(cx);
+    assert!(cx.debug_bounds("entry-11").is_some());
+
+    shell.update(cx, |shell, cx| {
+        shell.show_tab(PanelTab::Files);
+        cx.notify();
+    });
+    settle(cx);
+    settle(cx);
+    assert!(cx.debug_bounds("turn-mark-0").is_none());
+    assert!(cx.debug_bounds("entry-11").is_none());
+
+    cx.simulate_keystrokes("escape");
+    settle(cx);
+    settle(cx);
+    assert!(cx.debug_bounds("entry-11").is_some());
 }

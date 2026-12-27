@@ -15,6 +15,7 @@ use crate::{assets::Icon, theme};
 
 const PICTURES: [&str; 6] = ["png", "jpg", "jpeg", "gif", "webp", "bmp"];
 const PREVIEW_SIDE: u32 = 480;
+const WHOLE_SIDE: u32 = 3840;
 
 pub(crate) fn is_picture(file: &str) -> bool {
     Path::new(file)
@@ -39,6 +40,10 @@ impl Asset for SmallPicture {
 
 async fn in_background(path: PathBuf) -> <SmallPicture as Asset>::Output {
     shrunk(&path, PREVIEW_SIDE).map_err(|error| ImageCacheError::Io(Arc::new(error)))
+}
+
+pub(crate) fn whole(path: &Path) -> Option<Arc<RenderImage>> {
+    shrunk(path, WHOLE_SIDE).ok()
 }
 
 fn shrunk(path: &Path, largest_side: u32) -> io::Result<Arc<RenderImage>> {

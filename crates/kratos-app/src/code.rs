@@ -224,6 +224,19 @@ impl Columns {
         Self::page(scroll, self.sideways("code-columns"))
     }
 
+    pub(crate) fn beside(old: Self, new: Self, scroll: &ScrollHandle) -> Stateful<Div> {
+        Self::page(
+            scroll,
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .child(old.sideways("old-code"))
+                .child(div().w(px(1.)).flex_none().bg(theme::divider()))
+                .child(new.sideways("new-code")),
+        )
+    }
+
     fn sideways(self, id: &'static str) -> Div {
         let mut code = div()
             .id(id)

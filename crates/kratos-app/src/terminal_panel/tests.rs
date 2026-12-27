@@ -146,8 +146,8 @@ fn ctrl_click_on_a_printed_path_opens_the_file_at_its_line(cx: &mut TestAppConte
     cx.update(|_, cx| {
         let opened = opened.clone();
         cx.subscribe(&panel, move |_, event: &TerminalEvent, _| {
-            if let TerminalEvent::Open { path, line } = event {
-                opened.borrow_mut().push((path.to_string(), *line));
+            if let TerminalEvent::Open(link) = event {
+                opened.borrow_mut().push((link.path.to_string(), link.line));
             }
         })
         .detach();

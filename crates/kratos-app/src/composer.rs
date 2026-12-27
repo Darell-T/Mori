@@ -375,14 +375,28 @@ fn with_file_drop_and_paste(surface: Div, drop: OnDropFiles, paste: OnPasteFiles
         })
 }
 
-pub(crate) fn attachment(reference: &str, index: usize, remove: WindowAction) -> AnyElement {
+pub(crate) fn attachment(
+    reference: &str,
+    index: usize,
+    see: WindowAction,
+    remove: WindowAction,
+) -> AnyElement {
     let group = SharedString::from(format!("attachment-{index}"));
     let held = if picture::is_picture(reference) {
-        picture::preview(reference)
-            .size(px(ATTACHED))
+        div()
+            .id(("see-attachment", index))
+            .debug_selector(move || format!("see-attachment-{index}"))
+            .tab_index(0)
             .rounded(px(10.))
-            .border_1()
-            .border_color(theme::ink(0.1))
+            .cursor_pointer()
+            .on_click(move |_, window, cx| see(window, cx))
+            .child(
+                picture::preview(reference)
+                    .size(px(ATTACHED))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(theme::ink(0.1)),
+            )
             .into_any_element()
     } else {
         attached_file(reference).into_any_element()

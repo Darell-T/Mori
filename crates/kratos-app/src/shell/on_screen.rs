@@ -1,7 +1,13 @@
+use std::path::PathBuf;
+
 use gpui::{Context, SharedString, Window};
 
-use super::Shell;
-use crate::threads::{Place, ThreadId};
+use super::{ProjectFiles, Shell};
+use crate::{
+    file_link::ProjectFileLinks,
+    threads::{Place, ThreadId, WorkspaceTarget},
+    tree::FileTree,
+};
 
 impl Shell {
     pub(super) fn arrive_from(&mut self, left: Place, window: &mut Window, cx: &mut Context<Self>) {
@@ -21,6 +27,7 @@ impl Shell {
             self.reply
                 .update(cx, |reply, cx| reply.set_value(draft, window, cx));
         }
+        self.sync_panes_folder(cx);
     }
 
     pub(super) fn keep_draft(&mut self, cx: &Context<Self>) {
@@ -61,5 +68,40 @@ impl Shell {
         if let Some(thread) = self.thread(id) {
             thread.nearby.glide_to(entry);
         }
+    }
+
+    fn folder_on_screen(&self) -> PathBuf {
+        match self.current().map(|thread| &thread.workspace) {
+            None => self.project.clone(),
+            Some(WorkspaceTarget::NoProject) => self
+                .engine
+                .connected()
+                .map(|engine| engine.no_project_folder())
+                .unwrap_or_default(),
+            Some(workspace) => workspace.working_folder().to_path_buf(),
+        }
+    }
+
+    pub(super) fn sync_panes_folder(&mut self, cx: &mut Context<Self>) {
+        let folder = self.folder_on_screen();
+        if folder == self.panes.folder {
+            return;
+        }
+        self.tree = FileTree::new(folder.clone());
+        self.project_files = ProjectFiles::Unloaded;
+        self.panes
+            .search
+            .update(cx, |search, cx| search.set_folder(folder.clone(), cx));
+        self.panes.file = None;
+        self.panes.changes.open = None;
+        self.panes
+            .git
+            .update(cx, |git, cx| git.set_folder(folder.clone(), cx));
+        self.panes
+            .terminal
+            .update(cx, |terminal, _| terminal.set_folder(folder.clone()));
+        self.panes.file_links = ProjectFileLinks::new(folder.clone());
+        self.panes.folder = folder;
+        cx.notify();
     }
 }

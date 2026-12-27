@@ -10,21 +10,24 @@ use crate::{
     markdown::{self, Passage, Scope},
     motion,
     nearby::{ABOVE_EACH, ABOVE_FIRST, BESIDE},
+    picture,
     text_size::scaled,
     theme,
     threads::{Entry, Thread},
     turn_marks::turn_marks,
     ui::WindowAction,
+    viewer::Pictures,
 };
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, Div, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    StatefulInteractiveElement, Styled, StyledImage as _, Window, div, px,
 };
 const WIDTH: f32 = 720.;
 const BUBBLE_WIDTH: f32 = 520.;
 const BUBBLE_RADIUS: f32 = 16.;
 const BUBBLE_TEXT: f32 = 14.;
+const SENT_PICTURE: (f32, f32) = (176., 98.);
 const JUMP_BUTTON: f32 = 32.;
 const TITLE_LENGTH: usize = 40;
 
@@ -283,28 +286,34 @@ fn your_words(
     at: (usize, usize),
     scope: &Scope,
 ) -> Div {
+    let sent: Vec<AnyElement> = files
+        .iter()
+        .enumerate()
+        .map(|(index, file)| {
+            if !picture::is_picture(file) {
+                return sent_file(file);
+            }
+            let act = scope.act.clone();
+            let pictures = Pictures::opened_at(index, files);
+            sent_picture(file, (at, index), move |window, cx| {
+                act(at.0, Act::SeePictures(pictures.clone()), window, cx);
+            })
+        })
+        .collect();
     div()
         .flex()
         .flex_col()
         .items_end()
         .gap(px(6.))
-        .when(!files.is_empty(), |bubble| {
-            bubble.child(div().flex().flex_wrap().justify_end().gap(px(6.)).children(
-                files.iter().map(|name| {
-                    div()
-                        .h(px(26.))
-                        .px(px(8.))
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .rounded(px(8.))
-                        .bg(theme::on_glass())
-                        .text_size(px(12.))
-                        .text_color(theme::text_soft())
-                        .child(attached::icon(&attached::label(name)).render(13.))
-                        .child(attached::label(name))
-                }),
-            ))
+        .when(!sent.is_empty(), |bubble| {
+            bubble.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .justify_end()
+                    .gap(px(6.))
+                    .children(sent),
+            )
         })
         .child(frosted(
             BUBBLE_RADIUS,
@@ -323,6 +332,46 @@ fn your_words(
                     markdown::as_typed(text, scaled(BUBBLE_TEXT), at, scope)
                 })),
         ))
+}
+
+fn sent_file(name: &SharedString) -> AnyElement {
+    div()
+        .h(px(26.))
+        .px(px(8.))
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .rounded(px(8.))
+        .bg(theme::on_glass())
+        .text_size(px(12.))
+        .text_color(theme::text_soft())
+        .child(attached::icon(&attached::label(name)).render(13.))
+        .child(attached::label(name))
+        .into_any_element()
+}
+
+fn sent_picture(
+    file: &SharedString,
+    ((entry, part), index): ((usize, usize), usize),
+    see: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    div()
+        .id(SharedString::from(format!("sent-{entry}-{part}-{index}")))
+        .debug_selector(move || format!("sent-picture-{index}"))
+        .tab_index(0)
+        .rounded(px(12.))
+        .cursor_pointer()
+        .on_click(move |_, window, cx| see(window, cx))
+        .child(
+            picture::preview(file)
+                .w(px(SENT_PICTURE.0))
+                .h(px(SENT_PICTURE.1))
+                .object_fit(gpui::ObjectFit::Cover)
+                .rounded(px(12.))
+                .border_1()
+                .border_color(theme::ink(0.1)),
+        )
+        .into_any_element()
 }
 
 #[cfg(test)]

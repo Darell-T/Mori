@@ -21,6 +21,7 @@ use crate::{
     thread_view::title_from,
     threads::{Entry, Place, QueuedMessage, ReplyMode, Thread, ThreadId},
     ui,
+    viewer::Pictures,
 };
 
 const COPIED_FEEDBACK_DURATION: Duration = Duration::from_millis(1500);
@@ -97,7 +98,7 @@ impl Shell {
         }
         let left = self.place();
         self.blocks.update(cx, |blocks, cx| blocks.become_icon(cx));
-        self.tabs[self.active].replace(Place::Thread(id));
+        self.tabs.front_mut().replace(Place::Thread(id));
         self.arrive_from(left, window, cx);
         self.reply.update(cx, |state, cx| state.focus(window, cx));
     }
@@ -154,6 +155,7 @@ impl Shell {
     ) {
         match action {
             Act::OpenLink(link) => self.open_link(link, cx),
+            Act::SeePictures(pictures) => self.see_pictures(pictures, window, cx),
             Act::CopyText { key, text } => self.copy_text(key, text.to_string(), cx),
             Act::Copy => self.copy_entry(entry_index, cx),
             Act::Edit => self.edit_message(entry_index, window, cx),
@@ -353,6 +355,10 @@ impl Shell {
                 attachment(
                     reference,
                     index,
+                    Self::action(cx, move |shell, window, cx| {
+                        let pictures = Pictures::opened_at(index, shell.attached_files());
+                        shell.see_pictures(pictures, window, cx);
+                    }),
                     Self::action(cx, move |shell, _, _| {
                         if index < shell.attached_files().len() {
                             shell.attached_files_mut().remove(index);

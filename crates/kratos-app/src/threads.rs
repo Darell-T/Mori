@@ -131,6 +131,16 @@ impl WorkspaceTarget {
         }
     }
 
+    pub(crate) fn working_folder(&self) -> &Path {
+        match self {
+            Self::Project {
+                place: ProjectPlace::ExistingWorktree { path, .. },
+                ..
+            } => path,
+            Self::NoProject | Self::Project { .. } => self.folder(),
+        }
+    }
+
     pub(crate) fn settle_in(&mut self, settled: ProjectPlace) {
         if let Self::Project { place, .. } = self {
             *place = settled;

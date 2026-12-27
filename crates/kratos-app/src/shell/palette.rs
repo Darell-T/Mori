@@ -3,9 +3,8 @@ use gpui_base::input::InputEvent;
 
 use super::{Overlay, ProjectFiles, Shell};
 use crate::{
-    keys,
+    file_search, keys,
     palette::{self, Command, Mark, Palette, Run},
-    search,
     threads::Place,
     ui,
 };
@@ -25,6 +24,7 @@ impl Shell {
             self.close_palette(window, cx);
             return;
         }
+        self.close_pictures(window, cx);
         let input = cx.new(|cx| {
             let state = ui::textarea((1, 1), "Search threads, files and actions", window, cx);
             state.focus(window, cx);
@@ -47,21 +47,21 @@ impl Shell {
     fn ensure_project_files(&mut self, cx: &mut Context<Self>) {
         let already_current = match &self.project_files {
             ProjectFiles::Loading(root) | ProjectFiles::Loaded { root, .. } => {
-                *root == self.project
+                *root == self.panes.folder
             }
             ProjectFiles::Unloaded => false,
         };
         if already_current {
             return;
         }
-        let expected_root = self.project.clone();
+        let expected_root = self.panes.folder.clone();
         let walk_root = expected_root.clone();
         self.project_files = ProjectFiles::Loading(expected_root.clone());
         cx.spawn(async move |shell, cx| {
             let files = cx
                 .background_executor()
                 .spawn(async move {
-                    search::walk(&walk_root)
+                    file_search::walk(&walk_root)
                         .into_iter()
                         .map(SharedString::from)
                         .collect()
@@ -69,7 +69,7 @@ impl Shell {
                 .await;
             shell
                 .update(cx, |shell, cx| {
-                    if shell.project == expected_root {
+                    if shell.panes.folder == expected_root {
                         shell.project_files = ProjectFiles::Loaded {
                             root: expected_root,
                             files,
@@ -99,7 +99,7 @@ impl Shell {
             run: Run::Thread(thread.id),
         }));
         if let ProjectFiles::Loaded { root, files } = &self.project_files
-            && *root == self.project
+            && *root == self.panes.folder
         {
             commands.extend(files.iter().map(|path| {
                 let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
@@ -139,6 +139,11 @@ impl Shell {
         match (&self.overlay, key) {
             (Overlay::Palette(_), _) => {
                 if !self.handle_palette_key(key, window, cx) {
+                    return;
+                }
+            }
+            (Overlay::Pictures(_), _) => {
+                if !self.handle_viewer_key(key, window, cx) {
                     return;
                 }
             }

@@ -3,13 +3,14 @@ use std::time::Duration;
 use gpui::ElementId;
 
 use super::*;
-use crate::ui;
+use crate::{ui, viewer::Pictures};
 
 pub(crate) type OpenFile = Rc<dyn Fn(SharedString, &mut Window, &mut App)>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Act {
     OpenLink(crate::file_link::FileLink),
+    SeePictures(Pictures),
     Toggle(usize),
     Fold,
     Answer(Answer),

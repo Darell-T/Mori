@@ -63,6 +63,14 @@ impl Editor {
     }
 
     pub(crate) fn link(self, path: &Path, line: u32) -> String {
+        format!("{}:{line}", self.address(path))
+    }
+
+    pub(crate) fn folder_link(self, folder: &Path) -> String {
+        format!("{}/", self.address(folder))
+    }
+
+    fn address(self, path: &Path) -> String {
         let path = path.to_string_lossy().replace('\\', "/");
         let path = path.strip_prefix('/').unwrap_or(&path);
         let mut encoded = String::with_capacity(path.len());
@@ -75,7 +83,7 @@ impl Editor {
                 _ => encoded.push(char),
             }
         }
-        format!("{}://file/{encoded}:{line}", self.scheme())
+        format!("{}://file/{encoded}", self.scheme())
     }
 }
 
@@ -143,6 +151,10 @@ mod tests {
         assert_eq!(
             Editor::VsCode.link(Path::new("/home/me/src/lib.rs"), 7),
             "vscode://file/home/me/src/lib.rs:7"
+        );
+        assert_eq!(
+            Editor::VsCode.folder_link(Path::new(r"C:\code\kratos")),
+            "vscode://file/C:/code/kratos/"
         );
     }
 

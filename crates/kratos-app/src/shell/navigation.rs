@@ -10,24 +10,18 @@ use crate::{
     pulls::PullRequest,
     pulls_page::{DraggedPull, Opening, PullsPage},
     saved::Look,
-    sheet::View,
     sidebar::{
         self, Facts, OnSidebarAction, RowActivity, RowMode, RowSelection, Section, SidebarAction,
         SidebarProps, ThreadAction, ThreadRow,
     },
-    threads::{Place, Tab, Thread, ThreadId},
+    tabs::ScreenChange,
+    threads::{Place, Thread, ThreadId},
     title_bar::{
         NavButton, OnDropPull, PullDrop, TabAction, TabIcon, TabItem, ThreadActivity,
         TitleBarProps, Toggle, WindowChrome,
     },
     ui,
 };
-
-#[derive(Debug, PartialEq, Eq)]
-enum ScreenChange {
-    Changed,
-    Unchanged,
-}
 
 impl Shell {
     pub(super) fn navigate_to(
@@ -40,11 +34,7 @@ impl Shell {
             self.pulls.update(cx, PullsPage::opened);
         }
         let left = self.place();
-        if let Some(index) = self.tabs.iter().position(|tab| tab.place() == place) {
-            self.active = index;
-        } else {
-            self.tabs[self.active].go(place);
-        }
+        self.tabs.go_to(place);
         self.sync_after_navigation(left, window, cx);
     }
 
@@ -55,13 +45,12 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.arrive_from(left, window, cx);
-        self.tab_scroll.scroll_to_item(self.active);
+        self.tabs.scroll_to_front();
+        self.close_pictures(window, cx);
         if matches!(self.overlay, Overlay::ThreadMenu(_)) {
             self.overlay = Overlay::None;
         }
-        if matches!(self.panes.view, Some(View::Diff { .. })) {
-            self.panes.view = None;
-        }
+        self.panes.changes.open = None;
         let input = self.active_input().clone();
         input.update(cx, |state, cx| state.focus(window, cx));
         cx.notify();
@@ -90,7 +79,7 @@ impl Shell {
             }
         }
         let left = self.place();
-        match open_in_tabs(&mut self.tabs, &mut self.active, place, opening) {
+        match self.tabs.open(place, opening) {
             ScreenChange::Changed => self.sync_after_navigation(left, window, cx),
             ScreenChange::Unchanged => cx.notify(),
         }
@@ -99,8 +88,8 @@ impl Shell {
     pub(super) fn sync_pulls_in_tabs(&self, cx: &mut Context<Self>) {
         let numbers = self
             .tabs
-            .iter()
-            .filter_map(|tab| match tab.place() {
+            .places()
+            .filter_map(|place| match place {
                 Place::PullRequest(number) => Some(number),
                 _ => None,
             })
@@ -117,21 +106,13 @@ impl Shell {
 
     pub(super) fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let left = self.place();
-        self.tabs.push(Tab::new(Place::Home));
-        self.active = self.tabs.len() - 1;
+        self.tabs.add_in_front(Place::Home);
         self.sync_after_navigation(left, window, cx);
     }
 
     pub(super) fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let left = self.place();
-        if self.tabs.len() == 1 {
-            self.tabs[0] = Tab::new(Place::Home);
-        } else if index < self.tabs.len() {
-            self.tabs.remove(index);
-            if self.active >= index && self.active > 0 {
-                self.active -= 1;
-            }
-        }
+        self.tabs.close(index);
         self.sync_after_navigation(left, window, cx);
     }
 
@@ -145,7 +126,7 @@ impl Shell {
         match action {
             TabAction::Select => {
                 let left = self.place();
-                self.active = index.min(self.tabs.len() - 1);
+                self.tabs.select(index);
                 self.sync_after_navigation(left, window, cx);
             }
             TabAction::Close => self.close_tab(index, window, cx),
@@ -314,9 +295,7 @@ impl Shell {
         }
         let left = self.place();
         self.threads.take(id);
-        for tab in &mut self.tabs {
-            tab.forget(id);
-        }
+        self.tabs.forget(id);
         self.sync_after_navigation(left, window, cx);
     }
 
@@ -350,32 +329,32 @@ impl Shell {
     pub(super) fn title_bar_props(&self, window: &Window, cx: &Context<Self>) -> TitleBarProps {
         let tabs = self
             .tabs
-            .iter()
+            .places()
             .enumerate()
-            .map(|(index, tab)| {
-                let (title, icon) = self.tab_title_and_icon(tab.place(), cx);
+            .map(|(index, place)| {
+                let (title, icon) = self.tab_title_and_icon(place, cx);
                 TabItem {
                     title,
                     icon,
-                    active: index == self.active,
+                    active: index == self.tabs.front_index(),
                 }
             })
             .collect();
-        let active_tab = &self.tabs[self.active];
+        let active_tab = self.tabs.front();
         TitleBarProps {
             chrome: if window.is_fullscreen() {
                 WindowChrome::Fullscreen
             } else {
                 WindowChrome::Windowed
             },
-            tab_scroll: self.tab_scroll.clone(),
+            tab_scroll: self.tabs.scroll().clone(),
             tabs,
             on_tab: Self::callback2(cx, Self::handle_tab_action),
             new_tab: Self::action(cx, Self::new_tab),
             back: if active_tab.can_go_back() {
                 NavButton::Enabled(Self::action(cx, |shell, window, cx| {
                     let left = shell.place();
-                    shell.tabs[shell.active].back();
+                    shell.tabs.front_mut().back();
                     shell.sync_after_navigation(left, window, cx);
                 }))
             } else {
@@ -384,7 +363,7 @@ impl Shell {
             forward: if active_tab.can_go_forward() {
                 NavButton::Enabled(Self::action(cx, |shell, window, cx| {
                     let left = shell.place();
-                    shell.tabs[shell.active].forward();
+                    shell.tabs.front_mut().forward();
                     shell.sync_after_navigation(left, window, cx);
                 }))
             } else {
@@ -393,6 +372,10 @@ impl Shell {
             sidebar: Toggle {
                 active: self.sidebar_open(),
                 action: Self::action(cx, |shell, _, cx| shell.toggle_sidebar(cx)),
+            },
+            panel: Toggle {
+                active: self.panes.dock.is_panel_open(),
+                action: Self::action(cx, |shell, _, _| shell.toggle_panel()),
             },
             session: self.current().is_some().then(|| Toggle {
                 active: self.is_card_visible(),
@@ -467,7 +450,7 @@ impl Shell {
         let mode = match &self.overlay {
             Overlay::ThreadMenu(id) => RowMode::Menu(*id),
             Overlay::Renaming(id, input) => RowMode::Renaming(*id, input),
-            Overlay::None | Overlay::Palette(_) => RowMode::Normal,
+            Overlay::None | Overlay::Palette(_) | Overlay::Pictures(_) => RowMode::Normal,
         };
         let on_action: OnSidebarAction = Self::callback(cx, Self::handle_sidebar_action);
         sidebar::sidebar(
@@ -493,100 +476,4 @@ fn thread_tab_icon(thread: &Thread) -> TabIcon {
         ThreadActivity::Idle
     };
     TabIcon::Provider(thread.defaults.model.subscription, activity)
-}
-
-fn open_in_tabs(
-    tabs: &mut Vec<Tab>,
-    active: &mut usize,
-    place: Place,
-    opening: Opening,
-) -> ScreenChange {
-    let existing = tabs.iter().position(|tab| tab.place() == place);
-    match (opening, existing) {
-        (Opening::Here, _) => tabs[*active].go(place),
-        (Opening::Behind, Some(_)) => return ScreenChange::Unchanged,
-        (Opening::Behind, None) => {
-            tabs.push(Tab::new(place));
-            return ScreenChange::Unchanged;
-        }
-        (Opening::InFront, Some(index)) => *active = index,
-        (Opening::InFront, None) => {
-            tabs.push(Tab::new(place));
-            *active = tabs.len() - 1;
-        }
-    }
-    ScreenChange::Changed
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn tab_places(tabs: &[Tab]) -> Vec<Place> {
-        tabs.iter().map(Tab::place).collect()
-    }
-
-    #[test]
-    fn opening_here_navigates_active_tab_and_preserves_back_history() {
-        let mut tabs = vec![Tab::new(Place::Home), Tab::new(Place::PullRequests)];
-        let mut active = 1;
-        let change = open_in_tabs(&mut tabs, &mut active, Place::PullRequest(7), Opening::Here);
-        assert_eq!(change, ScreenChange::Changed);
-        assert_eq!(
-            (tab_places(&tabs), active),
-            (vec![Place::Home, Place::PullRequest(7)], 1)
-        );
-        tabs[1].back();
-        assert_eq!(tabs[1].place(), Place::PullRequests);
-    }
-
-    #[test]
-    fn opening_behind_deduplicates_tabs_without_switching_focus() {
-        let mut tabs = vec![Tab::new(Place::PullRequests)];
-        let mut active = 0;
-        for number in [3, 4, 3] {
-            let change = open_in_tabs(
-                &mut tabs,
-                &mut active,
-                Place::PullRequest(number),
-                Opening::Behind,
-            );
-            assert_eq!(change, ScreenChange::Unchanged);
-        }
-        assert_eq!(
-            (tab_places(&tabs), active),
-            (
-                vec![
-                    Place::PullRequests,
-                    Place::PullRequest(3),
-                    Place::PullRequest(4),
-                ],
-                0
-            )
-        );
-    }
-
-    #[test]
-    fn opening_in_front_reuses_existing_tab_or_appends_one() {
-        let mut tabs = vec![
-            Tab::new(Place::PullRequests),
-            Tab::new(Place::PullRequest(3)),
-        ];
-        let mut active = 0;
-        open_in_tabs(
-            &mut tabs,
-            &mut active,
-            Place::PullRequest(3),
-            Opening::InFront,
-        );
-        assert_eq!((tabs.len(), active), (2, 1));
-        let change = open_in_tabs(
-            &mut tabs,
-            &mut active,
-            Place::PullRequest(9),
-            Opening::InFront,
-        );
-        assert_eq!(change, ScreenChange::Changed);
-        assert_eq!((tab_places(&tabs)[2], active), (Place::PullRequest(9), 2));
-    }
 }
