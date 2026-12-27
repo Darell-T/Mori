@@ -7,8 +7,8 @@ use std::{
 
 use gpui::{
     Animation, AnimationElement, AnimationExt as _, DispatchPhase, Div, ElementId, HitboxBehavior,
-    IntoElement, ParentElement, ScrollHandle, ScrollWheelEvent, Styled, Window, canvas, div,
-    ease_in_out, ease_out_quint, point, px,
+    IntoElement, ParentElement, Pixels, ScrollHandle, ScrollWheelEvent, Styled, Window, canvas,
+    div, ease_in_out, ease_out_quint, point, px,
 };
 
 pub(crate) fn frame(window: &mut Window) -> f32 {
@@ -29,7 +29,7 @@ pub(crate) fn appear(duration: Duration) -> Animation {
 
 const RISE_DURATION: Duration = Duration::from_millis(240);
 const RISE_STAGGER: Duration = Duration::from_millis(28);
-const RISE_OFFSET_Y: f32 = 6.;
+pub(crate) const RISE_OFFSET_Y: f32 = 6.;
 const RISE_MAX_ORDER: u32 = 8;
 
 pub(crate) fn rise_in<E: IntoElement + Styled + 'static>(
@@ -91,12 +91,23 @@ impl Presence {
 }
 
 const SCROLL_DECAY_RATE: f32 = 18.;
+const READING_LINE: f32 = 0.35;
+const ITEM_MARGIN: f32 = 20.;
 
 #[derive(Clone)]
 pub(crate) struct Glide {
     pub(crate) handle: ScrollHandle,
     target_y: Rc<Cell<Option<f32>>>,
     last_frame: Rc<Cell<Option<Instant>>>,
+    resting: Rc<Cell<Resting>>,
+    viewport_height: Rc<Cell<Pixels>>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Resting {
+    #[default]
+    AtEnd,
+    Elsewhere,
 }
 
 impl Glide {
@@ -105,17 +116,49 @@ impl Glide {
             handle: ScrollHandle::new(),
             target_y: Rc::default(),
             last_frame: Rc::default(),
+            resting: Rc::default(),
+            viewport_height: Rc::default(),
         }
     }
 
     pub(crate) fn scroll_to_bottom(&self) {
         self.target_y.set(None);
+        self.resting.set(Resting::AtEnd);
         self.handle.scroll_to_bottom();
+    }
+
+    pub(crate) fn is_at_end(&self) -> bool {
+        self.resting.get() == Resting::AtEnd
+    }
+
+    pub(crate) fn glide_to_end(&self) {
+        self.set_target_y(f32::NEG_INFINITY);
     }
 
     pub(crate) fn jump_to(&self, y: f32) {
         self.target_y.set(None);
+        self.resting.set(Resting::Elsewhere);
         self.handle.set_offset(point(px(0.), px(-y)));
+    }
+
+    pub(crate) fn is_resting_at_end(&self) -> bool {
+        self.is_at_end() && self.target_y.get().is_none()
+    }
+
+    pub(crate) fn reading_line(&self) -> f32 {
+        let into_view = self.handle.bounds().size.height * READING_LINE;
+        f32::from(into_view - self.handle.offset().y)
+    }
+
+    pub(crate) fn glide_to(&self, top: f32) {
+        self.set_target_y(ITEM_MARGIN - top);
+    }
+
+    pub(crate) fn content_above_grew(&self, by: f32) {
+        let offset = self.handle.offset();
+        self.handle.set_offset(point(offset.x, offset.y - px(by)));
+        self.target_y
+            .set(self.target_y.get().map(|target_y| target_y - by));
     }
 
     pub(crate) fn over(&self, list: impl IntoElement) -> Div {
@@ -125,8 +168,8 @@ impl Glide {
             .min_h_0()
             .flex()
             .flex_col()
-            .child(list)
             .child(self.wheel())
+            .child(list)
     }
 
     pub(crate) fn scroll_by(&self, delta_y: f32) {
@@ -138,9 +181,14 @@ impl Glide {
     }
 
     fn set_target_y(&self, target_y: f32) {
-        let min_offset = -f32::from(self.handle.max_offset().y);
-        self.target_y
-            .set(Some(target_y.clamp(min_offset.min(0.), 0.)));
+        let end = (-f32::from(self.handle.max_offset().y)).min(0.);
+        let target_y = target_y.clamp(end, 0.);
+        self.resting.set(if target_y == end {
+            Resting::AtEnd
+        } else {
+            Resting::Elsewhere
+        });
+        self.target_y.set(Some(target_y));
     }
 
     pub(crate) fn reveal(&self, top: f32, bottom: f32) {
@@ -151,6 +199,14 @@ impl Glide {
         let viewport_height = f32::from(self.handle.bounds().size.height);
         if let Some(target_y) = reveal_offset(offset_y, viewport_height, top, bottom) {
             self.set_target_y(target_y);
+        }
+    }
+
+    fn keep_end_in_view(&self, viewport_height: Pixels) {
+        let resized = self.viewport_height.replace(viewport_height) != viewport_height;
+        let is_drawn_at_end = -self.handle.offset().y >= self.handle.max_offset().y - px(1.);
+        if resized && self.is_at_end() && is_drawn_at_end {
+            self.scroll_to_bottom();
         }
     }
 
@@ -176,8 +232,12 @@ impl Glide {
 
     pub(crate) fn wheel(&self) -> impl IntoElement + use<> {
         let glide = self.clone();
+        let resized = self.clone();
         canvas(
-            |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+            move |bounds, window, _| {
+                resized.keep_end_in_view(bounds.size.height);
+                window.insert_hitbox(bounds, HitboxBehavior::Normal)
+            },
             move |_, hitbox, window, _| {
                 glide.step(window);
                 let line_height = window.line_height();

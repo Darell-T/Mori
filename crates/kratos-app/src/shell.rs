@@ -1,14 +1,13 @@
-use std::{
-    collections::{BTreeMap, HashMap},
-    path::PathBuf,
-    rc::Rc,
-    time::SystemTime,
-};
+use std::{collections::BTreeMap, path::PathBuf, rc::Rc, time::SystemTime};
 
 mod attaching;
 mod conversation;
+mod engine_connection;
+mod engine_watch;
 mod git_link;
 mod live_link;
+#[cfg(test)]
+mod long_thread;
 mod navigation;
 mod palette;
 mod panes;
@@ -26,6 +25,7 @@ use gpui_base::input::TextareaState;
 
 use self::{
     conversation::composer_input,
+    engine_connection::EngineConnection,
     panes::{DragState, FRAME_MARGIN, PaneState, panel_origin, panel_size},
     settings::{AppearanceState, Persistence, map_window_appearance},
 };
@@ -37,7 +37,6 @@ use crate::{
     assets::Icon,
     code::CodeStyle,
     composer::{self, reply_composer},
-    engine::Engine,
     environment::{Environment, EnvironmentEvent},
     home::home,
     keys::{self, AppCommand, HistoryStep, PaneCommand, TabCommand},
@@ -51,10 +50,11 @@ use crate::{
     ring::ContextMeter,
     saved::{Look, Saved, WindowPlace},
     settings_page::{Settings, settings_page},
-    sidebar::{self, EngineLink},
+    sidebar,
     text_size::{self, SizeStep, TextSize, scaled},
     theme, theme_catalog,
-    thread::thread,
+    thread_list::ThreadList,
+    thread_view::{Jumps, thread},
     threads::{Place, Tab, Thread, ThreadDefaults, ThreadId},
     title_bar::{self, title_bar},
     tool_rules::ToolRuleList,
@@ -71,29 +71,6 @@ const PANEL_RADIUS: f32 = 12.;
 
 type Callback<A> = Rc<dyn Fn(A, &mut Window, &mut App)>;
 type Callback2<A, B> = Rc<dyn Fn(A, B, &mut Window, &mut App)>;
-
-pub(super) enum EngineState {
-    Checking,
-    Connected(Engine),
-    Unavailable,
-}
-
-impl EngineState {
-    pub(super) fn connected(&self) -> Option<&Engine> {
-        match self {
-            Self::Connected(engine) => Some(engine),
-            Self::Checking | Self::Unavailable => None,
-        }
-    }
-
-    pub(super) fn link_status(&self) -> EngineLink {
-        match self {
-            Self::Checking => EngineLink::Looking,
-            Self::Connected(_) => EngineLink::On,
-            Self::Unavailable => EngineLink::Off,
-        }
-    }
-}
 
 pub(super) enum Overlay {
     None,
@@ -127,17 +104,14 @@ pub(super) enum ProjectFiles {
 
 pub(crate) struct Shell {
     wallpaper: WallpaperState,
-    threads: Vec<Thread>,
-    next_id: ThreadId,
+    threads: ThreadList,
     tabs: Vec<Tab>,
     active: usize,
     message: Entity<TextareaState>,
     reply: Entity<TextareaState>,
     closed_alerts: ClosedAlerts,
     updates: Entity<UpdateBanner>,
-    transcript: motion::Glide,
-    engine: EngineState,
-    following: HashMap<ThreadId, Task<()>>,
+    engine: EngineConnection,
     project: PathBuf,
     tree: FileTree,
     pulls: Entity<PullsPage>,
@@ -336,17 +310,14 @@ impl Shell {
         .detach();
         let mut shell = Self {
             wallpaper: WallpaperState::new(wallpaper, saved.wallpaper_settings),
-            next_id: 0,
-            threads: Vec::new(),
+            threads: ThreadList::default(),
             tabs: vec![Tab::new(Place::Home)],
             active: 0,
             message,
             reply,
             closed_alerts: saved.closed_alerts.clone(),
             updates: cx.new(UpdateBanner::new),
-            transcript: motion::Glide::new(),
-            engine: EngineState::Checking,
-            following: HashMap::new(),
+            engine: EngineConnection::new(),
             tree: FileTree::new(project.clone()),
             pulls,
             pull_pages: Vec::new(),
@@ -418,11 +389,11 @@ impl Shell {
     }
 
     fn thread(&self, id: ThreadId) -> Option<&Thread> {
-        self.threads.iter().find(|thread| thread.id == id)
+        self.threads.get(id)
     }
 
     fn thread_mut(&mut self, id: ThreadId) -> Option<&mut Thread> {
-        self.threads.iter_mut().find(|thread| thread.id == id)
+        self.threads.get_mut(id)
     }
 
     fn current(&self) -> Option<&Thread> {
@@ -497,6 +468,9 @@ impl Shell {
             return;
         }
         self.appearance.text_size = size;
+        for thread in self.threads.iter() {
+            thread.nearby.changed_from(0);
+        }
         text_size::set(size);
         self.apply_theme(window, cx);
         self.schedule_save(cx);
@@ -582,7 +556,7 @@ impl Shell {
             self.defaults.set_model(antigravity_models::usual());
         }
         self.defaults.use_listed_model();
-        for thread in &mut self.threads {
+        for thread in self.threads.iter_mut() {
             thread.defaults.use_listed_model();
         }
         self.picker.update(cx, |picker, _| {
@@ -611,7 +585,12 @@ impl Shell {
         picture.unwrap_or(Backdrop::Glass)
     }
 
-    fn content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn content(
+        &mut self,
+        left_of_chat: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         match self.place() {
             Place::Home => home(
                 &self.message,
@@ -699,13 +678,42 @@ impl Shell {
                     )
                 });
                 thread(
-                    &current.entries,
-                    &self.transcript,
+                    current,
                     &scope,
+                    &Self::jumps_in(current.id, cx),
+                    left_of_chat,
                     composer.into_any_element(),
                 )
                 .into_any_element()
             }
+        }
+    }
+
+    fn jumps_in(id: ThreadId, cx: &Context<Self>) -> Jumps {
+        Jumps {
+            to_newest: Self::action(cx, move |shell, _, _| shell.jump_to_newest(id)),
+            to_turn: Self::callback(cx, move |shell, entry, _, cx| {
+                shell.jump_to_turn(id, entry);
+                cx.notify();
+            }),
+        }
+    }
+
+    pub(super) fn show_newest(&self) {
+        if let Some(thread) = self.current() {
+            thread.transcript.scroll_to_bottom();
+        }
+    }
+
+    pub(super) fn jump_to_newest(&self, id: ThreadId) {
+        if let Some(thread) = self.thread(id) {
+            thread.transcript.glide_to_end();
+        }
+    }
+
+    pub(super) fn jump_to_turn(&self, id: ThreadId, entry: usize) {
+        if let Some(thread) = self.thread(id) {
+            thread.nearby.glide_to(entry);
         }
     }
 
@@ -793,11 +801,12 @@ impl Render for Shell {
         self.watch_git(cx);
         let backdrop = self.backdrop(window);
         let sidebar_progress = self.sidebar_motion.progress(window);
+        let layout = self.lay_out_panes(window);
         let content = div()
             .relative()
             .size_full()
             .child(theme::drawn_over(backdrop.behind_chat(), || {
-                self.content(window, cx)
+                self.content(layout.left_inset, window, cx)
             }))
             .with_animation(
                 SharedString::from(format!("screen-{}-{:?}", self.active, self.place())),
@@ -809,7 +818,7 @@ impl Render for Shell {
                 },
             )
             .into_any_element();
-        let content = self.wrap_with_panes(content, window, cx);
+        let content = self.wrap_with_panes(content, &layout, cx);
         let overlay = match &self.overlay {
             Overlay::Palette(palette) => Some(
                 command_palette::render(

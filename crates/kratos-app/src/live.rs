@@ -1,14 +1,23 @@
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime};
 
 use gpui::SharedString;
 use kratos_api_client::Followed;
 use kratos_protocol::{
     AgentItem, ApprovalDecision, ApprovalId, ApprovalRequest, ItemStatus, LiveUpdate,
-    MessageStatus, PauseReason, ThreadEventBody, TurnOutcome,
+    MessageStatus, PauseReason, ThreadEventBody, TurnId, TurnOutcome,
 };
+
+pub(crate) use crate::trouble::Trouble;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Note {
+    pub(crate) text: SharedString,
+    pub(crate) files: Vec<SharedString>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Part {
+    Said(Note),
     Reply {
         id: String,
         text: String,
@@ -34,7 +43,7 @@ pub(crate) enum Part {
         id: String,
         tool: SharedString,
     },
-    Trouble(SharedString),
+    Trouble(Trouble),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,6 +71,8 @@ pub(crate) fn context_used(followed: &Followed) -> Option<f32> {
 
 pub(crate) struct Live {
     pub(crate) started: Instant,
+    pub(crate) clock: WorkClock,
+    pub(crate) turn: Option<TurnId>,
     pub(crate) parts: Vec<Part>,
     pub(crate) end: Option<End>,
 }
@@ -70,6 +81,8 @@ impl Live {
     pub(crate) fn new() -> Self {
         Self {
             started: Instant::now(),
+            clock: WorkClock::default(),
+            turn: None,
             parts: Vec::new(),
             end: None,
         }
@@ -88,13 +101,52 @@ impl Live {
         }
         match followed {
             Followed::Live(update) => self.update(update),
-            Followed::Event(event) => self.event(event.event),
+            Followed::Event(event) => {
+                let at = event.at.instant();
+                let changed = self.event(event.event);
+                if self.waiting() {
+                    self.clock.pause(at);
+                } else {
+                    self.clock.go_on(at);
+                }
+                if self.end.is_some() {
+                    self.clock.stop(at);
+                }
+                changed
+            }
         }
     }
 
-    pub(crate) fn fail(&mut self, reason: SharedString) {
-        self.parts.push(Part::Trouble(reason));
+    pub(crate) fn fail(&mut self, trouble: Trouble) {
+        self.report(trouble);
         self.end = Some(End::Failed);
+    }
+
+    pub(crate) fn report(&mut self, trouble: Trouble) {
+        let is_known = self.parts.iter().any(|part| match part {
+            Part::Trouble(known) => *known == trouble,
+            _ => false,
+        });
+        if !is_known {
+            self.parts.push(Part::Trouble(trouble));
+        }
+    }
+
+    fn output_grew(&mut self, step: &str, more: &str) -> bool {
+        let Some(Part::Command { output, .. }) = self
+            .parts
+            .iter_mut()
+            .find(|part| part_id(part) == Some(step))
+        else {
+            return false;
+        };
+        let mut text = format!("{output}{more}");
+        if text.len() > KEPT_OUTPUT * 2 {
+            let from = text.ceil_char_boundary(text.len() - KEPT_OUTPUT);
+            text = text.split_off(from);
+        }
+        *output = text.into();
+        true
     }
 
     pub(crate) fn waiting(&self) -> bool {
@@ -116,6 +168,7 @@ impl Live {
                 true
             }
             LiveUpdate::ItemStarted { item, .. } => self.item(item, false),
+            LiveUpdate::OutputDelta { item_id, delta, .. } => self.output_grew(&item_id, &delta),
             _ => false,
         }
     }
@@ -152,7 +205,7 @@ impl Live {
         match outcome {
             TurnOutcome::Completed => self.end = Some(End::Done),
             TurnOutcome::Interrupted => self.end = Some(End::Stopped),
-            TurnOutcome::Failed { error } => self.fail(error.into()),
+            TurnOutcome::Failed { error } => self.fail(Trouble::of_the_agent(error)),
         }
     }
 
@@ -162,15 +215,15 @@ impl Live {
                 message,
                 will_retry: false,
                 ..
-            } => self.parts.push(Part::Trouble(message.into())),
+            } => self.report(Trouble::of_the_agent(message)),
             ThreadEventBody::MessageStatusChanged {
                 status: MessageStatus::Failed { error } | MessageStatus::Unknown { error },
                 ..
-            } => self.fail(error.into()),
+            } => self.fail(Trouble::of_the_agent(error)),
             ThreadEventBody::ThreadPaused {
                 reason: reason @ PauseReason::UsageLimit { .. },
-            } => self.parts.push(Part::Trouble(paused(reason).into())),
-            ThreadEventBody::ThreadPaused { reason } => self.fail(paused(reason).into()),
+            } => self.report(paused(reason)),
+            ThreadEventBody::ThreadPaused { reason } => self.fail(paused(reason)),
             ThreadEventBody::ThreadResumed => self.end = None,
             _ => return false,
         }
@@ -271,13 +324,80 @@ impl Live {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum WorkClock {
+    #[default]
+    Unknown,
+    Running {
+        since: SystemTime,
+        before: Duration,
+    },
+    Paused {
+        worked: Duration,
+    },
+    Stopped {
+        worked: Duration,
+    },
+}
+
+impl WorkClock {
+    pub(crate) fn start(&mut self, at: SystemTime) {
+        *self = Self::Running {
+            since: at,
+            before: Duration::ZERO,
+        };
+    }
+
+    pub(crate) fn pause(&mut self, at: SystemTime) {
+        if let Self::Running { since, before } = *self {
+            *self = Self::Paused {
+                worked: before + at.duration_since(since).unwrap_or_default(),
+            };
+        }
+    }
+
+    fn go_on(&mut self, at: SystemTime) {
+        if let Self::Paused { worked } = *self {
+            *self = Self::Running {
+                since: at,
+                before: worked,
+            };
+        }
+    }
+
+    fn stop(&mut self, at: SystemTime) {
+        self.pause(at);
+        if let Self::Paused { worked } = *self {
+            *self = Self::Stopped { worked };
+        }
+    }
+
+    pub(crate) fn so_far(&self, now: SystemTime) -> Option<Duration> {
+        match *self {
+            Self::Running { since, before } => {
+                Some(before + now.duration_since(since).unwrap_or_default())
+            }
+            Self::Paused { worked } | Self::Stopped { worked } => Some(worked),
+            Self::Unknown => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn worked(&self) -> Option<Duration> {
+        match *self {
+            Self::Stopped { worked } => Some(worked),
+            Self::Unknown | Self::Running { .. } | Self::Paused { .. } => None,
+        }
+    }
+}
+
 fn part_id(part: &Part) -> Option<&str> {
     match part {
         Part::Reply { id, .. }
         | Part::Command { id, .. }
         | Part::Changes { id, .. }
         | Part::Used { id, .. } => Some(id),
-        Part::Ask { .. } | Part::Trouble(_) => None,
+        Part::Said(_) | Part::Ask { .. } | Part::Trouble(_) => None,
     }
 }
 
@@ -297,20 +417,31 @@ fn asked(request: ApprovalRequest) -> (SharedString, SharedString) {
     (what.into(), reason.unwrap_or_default().into())
 }
 
-fn paused(reason: PauseReason) -> String {
+pub(crate) const KEPT_OUTPUT: usize = 16 * 1024;
+fn paused(reason: PauseReason) -> Trouble {
     match reason {
         PauseReason::TurnFailed { error, .. }
         | PauseReason::Refused { error, .. }
         | PauseReason::DeliveryUncertain { error, .. }
-        | PauseReason::Unavailable { error } => error,
+        | PauseReason::Unavailable { error } => Trouble::of_the_agent(error),
         PauseReason::TimedOut { .. } | PauseReason::Interrupted => {
-            "The turn ended before it finished.".to_owned()
+            Trouble::new("The turn ended before it finished", "")
         }
-        PauseReason::UsageLimit { .. } => {
-            "The account reached its usage limit. Kratos picks the turn up again once it resets."
-                .to_owned()
-        }
+        PauseReason::UsageLimit { .. } => Trouble::new(
+            "Paused until the usage limit resets",
+            "Kratos carries on by itself.",
+        ),
     }
+}
+
+#[cfg(test)]
+pub(crate) fn sample_event(body: ThreadEventBody) -> Followed {
+    Followed::Event(kratos_protocol::ThreadEvent {
+        thread_id: kratos_protocol::ThreadId::new("t".into()),
+        seq: kratos_protocol::Seq::new(1),
+        at: kratos_protocol::Timestamp::now().expect("the clock reads"),
+        event: body,
+    })
 }
 
 #[cfg(test)]
@@ -330,6 +461,18 @@ mod tests {
             at: kratos_protocol::Timestamp::now().expect("the clock reads"),
             event: body,
         })
+    }
+
+    #[test]
+    fn a_pause_for_the_usage_limit_says_what_happens_next() {
+        let limit = paused(PauseReason::UsageLimit {
+            turn_id: turn(),
+            resets_at: None,
+        });
+        assert_eq!(limit.title, "Paused until the usage limit resets");
+        assert!(!limit.advice.is_empty());
+        let early = paused(PauseReason::Interrupted);
+        assert_eq!(early.in_full(), "The turn ended before it finished");
     }
 
     fn usage(total_tokens: i64, context_window: Option<i64>) -> kratos_protocol::ContextUsage {
@@ -480,5 +623,20 @@ mod tests {
             context: None,
         })));
         assert_eq!(live.end, Some(End::Done));
+    }
+    #[test]
+    fn time_spent_waiting_for_you_is_not_work() {
+        let start = SystemTime::UNIX_EPOCH;
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut clock = WorkClock::default();
+        clock.stop(at(5));
+        assert_eq!(clock.worked(), None, "nobody saw it start");
+        clock.start(at(10));
+        clock.pause(at(14));
+        clock.pause(at(500));
+        clock.go_on(at(1_000));
+        assert_eq!(clock.worked(), None, "it still works");
+        clock.stop(at(1_008));
+        assert_eq!(clock.worked(), Some(Duration::from_secs(12)));
     }
 }

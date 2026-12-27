@@ -724,6 +724,46 @@ pub(crate) fn section(
         )
 }
 
+const NARROWEST_LABEL: f32 = 180.;
+pub(crate) fn label(title: impl Into<SharedString>, detail: impl Into<SharedString>) -> Div {
+    let detail = detail.into();
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .child(
+            div()
+                .truncate()
+                .text_size(px(13.5))
+                .font_weight(FontWeight::MEDIUM)
+                .child(title.into()),
+        )
+        .when(!detail.is_empty(), |label| {
+            label.child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(theme::text_muted())
+                    .child(detail),
+            )
+        })
+}
+
+pub(crate) fn row(
+    title: impl Into<SharedString>,
+    detail: impl Into<SharedString>,
+    control: impl IntoElement,
+) -> AnyElement {
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_x(px(16.))
+        .gap_y(px(10.))
+        .child(label(title, detail).flex_1().min_w(px(NARROWEST_LABEL)))
+        .child(div().flex_none().max_w_full().child(control))
+        .into_any_element()
+}
+
 fn field(label: &'static str, control: impl IntoElement) -> AnyElement {
     div()
         .flex()

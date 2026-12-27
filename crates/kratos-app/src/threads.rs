@@ -2,16 +2,58 @@ use std::path::{Path, PathBuf};
 
 use gpui::SharedString;
 use kratos_api_client::Followed;
-use kratos_protocol::{MessageInput, ThreadEventBody, TurnOrigin};
+use kratos_protocol::{
+    MessageId, MessageInput, MessageOrigin, MessageStatus, Seq, ThreadEvent, ThreadEventBody,
+    TurnId, TurnOrigin,
+};
 
 use crate::{
     access::Access,
     agent::{Status, Turn},
     attached,
     effort::Effort,
-    live::{self, Live},
+    live::{self, Live, Note},
+    motion::Glide,
+    nearby::NearbyEntries,
     provider::Model,
 };
+
+const TEST_NEWS: &str = "[Kratos ran `";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NoteOnItsWay {
+    message: MessageId,
+    entry: usize,
+    parts_before: usize,
+}
+
+fn words_in(input: &[MessageInput]) -> String {
+    input
+        .iter()
+        .filter_map(|part| match part {
+            MessageInput::Text { text } => Some(text.as_str()),
+            MessageInput::Image { .. } | MessageInput::File { .. } => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn written_by_you<'a>(input: &'a [MessageInput], origin: &MessageOrigin) -> &'a [MessageInput] {
+    let sent = match origin {
+        MessageOrigin::SideChat { .. } | MessageOrigin::Handoff { .. } => {
+            input.get(1..).unwrap_or_default()
+        }
+        _ => input,
+    };
+    match sent {
+        [MessageInput::Text { text }, yours @ ..]
+            if !yours.is_empty() && text.as_str().starts_with(TEST_NEWS) =>
+        {
+            yours
+        }
+        _ => sent,
+    }
+}
 
 pub(crate) type ThreadId = u32;
 pub(crate) type QueuedMessage = (SharedString, Vec<SharedString>);
@@ -86,6 +128,12 @@ impl WorkspaceTarget {
         match self {
             Self::NoProject => Path::new(""),
             Self::Project { folder, .. } => folder.as_path(),
+        }
+    }
+
+    pub(crate) fn settle_in(&mut self, settled: ProjectPlace) {
+        if let Self::Project { place, .. } = self {
+            *place = settled;
         }
     }
 
@@ -179,9 +227,39 @@ impl ReplyMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum History {
+    #[default]
+    Shown,
+    LoadingUpTo(Seq),
+}
+
+impl History {
+    pub(crate) fn up_to(last: Seq) -> Self {
+        if last == Seq::BEFORE_FIRST {
+            Self::Shown
+        } else {
+            Self::LoadingUpTo(last)
+        }
+    }
+
+    pub(crate) fn heard(&mut self, batch: &[Followed]) {
+        let Self::LoadingUpTo(last) = *self else {
+            return;
+        };
+        let has_last =
+            |followed: &Followed| matches!(followed, Followed::Event(event) if event.seq >= last);
+        if batch.iter().any(has_last) {
+            *self = Self::Shown;
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ThreadBackend {
     pub(crate) remote: Option<kratos_protocol::ThreadId>,
+    pub(crate) history: History,
+    notes: Vec<NoteOnItsWay>,
     pub(crate) unechoed: Unechoed,
 }
 
@@ -197,6 +275,8 @@ pub(crate) struct Thread {
     pub(crate) id: ThreadId,
     pub(crate) title: SharedString,
     pub(crate) entries: Vec<Entry>,
+    pub(crate) nearby: NearbyEntries,
+    pub(crate) transcript: Glide,
     pub(crate) selection: crate::selection::TextSelection,
     pub(crate) defaults: ThreadDefaults,
     pub(crate) workspace: WorkspaceTarget,
@@ -215,7 +295,10 @@ pub(crate) struct Unechoed {
 
 impl Thread {
     pub(crate) fn new(id: ThreadId, title: SharedString, model: Model) -> Self {
+        let transcript = Glide::new();
         Self {
+            nearby: NearbyEntries::new(transcript.clone()),
+            transcript,
             id,
             title: crate::markdown::without_backticks(&title),
             selection: Default::default(),
@@ -243,7 +326,7 @@ impl Thread {
         self.backend.unechoed.turns += 1;
     }
 
-    pub(crate) fn send_failed(&mut self, reason: SharedString) {
+    pub(crate) fn send_failed(&mut self, reason: live::Trouble) {
         self.backend.unechoed = Unechoed::default();
         if let Some(live) = self.running_live() {
             live.fail(reason);
@@ -254,32 +337,44 @@ impl Thread {
         if let Some(used) = live::context_used(&followed) {
             self.context = ContextLevel::Used(used);
         }
-        match &followed {
-            Followed::Event(event) => match &event.event {
-                ThreadEventBody::MessageQueued { input, .. } => {
-                    return self.echo_message(input);
-                }
-                ThreadEventBody::TurnStarted { origin, .. } => return self.echo_turn(origin),
-                _ => {}
-            },
-            Followed::Live(_) => {}
+        if let Followed::Event(event) = &followed
+            && let Some(changed) = self.follow_message(event)
+        {
+            return changed;
         }
         self.running_live().is_some_and(|live| live.apply(followed))
     }
+    fn follow_message(&mut self, event: &ThreadEvent) -> Option<bool> {
+        match &event.event {
+            ThreadEventBody::MessageQueued {
+                message_id,
+                input,
+                origin,
+            } => Some(self.echo_message(message_id, written_by_you(input, origin))),
+            ThreadEventBody::MessageStatusChanged {
+                message_id,
+                status: MessageStatus::Accepted { turn_id },
+            } => Some(self.place_note(message_id, turn_id)),
+            ThreadEventBody::TurnStarted {
+                turn_id, origin, ..
+            } => {
+                let changed = self.echo_turn(origin);
+                if let Some(live) = self.running_live() {
+                    live.clock.start(event.at.instant());
+                    live.turn = Some(turn_id.clone());
+                }
+                Some(changed)
+            }
+            _ => None,
+        }
+    }
 
-    fn echo_message(&mut self, input: &[MessageInput]) -> bool {
+    fn echo_message(&mut self, id: &MessageId, input: &[MessageInput]) -> bool {
         if self.backend.unechoed.messages > 0 {
             self.backend.unechoed.messages -= 1;
             return false;
         }
-        let text = input
-            .iter()
-            .filter_map(|part| match part {
-                MessageInput::Text { text } => Some(text.as_str()),
-                MessageInput::Image { .. } | MessageInput::File { .. } => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+        let text = words_in(input);
         let files = input
             .iter()
             .filter_map(|part| match part {
@@ -289,11 +384,52 @@ impl Thread {
                 MessageInput::Text { .. } => None,
             })
             .collect();
+        let parts_before = self.running_live().map(|live| live.parts.len());
+        if let Some(parts_before) = parts_before {
+            self.backend.notes.push(NoteOnItsWay {
+                message: id.clone(),
+                entry: self.entries.len(),
+                parts_before,
+            });
+        }
         self.entries.push(Entry::You {
             text: text.into(),
             files,
         });
         true
+    }
+
+    fn place_note(&mut self, message: &MessageId, turn: &TurnId) -> bool {
+        let Some(waiting) = self
+            .backend
+            .notes
+            .iter()
+            .position(|note| note.message == *message)
+        else {
+            return false;
+        };
+        let note = self.backend.notes.remove(waiting);
+        let reads_it = |entry: &Entry| matches!(entry, Entry::Agent(at) if at.live.turn.as_ref() == Some(turn));
+        let Some(reader) = self.entries.iter().take(note.entry).rposition(reads_it) else {
+            return false;
+        };
+        let Some(Entry::You { text, files }) = self.take_entry(note.entry) else {
+            return false;
+        };
+        if let Entry::Agent(turn) = &mut self.entries[reader] {
+            turn.say(note.parts_before, Note { text, files });
+        }
+        true
+    }
+
+    fn take_entry(&mut self, at: usize) -> Option<Entry> {
+        if !matches!(self.entries.get(at), Some(Entry::You { .. })) {
+            return None;
+        }
+        for note in &mut self.backend.notes {
+            note.entry -= usize::from(note.entry > at);
+        }
+        Some(self.entries.remove(at))
     }
 
     fn echo_turn(&mut self, origin: &TurnOrigin) -> bool {
@@ -442,6 +578,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::live::Part;
 
     fn event(body: ThreadEventBody) -> Followed {
         Followed::Event(ThreadEvent {
@@ -521,6 +658,87 @@ mod tests {
         assert!(thread.is_working(), "the last turn has not finished");
     }
 
+    fn accepted(text: &str, turn: &str) -> Followed {
+        event(ThreadEventBody::MessageStatusChanged {
+            message_id: MessageId::new(format!("m-{text}")),
+            status: MessageStatus::Accepted {
+                turn_id: TurnId::new(turn.into()),
+            },
+        })
+    }
+
+    fn parts(thread: &Thread, entry: usize) -> Vec<String> {
+        let Entry::Agent(turn) = &thread.entries[entry] else {
+            panic!("the agent's turn");
+        };
+        turn.live
+            .parts
+            .iter()
+            .map(|part| match part {
+                Part::Said(note) => format!("you: {}", note.text),
+                Part::Reply { text, .. } => text.clone(),
+                other => format!("{other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_message_sent_into_a_running_turn_stays_where_it_was_sent() {
+        let mut thread = Thread::new(0, "Steered".into(), Model::default());
+        for followed in [
+            queued("first"),
+            started(),
+            accepted("first", "turn"),
+            said("one"),
+            queued("a note"),
+            queued("another"),
+        ] {
+            thread.follow(followed);
+        }
+        assert_eq!(
+            transcript(&thread),
+            ["you: first", "agent: one", "you: a note", "you: another"]
+        );
+        for followed in [
+            said("two"),
+            accepted("a note", "turn"),
+            accepted("another", "turn"),
+            said("three"),
+            completed(),
+        ] {
+            thread.follow(followed);
+        }
+        assert_eq!(thread.entries.len(), 2);
+        assert_eq!(
+            parts(&thread, 1),
+            ["one", "you: a note", "you: another", "two", "three"]
+        );
+    }
+
+    #[test]
+    fn a_message_the_next_turn_reads_stays_above_that_turn() {
+        let mut thread = Thread::new(0, "Queued".into(), Model::default());
+        for followed in [
+            queued("first"),
+            started(),
+            said("one"),
+            queued("second"),
+            completed(),
+            event(ThreadEventBody::TurnStarted {
+                turn_id: TurnId::new("turn-2".into()),
+                origin: TurnOrigin::Messages,
+            }),
+            accepted("second", "turn-2"),
+            said("two"),
+        ] {
+            thread.follow(followed);
+        }
+        assert_eq!(
+            transcript(&thread),
+            ["you: first", "agent: one", "you: second", "agent: two"]
+        );
+    }
+
     #[test]
     fn a_message_sent_from_this_window_is_not_shown_twice_when_the_engine_echoes_it() {
         let mut thread = Thread::new(0, "Live".into(), Model::default());
@@ -546,7 +764,7 @@ mod tests {
         let mut thread = Thread::new(0, "Live".into(), Model::default());
         thread.entries.push(Entry::Agent(Turn::live()));
         thread.sent_to_engine();
-        thread.send_failed("engine gone".into());
+        thread.send_failed(live::Trouble::not_sent("engine gone"));
         assert!(!thread.is_working());
         assert_eq!(thread.backend, ThreadBackend::default());
     }
@@ -560,7 +778,7 @@ mod tests {
             .running_live()
             .unwrap()
             .parts
-            .push(live::Part::Trouble("second".into()));
+            .push(live::Part::Trouble(live::Trouble::new("Second", "")));
         let first_has_parts = match &thread.entries[0] {
             Entry::Agent(turn) => !turn.live.parts.is_empty(),
             Entry::You { .. } => false,

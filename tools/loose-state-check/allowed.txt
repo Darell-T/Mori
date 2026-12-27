@@ -3,6 +3,7 @@
 
 crates/kratos-app/src/diff.rs::Hooks: UI render hooks pairing optional selected line range with optional undo callback
 crates/kratos-app/src/editors.rs::Places: independent PATH and LOCALAPPDATA environment variable lookups
+crates/kratos-app/src/live.rs::Live: how a turn ended and the name the provider gave it arrive in separate events
 crates/kratos-app/src/markdown.rs::Scope: which text was just copied and which text is selected do not depend on each other
 crates/kratos-app/src/ring.rs::ContextMeter: measured context fraction and popover visibility toggle independently
 crates/kratos-app/src/settings_page.rs::Settings: independent user preferences for plan mode and chosen wallpaper path

@@ -18,7 +18,7 @@ use crate::{
     motion::{self, Glide},
     theme,
     threads::{Place, ThreadId},
-    ui::{file_name, icon_button, key_chip},
+    ui::{file_name, hint, icon_button, key_chip},
     working::grid,
 };
 
@@ -170,11 +170,12 @@ pub(crate) struct SidebarProps<'a> {
     pub(crate) folded: &'a [Section],
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum EngineLink {
     Looking,
+    Restarting,
     On,
-    Off,
+    Off(SharedString),
 }
 
 pub(crate) fn sidebar(props: &SidebarProps<'_>, on_action: &OnSidebarAction) -> Div {
@@ -316,7 +317,7 @@ pub(crate) fn sidebar(props: &SidebarProps<'_>, on_action: &OnSidebarAction) -> 
                                 }),
                         ),
                     )
-                    .child(machine_footer(props.engine, on_action.clone())),
+                    .child(machine_footer(&props.engine, on_action.clone())),
             ),
         )
 }
@@ -696,11 +697,16 @@ fn thread_menu(thread: &ThreadRow, on_action: &OnSidebarAction) -> impl IntoElem
     )
 }
 
-fn machine_footer(engine: EngineLink, on_action: OnSidebarAction) -> impl IntoElement {
+fn machine_footer(engine: &EngineLink, on_action: OnSidebarAction) -> impl IntoElement {
     let (status, color) = match engine {
         EngineLink::Looking => ("finding the engine…", theme::text_muted()),
+        EngineLink::Restarting => ("restarting…", theme::text_muted()),
         EngineLink::On => ("engine on", theme::text_muted()),
-        EngineLink::Off => ("engine off", theme::coral()),
+        EngineLink::Off(_) => ("engine off", theme::coral()),
+    };
+    let problem = match engine {
+        EngineLink::Off(problem) => Some(problem.clone()),
+        EngineLink::Looking | EngineLink::Restarting | EngineLink::On => None,
     };
     div()
         .flex()
@@ -733,7 +739,14 @@ fn machine_footer(engine: EngineLink, on_action: OnSidebarAction) -> impl IntoEl
                 .text_size(px(13.))
                 .child(div().font_weight(FontWeight::MEDIUM).child("Local"))
                 .child(div().text_color(theme::text_faint()).child("·"))
-                .child(div().truncate().text_color(color).child(status)),
+                .child(
+                    div()
+                        .id("engine-status")
+                        .truncate()
+                        .text_color(color)
+                        .when_some(problem, |status, problem| status.tooltip(hint(problem)))
+                        .child(status),
+                ),
         )
         .child(
             icon_button("settings", 28., 7.)

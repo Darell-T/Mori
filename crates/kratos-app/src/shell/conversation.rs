@@ -16,7 +16,7 @@ use crate::{
     composer::{ComposerControls, SendButton, attachment},
     picker::Choice,
     theme,
-    thread::title_from,
+    thread_view::title_from,
     threads::{Entry, Place, QueuedMessage, ReplyMode, Thread, ThreadId},
     ui,
 };
@@ -38,7 +38,7 @@ impl Shell {
                 self.start_new_thread(text, files, window, cx);
             }
         }
-        self.transcript.scroll_to_bottom();
+        self.show_newest();
         cx.notify();
     }
 
@@ -49,8 +49,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let id = self.next_id;
-        self.next_id += 1;
+        let id = self.threads.new_id();
         let title = if text.is_empty() {
             files
                 .first()
@@ -64,7 +63,7 @@ impl Shell {
         thread.workspace = self.environment.read(cx).workspace_target();
         let runner = self.runner(&thread);
         let should_send = append_message(&mut thread, text, files, runner);
-        self.threads.insert(0, thread);
+        self.threads.add_first(thread);
         if should_send {
             self.send_live(id, cx);
         }
@@ -112,7 +111,7 @@ impl Shell {
         let id = thread.id;
         self.stop_live(id, cx);
         self.send_to_thread(id, text, files, cx);
-        self.transcript.scroll_to_bottom();
+        self.show_newest();
     }
 
     pub(super) fn handle_entry_action(
@@ -142,7 +141,7 @@ impl Shell {
         let Some(thread) = self.current().filter(|thread| thread.selection.has_text()) else {
             return false;
         };
-        let passages = crate::thread::passages(thread, &self.panes.file_links);
+        let passages = crate::thread_view::passages(thread, &self.panes.file_links);
         let copied = thread.selection.copied_from(&passages);
         cx.write_to_clipboard(ClipboardItem::new_string(copied));
         true
@@ -264,7 +263,7 @@ impl Shell {
     pub(super) fn apply_model_choice(&mut self, choice: Choice, cx: &mut Context<Self>) {
         let defaults = match self.place() {
             Place::Thread(id) => {
-                let Some(thread) = self.threads.iter_mut().find(|thread| thread.id == id) else {
+                let Some(thread) = self.threads.get_mut(id) else {
                     return;
                 };
                 &mut thread.defaults
@@ -430,7 +429,11 @@ pub(super) fn composer_input(
         window,
         |shell, _, event: &InputEvent, window, cx| match event {
             InputEvent::PressEnter { shift: false, .. } => shell.send(window, cx),
-            InputEvent::Change | InputEvent::Focus | InputEvent::Blur => cx.notify(),
+            InputEvent::Change => {
+                shell.get_agent_ready(cx);
+                cx.notify();
+            }
+            InputEvent::Focus | InputEvent::Blur => cx.notify(),
             InputEvent::PressEnter { .. } => {}
         },
     )

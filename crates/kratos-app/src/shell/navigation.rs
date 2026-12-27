@@ -55,7 +55,9 @@ impl Shell {
         if matches!(self.panes.view, Some(View::Diff { .. })) {
             self.panes.view = None;
         }
-        self.transcript.scroll_to_bottom();
+        if let Some(thread) = self.current() {
+            thread.nearby.chat_opened();
+        }
         let input = self.active_input().clone();
         input.update(cx, |state, cx| state.focus(window, cx));
         cx.notify();
@@ -290,7 +292,7 @@ impl Shell {
         ) {
             self.overlay = Overlay::None;
         }
-        self.following.remove(&id);
+        self.engine.stop_following(id);
         let remote = self.thread(id).and_then(|thread| thread.remote().cloned());
         if let (Some(engine), Some(remote)) = (self.engine.connected().cloned(), remote) {
             self.looks.remove(remote.as_str());
@@ -302,7 +304,7 @@ impl Shell {
             })
             .detach();
         }
-        self.threads.retain(|thread| thread.id != id);
+        self.threads.take(id);
         for tab in &mut self.tabs {
             tab.forget(id);
         }
@@ -463,7 +465,7 @@ impl Shell {
                 mode,
                 project_folder: self.project.clone(),
                 scroll: &self.sidebar_scroll,
-                engine: self.engine.link_status(),
+                engine: self.engine.state().link_status(),
                 folded: &self.folded_sections,
             },
             &on_action,

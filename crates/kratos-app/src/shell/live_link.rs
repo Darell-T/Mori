@@ -1,72 +1,22 @@
-use std::{
-    path::{Path, PathBuf},
-    time::Duration,
+use std::path::{Path, PathBuf};
+
+use gpui::{AppContext as _, Context, SharedString};
+use kratos_api_client::{ClientError, Followed};
+use kratos_protocol::{
+    ApprovalDecision, ApprovalId, GetReady, Provider as EngineProvider, SetToolRule,
 };
 
-use gpui::{AppContext as _, AsyncApp, Context, SharedString, WeakEntity};
-use kratos_api_client::{ClientError, EventSocket, Followed};
-use kratos_protocol::{ApprovalDecision, ApprovalId, SavedToolRule, SetToolRule, UsageReport};
-
-use super::{EngineState, Shell, conversation::append_message};
+use super::{Shell, conversation::append_message, engine_connection::EngineState};
 use crate::{
     agent::{Answer, Status},
-    engine::{self, Engine},
-    threads::{Thread, ThreadId},
-    tool_rules::ToolRuleList,
-    usage,
+    engine::{self, Engine, Started},
+    live::Trouble,
+    threads::{History, Thread, ThreadId},
 };
 
-const USAGE_EVERY: Duration = Duration::from_secs(60);
+const SENT_WHILE_RESTARTING: &str = "The engine is restarting. Send it again in a moment.";
 
 impl Shell {
-    pub(super) fn find_engine(&mut self, cx: &mut Context<Self>) {
-        if cfg!(test) {
-            return;
-        }
-        self.list_antigravity_models(cx);
-        cx.spawn(async move |shell, cx| {
-            let found = cx
-                .background_spawn(async {
-                    let engine = Engine::local_or_launched()?;
-                    let saved = engine.saved_threads();
-                    let rules = engine.tool_rules();
-                    Some((engine, saved, rules))
-                })
-                .await;
-            shell
-                .update(cx, |shell, cx| {
-                    match found {
-                        Some((engine, saved, rules)) => {
-                            shell.show_tool_rules(rules);
-                            shell.watch_usage(engine.clone(), cx);
-                            shell.engine = EngineState::Connected(engine);
-                            match saved {
-                                Ok(saved) => {
-                                    shell.show_saved_threads(saved, cx);
-                                }
-                                Err(error) => {
-                                    eprintln!(
-                                        "kratos: the engine's threads were not loaded: {error}"
-                                    );
-                                }
-                            }
-                        }
-                        None => shell.engine = EngineState::Unavailable,
-                    }
-                    cx.notify();
-                })
-                .ok();
-        })
-        .detach();
-    }
-
-    fn show_tool_rules(&mut self, rules: Result<Vec<SavedToolRule>, ClientError>) {
-        match rules {
-            Ok(saved) => self.tool_rules = ToolRuleList::Loaded(saved),
-            Err(error) => self.tool_rules.fail(&error.to_string()),
-        }
-    }
-
     pub(super) fn save_tool_rule(&mut self, request: SetToolRule, cx: &mut Context<Self>) {
         let Some(engine) = self.engine.connected().cloned() else {
             return;
@@ -85,51 +35,14 @@ impl Shell {
         .detach();
     }
 
-    pub(super) fn show_usage(&mut self, found: Vec<usage::Subscription>, cx: &mut Context<Self>) {
-        let unchanged = cx
-            .try_global::<usage::Subscriptions>()
-            .is_some_and(|existing| {
-                existing.0 == found || (found.is_empty() && !existing.0.is_empty())
-            });
-        if !unchanged {
-            self.closed_alerts.forget_recovered(&found);
-            cx.set_global(usage::Subscriptions(found));
-            cx.refresh_windows();
-        }
-    }
-
-    fn watch_usage(&mut self, engine: Engine, cx: &mut Context<Self>) {
-        let cache = self
-            .persistence
-            .as_ref()
-            .map(|persistence| usage::cache_path(&persistence.path));
-        cx.spawn(async move |shell, cx| {
-            if !fetch_usage_once(&shell, &engine, cache.as_ref(), cx).await {
-                return;
-            }
-            loop {
-                let ws_engine = engine.clone();
-                if let Some(socket) = cx
-                    .background_spawn(async move { ws_engine.open_usage_watch() })
-                    .await
-                    && !drain_usage_socket(&shell, socket, cache.as_ref(), cx).await
-                {
-                    return;
-                }
-                cx.background_executor().timer(USAGE_EVERY).await;
-                if !fetch_usage_once(&shell, &engine, cache.as_ref(), cx).await {
-                    return;
-                }
-            }
-        })
-        .detach();
-    }
-
-    fn show_saved_threads(&mut self, saved: Vec<engine::Saved>, cx: &mut Context<Self>) {
+    pub(super) fn show_saved_threads(&mut self, saved: Vec<engine::Saved>, cx: &mut Context<Self>) {
         let Some(engine) = self.engine.connected().cloned() else {
             return;
         };
-        for saved in saved {
+        for saved in saved
+            .into_iter()
+            .filter(|saved| saved.details.helper_of.is_none())
+        {
             if self
                 .threads
                 .iter()
@@ -137,11 +50,8 @@ impl Shell {
             {
                 continue;
             }
-            let id = self.next_id;
-            let Some(mut thread) = engine::saved_thread(id, saved) else {
-                continue;
-            };
-            self.next_id += 1;
+            let id = self.threads.new_id();
+            let mut thread = engine::saved_thread(id, saved);
             if let Some(look) = thread
                 .remote()
                 .and_then(|remote| self.looks.get(remote.as_str()))
@@ -152,7 +62,7 @@ impl Shell {
                 }
             }
             let followed = thread.remote().cloned().map(|remote| engine.follow(remote));
-            self.threads.push(thread);
+            self.threads.add_last(thread);
             if let Some(followed) = followed {
                 self.follow_live(id, followed, cx);
             }
@@ -167,14 +77,37 @@ impl Shell {
     }
 
     pub(super) fn runner(&self, thread: &Thread) -> Runner {
-        runner(&self.engine, thread)
+        runner(self.engine.state(), thread)
+    }
+
+    pub(super) fn get_agent_ready(&mut self, cx: &mut Context<Self>) {
+        let Some(engine) = self.engine.connected().cloned() else {
+            return;
+        };
+        let is_empty = self.active_input().read(cx).value().trim().is_empty();
+        let ready = (!is_empty).then(|| self.agent_to_get_ready()).flatten();
+        if let Some(ready) = self.engine.agent_to_wake(ready) {
+            cx.background_spawn(async move { engine.get_ready(&ready) })
+                .detach();
+        }
+    }
+
+    fn agent_to_get_ready(&self) -> Option<GetReady> {
+        match self.current() {
+            Some(thread) => thread
+                .remote()
+                .cloned()
+                .map(|thread_id| GetReady::Chat { thread_id }),
+            None => EngineProvider::try_from(self.defaults.model.subscription)
+                .ok()
+                .map(|provider| GetReady::NewChat { provider }),
+        }
     }
 
     pub(super) fn send_live(&mut self, id: ThreadId, cx: &mut Context<Self>) {
         let Some(engine) = self.engine.connected().cloned() else {
             return;
         };
-        let project = self.project.clone();
         let Some(thread) = self.thread_mut(id) else {
             return;
         };
@@ -184,16 +117,14 @@ impl Shell {
         thread.sent_to_engine();
         let existing = thread.remote().cloned();
         let title = thread.title.to_string();
-        let folder = target_folder(thread.workspace.folder(), &project, &engine);
+        let folder = target_folder(thread.workspace.folder(), &engine);
         cx.spawn(async move |shell, cx| {
             let sent = cx
                 .background_spawn({
                     let engine = engine.clone();
                     async move {
                         match existing {
-                            Some(thread) => engine
-                                .send_with(&thread, &order.settings, &text)
-                                .map(|()| None),
+                            Some(thread) => engine.send_with(&thread, &order, &text).map(|()| None),
                             None => engine.start(&folder, &title, order, &text).map(Some),
                         }
                     }
@@ -205,26 +136,26 @@ impl Shell {
         })
         .detach();
     }
-
-    fn sent_live(
+    pub(super) fn sent_live(
         &mut self,
         id: ThreadId,
         engine: &Engine,
-        sent: Result<Option<kratos_protocol::ThreadId>, ClientError>,
+        sent: Result<Option<Started>, ClientError>,
         cx: &mut Context<Self>,
     ) {
         match sent {
             Ok(Some(started)) => {
                 if let Some(thread) = self.thread_mut(id) {
-                    thread.set_remote(started.clone());
+                    thread.set_remote(started.thread.clone());
+                    thread.workspace.settle_in(started.place);
                 }
-                let followed = engine.follow(started);
+                let followed = engine.follow(started.thread);
                 self.follow_live(id, followed, cx);
             }
             Ok(None) => {}
             Err(error) => {
                 if let Some(thread) = self.thread_mut(id) {
-                    thread.send_failed(error.to_string().into());
+                    thread.send_failed(why_not_sent(&error));
                 }
             }
         }
@@ -252,32 +183,40 @@ impl Shell {
                 }
             }
         });
-        self.following.insert(id, task);
+        self.engine.follow(id, task);
     }
 
-    fn apply_live_events(&mut self, id: ThreadId, batch: Vec<Followed>, cx: &mut Context<Self>) {
-        let on_screen = self.current().is_some_and(|thread| thread.id == id);
+    pub(super) fn apply_live_events(
+        &mut self,
+        id: ThreadId,
+        batch: Vec<Followed>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(thread) = self.thread_mut(id) else {
             return;
         };
-        let changed = batch
-            .into_iter()
-            .fold(false, |changed, event| thread.follow(event) | changed);
-        let done = thread.status() == Status::Done;
-        if changed && on_screen {
-            self.transcript.scroll_to_bottom();
+        let changed = batch.iter().fold(false, |changed, event| {
+            thread.follow(event.clone()) | changed
+        });
+        thread.backend.history.heard(&batch);
+        if changed && thread.transcript.is_at_end() {
+            thread.transcript.scroll_to_bottom();
         }
-        if done {
+        if thread.status() == Status::Done {
             self.drain_queued(id, cx);
         }
     }
 
     fn drain_queued(&mut self, id: ThreadId, cx: &mut Context<Self>) {
+        if self.engine.connected().is_none() {
+            return;
+        }
         let Some(runner) = self.thread(id).map(|thread| self.runner(thread)) else {
             return;
         };
         let Some((text, files)) = self
             .thread_mut(id)
+            .filter(|thread| thread.backend.history == History::Shown)
             .and_then(|thread| thread.reply_mode.pop_queued(0))
         else {
             return;
@@ -326,99 +265,49 @@ impl Shell {
 
 pub(super) enum Runner {
     Engine,
-    Missing(SharedString),
+    Missing(Trouble),
 }
 
-async fn fetch_usage_once(
-    shell: &WeakEntity<Shell>,
-    engine: &Engine,
-    cache: Option<&PathBuf>,
-    cx: &mut AsyncApp,
-) -> bool {
-    let engine = engine.clone();
-    match cx.background_spawn(async move { engine.usage() }).await {
-        Ok(report) => apply_usage_report(shell, report, cache, cx),
-        Err(error) => {
-            eprintln!("kratos: the engine's usage was not read: {error}");
-            shell.upgrade().is_some()
-        }
+fn target_folder(thread_folder: &Path, engine: &Engine) -> PathBuf {
+    if thread_folder.as_os_str().is_empty() {
+        engine.no_project_folder()
+    } else {
+        thread_folder.to_path_buf()
     }
-}
-
-async fn drain_usage_socket(
-    shell: &WeakEntity<Shell>,
-    mut socket: EventSocket,
-    cache: Option<&PathBuf>,
-    cx: &mut AsyncApp,
-) -> bool {
-    loop {
-        let (next_socket, next) = cx
-            .background_spawn(async move {
-                let next = Engine::next_usage(&mut socket);
-                (socket, next)
-            })
-            .await;
-        socket = next_socket;
-        match next {
-            engine::UsageStep::Report(report) => {
-                if !apply_usage_report(shell, report, cache, cx) {
-                    return false;
-                }
-            }
-            engine::UsageStep::Quiet => {
-                if shell.upgrade().is_none() {
-                    return false;
-                }
-            }
-            engine::UsageStep::Closed => return true,
-        }
-    }
-}
-
-fn target_folder(thread_folder: &Path, project: &Path, engine: &Engine) -> PathBuf {
-    if !thread_folder.as_os_str().is_empty() {
-        return thread_folder.to_path_buf();
-    }
-    if !project.as_os_str().is_empty() {
-        return project.to_path_buf();
-    }
-    engine.no_project_folder()
-}
-
-fn apply_usage_report(
-    shell: &WeakEntity<Shell>,
-    report: UsageReport,
-    cache: Option<&PathBuf>,
-    cx: &mut AsyncApp,
-) -> bool {
-    let found = usage::subscriptions(&report);
-    if !found.is_empty()
-        && let Some(path) = cache.cloned()
-    {
-        cx.background_spawn(async move { usage::save_cached(&path, &report) })
-            .detach();
-    }
-    shell
-        .update(cx, |shell, cx| shell.show_usage(found, cx))
-        .is_ok()
 }
 
 pub(super) fn runner(engine: &EngineState, thread: &Thread) -> Runner {
     if engine::order(thread).is_none() {
         let provider = thread.defaults.model.subscription.name();
-        return Runner::Missing(
-            format!("Kratos cannot run {provider} threads yet. Pick a Claude or OpenAI model.")
-                .into(),
-        );
+        return Runner::Missing(Trouble::not_sent(format!(
+            "Kratos cannot run {provider} threads yet. Pick a Claude, OpenAI or Antigravity model."
+        )));
     }
     match engine {
         EngineState::Connected(_) => Runner::Engine,
-        EngineState::Checking => Runner::Missing(
-            "Kratos is still starting the engine. Send again in a moment.".into(),
+        EngineState::Checking => Runner::Missing(Trouble::not_sent(
+            "Kratos is still starting. Send it again in a moment.",
+        )),
+        EngineState::Restarting => Runner::Missing(Trouble::not_sent(SENT_WHILE_RESTARTING)),
+        EngineState::Unavailable { problem } => Runner::Missing(
+            Trouble::not_sent("The engine is off, so nothing ran. Kratos could not start it. Run kratos-engine, then reopen Kratos.")
+                .because(problem.clone()),
         ),
-        EngineState::Unavailable => Runner::Missing(
-            "The engine is off, so nothing ran. Kratos could not start it. Run kratos-engine, then reopen Kratos.".into(),
+    }
+}
+
+pub(super) fn engine_is_off(problem: SharedString) -> Trouble {
+    Trouble::new("The engine won't start", "Reopen Kratos to try again.").because(problem)
+}
+
+pub(super) fn why_not_sent(error: &ClientError) -> Trouble {
+    match error {
+        ClientError::Connect { .. } => Trouble::not_sent(SENT_WHILE_RESTARTING),
+        ClientError::Io(_) | ClientError::Reply(_) => Trouble::new(
+            "Message may not have arrived",
+            "If no reply shows up, send it again.",
         ),
+        _ => Trouble::not_sent("").because(error.to_string()),
     }
 }
 
@@ -427,10 +316,45 @@ mod tests {
     use super::*;
     use crate::provider::{Model, Provider};
 
+    use super::super::long_thread::{open_threads, settle};
+    #[gpui::test]
+    fn typing_gets_the_agent_ready_once(cx: &mut gpui::TestAppContext) {
+        const GET_READY: &str = "/api/agents/get-ready";
+        cx.executor().allow_parking();
+        let fake = engine::fake::FakeEngine::start();
+        let (shell, cx) = open_threads(cx, [2]);
+        shell.update(cx, |shell, _| {
+            shell.engine.connect(fake.engine());
+            let thread = shell.thread_mut(0).expect("the chat");
+            thread.set_remote(kratos_protocol::ThreadId::new("t".into()));
+        });
+
+        cx.simulate_input("fix");
+        settle(cx);
+
+        assert_eq!(
+            fake.sent_to(GET_READY),
+            [r#"{"for":"chat","threadId":"t"}"#]
+        );
+
+        shell.update_in(cx, |shell, window, cx| {
+            shell.navigate_to(super::super::Place::Home, window, cx);
+        });
+        settle(cx);
+        cx.simulate_input("add");
+        settle(cx);
+
+        let provider = shell.read_with(cx, |shell, _| {
+            EngineProvider::try_from(shell.defaults.model.subscription).expect("it runs")
+        });
+        let new_chat = serde_json::to_string(&GetReady::NewChat { provider }).expect("JSON");
+        assert_eq!(fake.sent_to(GET_READY)[1..], [new_chat]);
+    }
+
     fn missing(engine: &EngineState, model: Model) -> Option<String> {
         let thread = Thread::new(0, "t".into(), model);
         match runner(engine, &thread) {
-            Runner::Missing(reason) => Some(reason.to_string()),
+            Runner::Missing(trouble) => Some(trouble.in_full().to_string()),
             Runner::Engine => None,
         }
     }
@@ -464,17 +388,49 @@ mod tests {
         assert_eq!(thread.entries.len(), 3);
     }
 
+    fn off() -> EngineState {
+        EngineState::Unavailable {
+            problem: "The port is taken.".into(),
+        }
+    }
+
     #[test]
     fn a_message_that_cannot_run_says_why_instead_of_playing_a_sample() {
         let claude = Provider::Claude.default_model();
-        let off = missing(&EngineState::Unavailable, claude).expect("nothing runs");
-        assert!(off.contains("engine is off"), "{off}");
-        let grok = missing(
-            &EngineState::Unavailable,
-            Provider::GrokBuild.default_model(),
-        )
-        .expect("nothing runs");
+        let said = missing(&off(), claude).expect("nothing runs");
+        assert!(said.contains("engine is off"), "{said}");
+        assert!(said.contains("The port is taken."), "{said}");
+        let grok = missing(&off(), Provider::GrokBuild.default_model()).expect("nothing runs");
         assert!(grok.contains("cannot run Grok"), "{grok}");
         assert!(missing(&EngineState::Checking, claude).is_some());
+        let restarting = missing(&EngineState::Restarting, claude).expect("nothing runs");
+        assert!(restarting.contains("restarting"), "{restarting}");
+    }
+
+    #[test]
+    fn a_message_that_may_have_got_through_is_never_called_unsent() {
+        let cut_off = || std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+        let unsent = why_not_sent(&ClientError::Connect {
+            authority: "127.0.0.1:1".into(),
+            source: cut_off(),
+        });
+        assert_eq!(unsent.title, "Message not sent");
+        for unsure in [
+            ClientError::Io(cut_off()),
+            ClientError::Reply(String::new()),
+        ] {
+            let trouble = why_not_sent(&unsure);
+            assert_eq!(trouble.title, "Message may not have arrived");
+            assert!(!trouble.advice.is_empty());
+        }
+    }
+
+    #[test]
+    fn unsupported_provider_message_mentions_antigravity() {
+        let grok = missing(&off(), Provider::GrokBuild.default_model()).expect("nothing runs");
+        assert!(
+            grok.contains("Antigravity"),
+            "unsupported-provider guidance omits Antigravity: {grok}"
+        );
     }
 }

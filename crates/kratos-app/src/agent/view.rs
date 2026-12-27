@@ -1,3 +1,5 @@
+use gpui::{ElementId, Stateful};
+
 use super::*;
 use crate::ui;
 
@@ -117,6 +119,14 @@ fn part(
             reason,
             answer,
         } => ask(command, reason, answer, (entry, index), scope.act),
+        Shown::Trouble { step, trouble } => crate::trouble::trouble_pill(
+            &trouble,
+            crate::trouble::Fold::of(turn.is_step_open(step)),
+            (entry, index, step),
+            scope,
+        )
+        .into_any_element(),
+        Shown::Said { part, note } => crate::thread_view::note(&note, (entry, part), index, scope),
         Shown::Text(text) => div()
             .py(px(4.))
             .child(markdown::render(&text, (entry, index), scope))
@@ -243,6 +253,45 @@ fn branch(row: AnyElement, last: bool) -> Div {
     div().relative().child(stem).child(elbow).child(row)
 }
 
+pub(crate) fn copy_note(
+    (entry, part): (usize, usize),
+    text: SharedString,
+    group: SharedString,
+    scope: &Scope,
+) -> impl IntoElement {
+    let key: SharedString = format!("note-{entry}-{part}").into();
+    let copied = scope.copied == Some(&key);
+    let icon = if copied { Icon::CHECK } else { Icon::COPY };
+    let act = scope.act.clone();
+    action_button(SharedString::from(format!("copy-{key}")), icon)
+        .debug_selector(|| format!("copy-{key}"))
+        .when(!copied, |button| {
+            button
+                .invisible()
+                .group_hover(group, |style| style.visible())
+        })
+        .on_click(move |_, window, cx| {
+            let copy = Act::CopyText {
+                key: key.clone(),
+                text: text.clone(),
+            };
+            act(entry, copy, window, cx);
+        })
+}
+
+fn action_button(id: impl Into<ElementId>, icon: Icon) -> Stateful<Div> {
+    div()
+        .id(id)
+        .size(px(26.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.))
+        .cursor_pointer()
+        .hover(|style| style.bg(theme::hover()))
+        .child(icon.render(13., theme::text_muted()))
+}
+
 pub(crate) fn actions(
     entry: usize,
     buttons: &[(Icon, Act)],
@@ -269,17 +318,9 @@ pub(crate) fn actions(
                     } else {
                         icon
                     };
-                    div()
-                        .id((SharedString::from(format!("action-{entry}")), index))
-                        .size(px(26.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .hover(|style| style.bg(theme::hover()))
+                    action_button((SharedString::from(format!("action-{entry}")), index), icon)
+                        .debug_selector(|| format!("action-{entry}-{index}"))
                         .on_click(move |_, window, cx| act(entry, what.clone(), window, cx))
-                        .child(icon.render(13., theme::text_muted()))
                 }),
         )
 }

@@ -11,7 +11,7 @@ use kratos_protocol::ApprovalDecision;
 use crate::{
     assets::Icon,
     file_link::ProjectFileLinks,
-    live::{End, Live, Part},
+    live::{End, Live, Note, Part},
     markdown::{self, Passage, Scope},
     motion,
     orb::{Look, orb},
@@ -84,6 +84,14 @@ enum Shown {
         command: SharedString,
         reason: SharedString,
         answer: Option<Answer>,
+    },
+    Trouble {
+        step: usize,
+        trouble: crate::trouble::Trouble,
+    },
+    Said {
+        part: usize,
+        note: Note,
     },
     Text(SharedString),
 }
@@ -176,6 +184,21 @@ impl Turn {
         }
     }
 
+    pub(crate) fn say(&mut self, at: usize, note: Note) {
+        let already_said = self
+            .live
+            .parts
+            .iter()
+            .skip(at)
+            .take_while(|part| matches!(part, Part::Said(_)))
+            .count();
+        let at = (at + already_said).min(self.live.parts.len());
+        self.live.parts.insert(at, Part::Said(note));
+        for open in &mut self.open {
+            *open += usize::from(*open >= at);
+        }
+    }
+
     pub(crate) fn is_step_open(&self, step: usize) -> bool {
         self.open.contains(&step)
     }
@@ -238,7 +261,18 @@ impl Turn {
             .into_iter()
             .enumerate()
             .flat_map(|(index, shown)| match shown {
+                Shown::Said { note, .. } => {
+                    markdown::typed_words(&note.text, (entry, index), files)
+                }
                 Shown::Text(text) => markdown::replied(&text, (entry, index), files),
+                Shown::Trouble { step, trouble } => trouble
+                    .words(
+                        crate::trouble::Fold::of(self.is_step_open(step)),
+                        (entry, index),
+                    )
+                    .into_iter()
+                    .map(|(id, words)| Passage::plain(id, words.as_ref()))
+                    .collect(),
                 _ => Vec::new(),
             })
             .collect()
@@ -251,6 +285,7 @@ impl Turn {
             .into_iter()
             .filter_map(|shown| match shown {
                 Shown::Text(text) => Some(text),
+                Shown::Trouble { trouble, .. } => Some(trouble.in_full()),
                 _ => None,
             })
             .collect();
@@ -273,7 +308,12 @@ fn live_progress(live: &Live, stopped: bool) -> (Vec<Shown>, Status) {
         None => Status::Working,
     };
     if shown.is_empty() && status == Status::Working {
-        let seconds = live.started.elapsed().as_secs().max(1);
+        let seconds = live
+            .clock
+            .so_far(std::time::SystemTime::now())
+            .unwrap_or_else(|| live.started.elapsed())
+            .as_secs()
+            .max(1);
         shown.push(Shown::Thinking {
             seconds: u32::try_from(seconds).unwrap_or(u32::MAX),
             done: false,
@@ -284,6 +324,10 @@ fn live_progress(live: &Live, stopped: bool) -> (Vec<Shown>, Status) {
 
 fn part_row(step: usize, part: &Part) -> Shown {
     match part {
+        Part::Said(note) => Shown::Said {
+            part: step,
+            note: note.clone(),
+        },
         Part::Reply { text, .. } => Shown::Text(text.clone().into()),
         Part::Command {
             command,
@@ -325,7 +369,10 @@ fn part_row(step: usize, part: &Part) -> Shown {
             done: true,
             output: SharedString::default(),
         },
-        Part::Trouble(said) => Shown::Text(format!("> {said}").into()),
+        Part::Trouble(trouble) => Shown::Trouble {
+            step,
+            trouble: trouble.clone(),
+        },
     }
 }
 

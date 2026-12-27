@@ -604,12 +604,7 @@ impl Shell {
         .bottom(px(PANE_GAP))
     }
 
-    pub(super) fn wrap_with_panes(
-        &mut self,
-        content: AnyElement,
-        window: &mut Window,
-        cx: &Context<Self>,
-    ) -> AnyElement {
+    pub(super) fn lay_out_panes(&mut self, window: &mut Window) -> PaneLayout {
         let in_thread = self.current().is_some();
         if !in_thread {
             self.panes.card_motion = Presence::new(false);
@@ -626,7 +621,6 @@ impl Shell {
         self.panes.column_motion.set_visible(column_visible);
         let card_progress = self.panes.card_motion.progress(window);
         let column_progress = self.panes.column_motion.progress(window);
-        let changes: [&'static Diff; 0] = [];
         let panel_width = f32::from(panel_size(window, self.sidebar_open()).width);
         let last_column = self.panes.last_column;
         let preferred_and_min = if last_column.has_sheet() {
@@ -639,27 +633,52 @@ impl Shell {
             .max((self.panes.card_width + 24.) * card_progress);
         let (left_inset, right_inset) =
             content_insets(panel_width, max_content_width(self.place()), covered_right);
+        PaneLayout {
+            column: Column {
+                shows: last_column,
+                width: col_width,
+                progress: column_progress,
+            },
+            card_shown: card_progress,
+            left_inset,
+            right_inset,
+            covers_chat: covered_right >= panel_width,
+        }
+    }
+
+    pub(super) fn wrap_with_panes(
+        &mut self,
+        content: AnyElement,
+        layout: &PaneLayout,
+
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Column {
+            shows,
+            width,
+            progress,
+        } = &layout.column;
+        let changes: [&'static Diff; 0] = [];
         div()
             .relative()
             .size_full()
+            .flex()
+            .flex_col()
             .child(
                 div()
-                    .size_full()
-                    .pl(px(left_inset))
-                    .pr(px(right_inset))
+                    .w_full()
+                    .flex_1()
+                    .min_h_0()
+                    .pl(px(layout.left_inset))
+                    .pr(px(layout.right_inset))
+                    .when(layout.covers_chat, |chat| chat.invisible())
                     .child(content),
             )
-            .when(card_progress > 0., |container| {
-                container.child(self.session_card(card_progress, &changes, cx))
+            .when(layout.card_shown > 0., |container| {
+                container.child(self.session_card(layout.card_shown, &changes, cx))
             })
-            .when(column_progress > 0., |container| {
-                container.child(self.right_column(
-                    col_width,
-                    column_progress,
-                    last_column,
-                    &changes,
-                    cx,
-                ))
+            .when(*progress > 0., |container| {
+                container.child(self.right_column(*width, *progress, *shows, &changes, cx))
             })
             .into_any_element()
     }
@@ -757,6 +776,20 @@ fn column_width(panel_width: f32, (preferred, min_width): (f32, f32), full_width
     } else {
         beside_width
     }
+}
+
+struct Column {
+    shows: ColumnContent,
+    width: f32,
+    progress: f32,
+}
+
+pub(super) struct PaneLayout {
+    column: Column,
+    card_shown: f32,
+    pub(super) left_inset: f32,
+    right_inset: f32,
+    covers_chat: bool,
 }
 
 #[cfg(test)]
