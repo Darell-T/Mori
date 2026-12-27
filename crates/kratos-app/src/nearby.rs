@@ -9,7 +9,7 @@ use gpui::{
     AnyElement, AvailableSpace, IntoElement, Pixels, Size, Styled, canvas, ease_out_quint, px, size,
 };
 
-use crate::motion::Glide;
+use crate::motion::{self, Glide};
 
 pub(crate) const ABOVE_FIRST: f32 = 10.;
 pub(crate) const ABOVE_EACH: f32 = 18.;
@@ -82,7 +82,7 @@ impl NearbyEntries {
             length: ChatLength::Short,
             arrival: Arrival {
                 from: 0,
-                at: Instant::now(),
+                at: motion::instant(),
             },
         };
         Self {
@@ -94,7 +94,7 @@ impl NearbyEntries {
     pub(crate) fn chat_opened(&self) {
         self.state.borrow_mut().arrival = Arrival {
             from: 0,
-            at: Instant::now(),
+            at: motion::instant(),
         };
     }
 
@@ -109,7 +109,8 @@ impl NearbyEntries {
         if entry < from {
             return 1.;
         }
-        ease_out_quint()((at.elapsed().as_secs_f32() / ARRIVAL.as_secs_f32()).min(1.))
+        let elapsed = motion::instant().saturating_duration_since(at);
+        ease_out_quint()((elapsed.as_secs_f32() / ARRIVAL.as_secs_f32()).min(1.))
     }
 
     pub(crate) fn lay_out(&self, count: usize) -> Stretch {
@@ -162,6 +163,7 @@ impl NearbyEntries {
                     nearby.measured(index, height.into());
                 }
                 if has_new_view || is_measuring || nearby.is_arriving() {
+                    motion::mark_moving();
                     window.request_animation_frame();
                 }
             },
@@ -221,7 +223,7 @@ impl NearbyEntries {
     }
 
     fn is_arriving(&self) -> bool {
-        self.state.borrow().arrival.at.elapsed() < ARRIVAL
+        motion::instant().saturating_duration_since(self.state.borrow().arrival.at) < ARRIVAL
     }
 
     fn settle_view(&self, view: Size<Pixels>) -> bool {
@@ -263,7 +265,7 @@ impl State {
         if count > known && known > 0 {
             self.arrival = Arrival {
                 from: known,
-                at: Instant::now(),
+                at: motion::instant(),
             };
         }
         self.heights.resize(count, Height::Guessed(GUESSED_HEIGHT));

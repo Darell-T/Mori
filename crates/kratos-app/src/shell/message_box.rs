@@ -337,7 +337,7 @@ fn sending_turns_the_blocks_into_the_working_icon(cx: &mut TestAppContext) {
         assert!(is_flying(shell, cx));
     });
     assert!(cx.debug_bounds("live-blocks").is_some());
-    std::thread::sleep(std::time::Duration::from_millis(650));
+    crate::motion::advance(std::time::Duration::from_millis(650));
     change(&shell, cx, |_| {});
     assert!(!shell.read_with(cx, is_flying));
 }

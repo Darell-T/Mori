@@ -55,9 +55,49 @@ pub(crate) fn is_beating(cx: &mut App) -> bool {
     !cx.default_global::<Beat>().waiting.is_empty()
 }
 
+#[cfg(not(test))]
+pub(crate) fn instant() -> Instant {
+    Instant::now()
+}
+
+#[cfg(test)]
+thread_local! {
+    static OFFSET: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+    static MOVING: Cell<bool> = const { Cell::new(false) };
+}
+
+#[cfg(not(test))]
+pub(crate) fn mark_moving() {}
+
+#[cfg(test)]
+pub(crate) fn mark_moving() {
+    MOVING.with(|moving| moving.set(true));
+}
+
+#[cfg(test)]
+pub(crate) fn clear_moving() {
+    MOVING.with(|moving| moving.set(false));
+}
+
+#[cfg(test)]
+pub(crate) fn was_moving() -> bool {
+    MOVING.with(Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn instant() -> Instant {
+    Instant::now() + OFFSET.with(Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn advance(delta: Duration) {
+    OFFSET.with(|offset| offset.set(offset.get() + delta));
+}
+
 pub(crate) fn now() -> f32 {
     static START: OnceLock<Instant> = OnceLock::new();
-    START.get_or_init(Instant::now).elapsed().as_secs_f32()
+    let start = *START.get_or_init(Instant::now);
+    instant().saturating_duration_since(start).as_secs_f32()
 }
 
 const PANEL_DURATION: Duration = Duration::from_millis(200);
@@ -95,7 +135,11 @@ pub(crate) fn rise_in<E: IntoElement + Styled + 'static>(
     let total = RISE_DURATION + delay;
     let lead = delay.as_secs_f32() / total.as_secs_f32();
     element.with_animation(id, Animation::new(total), move |element, elapsed| {
-        let shown = ease_out_quint()(((elapsed - lead) / (1. - lead)).clamp(0., 1.));
+        let shown = if cfg!(test) {
+            1.
+        } else {
+            ease_out_quint()(((elapsed - lead) / (1. - lead)).clamp(0., 1.))
+        };
         element.opacity(shown).top(px(RISE_OFFSET_Y * (1. - shown)))
     })
 }
@@ -108,7 +152,7 @@ pub(crate) struct Presence {
 
 impl Presence {
     pub(crate) fn new(visible: bool) -> Self {
-        let now = Instant::now();
+        let now = instant();
         Self {
             visible,
             started_at: now.checked_sub(PANEL_DURATION).unwrap_or(now),
@@ -123,7 +167,7 @@ impl Presence {
         if visible == self.visible {
             return;
         }
-        let now = Instant::now();
+        let now = instant();
         let elapsed_ratio = self.elapsed_ratio(now);
         self.visible = visible;
         let offset = PANEL_DURATION.mul_f32(1. - elapsed_ratio);
@@ -135,8 +179,9 @@ impl Presence {
     }
 
     pub(crate) fn progress(self, window: &mut Window) -> f32 {
-        let ratio = self.elapsed_ratio(Instant::now());
+        let ratio = self.elapsed_ratio(instant());
         if ratio < 1. {
+            mark_moving();
             window.request_animation_frame();
         }
         let eased = ease_in_out(ratio);
@@ -268,7 +313,7 @@ impl Glide {
         let Some(target_y) = self.target_y.get() else {
             return;
         };
-        let now = Instant::now();
+        let now = instant();
         let dt_secs = self.last_frame.get().map_or(1. / 60., |last| {
             now.duration_since(last).as_secs_f32().min(0.05)
         });
@@ -279,6 +324,7 @@ impl Glide {
             self.last_frame.set(None);
         } else {
             self.last_frame.set(Some(now));
+            mark_moving();
             window.request_animation_frame();
         }
         self.handle.set_offset(point(offset.x, px(next_y)));
@@ -363,13 +409,13 @@ mod tests {
     #[test]
     fn presence_settles_and_reverses_without_jumping() {
         let mut presence = Presence::new(true);
-        assert_eq!(presence.elapsed_ratio(Instant::now()), 1.);
-        let now = Instant::now();
+        assert_eq!(presence.elapsed_ratio(instant()), 1.);
+        let now = instant();
         presence.started_at = now - PANEL_DURATION.mul_f32(0.3);
         presence.visible = true;
         let before = ease_in_out(presence.elapsed_ratio(now));
         presence.set_visible(false);
-        let after = 1. - ease_in_out(presence.elapsed_ratio(Instant::now()));
+        let after = 1. - ease_in_out(presence.elapsed_ratio(instant()));
         assert!((before - after).abs() < 0.05, "{before} then {after}");
         presence.set_visible(false);
         assert!(!presence.visible);

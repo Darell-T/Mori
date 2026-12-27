@@ -891,21 +891,26 @@ impl Render for Shell {
             .size_full()
             .child(theme::drawn_over(backdrop.behind_chat(), || {
                 self.content(layout.left_inset, window, cx)
-            }))
-            .with_animation(
-                SharedString::from(format!(
-                    "screen-{}-{:?}",
-                    self.tabs.front_index(),
-                    self.place()
-                )),
-                motion::appear(motion::SCREEN_ENTER_DURATION),
-                |screen, progress| {
-                    screen
-                        .opacity(progress)
-                        .top(px(motion::SCREEN_ENTER_OFFSET_Y * (1. - progress)))
-                },
-            )
-            .into_any_element();
+            }));
+        let content = if cfg!(test) {
+            content.into_any_element()
+        } else {
+            content
+                .with_animation(
+                    SharedString::from(format!(
+                        "screen-{}-{:?}",
+                        self.tabs.front_index(),
+                        self.place()
+                    )),
+                    motion::appear(motion::SCREEN_ENTER_DURATION),
+                    |screen, progress| {
+                        screen
+                            .opacity(progress)
+                            .top(px(motion::SCREEN_ENTER_OFFSET_Y * (1. - progress)))
+                    },
+                )
+                .into_any_element()
+        };
         let content = self.wrap_with_panes(content, (&layout, backdrop.behind_chat()), window, cx);
         let overlay = match &self.overlay {
             Overlay::Palette(palette) => Some(

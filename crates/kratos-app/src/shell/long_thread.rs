@@ -114,11 +114,29 @@ fn open(shell: &Entity<Shell>, id: ThreadId, cx: &mut VisualTestContext) {
 }
 
 pub(super) fn settle(cx: &mut VisualTestContext) {
+    let mut quiet = 0;
+    let mut stepped = 0;
     for _ in 0..GLIDE_FRAMES {
+        crate::motion::clear_moving();
         cx.update(|window, cx| window.simulate_next_frame(cx));
         cx.executor().advance_clock(GLIDE_FRAME);
         cx.run_until_parked();
-        std::thread::sleep(GLIDE_FRAME);
+        crate::motion::advance(GLIDE_FRAME);
+        stepped += 1;
+        if crate::motion::was_moving() {
+            quiet = 0;
+        } else {
+            quiet += 1;
+            if quiet >= 2 {
+                break;
+            }
+        }
+    }
+    if stepped < GLIDE_FRAMES {
+        let remaining = GLIDE_FRAME * (GLIDE_FRAMES - stepped) as u32;
+        cx.executor().advance_clock(remaining);
+        cx.run_until_parked();
+        crate::motion::advance(remaining);
     }
 }
 
