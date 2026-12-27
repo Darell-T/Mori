@@ -20,6 +20,7 @@ impl Shell {
         {
             thread.leave();
         }
+        self.new_thread.stop_waiting();
         self.close_find();
         if let Some(thread) = self.current_mut() {
             thread.arrive();
@@ -39,16 +40,16 @@ impl Shell {
 
     pub(super) fn attached_files(&self) -> &[SharedString] {
         self.current()
-            .map_or(&self.attachments, |thread| &thread.draft.files)
+            .map_or(&self.new_thread.files, |thread| &thread.draft.files)
     }
 
     pub(super) fn attached_files_mut(&mut self) -> &mut Vec<SharedString> {
         let Place::Thread(id) = self.place() else {
-            return &mut self.attachments;
+            return &mut self.new_thread.files;
         };
         match self.threads.get_mut(id) {
             Some(thread) => &mut thread.draft.files,
-            None => &mut self.attachments,
+            None => &mut self.new_thread.files,
         }
     }
 
@@ -70,9 +71,9 @@ impl Shell {
         }
     }
 
-    fn folder_on_screen(&self) -> PathBuf {
+    fn folder_on_screen(&self, cx: &Context<Self>) -> PathBuf {
         match self.current().map(|thread| &thread.workspace) {
-            None => self.project.clone(),
+            None => self.project_folder(cx),
             Some(WorkspaceTarget::NoProject) => self
                 .engine
                 .connected()
@@ -83,12 +84,13 @@ impl Shell {
     }
 
     pub(super) fn sync_panes_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let folder = self.folder_on_screen();
+        let folder = self.folder_on_screen(cx);
         if folder == self.panes.folder {
             return;
         }
         self.tree = FileTree::new(folder.clone());
         self.project_files = ProjectFiles::Unloaded;
+        self.mentions.forget_menu();
         self.panes
             .search
             .update(cx, |search, cx| search.set_folder(folder.clone(), cx));
@@ -101,6 +103,7 @@ impl Shell {
             .update(cx, |terminal, cx| terminal.set_folder(folder.clone(), cx));
         self.panes.file_links = ProjectFileLinks::new(folder.clone());
         self.panes.folder = folder;
+        self.find_skills(cx);
         cx.notify();
     }
 }

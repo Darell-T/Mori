@@ -71,6 +71,12 @@ impl FakeEngine {
         }
     }
 
+    pub(crate) fn heard(&self, method: &str, path: &str) -> usize {
+        let received = self.received.lock().expect("the requests");
+        let same = |request: &&Received| request.method == method && request.path == path;
+        received.iter().filter(same).count()
+    }
+
     pub(crate) fn sent_to(&self, path: &str) -> Vec<String> {
         self.received
             .lock()

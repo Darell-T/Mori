@@ -5,7 +5,7 @@ use gpui::{
     AnyElement, App, Context, Div, Entity, InteractiveElement, IntoElement, ParentElement, Render,
     SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div, px,
 };
-use gpui_base::{Textarea, input::TextareaState};
+use gpui_base::input::TextareaState;
 
 use super::{
     Doing, GitTab, Reading, Said, Tick,
@@ -21,6 +21,7 @@ use crate::{
     empty_state::notice,
     file_icon::FileIcon,
     git::{Scope, Snapshot},
+    text_box::TextBox,
     theme,
     ui::{self, hint, list_row, name, note, primary_button, text_button},
 };
@@ -428,7 +429,7 @@ impl GitTab {
                     .overflow_hidden()
                     .px(px(10.))
                     .pt(px(8.))
-                    .child(Textarea::new(text)),
+                    .child(TextBox::new(text)),
             )
             .child(
                 div()
@@ -559,7 +560,7 @@ impl GitTab {
                             .rounded(px(8.))
                             .bg(theme::on_glass())
                             .text_size(px(12.5))
-                            .child(Textarea::new(&self.project.unfinished.commit.message)),
+                            .child(TextBox::new(&self.project.unfinished.commit.message)),
                     )
                     .child(div().w(px(4.)))
                     .child(button(

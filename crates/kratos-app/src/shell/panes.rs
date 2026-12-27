@@ -182,6 +182,7 @@ pub(super) struct PaneState {
     collapsed_sections: Vec<Section>,
     pub(super) card_width: f32,
     pub(super) column_width: f32,
+    pub(super) covered_right: f32,
     chat_widths: (f32, f32),
     pub(super) drag: DragState,
     pub(super) open_in: Entity<OpenIn>,
@@ -256,6 +257,7 @@ impl PaneState {
             collapsed_sections: Vec::new(),
             card_width: saved.layout.card_width,
             column_width: saved.layout.column_width,
+            covered_right: 0.,
             chat_widths: (0., 0.),
             drag: DragState::Idle,
             open_in: cx.new(|_| OpenIn::new()),
@@ -318,7 +320,7 @@ impl Shell {
                 }
                 cx.notify();
             }),
-            choose_folder: Self::action(cx, |shell, window, cx| shell.choose_folder(window, cx)),
+            choose_folder: Self::action(cx, |shell, _, cx| shell.choose_folder(cx)),
             add_to_chat: Self::action(cx, |shell, window, cx| {
                 if let Some(lines) = shell.panes.file.as_mut().and_then(FileView::take_picked) {
                     shell.attach_lines(lines, window, cx);
@@ -668,8 +670,9 @@ impl Shell {
         self.panes
             .git
             .update(cx, |git, cx| git.set_width(changes_width, cx));
-        let covered_right = ((col_width + PANE_GAP * 2.) * column_progress)
-            .max((self.panes.card_width + 24.) * card_progress);
+        let covered_right = (col_width + PANE_GAP * 2.) * column_progress;
+        self.panes.covered_right = covered_right;
+        let covered_right = covered_right.max((self.panes.card_width + 24.) * card_progress);
         let (left_inset, right_inset) =
             content_insets(panel_width, max_content_width(self.place()), covered_right);
         self.keep_chats_at_end((panel_width - left_inset - right_inset, col_width));
@@ -684,6 +687,10 @@ impl Shell {
             right_inset,
             covers_chat: covered_right >= panel_width,
         }
+    }
+
+    pub(super) fn has_room_for_updates(&self, window: &Window) -> bool {
+        self.place() == Place::Home && !self.is_chat_covered(window)
     }
 
     pub(super) fn is_chat_covered(&self, window: &Window) -> bool {
@@ -734,7 +741,11 @@ impl Shell {
         let environment = self.environment.read(cx);
         let thread = self.current();
         let workspace = thread.map_or_else(
-            || environment.workspace_target(),
+            || {
+                environment
+                    .workspace_target()
+                    .unwrap_or(crate::threads::WorkspaceTarget::NoProject)
+            },
             |thread| thread.workspace.clone(),
         );
         let defaults = thread.map_or(self.defaults, |thread| thread.defaults);

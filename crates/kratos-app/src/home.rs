@@ -1,4 +1,7 @@
-use gpui::{Entity, IntoElement, ParentElement, Pixels, Point, Size, Styled, div, point, px};
+use gpui::{
+    AnyElement, Entity, IntoElement, ParentElement, Pixels, Point, Size, Styled, div, point, px,
+    relative,
+};
 use gpui_base::input::TextareaState;
 
 use crate::{
@@ -7,12 +10,12 @@ use crate::{
     environment::Environment,
 };
 
-const COMPOSER_WIDTH: f32 = 744.;
+const COMPOSER_WIDTH: f32 = 720.;
 const HORIZONTAL_PADDING: f32 = 34.;
 pub(crate) const MAX_PANEL_WIDTH: f32 = COMPOSER_WIDTH + HORIZONTAL_PADDING * 2.;
 const WALLPAPER_FOCUS_Y_OFFSET: f32 = 176.;
-const TOP_SPACER_GROW: f32 = 4.;
-const BOTTOM_SPACER_GROW: f32 = 1.;
+const SPACE_ABOVE: f32 = 0.42;
+const GAP_BELOW_ALERT: f32 = 8.;
 const MIN_BOTTOM_PADDING: f32 = 20.;
 
 pub(crate) fn wallpaper_focus(panel: Size<Pixels>) -> Point<Pixels> {
@@ -27,7 +30,7 @@ pub(crate) fn home(
     controls: ComposerControls,
     blocks: Entity<BlockRow>,
     environment: Entity<Environment>,
-    alert: Option<gpui::AnyElement>,
+    alert: Option<AnyElement>,
     backdrop_dim: f32,
 ) -> impl IntoElement {
     div()
@@ -38,14 +41,24 @@ pub(crate) fn home(
         .items_center()
         .px(px(HORIZONTAL_PADDING))
         .pb(px(MIN_BOTTOM_PADDING))
-        .child(div().flex_grow(TOP_SPACER_GROW))
+        .child(div().h(relative(SPACE_ABOVE)))
         .child(
             div()
+                .relative()
+                .flex_none()
                 .w_full()
                 .max_w(px(COMPOSER_WIDTH))
-                .children(alert)
-                .child(blocks)
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom(relative(1.))
+                        .flex()
+                        .flex_col()
+                        .children(alert.map(|alert| div().pb(px(GAP_BELOW_ALERT)).child(alert)))
+                        .child(blocks),
+                )
                 .child(composer(message, controls, environment, backdrop_dim)),
         )
-        .child(div().flex_grow(BOTTOM_SPACER_GROW))
 }

@@ -5,11 +5,11 @@ use gpui::{
     AnimationExt as _, AnyElement, App, Entity, InteractiveElement, IntoElement, MouseButton,
     ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, px, rgba,
 };
-use gpui_base::{Textarea, input::TextareaState};
+use gpui_base::input::TextareaState;
 
 use crate::{
     assets::Icon, file_icon::FileIcon, frost::frosted, menu, motion, motion::Glide,
-    provider::Provider, theme, threads::ThreadId, ui::WindowAction,
+    provider::Provider, text_box::TextBox, theme, threads::ThreadId, ui::WindowAction,
 };
 
 const WIDTH: f32 = 600.;
@@ -184,7 +184,7 @@ pub(crate) fn render(
                         .border_color(theme::divider())
                         .text_size(px(15.))
                         .child(Icon::SEARCH.render(16., theme::text_muted()))
-                        .child(div().flex_1().child(Textarea::new(&palette.input))),
+                        .child(div().flex_1().child(TextBox::new(&palette.input))),
                 )
                 .child(
                     div()

@@ -7,12 +7,12 @@ use kratos_protocol::{
     ThreadEventBody,
 };
 
-use super::{Shell, conversation::append_message, engine_connection::EngineState};
+use super::{Shell, engine_connection::EngineState};
 use crate::{
     agent::{Answer, Status},
     engine::{self, Engine, Started},
     live::Trouble,
-    threads::{History, Thread, ThreadId},
+    threads::{Start, Thread, ThreadId},
 };
 
 const SENT_WHILE_RESTARTING: &str = "The engine is restarting. Send it again in a moment.";
@@ -67,6 +67,7 @@ impl Shell {
             if let Some(followed) = followed {
                 self.follow_live(id, followed, cx);
             }
+            self.bring_back_queue(id, cx);
         }
         let folders: Vec<_> = self
             .threads
@@ -115,6 +116,9 @@ impl Shell {
         let (Some(text), Some(order)) = (thread.last_prompt(), engine::order(thread)) else {
             return;
         };
+        if thread.remote().is_none() {
+            thread.backend.start = Start::OnItsWay;
+        }
         thread.sent_to_engine();
         let existing = thread.remote().cloned();
         let title = thread.title.to_string();
@@ -152,10 +156,13 @@ impl Shell {
                 }
                 let followed = engine.follow(started.thread);
                 self.follow_live(id, followed, cx);
+                self.keep_queue(id, cx);
+                self.stop_if_asked_early(id, cx);
             }
             Ok(None) => {}
             Err(error) => {
                 if let Some(thread) = self.thread_mut(id) {
+                    thread.backend.start = Start::Over;
                     thread.send_failed(why_not_sent(&error));
                 }
             }
@@ -201,12 +208,12 @@ impl Shell {
             thread.follow(event.clone()) | changed
         });
         thread.backend.history.heard(&batch);
+        let sends_queued = thread.early_stop_is_done() || thread.status() == Status::Done;
         if changed && thread.transcript.is_at_end() {
             thread.transcript.scroll_to_bottom();
         }
-        let is_done = thread.status() == Status::Done;
         self.follow_questions(id, &batch, cx);
-        if is_done {
+        if sends_queued {
             self.drain_queued(id, cx);
         }
         if changed {
@@ -224,41 +231,6 @@ impl Shell {
         if batch.iter().any(is_question) {
             self.close_replaced_questions(id, cx);
         }
-    }
-
-    fn drain_queued(&mut self, id: ThreadId, cx: &mut Context<Self>) {
-        if self.engine.connected().is_none() {
-            return;
-        }
-        let Some(runner) = self.thread(id).map(|thread| self.runner(thread)) else {
-            return;
-        };
-        let Some((text, files)) = self
-            .thread_mut(id)
-            .filter(|thread| thread.backend.history == History::Shown)
-            .and_then(|thread| thread.reply_mode.pop_queued(0))
-        else {
-            return;
-        };
-        let should_send = self
-            .thread_mut(id)
-            .is_some_and(|thread| append_message(thread, text, files, runner));
-        if should_send {
-            self.send_live(id, cx);
-        }
-    }
-
-    pub(super) fn stop_live(&self, id: ThreadId, cx: &mut Context<Self>) {
-        let (Some(engine), Some(thread)) = (
-            self.engine.connected().cloned(),
-            self.thread(id).and_then(|thread| thread.remote().cloned()),
-        ) else {
-            return;
-        };
-        cx.background_spawn(async move {
-            engine.stop(&thread).ok();
-        })
-        .detach();
     }
 
     pub(super) fn answer_live(
@@ -335,7 +307,10 @@ mod tests {
     use super::*;
     use crate::provider::{Model, Provider};
 
-    use super::super::long_thread::{open_threads, settle};
+    use super::super::{
+        conversation::append_message,
+        long_thread::{open_threads, settle},
+    };
     #[gpui::test]
     fn typing_gets_the_agent_ready_once(cx: &mut gpui::TestAppContext) {
         const GET_READY: &str = "/api/agents/get-ready";

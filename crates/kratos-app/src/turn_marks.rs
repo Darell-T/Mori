@@ -63,7 +63,7 @@ fn marks(entries: &[Entry]) -> Vec<Mark> {
                     Some(_) | None => text.clone(),
                 },
             }),
-            Entry::Agent(_) => None,
+            Entry::Agent(_) | Entry::TookOver(_) => None,
         })
         .collect()
 }

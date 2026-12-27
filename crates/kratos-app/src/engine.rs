@@ -913,7 +913,7 @@ mod tests {
             .iter()
             .find_map(|entry| match entry {
                 crate::threads::Entry::Agent(turn) => Some(turn.text()),
-                crate::threads::Entry::You { .. } => None,
+                crate::threads::Entry::You { .. } | crate::threads::Entry::TookOver(_) => None,
             })
             .unwrap_or_default()
     }

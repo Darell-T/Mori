@@ -12,6 +12,7 @@ use crate::{
     frost::floating_shadow,
     markdown::Passage,
     selection::TextId,
+    text_box::TextBox,
     text_match::matches,
     theme,
     ui::{hint, icon_button},
@@ -148,7 +149,7 @@ pub(crate) fn find_bar(
                 .flex_1()
                 .min_w_0()
                 .ml(px(8.))
-                .child(gpui_base::Textarea::new(input)),
+                .child(TextBox::new(input)),
         )
         .child(
             div()

@@ -2,11 +2,12 @@ use gpui::{
     AnyElement, Div, Entity, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, div, px,
 };
-use gpui_base::{Textarea, input::TextareaState};
+use gpui_base::input::TextareaState;
 use kratos_protocol::{RequiredText, SavedToolRule, SetToolRule, ToolKind, ToolRule};
 
 use crate::{
     settings_page::{Change, OnChange, on_pick, option_button, section, segmented},
+    text_box::TextBox,
     theme, ui,
 };
 
@@ -242,7 +243,7 @@ fn add_row(tool_name: &Entity<TextareaState>, on_change: &OnChange) -> AnyElemen
                 .items_center()
                 .rounded(px(7.))
                 .bg(theme::on_glass())
-                .child(div().flex_1().child(Textarea::new(tool_name))),
+                .child(div().flex_1().child(TextBox::new(tool_name))),
         )
         .children(buttons)
         .into_any_element()

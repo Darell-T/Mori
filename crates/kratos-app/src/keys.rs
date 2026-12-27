@@ -53,8 +53,10 @@ pub(crate) const SHORTCUTS: [(&str, &str, &str); 15] = [
     ("secondary--", "Ctrl -", "Make chat text smaller"),
 ];
 
-pub(crate) const COMPOSER_SHORTCUTS: [(&str, &str); 1] =
-    [("Shift Tab", "Turn plan mode on or off, in the composer")];
+pub(crate) const COMPOSER_SHORTCUTS: [(&str, &str); 2] = [
+    ("Shift Tab", "Turn plan mode on or off, in the composer"),
+    ("↑", "Bring back your last message, in an empty composer"),
+];
 
 pub(crate) fn bind(cx: &mut App) {
     let [

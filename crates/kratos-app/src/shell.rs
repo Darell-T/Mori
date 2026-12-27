@@ -11,6 +11,7 @@ mod attaching;
 #[cfg(test)]
 mod checking_off;
 mod conversation;
+mod editing;
 mod engine_connection;
 mod engine_watch;
 mod finding;
@@ -19,14 +20,26 @@ mod keeping_focus;
 mod live_link;
 #[cfg(test)]
 mod long_thread;
+mod mentioning;
+#[cfg(test)]
+mod mentions_in_the_box;
+#[cfg(test)]
+mod message_box;
+mod message_hints;
 mod navigation;
+mod new_thread;
+#[cfg(test)]
+mod new_thread_box;
 mod on_screen;
 mod palette;
 mod panes;
 mod pull_requests;
+mod queueing;
+mod recalling;
 #[cfg(test)]
 mod selecting;
 mod settings;
+mod stopping;
 mod text_sizing;
 mod viewing;
 
@@ -45,6 +58,8 @@ use self::{
     asking::QuestionBox,
     conversation::composer_input,
     engine_connection::EngineConnection,
+    mentioning::Mentions,
+    new_thread::NewThread,
     panes::{DragState, FRAME_MARGIN, PaneState, panel_origin, panel_size},
     pull_requests::PullRequests,
     settings::{AppearanceState, Persistence, map_window_appearance},
@@ -57,7 +72,7 @@ use crate::{
     assets::Icon,
     block_row::BlockRow,
     code::CodeStyle,
-    composer::{self, PromptSlot, reply_composer},
+    composer::{self, AboveReply, PromptSlot, reply_composer},
     environment::{Environment, EnvironmentEvent},
     home::home,
     keys::{self, AppCommand, HistoryStep, PaneCommand, TabCommand},
@@ -123,6 +138,7 @@ pub(super) enum ProjectFiles {
     Loaded {
         root: PathBuf,
         files: Vec<SharedString>,
+        folders: Vec<SharedString>,
     },
 }
 
@@ -130,14 +146,13 @@ pub(crate) struct Shell {
     wallpaper: WallpaperState,
     threads: ThreadList,
     tabs: Tabs,
-    message: Entity<TextareaState>,
+    new_thread: NewThread,
     reply: Entity<TextareaState>,
     folded_approvals: HashSet<ApprovalId>,
     question_box: QuestionBox,
     closed_alerts: ClosedAlerts,
     updates: Entity<UpdateBanner>,
     engine: EngineConnection,
-    project: PathBuf,
     tree: FileTree,
     pulls: PullRequests,
     panes: PaneState,
@@ -152,10 +167,11 @@ pub(crate) struct Shell {
     blocks: Entity<BlockRow>,
     live_line: Entity<LiveLine>,
     environment: Entity<Environment>,
-    attachments: Vec<SharedString>,
     find: finding::Find,
     copied: CopyFeedback,
     project_files: ProjectFiles,
+    mentions: Mentions,
+    recall: recalling::Recall,
     folded_sections: Vec<sidebar::Section>,
     overlay: Overlay,
     focus: FocusHandle,
@@ -168,6 +184,7 @@ pub(crate) struct Shell {
 }
 
 enum Alert {
+    OnlyWorksInAChat { command: &'static str },
     UsedUp { provider: Provider, reason: String },
     NearlyOut { provider: Provider, limit: Limit },
 }
@@ -175,7 +192,9 @@ enum Alert {
 impl Shell {
     pub(super) fn alert_on_new_thread(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let provider = self.defaults.model.subscription;
-        plan_used_up(provider, cx)
+        let kept = self.new_thread.kept_command(cx);
+        kept.map(|command| Alert::OnlyWorksInAChat { command })
+            .or_else(|| plan_used_up(provider, cx))
             .or_else(|| self.nearly_out(provider, cx))
             .map(|alert| show(alert, cx))
     }
@@ -204,6 +223,15 @@ fn plan_used_up(provider: Provider, cx: &Context<Shell>) -> Option<Alert> {
 
 fn show(alert: Alert, cx: &Context<Shell>) -> AnyElement {
     match alert {
+        Alert::OnlyWorksInAChat { command } => {
+            let reason = SharedString::from("Send a message first.");
+            let words = AlertWords {
+                title: format!("/{command} works once the chat has started").into(),
+                reason: reason.clone(),
+                in_full: reason,
+            };
+            alert_row(Icon::ALERT.render(14., theme::text_muted()), words, None)
+        }
         Alert::UsedUp { provider, reason } => {
             let title = format!("{} limit reached", provider.name());
             about_usage(provider, title, reason, [choose_button(cx)])
@@ -268,7 +296,7 @@ impl Shell {
             cx.set_global(crate::usage::Subscriptions(cached));
         }
         let message = composer_input(composer::ROWS, "Ask anything", window, cx);
-        let reply = composer_input(composer::REPLY_ROWS, conversation::REPLY_HINT, window, cx);
+        let reply = composer_input(composer::ROWS, conversation::REPLY_HINT, window, cx);
         message.update(cx, |state, cx| state.focus(window, cx));
         let system_appearance = map_window_appearance(window.appearance());
         text_size::set(saved.text_size);
@@ -293,24 +321,23 @@ impl Shell {
             cx.notify();
         })
         .detach();
-        let on_access_pick = Self::callback(cx, |shell, pick, _, cx| {
+        let on_access_pick = Self::callback(cx, |shell, pick, window, cx| {
             match pick {
                 Pick::Access(access) => shell.set_access(access, cx),
                 Pick::Plan(enabled) => shell.set_plan(enabled, cx),
             }
+            shell.focus_typing(window, cx);
             cx.notify();
         });
         let access_picker = cx.new(|cx| AccessPicker::new(on_access_pick, cx));
-        let on_choose_folder =
-            Self::action(cx, |shell, window, cx| shell.choose_folder(window, cx));
+        let on_choose_folder = Self::action(cx, |shell, _, cx| shell.choose_folder(cx));
         let environment = cx.new(|cx| Environment::new(project.clone(), on_choose_folder, cx));
         cx.subscribe_in(
             &environment,
             window,
             |shell, _, event: &EnvironmentEvent, window, cx| match event {
-                EnvironmentEvent::FolderChanged(folder) => {
-                    shell.sync_project_panes(folder.clone(), window, cx);
-                }
+                EnvironmentEvent::ProjectChanged => shell.follow_project(window, cx),
+                EnvironmentEvent::ProjectChecked => shell.send_after_check(window, cx),
             },
         )
         .detach();
@@ -327,7 +354,7 @@ impl Shell {
         });
         let pulls = cx.new(|cx| PullsPage::new(project.clone(), window, cx));
         cx.subscribe_in(&pulls, window, |shell, _, open: &OpenPull, window, cx| {
-            let folder = shell.project.clone();
+            let folder = shell.project_folder(cx);
             shell.open_pull(folder, open.pull.clone(), open.opening, window, cx);
         })
         .detach();
@@ -340,7 +367,7 @@ impl Shell {
             wallpaper: WallpaperState::new(wallpaper, saved.wallpaper_settings),
             threads: ThreadList::default(),
             tabs: Tabs::new(Place::Home),
-            message,
+            new_thread: NewThread::new(message),
             reply,
             folded_approvals: HashSet::new(),
             question_box: QuestionBox::new(window, cx),
@@ -349,7 +376,6 @@ impl Shell {
             engine: EngineConnection::new(),
             tree: FileTree::new(project.clone()),
             pulls: PullRequests::new(pulls),
-            project,
             panes,
             code_style,
             sidebar_scroll: motion::Glide::new(),
@@ -369,10 +395,11 @@ impl Shell {
             blocks,
             live_line,
             environment,
-            attachments: Vec::new(),
             find: finding::Find::Closed,
             copied: CopyFeedback::None,
             project_files: ProjectFiles::Unloaded,
+            mentions: Mentions::new(),
+            recall: recalling::Recall::Nothing,
             folded_sections: Vec::new(),
             overlay: Overlay::None,
             focus: cx.focus_handle(),
@@ -385,6 +412,7 @@ impl Shell {
         };
         shell.apply_theme(window, cx);
         shell.find_engine(cx);
+        shell.find_skills(cx);
         Self::read_desktop_shade(window, cx);
         cx.observe_window_bounds(window, |shell, window, cx| {
             let place = WindowPlace::of(window.window_bounds());
@@ -419,6 +447,22 @@ impl Shell {
         self.tabs.place()
     }
 
+    pub(super) fn project_folder(&self, cx: &App) -> PathBuf {
+        let folder = self.environment.read(cx).folder();
+        folder.map(Into::into).unwrap_or_default()
+    }
+
+    pub(super) fn input_of(&self, _id: ThreadId) -> &Entity<TextareaState> {
+        &self.reply
+    }
+
+    pub(super) fn keep_draft_of(&mut self, id: ThreadId, cx: &Context<Self>) {
+        let text = self.input_of(id).read(cx).value();
+        if let Some(thread) = self.thread_mut(id) {
+            thread.draft.text = text;
+        }
+    }
+
     fn thread(&self, id: ThreadId) -> Option<&Thread> {
         self.threads.get(id)
     }
@@ -445,7 +489,7 @@ impl Shell {
         match self.place() {
             Place::Thread(_) => &self.reply,
             Place::Home | Place::Settings | Place::PullRequests | Place::PullRequest(_) => {
-                &self.message
+                &self.new_thread.message
             }
         }
     }
@@ -606,7 +650,7 @@ impl Shell {
     ) -> AnyElement {
         match self.place() {
             Place::Home => home(
-                &self.message,
+                &self.new_thread.message,
                 self.composer_controls(window, cx),
                 self.blocks.clone(),
                 self.environment.clone(),
@@ -673,8 +717,10 @@ impl Shell {
                     reply_composer(
                         &self.reply,
                         self.composer_controls(window, cx),
-                        self.prompt_slot(current, window, cx),
-                        self.thread_banner(current, cx),
+                        AboveReply {
+                            prompt: self.prompt_slot(current, window, cx),
+                            banner: self.thread_banner(current, cx),
+                        },
                         self.wallpaper.dim_in_chats(),
                     )
                 });
@@ -717,20 +763,6 @@ impl Shell {
                 agent: thread.defaults.model.subscription,
             },
             selection: Some(&thread.selection),
-        }
-    }
-
-    fn show_message_hints(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let hint = self
-            .current()
-            .and_then(|thread| match thread.waiting_approvals() {
-                Some(_) => Some(approving::DENY_HINT),
-                None => self.answer_hint(thread.id),
-            })
-            .unwrap_or(conversation::REPLY_HINT);
-        if *self.reply.read(cx).presentation().placeholder() != hint {
-            self.reply
-                .update(cx, |input, cx| input.set_placeholder(hint, window, cx));
         }
     }
 
@@ -835,6 +867,7 @@ impl Focusable for Shell {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_panes_folder(window, cx);
         self.show_message_hints(window, cx);
         self.settle_question_box(window, cx);
         self.sync_pickers(cx);
@@ -844,7 +877,7 @@ impl Render for Shell {
         let backdrop = self.backdrop(window);
         self.sync_blocks(cx);
         let thread = self.current();
-        let step = thread.and_then(|thread| thread.live_step(&self.project));
+        let step = thread.and_then(|thread| thread.live_step(&self.panes.folder));
         let color = thread.map_or_else(theme::text, |chat| {
             self.appearance.agent_colors.rgb(chat.defaults.model.maker)
         });
@@ -972,12 +1005,13 @@ impl Render for Shell {
                         content,
                     )),
             )
-            .when(self.place() == Place::Home, |shell| {
+            .when(self.has_room_for_updates(window), |shell| {
                 shell.child(
                     div()
+                        .debug_selector(|| "updates".to_owned())
                         .absolute()
                         .top(px(title_bar::HEIGHT + 10.))
-                        .right(px(FRAME_MARGIN + 10.))
+                        .right(px(FRAME_MARGIN + 10. + self.panes.covered_right))
                         .child(self.updates.clone()),
                 )
             })
@@ -1091,7 +1125,11 @@ mod tests {
         cx.simulate_click(no_project.center(), gpui::Modifiers::none());
         cx.run_until_parked();
         assert!(
-            shell.read_with(cx, |shell, _| shell.project.as_os_str().is_empty()),
+            shell.read_with(cx, |shell, cx| shell
+                .environment
+                .read(cx)
+                .folder()
+                .is_none()),
             "project cleared"
         );
     }

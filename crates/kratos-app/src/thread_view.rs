@@ -10,7 +10,8 @@ use crate::{
     markdown::{self, Passage, Scope},
     motion,
     nearby::{ABOVE_EACH, ABOVE_FIRST, BESIDE},
-    picture,
+    picture, skills,
+    takeover::takeover_line,
     text_size::scaled,
     theme,
     threads::{Entry, Thread},
@@ -71,7 +72,7 @@ pub(crate) fn thread(
             Entry::Agent(turn) => {
                 let prompt = match index.checked_sub(1).map(|before| &entries[before]) {
                     Some(Entry::You { .. }) => agent::Prompt::YourMessage,
-                    Some(Entry::Agent(_)) | None => agent::Prompt::NoMessage,
+                    Some(Entry::Agent(_) | Entry::TookOver(_)) | None => agent::Prompt::NoMessage,
                 };
                 let position = agent::Position {
                     entry: index,
@@ -80,6 +81,7 @@ pub(crate) fn thread(
                 };
                 agent::turn(turn, position, scope).into_any_element()
             }
+            Entry::TookOver(takeover) => takeover_line(takeover).into_any_element(),
         };
         let arrived = nearby.arrived(index);
         let message = div()
@@ -232,6 +234,7 @@ pub(crate) fn passages(thread: &Thread, files: &ProjectFileLinks) -> Vec<Passage
         .flat_map(|(index, entry)| match entry {
             Entry::You { text, .. } => markdown::typed_words(text, (index, 0), files),
             Entry::Agent(turn) => turn.passages(index, files),
+            Entry::TookOver(_) => Vec::new(),
         })
         .collect()
 }
@@ -280,6 +283,7 @@ fn your_words(
     let sent: Vec<AnyElement> = files
         .iter()
         .enumerate()
+        .filter(|(_, file)| !skills::is_skill(file))
         .map(|(index, file)| {
             if !picture::is_picture(file) {
                 return sent_file(file);

@@ -9,7 +9,7 @@ use gpui::{
 };
 use gpui_base::input::{InputEvent, TextareaState};
 
-use super::{ProjectFiles, Shell};
+use super::Shell;
 use crate::{
     appearance, desktop,
     effort::{self, Colors, Slot},
@@ -21,7 +21,6 @@ use crate::{
     theme,
     theme_catalog::{self, Theme, ThemeChoice},
     tool_rules::ToolRuleChange,
-    tree::FileTree,
     ui,
     wallpaper::{self, OwnCopy},
 };
@@ -145,9 +144,8 @@ impl Shell {
         &self,
         prompt: &'static str,
         kind: PathPick,
-        window: &mut Window,
         cx: &mut Context<Self>,
-        on_pick: impl FnOnce(&mut Self, Vec<PathBuf>, &mut Window, &mut Context<Self>) + 'static,
+        on_pick: impl FnOnce(&mut Self, Vec<PathBuf>, &mut Context<Self>) + 'static,
     ) {
         let (files, directories, multiple) = match kind {
             PathPick::Files => (true, false, true),
@@ -160,77 +158,49 @@ impl Shell {
             multiple,
             prompt: Some(prompt.into()),
         });
-        cx.spawn_in(window, async move |shell, cx| {
+        cx.spawn(async move |shell, cx| {
             let Ok(Ok(Some(paths))) = chosen.await else {
                 return;
             };
-            shell
-                .update_in(cx, |shell, window, cx| on_pick(shell, paths, window, cx))
-                .ok();
+            shell.update(cx, |shell, cx| on_pick(shell, paths, cx)).ok();
         })
         .detach();
     }
 
-    pub(super) fn set_project(
-        &mut self,
-        folder: PathBuf,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.environment.update(cx, |environment, cx| {
-            environment.set_folder(folder.clone(), cx)
-        });
-        self.sync_project_panes(folder, window, cx);
+    pub(super) fn set_project(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
+        self.environment
+            .update(cx, |environment, cx| environment.set_folder(folder, cx));
     }
 
-    pub(super) fn sync_project_panes(
-        &mut self,
-        folder: PathBuf,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.tree = FileTree::new(folder.clone());
-        self.panes.file_links = crate::file_link::ProjectFileLinks::new(folder.clone());
-        self.panes
-            .search
-            .update(cx, |search, cx| search.set_folder(folder.clone(), cx));
-        self.project_files = ProjectFiles::Unloaded;
-        self.panes.file = None;
-        self.panes
-            .git
-            .update(cx, |git, cx| git.set_folder(folder.clone(), window, cx));
-        self.panes
-            .terminal
-            .update(cx, |terminal, cx| terminal.set_folder(folder.clone(), cx));
+    pub(super) fn follow_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.new_thread.stop_waiting();
+        let folder = self.project_folder(cx);
         self.pulls
             .list()
-            .update(cx, |pulls, _| pulls.set_folder(folder.clone()));
-        self.panes.folder = folder.clone();
-        self.project = folder;
+            .update(cx, |pulls, _| pulls.set_folder(folder));
+        self.sync_panes_folder(window, cx);
         cx.notify();
     }
 
-    pub(super) fn choose_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn choose_folder(&mut self, cx: &mut Context<Self>) {
         self.pick_paths(
             "Open folder",
             PathPick::Directory,
-            window,
             cx,
-            |shell, mut paths, window, cx| {
+            |shell, mut paths, cx| {
                 if let Some(folder) = paths.pop() {
-                    shell.set_project(folder, window, cx);
+                    shell.set_project(folder, cx);
                 }
             },
         );
     }
 
-    fn choose_wallpaper(&self, window: &mut Window, cx: &mut Context<Self>) {
+    fn choose_wallpaper(&self, cx: &mut Context<Self>) {
         self.pick_paths(
             "Choose picture",
             PathPick::File,
-            window,
             cx,
-            |shell, mut paths, _, cx| {
+            |shell, mut paths, cx| {
                 if let Some(path) = paths.pop() {
                     shell.load_wallpaper(path, cx);
                 }
@@ -281,18 +251,13 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.apply_default_change(change, window, cx) {
+        if !self.apply_default_change(change, cx) {
             self.apply_appearance_change(change, window, cx);
         }
         cx.notify();
     }
 
-    fn apply_default_change(
-        &mut self,
-        change: Change,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
+    fn apply_default_change(&mut self, change: Change, cx: &mut Context<Self>) -> bool {
         match change {
             Change::Model(model) => self.defaults.set_model(model),
             Change::Effort(effort) => self.defaults.set_effort(effort),
@@ -303,7 +268,7 @@ impl Shell {
                 .terminal
                 .update(cx, |terminal, _| terminal.set_default(index)),
             Change::Wallpaper(wallpaper) => {
-                self.handle_wallpaper_change(wallpaper, window, cx);
+                self.handle_wallpaper_change(wallpaper, cx);
                 return true;
             }
             Change::Palette(_)
@@ -371,14 +336,9 @@ impl Shell {
         self.save_tool_rule(request, cx);
     }
 
-    fn handle_wallpaper_change(
-        &mut self,
-        change: WallpaperChange,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn handle_wallpaper_change(&mut self, change: WallpaperChange, cx: &mut Context<Self>) {
         match change {
-            WallpaperChange::Choose => self.choose_wallpaper(window, cx),
+            WallpaperChange::Choose => self.choose_wallpaper(cx),
             WallpaperChange::Settings(settings) => {
                 self.wallpaper.settings = settings;
                 self.schedule_save(cx);

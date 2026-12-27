@@ -95,7 +95,7 @@ impl Shell {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::shell) mod tests {
     use std::fs;
 
     use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
@@ -112,7 +112,7 @@ mod tests {
         threads::{ProjectPlace, WorkspaceTarget},
     };
 
-    fn repo_on(branch: &str) -> tempfile::TempDir {
+    pub(in crate::shell) fn repo_on(branch: &str) -> tempfile::TempDir {
         let folder = tempfile::tempdir().expect("a temp folder");
         for args in [
             &["init", "--quiet", "--initial-branch=main"][..],

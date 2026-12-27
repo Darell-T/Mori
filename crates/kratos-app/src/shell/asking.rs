@@ -159,7 +159,7 @@ impl Shell {
     }
 
     fn fill_in_own_answer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((_, _, sheet)) = self.sheet_at_composer() else {
+        let Some((id, _, sheet)) = self.sheet_at_composer() else {
             return;
         };
         let own_answer = sheet.own_answer();
@@ -169,8 +169,10 @@ impl Shell {
                 .update(cx, |secret, cx| secret.set_value(own_answer, window, cx));
             return;
         }
-        if sheet.is_answered_in_the_message_box() && self.reply.read(cx).value() != own_answer {
-            self.write_in_box(own_answer, window, cx);
+        if sheet.is_answered_in_the_message_box()
+            && self.input_of(id).read(cx).value() != own_answer
+        {
+            self.write_in_box(id, own_answer, window, cx);
         }
     }
 
@@ -187,13 +189,8 @@ impl Shell {
             return;
         }
         if let Some(draft) = self.question_box.set_aside.remove(&id) {
-            self.write_in_box(draft, window, cx);
+            self.write_in_box(id, draft, window, cx);
         }
-    }
-
-    fn write_in_box(&self, text: SharedString, window: &mut Window, cx: &mut Context<Self>) {
-        self.reply
-            .update(cx, |input, cx| input.set_value(text, window, cx));
     }
 
     pub(super) fn write_own_answer(&mut self, id: ThreadId, cx: &Context<Self>) {
@@ -307,7 +304,7 @@ impl Shell {
         if let Some(id) = self.asker().map(|thread| thread.id)
             && self.takes_answer_from_message_box(id)
         {
-            self.write_in_box(SharedString::default(), window, cx);
+            self.write_in_box(id, SharedString::default(), window, cx);
         }
     }
 
@@ -569,7 +566,7 @@ impl Shell {
         };
         let request = match thread.entries.get(entry_index) {
             Some(Entry::Agent(turn)) => turn.live_request(),
-            Some(Entry::You { .. }) | None => None,
+            Some(Entry::You { .. } | Entry::TookOver(_)) | None => None,
         };
         let (Some(engine), Some(approval), Some(remote)) = (
             self.engine.connected().cloned(),

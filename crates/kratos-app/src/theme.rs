@@ -497,6 +497,10 @@ pub(crate) fn contrast(first: Rgba, second: Rgba) -> f32 {
     (first.max(second) + 0.05) / (first.min(second) + 0.05)
 }
 
+pub(crate) fn tag() -> Rgba {
+    mix(surface(1.), text(), 0.1)
+}
+
 pub(crate) fn blend(from: Rgba, to: Rgba, amount: f32) -> Rgba {
     let amount = amount.clamp(0., 1.);
     let lerp = |a: f32, b: f32| a + (b - a) * amount;

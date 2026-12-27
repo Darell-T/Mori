@@ -44,27 +44,24 @@ impl Shell {
         cx.notify();
     }
 
-    fn ensure_project_files(&mut self, cx: &mut Context<Self>) {
-        let already_current = match &self.project_files {
-            ProjectFiles::Loading(root) | ProjectFiles::Loaded { root, .. } => {
-                *root == self.panes.folder
-            }
-            ProjectFiles::Unloaded => false,
-        };
-        if already_current {
-            return;
-        }
+    pub(super) fn ensure_project_files(&mut self, cx: &mut Context<Self>) {
         let expected_root = self.panes.folder.clone();
+        match &self.project_files {
+            ProjectFiles::Loading(root) if *root == expected_root => return,
+            ProjectFiles::Loaded { root, .. } if *root == expected_root => {}
+            _ => self.project_files = ProjectFiles::Loading(expected_root.clone()),
+        }
         let walk_root = expected_root.clone();
-        self.project_files = ProjectFiles::Loading(expected_root.clone());
         cx.spawn(async move |shell, cx| {
-            let files = cx
+            let (files, folders) = cx
                 .background_executor()
                 .spawn(async move {
-                    file_search::walk(&walk_root)
+                    let files: Vec<SharedString> = file_search::walk(&walk_root)
                         .into_iter()
                         .map(SharedString::from)
-                        .collect()
+                        .collect();
+                    let folders = file_search::folders(&files);
+                    (files, folders)
                 })
                 .await;
             shell
@@ -73,7 +70,9 @@ impl Shell {
                         shell.project_files = ProjectFiles::Loaded {
                             root: expected_root,
                             files,
+                            folders,
                         };
+                        shell.refill_mentions();
                         cx.notify();
                     }
                 })
@@ -98,7 +97,7 @@ impl Shell {
             note: thread.when.into(),
             run: Run::Thread(thread.id),
         }));
-        if let ProjectFiles::Loaded { root, files } = &self.project_files
+        if let ProjectFiles::Loaded { root, files, .. } = &self.project_files
             && *root == self.panes.folder
         {
             commands.extend(files.iter().map(|path| {
@@ -136,23 +135,48 @@ impl Shell {
             return;
         }
         let key = keystroke.key.as_str();
-        match (&self.overlay, key) {
-            (Overlay::Palette(_), _) => {
-                if !self.handle_palette_key(key, window, cx) {
-                    return;
-                }
+        let handled = match self.overlay {
+            Overlay::Palette(_) => self.handle_palette_key(key, window, cx),
+            Overlay::Pictures(_) => self.handle_viewer_key(key, window, cx),
+            Overlay::None => {
+                self.handle_mention_key(key, window, cx)
+                    || self.handle_recall_key(key, window, cx)
+                    || self.leave_new_thread(key, window, cx)
             }
-            (Overlay::Pictures(_), _) => {
-                if !self.handle_viewer_key(key, window, cx) {
-                    return;
-                }
+            Overlay::Renaming(..) | Overlay::ThreadMenu(_) => {
+                self.handle_closing_key(key, window, cx)
             }
-            (Overlay::Renaming(..), "escape") => self.finish_rename(false, window, cx),
-            (Overlay::ThreadMenu(_), "escape") => self.overlay = Overlay::None,
-            _ => return,
+        };
+        if handled {
+            cx.stop_propagation();
+            cx.notify();
         }
-        cx.stop_propagation();
-        cx.notify();
+    }
+
+    fn handle_closing_key(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let closes = key == "escape";
+        if closes {
+            self.finish_rename(false, window, cx);
+            self.overlay = Overlay::None;
+        }
+        closes
+    }
+
+    fn leave_new_thread(&self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let leaves = key == "tab" && self.is_writing_a_new_thread(window, cx);
+        if leaves {
+            window.focus_next(cx);
+        }
+        leaves
+    }
+
+    fn is_writing_a_new_thread(&self, window: &Window, cx: &Context<Self>) -> bool {
+        self.place() == Place::Home && self.new_thread.message.focus_handle(cx).is_focused(window)
     }
 
     fn handle_plan_shortcut(

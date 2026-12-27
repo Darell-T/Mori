@@ -7,7 +7,7 @@ use gpui::{
     Stateful, StatefulInteractiveElement, Styled, Transformation, Window, div, percentage, point,
     px, transparent_black,
 };
-use gpui_base::{Textarea, input::TextareaState};
+use gpui_base::input::TextareaState;
 
 use crate::{
     agent::Answer,
@@ -18,6 +18,7 @@ use crate::{
     loading_animation::grid,
     menu,
     motion::{self, Glide},
+    text_box::TextBox,
     theme,
     threads::{Place, ThreadId},
     ui::{file_name, hint, icon_button, key_chip},
@@ -553,7 +554,7 @@ fn thread_row(
     {
         return list_row()
             .bg(theme::hover())
-            .child(div().flex_1().min_w_0().child(Textarea::new(input)))
+            .child(div().flex_1().min_w_0().child(TextBox::new(input)))
             .into_any_element();
     }
     let group: SharedString = format!("thread-{id}").into();

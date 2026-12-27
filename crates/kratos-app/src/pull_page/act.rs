@@ -3,7 +3,6 @@ use gpui::{
     Anchor, Context, Div, Focusable as _, InteractiveElement as _, IntoElement, ParentElement,
     SharedString, Stateful, StatefulInteractiveElement, Styled, Task, Window, div, point, px,
 };
-use gpui_base::Textarea;
 
 use std::rc::Rc;
 
@@ -16,6 +15,7 @@ use crate::{
     menu,
     pulls::{self, MergeMethod, Reply, State},
     pulls_page::button,
+    text_box::TextBox,
     theme,
     ui::WindowAction,
 };
@@ -208,7 +208,7 @@ impl PullPage {
                         .flex()
                         .items_center()
                         .child(composer::send_button(
-                            SEND,
+                            composer::SendLook::reply(SEND),
                             button,
                             comment.clone(),
                             comment,
@@ -220,7 +220,7 @@ impl PullPage {
     fn reply_field(&self, focused: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let field = div().id("reply-field");
         if focused || !self.reply.read(cx).value().is_empty() {
-            return field.child(Textarea::new(&self.reply));
+            return field.child(TextBox::new(&self.reply));
         }
         field
             .cursor_text()

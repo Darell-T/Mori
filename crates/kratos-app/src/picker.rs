@@ -18,6 +18,7 @@ use crate::{
     effort::{self, Colors, Effort, METER_HEIGHT, Meter, Thumb},
     engine, menu, motion,
     provider::{Model, Provider},
+    text_box::TextBox,
     theme, ui, usage,
 };
 use roll::NameRoll;
@@ -631,12 +632,7 @@ impl ModelPicker {
             .border_color(theme::divider())
             .text_size(px(13.5))
             .child(Icon::SEARCH.render(14., theme::text_muted()))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(gpui_base::Textarea::new(&self.search)),
-            )
+            .child(div().flex_1().min_w_0().child(TextBox::new(&self.search)))
     }
 
     fn model_list(

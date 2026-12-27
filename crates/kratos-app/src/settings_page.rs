@@ -6,7 +6,7 @@ use gpui::{
     ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, canvas, div,
     px, rgb,
 };
-use gpui_base::{Textarea, input::TextareaState};
+use gpui_base::input::TextareaState;
 
 use crate::{
     access::{self, Access},
@@ -17,6 +17,7 @@ use crate::{
     motion::Glide,
     provider::{AgentColors, Model, Provider, SWATCHES},
     slider::stepped_slider,
+    text_box::TextBox,
     text_size::TextSize,
     theme::{self, Appearance, Glass},
     theme_catalog::Mode,
@@ -447,7 +448,7 @@ fn effort_colors_section(settings: &Settings, on_change: &OnChange) -> Div {
                                     .rounded(px(7.))
                                     .bg(theme::on_glass())
                                     .font_family(theme::MONO_FONT)
-                                    .child(Textarea::new(&settings.color_hex)),
+                                    .child(TextBox::new(&settings.color_hex)),
                             ),
                     ),
             ),
@@ -522,7 +523,7 @@ fn agent_color_row(
                 .bg(theme::on_glass())
                 .font_family(theme::MONO_FONT)
                 .child(div().text_color(theme::text_muted()).child("#"))
-                .child(div().flex_1().child(Textarea::new(hex_input))),
+                .child(div().flex_1().child(TextBox::new(hex_input))),
         )
         .when(color != provider.color(), |row| {
             let reset_id = SharedString::from(format!("agent-reset-{}", provider.name()));

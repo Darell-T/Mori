@@ -16,7 +16,7 @@ use crate::{
     text_size::TextSize,
     theme::Glass,
     theme_catalog::{Mode, ThemeChoice},
-    threads::ThreadDefaults,
+    threads::{QueuedMessage, ReplyMode, ThreadDefaults},
     usage_alerts::ClosedAlerts,
     wallpaper::WallpaperSettings,
 };
@@ -60,6 +60,35 @@ pub(crate) struct Saved {
 pub(crate) struct Look {
     pub(crate) title: Option<String>,
     pub(crate) pinned: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) queued: Vec<WaitingMessage>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct WaitingMessage {
+    text: String,
+    files: Vec<String>,
+}
+
+impl WaitingMessage {
+    pub(crate) fn all_of(replies: &ReplyMode) -> Vec<Self> {
+        replies.queued().iter().map(Self::of).collect()
+    }
+
+    fn of((text, files): &QueuedMessage) -> Self {
+        Self {
+            text: text.to_string(),
+            files: files.iter().map(ToString::to_string).collect(),
+        }
+    }
+}
+
+impl From<WaitingMessage> for QueuedMessage {
+    fn from(waiting: WaitingMessage) -> Self {
+        let files = waiting.files.into_iter().map(Into::into).collect();
+        (waiting.text.into(), files)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -492,6 +521,7 @@ mod tests {
                 Look {
                     title: Some("Renamed".to_owned()),
                     pinned: true,
+                    queued: Vec::new(),
                 },
             )]),
         }

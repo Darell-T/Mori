@@ -1,4 +1,4 @@
-use std::{fs, ops::Range, path::Path};
+use std::{collections::BTreeSet, fs, ops::Range, path::Path};
 
 use gpui::SharedString;
 
@@ -65,6 +65,20 @@ pub(crate) fn walk(root: &Path) -> Vec<String> {
         }
     }
     files
+}
+
+pub(crate) fn folders(files: &[SharedString]) -> Vec<SharedString> {
+    let mut folders = BTreeSet::new();
+    for file in files {
+        let mut path = file.as_ref();
+        while let Some((folder, _)) = path.rsplit_once('/') {
+            if !folders.insert(folder.to_owned()) {
+                break;
+            }
+            path = folder;
+        }
+    }
+    folders.into_iter().map(SharedString::from).collect()
 }
 
 fn search_file(root: &Path, path: &str, query: &str, hits: &mut Vec<Hit>) {

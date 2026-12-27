@@ -21,6 +21,11 @@ impl ThreadList {
         self.threads.iter_mut()
     }
 
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.threads.len()
+    }
+
     pub(crate) fn split_at(&self, row: usize) -> (&[Thread], &[Thread]) {
         self.threads.split_at(row)
     }

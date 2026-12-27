@@ -3,41 +3,42 @@ use std::{fs, rc::Rc};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnimationExt as _, AnyElement, App, BoxShadow, Div, Entity, ExternalPaths, InteractiveElement,
-    IntoElement, ParentElement, Rgba, SharedString, Stateful, StatefulInteractiveElement, Styled,
-    Window, div, point, px, rgba,
+    IntoElement, ParentElement, Rgba, Role, SharedString, Stateful, StatefulInteractiveElement,
+    Styled, Window, div, linear_color_stop, linear_gradient, point, px, rgba,
 };
-use gpui_base::{
-    Textarea,
-    input::{InputEditorStyle, Paste, TextareaState},
-};
+use gpui_base::input::{InputEditorStyle, Paste, TextareaState};
 
 use crate::{
     access::AccessPicker,
     assets::Icon,
     attached, dictation,
     environment::Environment,
-    frost::{drop_shadow, floating_shadow, hanging_glass, thick_glass},
+    frost::{drop_shadow, hanging_glass, thick_glass},
     motion,
     picker::ModelPicker,
     picture,
     ring::context_ring,
+    text_box::{Tag, TextBox},
+    text_size::scaled,
     theme,
-    ui::{WindowAction, icon_button},
+    ui::{WindowAction, hint, icon_button},
 };
 
-pub(crate) const ROWS: (usize, usize) = (1, 8);
-pub(crate) const REPLY_ROWS: (usize, usize) = (1, 6);
-const REPLY_HEIGHT: f32 = 46.;
-const REPLY_BUTTON: f32 = 32.;
-const CORNER_RADIUS: f32 = 22.;
-const ATTACHED: f32 = 56.;
-const TRAY_HEIGHT: f32 = 38.;
-const CARD_PADDING: f32 = 13.;
-const MESSAGE_FONT_SIZE: f32 = 15.;
-const LINE_HEIGHT: f32 = 22.;
+pub(crate) const ROWS: (usize, usize) = (2, 8);
+const SHELF_HEIGHT: f32 = 36.;
+const SHELF_INSET: f32 = 16.;
+const SHELF_RADIUS: f32 = 14.;
+const LIGHT_WIDTH: f32 = 300.;
+const CORNER_RADIUS: f32 = 20.;
+const CARD_PADDING: f32 = 8.;
+const TEXT_INSET: f32 = 8.;
+const MESSAGE_FONT_SIZE: f32 = 16.;
+const LINE_HEIGHT: f32 = 24.;
 const BACKDROP_DIM_BLUR: f32 = 120.;
-const CONTROL_SIZE: f32 = 32.;
-const CONTROL_GAP: f32 = 8.;
+const CONTROL_SIZE: f32 = 30.;
+const ACTION_SIZE: f32 = 34.;
+const CONTROL_GAP: f32 = 4.;
+const ATTACHED: f32 = 56.;
 const STOP_SQUARE_SIZE: f32 = 12.;
 const STOP_CORNER_RADIUS: f32 = 3.;
 
@@ -52,6 +53,7 @@ pub(crate) type OnPasteFiles = Rc<dyn Fn(&mut Window, &mut App) -> bool>;
 pub(crate) enum SendButton {
     Disabled,
     Send,
+    Waiting,
     Stop,
 }
 
@@ -59,18 +61,25 @@ impl SendButton {
     fn name(self) -> &'static str {
         match self {
             Self::Send => "send",
+            Self::Waiting => "send-waiting",
             Self::Stop => "stop",
             Self::Disabled => "send-dimmed",
         }
     }
+
+    pub(crate) fn spoken(self) -> &'static str {
+        match self {
+            Self::Send => "Send",
+            Self::Waiting => "Sending",
+            Self::Stop => "Stop the agent",
+            Self::Disabled => "Send, nothing to send yet",
+        }
+    }
 }
 
-#[derive(Default)]
-pub(crate) enum PromptSlot {
-    #[default]
-    Empty,
-    WorkingLine(AnyElement),
-    Request(AnyElement),
+pub(crate) struct ShownMentions {
+    pub(crate) tags: Vec<Tag>,
+    pub(crate) menu: Option<AnyElement>,
 }
 
 pub(crate) struct ComposerControls {
@@ -78,11 +87,13 @@ pub(crate) struct ComposerControls {
     pub(crate) button: SendButton,
     pub(crate) send: WindowAction,
     pub(crate) stop: WindowAction,
+    pub(crate) agent: Rgba,
     pub(crate) attach: WindowAction,
     pub(crate) picker: Entity<ModelPicker>,
     pub(crate) access: Entity<AccessPicker>,
     pub(crate) context: f32,
     pub(crate) attachments: Vec<AnyElement>,
+    pub(crate) mentions: ShownMentions,
     pub(crate) drop: OnDropFiles,
     pub(crate) paste: OnPasteFiles,
 }
@@ -90,68 +101,127 @@ pub(crate) struct ComposerControls {
 pub(crate) fn editor_style() -> InputEditorStyle {
     InputEditorStyle {
         foreground: theme::text().into(),
-        muted_foreground: theme::text_hint().into(),
+        muted_foreground: theme::text_muted().into(),
         caret: theme::text().into(),
         selection: theme::selection().into(),
         ..InputEditorStyle::default()
     }
 }
 
+fn new_thread_editor_style() -> InputEditorStyle {
+    InputEditorStyle {
+        muted_foreground: theme::text_hint().into(),
+        ..editor_style()
+    }
+}
+
 pub(crate) fn composer(
     message: &Entity<TextareaState>,
-    controls: ComposerControls,
+    mut controls: ComposerControls,
     environment: Entity<Environment>,
     backdrop_dim: f32,
 ) -> impl IntoElement {
-    let access = controls.access.clone();
-    let focused = controls.focused;
+    let menu = controls.mentions.menu.take();
+    let row = shelf("tray")
+        .child(div().flex_1().min_w_0().child(environment))
+        .child(
+            div()
+                .debug_selector(|| "tray-access".to_owned())
+                .flex_none()
+                .child(controls.access.clone()),
+        );
+    let light = light_under_the_blocks(controls.agent);
     let dim = theme::with_alpha(theme::current().background, backdrop_dim);
-
     div()
+        .debug_selector(|| "composer".to_owned())
+        .relative()
         .rounded(px(CORNER_RADIUS))
         .shadow(vec![backdrop_dim_shadow(dim)])
         .child(thick_glass(
             CORNER_RADIUS,
-            div()
-                .m(px(-1.))
-                .rounded(px(CORNER_RADIUS))
-                .border_1()
-                .bg(theme::message_box())
-                .shadow(vec![raised_card_shadow()])
-                .child(composer_body(message, controls))
-                .with_animation(
-                    SharedString::from(format!("composer-focus-{focused}")),
-                    motion::appear(motion::QUICK_DURATION),
-                    move |card, shown| {
-                        card.border_color(theme::blend(
-                            border_color(false),
-                            border_color(focused),
-                            shown,
-                        ))
-                    },
-                ),
+            message_box(message, controls).child(light),
         ))
-        .child(hanging_glass(
-            CORNER_RADIUS,
-            div()
-                .bg(theme::shelf())
-                .rounded_bl(px(CORNER_RADIUS))
-                .rounded_br(px(CORNER_RADIUS))
-                .h(px(TRAY_HEIGHT))
-                .px(px(10.))
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .text_size(px(13.))
-                .text_color(theme::text_soft())
-                .child(environment)
-                .child(div().flex_1())
-                .child(access),
-        ))
+        .child(hanging_glass(SHELF_RADIUS, row))
+        .children(menu.map(|menu| div().absolute().bottom_0().left_0().child(menu)))
 }
 
-fn raised_card_shadow() -> BoxShadow {
-    drop_shadow(6., 18., 0.32)
+fn message_box(message: &Entity<TextareaState>, controls: ComposerControls) -> Div {
+    let (focused, agent) = (controls.focused, controls.agent);
+    div()
+        .debug_selector(|| "message-box".to_owned())
+        .relative()
+        .w_full()
+        .rounded(px(CORNER_RADIUS))
+        .bg(theme::message_box())
+        .shadow(vec![drop_shadow(14., 40., 0.3)])
+        .child(composer_body(message, controls))
+        .child(outline(focused, agent))
+}
+
+fn shelf(name: &'static str) -> Div {
+    div()
+        .debug_selector(move || name.to_owned())
+        .mx(px(SHELF_INSET))
+        .h(px(SHELF_HEIGHT))
+        .px(px(6.))
+        .flex()
+        .items_center()
+        .gap(px(CONTROL_GAP))
+        .rounded_bl(px(SHELF_RADIUS))
+        .rounded_br(px(SHELF_RADIUS))
+        .border_1()
+        .border_t_0()
+        .border_color(theme::ink(0.08))
+        .bg(theme::shelf())
+        .text_size(px(13.))
+        .text_color(theme::text_soft())
+}
+
+fn light_under_the_blocks(agent: Rgba) -> impl IntoElement {
+    let half = |angle: f32| {
+        div().flex_1().h_full().bg(linear_gradient(
+            angle,
+            linear_color_stop(theme::with_alpha(agent, 0.75), 0.),
+            linear_color_stop(theme::with_alpha(agent, 0.), 1.),
+        ))
+    };
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .w_full()
+        .flex()
+        .justify_center()
+        .child(
+            div()
+                .w_full()
+                .max_w(px(LIGHT_WIDTH))
+                .mx(px(CORNER_RADIUS))
+                .h(px(1.))
+                .flex()
+                .child(half(270.))
+                .child(half(90.)),
+        )
+}
+
+fn outline(focused: bool, agent: Rgba) -> impl IntoElement {
+    let resting = theme::ink(0.13);
+    let lit = theme::blend(resting, agent, 0.45);
+    let (before, after) = if focused {
+        (resting, lit)
+    } else {
+        (lit, resting)
+    };
+    div()
+        .absolute()
+        .inset_0()
+        .rounded(px(CORNER_RADIUS))
+        .border_1()
+        .with_animation(
+            SharedString::from(format!("composer-focus-{focused}")),
+            motion::appear(motion::QUICK_DURATION),
+            move |outline, shown| outline.border_color(theme::blend(before, after, shown)),
+        )
 }
 
 fn backdrop_dim_shadow(color: Rgba) -> BoxShadow {
@@ -165,92 +235,155 @@ fn backdrop_dim_shadow(color: Rgba) -> BoxShadow {
 }
 
 fn composer_body(message: &Entity<TextareaState>, controls: ComposerControls) -> impl IntoElement {
-    let button = controls.button;
     with_file_drop_and_paste(div(), controls.drop, controls.paste)
         .flex()
         .flex_col()
-        .gap(px(CONTROL_GAP))
-        .pt(px(CARD_PADDING + 1.))
-        .pb(px(8.))
-        .pl(px(CARD_PADDING + 4.))
-        .pr(px(10.))
+        .pt(px(14.))
+        .pb(px(CARD_PADDING))
+        .px(px(CARD_PADDING))
         .when(!controls.attachments.is_empty(), |body| {
             body.child(
                 div()
+                    .mx(px(TEXT_INSET))
+                    .mb(px(10.))
                     .flex()
                     .flex_wrap()
-                    .gap(px(6.))
+                    .gap(px(9.))
                     .children(controls.attachments),
             )
         })
         .child(
             div()
-                .min_h(px(crate::text_size::scaled(LINE_HEIGHT)))
-                .pr(px(10.))
-                .text_size(px(crate::text_size::scaled(MESSAGE_FONT_SIZE)))
-                .line_height(px(crate::text_size::scaled(LINE_HEIGHT)))
-                .child(Textarea::new(message)),
+                .debug_selector(|| "message-text".to_owned())
+                .mx(px(TEXT_INSET))
+                .flex()
+                .flex_none()
+                .min_h(px(scaled(LINE_HEIGHT) * ROWS.0 as f32))
+                .text_size(px(scaled(MESSAGE_FONT_SIZE)))
+                .line_height(px(scaled(LINE_HEIGHT)))
+                .child(
+                    TextBox::new(message)
+                        .style(new_thread_editor_style())
+                        .tags(controls.mentions.tags),
+                ),
         )
         .child(
             div()
-                .h(px(CONTROL_SIZE))
-                .ml(px(-10.))
+                .h(px(ACTION_SIZE))
+                .mt(px(6.))
                 .flex()
                 .items_center()
-                .gap(px(4.))
-                .text_size(px(14.))
+                .gap(px(CONTROL_GAP))
+                .text_size(px(13.5))
                 .child(attach_button("attach", CONTROL_SIZE, controls.attach))
+                .child(div().min_w_0().child(controls.picker))
                 .child(div().flex_1())
-                .child(controls.picker)
-                .children(dictation_button("dictate", CONTROL_SIZE, message.clone()))
-                .child(send_button(
-                    CONTROL_SIZE,
-                    button,
-                    controls.send,
-                    controls.stop,
+                .children(actions(
+                    ACTION_SIZE,
+                    message,
+                    (controls.button, controls.send, controls.stop),
                 )),
         )
+}
+
+fn actions(
+    size: f32,
+    message: &Entity<TextareaState>,
+    (button, send, stop): (SendButton, WindowAction, WindowAction),
+) -> Vec<AnyElement> {
+    let microphone = dictation::AVAILABLE.then(|| dictation_button(size, message.clone()));
+    let main = send_button(SendLook::message(size), button, send, stop).into_any_element();
+    microphone
+        .map(IntoElement::into_any_element)
+        .into_iter()
+        .chain([main])
+        .collect()
 }
 
 fn circle_icon_button(id: &'static str, size: f32, icon: Icon) -> Stateful<Div> {
     icon_button(id, size, size / 2.).child(icon.render(size / 2., theme::text_soft()))
 }
 
-fn attach_button(id: &'static str, size: f32, attach: WindowAction) -> impl IntoElement {
-    circle_icon_button(id, size, Icon::PLUS).on_click(move |_, window, cx| attach(window, cx))
+fn attach_button(id: &'static str, size: f32, attach: WindowAction) -> impl IntoElement + use<> {
+    circle_icon_button(id, size, Icon::PLUS)
+        .tooltip(hint("Attach a file"))
+        .on_click(move |_, window, cx| attach(window, cx))
 }
 
-fn dictation_button(
-    id: &'static str,
-    size: f32,
-    message: Entity<TextareaState>,
-) -> Option<impl IntoElement> {
-    dictation::AVAILABLE.then(|| {
-        circle_icon_button(id, size, Icon::MIC).on_click(move |_, window, cx| {
+fn dictation_button(size: f32, message: Entity<TextareaState>) -> Stateful<Div> {
+    icon_button("dictate", size, size / 2.)
+        .debug_selector(|| "dictate".to_owned())
+        .child(Icon::MIC.render(16., theme::text()))
+        .tooltip(hint("Dictate"))
+        .on_click(move |_, window, cx| {
             message.update(cx, |state, cx| state.focus(window, cx));
             dictation::start();
         })
-    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SendColors {
+    fill: Rgba,
+    arrow: Rgba,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SendLook {
+    size: f32,
+    arrow_size: f32,
+    ready: SendColors,
+    disabled: SendColors,
+}
+
+impl SendLook {
+    pub(crate) fn reply(size: f32) -> Self {
+        Self {
+            size,
+            arrow_size: 16.,
+            ready: SendColors {
+                fill: theme::text(),
+                arrow: theme::window(),
+            },
+            disabled: SendColors {
+                fill: theme::ink(0.1),
+                arrow: theme::text_faint(),
+            },
+        }
+    }
+
+    fn colors(self, kind: SendButton) -> SendColors {
+        match kind {
+            SendButton::Send | SendButton::Stop => self.ready,
+            SendButton::Waiting | SendButton::Disabled => self.disabled,
+        }
+    }
+
+    fn message(size: f32) -> Self {
+        Self {
+            arrow_size: 17.,
+            disabled: SendColors {
+                fill: theme::ink(0.12),
+                arrow: theme::text_muted(),
+            },
+            ..Self::reply(size)
+        }
+    }
 }
 
 pub(crate) fn send_button(
-    size: f32,
+    look: SendLook,
     kind: SendButton,
     send: WindowAction,
     stop: WindowAction,
 ) -> impl IntoElement {
-    let can_stop = kind == SendButton::Stop;
-    let ready = kind != SendButton::Disabled;
-    let (bg_color, icon_color): (Rgba, Rgba) = if ready {
-        (theme::text(), theme::window())
-    } else {
-        (theme::ink(0.1), theme::text_faint())
-    };
-    let was_bg = if ready { theme::ink(0.1) } else { bg_color };
+    let ready = matches!(kind, SendButton::Send | SendButton::Stop);
+    let colors = look.colors(kind);
     let button = div()
         .id("send")
         .debug_selector(move || kind.name().to_owned())
-        .size(px(size))
+        .role(Role::Button)
+        .aria_label(kind.spoken())
+        .size(px(look.size))
         .ml(px(4.))
         .flex_none()
         .flex()
@@ -263,136 +396,107 @@ pub(crate) fn send_button(
                 .hover(|button| button.opacity(0.88))
                 .active(|button| button.opacity(0.76))
         });
-    let glyph = if can_stop {
-        div()
+    let glyph = match kind {
+        SendButton::Stop => div()
             .size(px(STOP_SQUARE_SIZE - 2.))
             .rounded(px(STOP_CORNER_RADIUS))
-            .bg(icon_color)
-            .into_any_element()
-    } else {
-        Icon::ARROW_UP.render(16., icon_color).into_any_element()
+            .bg(colors.arrow)
+            .into_any_element(),
+        SendButton::Waiting => Icon::CHECK_RUNNING
+            .render(look.arrow_size, colors.arrow)
+            .into_any_element(),
+        SendButton::Send | SendButton::Disabled => Icon::ARROW_UP
+            .render(look.arrow_size, colors.arrow)
+            .into_any_element(),
     };
-    let button = if can_stop {
-        button.on_click(move |_, window, cx| stop(window, cx))
-    } else {
-        button.on_click(move |_, window, cx| send(window, cx))
+    let button = match kind {
+        SendButton::Stop => button.on_click(move |_, window, cx| stop(window, cx)),
+        SendButton::Send => button.on_click(move |_, window, cx| send(window, cx)),
+        SendButton::Waiting | SendButton::Disabled => button,
     };
     button
         .child(div().flex().child(glyph).with_animation(
-            SharedString::from(format!("send-glyph-{can_stop}-{ready}")),
+            SharedString::from(format!("send-glyph-{kind:?}")),
             motion::appear(motion::QUICK_DURATION),
             |glyph, shown| glyph.opacity(shown).top(px(3. * (1. - shown))),
         ))
         .with_animation(
             SharedString::from(format!("send-fill-{ready}")),
             motion::appear(motion::QUICK_DURATION),
-            move |button, shown| button.bg(theme::blend(was_bg, bg_color, shown)),
+            move |button, shown| button.bg(theme::blend(look.disabled.fill, colors.fill, shown)),
         )
+}
+
+#[derive(Default)]
+pub(crate) enum PromptSlot {
+    #[default]
+    Empty,
+    WorkingLine(AnyElement),
+    Request(AnyElement),
+}
+
+#[derive(Default)]
+pub(crate) struct AboveReply {
+    pub(crate) prompt: PromptSlot,
+    pub(crate) banner: Option<AnyElement>,
 }
 
 pub(crate) fn reply_composer(
     reply: &Entity<TextareaState>,
     controls: ComposerControls,
-    prompt: PromptSlot,
-    banner: Option<AnyElement>,
+    above: AboveReply,
     backdrop_dim: f32,
 ) -> impl IntoElement {
+    let mut controls = controls;
+    let menu = controls.mentions.menu.take();
+    let row = controls_row(&controls);
+    let above = above_the_box(above);
     let dim = theme::with_alpha(theme::current().panel, backdrop_dim);
-    let ComposerControls {
-        focused,
-        button,
-        send,
-        stop,
-        attach,
-        picker,
-        access,
-        context,
-        attachments,
-        drop,
-        paste,
-    } = controls;
-    let prompt = match prompt {
-        PromptSlot::Empty => None,
-        PromptSlot::WorkingLine(line) => Some(div().w_full().px(px(16.)).child(line)),
-        PromptSlot::Request(request) => Some(div().w_full().px(px(14.)).child(request)),
-    };
-    let field = div()
+    let shown = div()
         .debug_selector(|| "reply-field".to_owned())
-        .w_full()
-        .rounded(px(REPLY_HEIGHT / 2.))
+        .relative()
+        .rounded(px(CORNER_RADIUS))
         .when(backdrop_dim > 0., |shown| {
             shown.shadow(vec![backdrop_dim_shadow(dim)])
         })
-        .child(thick_glass(
-            REPLY_HEIGHT / 2.,
-            with_file_drop_and_paste(div(), drop, paste)
-                .w_full()
-                .min_h(px(REPLY_HEIGHT))
+        .children(menu.map(|menu| div().absolute().top_0().left_0().child(menu)))
+        .child(thick_glass(CORNER_RADIUS, message_box(reply, controls)));
+    above.child(
+        div()
+            .flex()
+            .flex_col()
+            .child(shown)
+            .child(hanging_glass(SHELF_RADIUS, row)),
+    )
+}
+
+fn controls_row(controls: &ComposerControls) -> Div {
+    shelf("reply-tray")
+        .child(div().flex_1())
+        .child(div().flex_none().child(controls.access.clone()))
+        .child(
+            div()
+                .debug_selector(|| "reply-context".to_owned())
+                .ml(px(2.))
                 .flex()
-                .items_center()
-                .gap(px(6.))
-                .py(px(6.))
-                .pl(px(7.))
-                .pr(px(7.))
-                .rounded(px(REPLY_HEIGHT / 2.))
-                .border_1()
-                .border_color(border_color(focused))
-                .bg(theme::message_box())
-                .shadow(vec![floating_shadow()])
-                .child(
-                    div()
-                        .rounded_full()
-                        .bg(theme::on_glass())
-                        .child(attach_button("attach-reply", REPLY_BUTTON, attach)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .pl(px(4.))
-                        .text_size(px(crate::text_size::scaled(MESSAGE_FONT_SIZE)))
-                        .line_height(px(crate::text_size::scaled(22.)))
-                        .debug_selector(|| "message-text".to_owned())
-                        .child(Textarea::new(reply)),
-                )
-                .children(dictation_button(
-                    "dictate-reply",
-                    REPLY_BUTTON,
-                    reply.clone(),
-                ))
-                .child(send_button(REPLY_BUTTON, button, send, stop)),
-        ));
-    let tray = div()
-        .debug_selector(|| "reply-tray".to_owned())
-        .flex()
-        .justify_end()
-        .items_center()
-        .gap(px(4.))
-        .pt(px(6.))
-        .pr(px(14.))
-        .text_size(px(12.))
-        .text_color(theme::text_soft())
-        .child(picker)
-        .child(access)
-        .child(div().ml(px(2.)).flex().child(context_ring(context)));
+                .flex_none()
+                .child(context_ring(controls.context)),
+        )
+}
+
+fn above_the_box(above: AboveReply) -> Div {
+    let inset = || div().w_full().px(px(14.));
+    let prompt = match above.prompt {
+        PromptSlot::Empty => None,
+        PromptSlot::WorkingLine(line) => Some(div().w_full().px(px(16.)).child(line)),
+        PromptSlot::Request(request) => Some(inset().child(request)),
+    };
     div()
         .flex()
         .flex_col()
         .gap(px(6.))
         .children(prompt)
-        .children(banner.map(|banner| div().w_full().px(px(14.)).child(banner)))
-        .when(!attachments.is_empty(), |reply| {
-            reply.child(
-                div()
-                    .w_full()
-                    .px(px(14.))
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(6.))
-                    .children(attachments),
-            )
-        })
-        .child(div().w_full().flex().flex_col().child(field).child(tray))
+        .children(above.banner.map(|banner| inset().child(banner)))
 }
 
 fn with_file_drop_and_paste(surface: Div, drop: OnDropFiles, paste: OnPasteFiles) -> Div {
@@ -508,7 +612,26 @@ mod tests {
         TestAppContext,
     };
 
+    use gpui_base::Textarea;
+
     use super::*;
+
+    #[test]
+    fn send_is_white_like_stop_and_dimmed_when_it_can_do_nothing() {
+        let look = SendLook::message(ACTION_SIZE);
+        let white = SendColors {
+            fill: theme::text(),
+            arrow: theme::window(),
+        };
+        assert_eq!(look.colors(SendButton::Send), white);
+        assert_eq!(look.colors(SendButton::Stop), white);
+        let dimmed = SendColors {
+            fill: theme::ink(0.12),
+            arrow: theme::text_muted(),
+        };
+        assert_eq!(look.colors(SendButton::Disabled), dimmed);
+        assert_eq!(look.colors(SendButton::Waiting), dimmed);
+    }
 
     struct PasteTestView {
         message: Entity<TextareaState>,

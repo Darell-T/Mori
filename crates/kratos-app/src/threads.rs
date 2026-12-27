@@ -17,6 +17,7 @@ use crate::{
     motion::Glide,
     nearby::NearbyEntries,
     provider::Model,
+    takeover::{AgentName, Takeover},
 };
 
 const TEST_NEWS: &str = "[Kratos ran `";
@@ -184,61 +185,67 @@ impl ContextLevel {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) enum ReplyMode {
+pub(crate) struct ReplyMode {
+    queued: Vec<QueuedMessage>,
+    editing: Editing,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum Editing {
     #[default]
-    Normal,
-    Queue(Vec<QueuedMessage>),
-    Editing(usize),
+    Nothing,
+    Message {
+        set_aside: Draft,
+    },
 }
 
 impl ReplyMode {
     pub(crate) fn queued(&self) -> &[QueuedMessage] {
-        match self {
-            Self::Queue(items) => items,
-            Self::Normal | Self::Editing(_) => &[],
-        }
+        &self.queued
     }
 
     pub(crate) fn enqueue(&mut self, item: QueuedMessage) {
-        match self {
-            Self::Normal => *self = Self::Queue(vec![item]),
-            Self::Queue(items) => items.push(item),
-            Self::Editing(_) => {}
-        }
+        self.queued.push(item);
     }
 
     pub(crate) fn pop_queued(&mut self, index: usize) -> Option<QueuedMessage> {
-        let Self::Queue(items) = self else {
-            return None;
-        };
-        if index >= items.len() {
-            return None;
-        }
-        let item = items.remove(index);
-        if items.is_empty() {
-            *self = Self::Normal;
-        }
-        Some(item)
-    }
-
-    pub(crate) fn take_editing(&mut self) -> Option<usize> {
-        match *self {
-            Self::Editing(index) => {
-                *self = Self::Normal;
-                Some(index)
-            }
-            Self::Normal | Self::Queue(_) => None,
-        }
-    }
-
-    pub(crate) fn clear_editing(&mut self) {
-        if matches!(self, Self::Editing(_)) {
-            *self = Self::Normal;
-        }
+        (index < self.queued.len()).then(|| self.queued.remove(index))
     }
 
     pub(crate) fn is_editing(&self) -> bool {
-        matches!(self, Self::Editing(_))
+        matches!(self.editing, Editing::Message { .. })
+    }
+
+    pub(crate) fn edit(&mut self, set_aside: Draft) {
+        self.editing = Editing::Message { set_aside };
+    }
+
+    pub(crate) fn end_edit(&mut self) -> Option<Draft> {
+        match std::mem::take(&mut self.editing) {
+            Editing::Message { set_aside } => Some(set_aside),
+            Editing::Nothing => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Start {
+    #[default]
+    Over,
+    OnItsWay,
+    StopOnceStarted,
+    Stopping,
+}
+
+impl Start {
+    pub(crate) fn stop_once_started(&mut self) {
+        if *self == Self::OnItsWay {
+            *self = Self::StopOnceStarted;
+        }
+    }
+
+    fn is_being_stopped(self) -> bool {
+        matches!(self, Self::StopOnceStarted | Self::Stopping)
     }
 }
 
@@ -273,6 +280,7 @@ impl History {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ThreadBackend {
     pub(crate) remote: Option<kratos_protocol::ThreadId>,
+    pub(crate) start: Start,
     pub(crate) history: History,
     notes: Vec<NoteOnItsWay>,
     pub(crate) unechoed: Unechoed,
@@ -284,6 +292,7 @@ pub(crate) enum Entry {
         files: Vec<SharedString>,
     },
     Agent(Turn),
+    TookOver(Takeover),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -374,7 +383,7 @@ impl Thread {
             context: ContextLevel::Unknown,
             pinned: false,
             when: "now",
-            reply_mode: ReplyMode::Normal,
+            reply_mode: ReplyMode::default(),
             backend: ThreadBackend::default(),
         }
     }
@@ -399,7 +408,37 @@ impl Thread {
         }
     }
 
+    fn never_ran(&mut self) {
+        let is_stopping = self.backend.start == Start::Stopping;
+        if let Some(turn) = self.last_turn().filter(|_| is_stopping)
+            && turn.live.turn.is_none()
+        {
+            turn.live.end = Some(live::End::Stopped);
+            self.backend.unechoed.turns = 0;
+        }
+    }
+
+    pub(crate) fn early_stop_is_done(&mut self) -> bool {
+        let is_stopping = self.backend.start == Start::Stopping;
+        let is_done = is_stopping && self.last_turn().is_some_and(|turn| turn.live.end.is_some());
+        if is_done {
+            self.backend.start = Start::Over;
+        }
+        is_done
+    }
+
+    pub(crate) fn could_not_stop(&mut self) {
+        self.backend.start = Start::Over;
+        self.entries.iter_mut().rev().any(|entry| match entry {
+            Entry::Agent(turn) => turn.could_not_stop(),
+            Entry::You { .. } | Entry::TookOver(_) => false,
+        });
+    }
+
     pub(crate) fn follow(&mut self, followed: Followed) -> bool {
+        if self.follow_takeover(&followed) {
+            return true;
+        }
         if self.follow_answer(&followed) {
             return true;
         }
@@ -420,6 +459,43 @@ impl Thread {
             self.keep_question_behind_draft();
         }
         changed
+    }
+
+    fn follow_takeover(&mut self, followed: &Followed) -> bool {
+        let Followed::Event(event) = followed else {
+            return false;
+        };
+        match &event.event {
+            ThreadEventBody::HandedOff {
+                from,
+                to,
+                from_model,
+                to_model,
+            } => {
+                let from = AgentName::of(*from, from_model.as_ref());
+                let to = AgentName::of(*to, to_model.as_ref());
+                self.context = ContextLevel::Unknown;
+                self.put_before_what_you_sent(Entry::TookOver(Takeover { from, to }));
+                true
+            }
+            ThreadEventBody::MessageQueued {
+                input,
+                origin: MessageOrigin::Handoff { .. },
+                ..
+            } => input.len() <= 1,
+            _ => false,
+        }
+    }
+
+    fn put_before_what_you_sent(&mut self, entry: Entry) {
+        let Unechoed { messages, turns } = self.backend.unechoed;
+        let at = self.entries.len().saturating_sub(messages + turns);
+        if let Visit::OnScreenWithNews { from: first } | Visit::Left { entries: first } =
+            &mut self.visit
+        {
+            *first += usize::from(*first > at);
+        }
+        self.entries.insert(at, entry);
     }
 
     fn follow_answer(&mut self, followed: &Followed) -> bool {
@@ -454,6 +530,13 @@ impl Thread {
                 message_id,
                 status: MessageStatus::Accepted { turn_id },
             } => Some(self.place_note(message_id, turn_id)),
+            ThreadEventBody::MessageStatusChanged {
+                status: MessageStatus::Cancelled | MessageStatus::Draft,
+                ..
+            } => {
+                self.never_ran();
+                None
+            }
             ThreadEventBody::TurnStarted {
                 turn_id, origin, ..
             } => {
@@ -550,21 +633,21 @@ impl Thread {
     pub(crate) fn last_prompt(&self) -> Option<String> {
         self.entries.iter().rev().find_map(|entry| match entry {
             Entry::You { text, files } => Some(attached::prompt(text, files)),
-            Entry::Agent(_) => None,
+            Entry::Agent(_) | Entry::TookOver(_) => None,
         })
     }
 
-    fn turns(&self) -> impl Iterator<Item = &Turn> {
+    pub(crate) fn turns(&self) -> impl Iterator<Item = &Turn> {
         self.entries.iter().filter_map(|entry| match entry {
             Entry::Agent(turn) => Some(turn),
-            Entry::You { .. } => None,
+            Entry::You { .. } | Entry::TookOver(_) => None,
         })
     }
 
     pub(crate) fn last_turn(&mut self) -> Option<&mut Turn> {
         self.entries.iter_mut().rev().find_map(|entry| match entry {
             Entry::Agent(turn) => Some(turn),
-            Entry::You { .. } => None,
+            Entry::You { .. } | Entry::TookOver(_) => None,
         })
     }
 
@@ -575,7 +658,7 @@ impl Thread {
     pub(crate) fn live_step(&self, folder: &Path) -> Option<LiveStep> {
         let turn = self.entries.iter().rev().find_map(|entry| match entry {
             Entry::Agent(turn) => Some(turn),
-            Entry::You { .. } => None,
+            Entry::You { .. } | Entry::TookOver(_) => None,
         })?;
         turn.live_step(folder)
     }
@@ -605,7 +688,7 @@ impl Thread {
             .rev()
             .find_map(|(index, entry)| match entry {
                 Entry::Agent(turn) => Some((index, turn)),
-                Entry::You { .. } => None,
+                Entry::You { .. } | Entry::TookOver(_) => None,
             })?;
         let approvals = turn.waiting_approvals();
         (!approvals.is_empty()).then_some((entry, approvals))
@@ -624,10 +707,28 @@ impl Thread {
         turn_waits.or_else(question)
     }
 
+    pub(crate) fn sent_words(&self) -> Vec<SharedString> {
+        let mut sent = Vec::new();
+        for entry in &self.entries {
+            match entry {
+                Entry::You { text, .. } => sent.push(text.clone()),
+                Entry::Agent(turn) => {
+                    sent.extend(turn.live.parts.iter().filter_map(|part| match part {
+                        live::Part::Said(note) => Some(note.text.clone()),
+                        _ => None,
+                    }))
+                }
+                Entry::TookOver(_) => {}
+            }
+        }
+        sent.retain(|text| !text.is_empty());
+        sent
+    }
+
     pub(crate) fn open_question(&self) -> Option<(&QuestionId, &AnswerSheet)> {
         self.entries.iter().rev().find_map(|entry| match entry {
             Entry::Agent(turn) => turn.open_question(),
-            Entry::You { .. } => None,
+            Entry::You { .. } | Entry::TookOver(_) => None,
         })
     }
 
@@ -647,7 +748,7 @@ impl Thread {
                 .question_stage_mut(id)
                 .is_some()
                 .then_some(&mut turn.live),
-            Entry::You { .. } => None,
+            Entry::You { .. } | Entry::TookOver(_) => None,
         })
     }
 
@@ -662,12 +763,20 @@ impl Thread {
     pub(crate) fn question_stage_mut(&mut self, id: &QuestionId) -> Option<&mut QuestionStage> {
         self.entries.iter_mut().rev().find_map(|entry| match entry {
             Entry::Agent(turn) => turn.live.question_stage_mut(id),
-            Entry::You { .. } => None,
+            Entry::You { .. } | Entry::TookOver(_) => None,
         })
     }
 
     pub(crate) fn is_busy(&self) -> bool {
         matches!(self.status(), Status::Working | Status::Waiting)
+    }
+
+    pub(crate) fn can_go_again(&self) -> bool {
+        self.backend.start == Start::Over
+    }
+
+    pub(crate) fn can_start_turn(&self) -> bool {
+        !self.is_busy() && !self.backend.start.is_being_stopped()
     }
 }
 
@@ -822,6 +931,7 @@ mod tests {
             .map(|entry| match entry {
                 Entry::You { text, .. } => format!("you: {text}"),
                 Entry::Agent(turn) => format!("agent: {}", turn.text()),
+                Entry::TookOver(_) => String::new(),
             })
             .collect()
     }
@@ -970,7 +1080,7 @@ mod tests {
             .push(live::Part::Trouble(live::Trouble::new("Second", "")));
         let first_has_parts = match &thread.entries[0] {
             Entry::Agent(turn) => !turn.live.parts.is_empty(),
-            Entry::You { .. } => false,
+            Entry::You { .. } | Entry::TookOver(_) => false,
         };
         assert!(!first_has_parts);
     }

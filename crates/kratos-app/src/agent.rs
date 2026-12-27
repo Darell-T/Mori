@@ -263,6 +263,18 @@ impl Turn {
         }
     }
 
+    pub(crate) fn could_not_stop(&mut self) -> bool {
+        let is_still_working = self.stopped && self.live.end.is_none();
+        if is_still_working {
+            self.stopped = false;
+            self.live.report(crate::live::Trouble::new(
+                "The agent could not be stopped",
+                "It is still working. Press Stop to try again.",
+            ));
+        }
+        is_still_working
+    }
+
     pub(crate) fn say(&mut self, at: usize, note: Note) {
         let already_said = self
             .live

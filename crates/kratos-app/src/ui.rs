@@ -5,11 +5,13 @@ use gpui::{
     AnyView, App, AppContext as _, Context, Div, ElementId, Entity, InteractiveElement,
     IntoElement, ParentElement, Render, SharedString, Stateful, Styled, Window, div, px,
 };
-use gpui_base::{Textarea, input::TextareaState};
+use gpui_base::input::TextareaState;
 
-use crate::{access, assets::Icon, composer, file_icon::FileIcon, theme};
+use crate::{access, assets::Icon, file_icon::FileIcon, text_box::TextBox, theme};
 
 pub(crate) type WindowAction = Rc<dyn Fn(&mut Window, &mut App)>;
+
+const ONE_LINE: (usize, usize) = (1, 1);
 
 pub(crate) fn textarea(
     rows: (usize, usize),
@@ -17,11 +19,10 @@ pub(crate) fn textarea(
     window: &mut Window,
     cx: &mut Context<TextareaState>,
 ) -> TextareaState {
-    let mut state = TextareaState::new(window, cx)
+    TextareaState::new(window, cx)
         .auto_grow(rows.0, rows.1)
-        .placeholder(placeholder);
-    state.set_editor_style(composer::editor_style());
-    state
+        .placeholder(placeholder)
+        .submit_on_enter(rows == ONE_LINE)
 }
 
 struct Hint(SharedString);
@@ -222,7 +223,7 @@ pub(crate) fn search_box(input: &Entity<TextareaState>) -> Div {
         .bg(theme::on_glass())
         .text_size(px(12.5))
         .child(Icon::SEARCH.render(13., theme::text_muted()))
-        .child(div().flex_1().min_w_0().child(Textarea::new(input)))
+        .child(div().flex_1().min_w_0().child(TextBox::new(input)))
 }
 
 pub(crate) fn toggle_item<T: PartialEq>(items: &mut Vec<T>, item: T) {

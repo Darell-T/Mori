@@ -74,6 +74,20 @@ pub(crate) struct UpdateBanner {
 }
 
 impl UpdateBanner {
+    #[cfg(test)]
+    pub(crate) fn show_samples(&mut self) {
+        self.entries = [AgentCli::ALL[0], AgentCli::ALL[1]]
+            .map(|agent| UpdateEntry {
+                agent,
+                versions: VersionPair {
+                    installed: "1.0.0".into(),
+                    latest: "1.1.0".into(),
+                },
+                status: InstallStatus::Available,
+            })
+            .to_vec();
+    }
+
     pub(crate) fn new(cx: &mut Context<Self>) -> Self {
         let check_task = cx.spawn(async move |banner, cx| {
             let found = cx.background_spawn(async { check_all_agents() }).await;

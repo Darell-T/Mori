@@ -10,7 +10,7 @@ use crate::{
     pull_page::PullPage,
     pulls::PullRequest,
     pulls_page::{DraggedPull, Opening, PullsPage},
-    saved::Look,
+    saved::{Look, WaitingMessage},
     sidebar::{
         self, Facts, OnSidebarAction, RowActivity, RowMode, RowSelection, Section, SidebarAction,
         SidebarProps, ThreadAction, ThreadRow,
@@ -102,6 +102,7 @@ impl Shell {
     }
 
     pub(super) fn sync_pulls_in_tabs(&self, cx: &mut Context<Self>) {
+        let project = self.project_folder(cx);
         let numbers = self
             .tabs
             .places()
@@ -109,7 +110,7 @@ impl Shell {
                 Place::PullRequest(id) => Some(self.pulls.page(id).read(cx)),
                 _ => None,
             })
-            .filter(|page| page.folder() == self.project)
+            .filter(|page| page.folder() == project)
             .map(|page| page.pull().number)
             .collect();
         self.pulls
@@ -257,9 +258,11 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.set_project(folder, window, cx);
+        self.set_project(folder, cx);
         self.navigate_to(Place::Home, window, cx);
-        self.message.update(cx, |state, cx| state.focus(window, cx));
+        self.new_thread
+            .message
+            .update(cx, |state, cx| state.focus(window, cx));
     }
 
     fn toggle_pin(&mut self, id: ThreadId, cx: &mut Context<Self>) {
@@ -282,6 +285,7 @@ impl Shell {
         let look = Look {
             title: Some(thread.title.to_string()),
             pinned: thread.pinned,
+            queued: WaitingMessage::all_of(&thread.reply_mode),
         };
         self.looks.insert(remote.as_str().to_owned(), look);
         self.schedule_save(cx);
@@ -419,7 +423,7 @@ impl Shell {
                 let on_drop: OnDropPull = Rc::new(move |DraggedPull(pull), window, cx| {
                     shell
                         .update(cx, |shell, cx| {
-                            let folder = shell.project.clone();
+                            let folder = shell.project_folder(cx);
                             shell.open_pull(folder, pull.clone(), Opening::InFront, window, cx);
                         })
                         .ok();
@@ -487,7 +491,7 @@ impl Shell {
             &SidebarProps {
                 rows,
                 mode,
-                project_folder: self.project.clone(),
+                project_folder: self.project_folder(cx),
                 scroll: &self.sidebar_scroll,
                 engine: self.engine.state().link_status(),
                 folded: &self.folded_sections,

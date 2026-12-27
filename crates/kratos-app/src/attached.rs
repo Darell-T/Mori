@@ -6,7 +6,7 @@ use std::{
 use gpui::{ClipboardEntry, ClipboardItem, Image, SharedString};
 use kratos_protocol::{HOME_VAR, engine_home};
 
-use crate::file_icon::FileIcon;
+use crate::{file_icon::FileIcon, skills};
 
 pub(crate) enum Pasted {
     Files(Vec<PathBuf>),
@@ -71,19 +71,29 @@ pub(crate) fn lines(path: &str, first: u32, last: u32) -> SharedString {
 }
 
 pub(crate) fn prompt(text: &str, references: &[SharedString]) -> String {
+    let (skills, files): (Vec<_>, Vec<_>) = references
+        .iter()
+        .partition(|reference| skills::is_skill(reference));
+    [
+        listed("Read and follow these skills:", &skills),
+        (!text.is_empty()).then(|| text.to_owned()),
+        listed("Attached:", &files),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join("\n\n")
+}
+
+fn listed(title: &str, references: &[&SharedString]) -> Option<String> {
     if references.is_empty() {
-        return text.to_owned();
+        return None;
     }
-    let listed: Vec<String> = references
+    let lines: Vec<String> = references
         .iter()
         .map(|reference| format!("- {reference}"))
         .collect();
-    let attached = format!("Attached:\n{}", listed.join("\n"));
-    if text.is_empty() {
-        attached
-    } else {
-        format!("{text}\n\n{attached}")
-    }
+    Some(format!("{title}\n{}", lines.join("\n")))
 }
 
 #[cfg(test)]
@@ -138,5 +148,16 @@ mod tests {
         );
         assert_eq!(prompt("", &references), "Attached:\n- src/sheet.rs:160-172");
         assert_eq!(prompt("Hello", &[]), "Hello");
+    }
+
+    #[test]
+    fn a_skill_comes_first_so_no_agent_takes_the_message_for_its_own_command() {
+        let references =
+            ["/home/me/.claude/skills/review/SKILL.md", "notes.md"].map(SharedString::from);
+        assert_eq!(
+            prompt("/review the sidebar", &references),
+            "Read and follow these skills:\n- /home/me/.claude/skills/review/SKILL.md\n\n\
+             /review the sidebar\n\nAttached:\n- notes.md"
+        );
     }
 }
