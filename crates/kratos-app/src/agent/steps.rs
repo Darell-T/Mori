@@ -701,7 +701,6 @@ fn work_box(heading: impl IntoElement, work: &Work<'_>, id: String) -> Div {
             })
             .collect(),
     };
-    let is_long = lines.len() as f32 * scaled(OUTPUT_LINE) > OUTPUT_HEIGHT;
     div()
         .w_full()
         .rounded(px(10.))
@@ -714,12 +713,11 @@ fn work_box(heading: impl IntoElement, work: &Work<'_>, id: String) -> Div {
         .line_height(px(scaled(OUTPUT_LINE)))
         .child(heading)
         .when(!lines.is_empty(), |shown| {
-            shown.child(
+            shown.child(motion::scrolls_inside(
                 div()
                     .id(SharedString::from(id))
                     .max_h(px(OUTPUT_HEIGHT))
                     .overflow_scroll()
-                    .when(is_long, InteractiveElement::occlude)
                     .flex()
                     .flex_col()
                     .items_start()
@@ -729,7 +727,7 @@ fn work_box(heading: impl IntoElement, work: &Work<'_>, id: String) -> Div {
                     .border_t_1()
                     .border_color(theme::divider())
                     .children(lines),
-            )
+            ))
         })
         .children(work.ending.as_ref().map(box_foot))
 }

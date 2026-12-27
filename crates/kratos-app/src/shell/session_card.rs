@@ -138,7 +138,8 @@ impl Shell {
             }),
             show_changes: Self::action(cx, |shell, _, _| shell.show_tab(PanelTab::Changes)),
         };
-        Some(session_card(contents, actions).into_any_element())
+        let card = session_card(contents, actions);
+        Some(thread.transcript.holding(card).into_any_element())
     }
 }
 

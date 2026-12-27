@@ -162,12 +162,16 @@ fn same_places(tops: &[(usize, Pixels)], expected: &[(usize, Pixels)]) -> bool {
             .all(|(top, expected)| top.0 == expected.0 && same_place(top.1, expected.1))
 }
 
-pub(super) fn scroll_at(position: Point<Pixels>, distance: f32, cx: &mut VisualTestContext) {
+pub(super) fn wheel_at(position: Point<Pixels>, distance: f32, cx: &mut VisualTestContext) {
     cx.simulate_event(ScrollWheelEvent {
         position,
         delta: ScrollDelta::Pixels(point(px(0.), px(distance))),
         ..Default::default()
     });
+}
+
+pub(super) fn scroll_at(position: Point<Pixels>, distance: f32, cx: &mut VisualTestContext) {
+    wheel_at(position, distance, cx);
     settle(cx);
 }
 

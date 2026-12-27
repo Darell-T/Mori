@@ -64,6 +64,8 @@ mod reviewing;
 #[cfg(test)]
 mod reviews_in_a_chat;
 #[cfg(test)]
+mod scrolling_boxes;
+#[cfg(test)]
 mod selecting;
 mod session_card;
 mod settings;

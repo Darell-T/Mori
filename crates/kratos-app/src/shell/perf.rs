@@ -125,12 +125,12 @@ fn a_scroll_frame_reads_its_markdown_again(cx: &mut TestAppContext) {
     within(&frame, Counted::ShellRender, 1..=1);
 }
 
-fn followed_off_screen<'a>(
-    cx: &'a mut TestAppContext,
+fn followed_off_screen(
+    cx: &mut TestAppContext,
 ) -> (
     Entity<Shell>,
     async_channel::Sender<Followed>,
-    &'a mut VisualTestContext,
+    &mut VisualTestContext,
 ) {
     let (shell, cx) = open_threads(cx, [30, 30]);
     start_turn(&shell, 1, cx);

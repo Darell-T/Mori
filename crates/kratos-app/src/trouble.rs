@@ -272,7 +272,7 @@ pub(crate) fn trouble_pill(
         .line_height(px(LINE))
         .child(div().flex().child(pill))
         .when_some(words_at(2), |column, details| {
-            column.child(
+            column.child(crate::motion::scrolls_inside(
                 div()
                     .id(SharedString::from(format!("trouble-said-{entry}-{step}")))
                     .debug_selector(|| "trouble-said".to_owned())
@@ -285,7 +285,7 @@ pub(crate) fn trouble_pill(
                     .border_color(theme::divider())
                     .text_color(theme::text_soft())
                     .child(details),
-            )
+            ))
         })
 }
 

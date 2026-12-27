@@ -94,7 +94,7 @@ pub(crate) fn question_box(
         .bg(theme::composer_surface())
         .shadow(vec![floating_shadow()])
         .child(top_row(sheet, act))
-        .child(body)
+        .child(motion::scrolls_inside(body))
         .when(sheet.asks_for_a_secret(), |card| {
             card.child(secret_row(secret))
         })
