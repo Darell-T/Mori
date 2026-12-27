@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use gpui::Rgba;
+use gpui::{Bounds, Pixels, Rgba};
 
 const BRIGHT_SHARE: f32 = 0.1;
 const SAMPLE: u32 = 64;
@@ -71,6 +71,100 @@ pub(crate) fn keeps_still() -> bool {
 pub(crate) fn keeps_still() -> bool {
     false
 }
+
+#[cfg(windows)]
+pub(crate) fn is_quiet() -> bool {
+    use windows::UI::Notifications::{ToastNotificationManager, ToastNotificationMode};
+    use windows_sys::Win32::UI::Shell::{QUNS_ACCEPTS_NOTIFICATIONS, SHQueryUserNotificationState};
+    let do_not_disturb = ToastNotificationManager::GetDefault()
+        .and_then(|manager| manager.NotificationMode())
+        .is_ok_and(|mode| mode != ToastNotificationMode::Unrestricted);
+    let mut state = QUNS_ACCEPTS_NOTIFICATIONS;
+    #[allow(
+        unsafe_code,
+        reason = "SHQueryUserNotificationState has no safe wrapper"
+    )]
+    let asked = unsafe { SHQueryUserNotificationState(&raw mut state) };
+    do_not_disturb || (asked == 0 && state != QUNS_ACCEPTS_NOTIFICATIONS)
+}
+
+#[cfg(windows)]
+pub(crate) fn play_notice_sound() {
+    use windows_sys::Win32::{
+        System::Diagnostics::Debug::MessageBeep, UI::WindowsAndMessaging::MB_ICONASTERISK,
+    };
+    #[allow(unsafe_code, reason = "MessageBeep has no safe wrapper")]
+    unsafe {
+        MessageBeep(MB_ICONASTERISK);
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn play_notice_sound() {}
+
+#[cfg(not(windows))]
+pub(crate) fn is_quiet() -> bool {
+    false
+}
+
+#[cfg(windows)]
+pub(crate) fn show_without_focus(title: &str, place: Bounds<Pixels>, scale: f32) {
+    use windows_sys::Win32::{
+        Foundation::{POINT, RECT},
+        Graphics::{
+            Dwm::{
+                DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE,
+                DWMWCP_DONOTROUND, DwmSetWindowAttribute,
+            },
+            Gdi::ClientToScreen,
+        },
+        UI::WindowsAndMessaging::{
+            FindWindowW, GetClientRect, GetWindowRect, HWND_TOPMOST, SWP_NOACTIVATE,
+            SWP_SHOWWINDOW, SetWindowPos,
+        },
+    };
+    let title: Vec<u16> = title.encode_utf16().chain([0]).collect();
+    let dots = |length: Pixels| (f32::from(length) * scale).round() as i32;
+    let looks = [
+        (DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE),
+        (
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            DWMWCP_DONOTROUND.cast_unsigned(),
+        ),
+    ];
+    let (mut whole, mut inside) = (RECT::default(), RECT::default());
+    let mut corner = POINT::default();
+    #[allow(unsafe_code, reason = "none of these calls has a safe wrapper")]
+    unsafe {
+        let window = FindWindowW(std::ptr::null(), title.as_ptr());
+        if window.is_null() {
+            return;
+        }
+        for (look, value) in looks {
+            DwmSetWindowAttribute(
+                window,
+                look.cast_unsigned(),
+                (&raw const value).cast(),
+                size_of::<u32>() as u32,
+            );
+        }
+        GetWindowRect(window, &raw mut whole);
+        GetClientRect(window, &raw mut inside);
+        ClientToScreen(window, &raw mut corner);
+        SetWindowPos(
+            window,
+            HWND_TOPMOST,
+            dots(place.origin.x) - (corner.x - whole.left),
+            dots(place.origin.y) - (corner.y - whole.top),
+            dots(place.size.width) + (whole.right - whole.left) - inside.right,
+            dots(place.size.height) + (whole.bottom - whole.top) - inside.bottom,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn show_without_focus(_: &str, _: Bounds<Pixels>, _: f32) {}
 
 #[cfg(test)]
 mod tests {

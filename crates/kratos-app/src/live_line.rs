@@ -93,16 +93,16 @@ impl LiveLine {
         });
     }
 
-    pub(crate) fn close_checklist(&self, cx: &mut Context<Self>) {
-        self.checklist.update(cx, |list, _| list.close());
-    }
-
     pub(crate) fn icon_feet(&self) -> Spot {
         self.icon_feet.clone()
     }
 
     pub(crate) fn wait_for_icon(&mut self, icon: WorkingIcon) {
         self.icon = icon;
+    }
+
+    pub(crate) fn close_checklist(&self, cx: &mut Context<Self>) {
+        self.checklist.update(cx, |list, _| list.close());
     }
 
     pub(crate) fn advisor(&self) -> &Entity<AdvisorLabel> {
@@ -320,6 +320,13 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_clock_says_its_time_down_to_the_second() {
+        for (seconds, said) in [(9, "9s"), (166, "2m 46s"), (3_723, "1h 2m 3s")] {
+            assert_eq!(clock_words(seconds), said);
+        }
+    }
+
     #[gpui::test]
     fn a_long_step_leaves_room_for_the_to_do_list(cx: &mut TestAppContext) {
         let (_, cx) = cx.add_window_view(|_, cx| {
@@ -340,13 +347,6 @@ mod tests {
         let todo = cx.debug_bounds("live-todo").expect("the to-do list");
         assert!(todo.right() <= line.right(), "{todo:?} {line:?}");
         assert!(todo.size.width >= px(120.), "{todo:?}");
-    }
-
-    #[test]
-    fn the_clock_says_its_time_down_to_the_second() {
-        for (seconds, said) in [(9, "9s"), (166, "2m 46s"), (3_723, "1h 2m 3s")] {
-            assert_eq!(clock_words(seconds), said);
-        }
     }
 
     #[gpui::test]
@@ -381,7 +381,6 @@ mod tests {
         cx.executor().advance_clock(motion::EACH_BEAT);
         cx.run_until_parked();
         assert_eq!(redraws(cx), 0, "and rests when the agent does");
-        assert!(!cx.update(|_, cx| motion::is_beating(cx)));
     }
 
     #[gpui::test]

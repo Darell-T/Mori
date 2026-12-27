@@ -53,13 +53,17 @@ impl Shell {
             self.with_reviewer_waiting(thread, self.with_what_they_wait_for(tiles))
         });
         let room = current.map_or(Room::Plenty, |thread| self.helper_room(thread, window));
-        let color = current.map_or_else(theme::text, |thread| self.agent_color(thread));
+        let color = current.map_or_else(theme::text, Self::agent_color);
         self.helper_tiles.update(cx, |shown, _| {
             shown.show(tiles.unwrap_or_default(), room, (color, behind_chat));
         });
         let contents = self.helper_contents(self.panes.drawn_view());
         self.helper_panel
             .update(cx, |panel, _| panel.show(contents, color));
+    }
+
+    pub(super) fn agent_color(thread: &Thread) -> gpui::Rgba {
+        gpui::rgb(thread.in_charge().model.maker.color())
     }
 
     fn with_helper(&self, id: &HelperId) -> Option<(&Thread, &Helper)> {

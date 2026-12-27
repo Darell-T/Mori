@@ -86,7 +86,7 @@ fn run_resolved(
     }
 }
 
-pub(crate) fn resolve_in_path(program: &str, path_env: Option<&OsStr>) -> Option<PathBuf> {
+fn resolve_in_path(program: &str, path_env: Option<&OsStr>) -> Option<PathBuf> {
     let path_env = path_env?;
     for dir in env::split_paths(path_env) {
         if !dir.is_absolute() {

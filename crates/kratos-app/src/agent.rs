@@ -2,9 +2,9 @@ use std::{cmp::Ordering, path::Path, rc::Rc, sync::Arc};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnimationExt as _, AnyElement, App, Div, InteractiveElement, IntoElement, ParentElement, Rgba,
-    SharedString, Stateful, StatefulInteractiveElement, Styled, Transformation, Window, div,
-    percentage, px,
+    AnimationExt as _, AnyElement, App, Div, ElementId, InteractiveElement, IntoElement,
+    ParentElement, Rgba, SharedString, Stateful, StatefulInteractiveElement, Styled,
+    Transformation, Window, div, percentage, px,
 };
 
 use kratos_protocol::{Approval, ApprovalDecision, CommandPurpose, HelperId, QuestionId, Todo};
@@ -17,8 +17,8 @@ use crate::{
     file_link::{FileLink, ProjectFileLinks},
     helpers::{Talk, TalkKind},
     live::{
-        End, Lines, Live, Moment, Note, Part, QuestionStage, StepFacts, StepState, WorkClock,
-        part_id,
+        End, Lines, Live, Moment, Note, Part, QuestionStage, StepFacts, StepState, Trouble,
+        WorkClock,
     },
     markdown::{self, Passage, Scope},
     motion,
@@ -28,6 +28,8 @@ use crate::{
     review::{ReviewAct, ShownReview},
     text_size::scaled,
     theme,
+    trouble::Fold,
+    ui,
 };
 
 mod steps;
@@ -155,9 +157,10 @@ enum Shown {
         plan: Box<Proposal>,
         stage: PlanStage,
     },
+    Text(SharedString),
     Trouble {
         step: usize,
-        trouble: crate::trouble::Trouble,
+        trouble: Trouble,
     },
     Compacted {
         step: usize,
@@ -171,7 +174,6 @@ enum Shown {
         step: usize,
         talk: Talk,
     },
-    Text(SharedString),
 }
 
 impl Shown {
@@ -244,15 +246,6 @@ fn capitalized(words: &str) -> String {
     })
 }
 
-#[cfg(test)]
-fn run_summary(run: &[Shown]) -> (&'static str, String) {
-    let thought = run
-        .iter()
-        .any(|step| matches!(step, Shown::Thinking { .. }));
-    let title = if thought { "Thought process" } else { "Worked" };
-    (title, tests::said_of(run))
-}
-
 fn runs(shown: Vec<Shown>) -> Vec<(usize, Vec<Shown>)> {
     let mut runs: Vec<(usize, Vec<Shown>)> = Vec::new();
     for (index, step) in shown.into_iter().enumerate() {
@@ -270,7 +263,6 @@ pub(crate) struct Turn {
     pub(crate) live: Live,
     stopped: bool,
     open: Vec<usize>,
-    folds: Vec<(usize, bool)>,
     steps: StepsFold,
     pub(crate) checked: Option<Box<CheckedWork>>,
     pub(crate) review: Option<Box<ShownReview>>,
@@ -280,6 +272,7 @@ pub(crate) struct Turn {
 enum StepsFold {
     #[default]
     Folded,
+    Open,
     AlwaysOpen,
 }
 
@@ -289,7 +282,6 @@ impl Turn {
             live: Live::new(),
             stopped: false,
             open: Vec::new(),
-            folds: Vec::new(),
             steps: StepsFold::Folded,
             checked: None,
             review: None,
@@ -300,6 +292,82 @@ impl Turn {
         Self {
             steps: StepsFold::AlwaysOpen,
             ..Self::live()
+        }
+    }
+
+    fn fold_of(&self, step: usize) -> Fold {
+        Fold::of(self.is_step_open(step))
+    }
+
+    pub(crate) fn is_step_open(&self, step: usize) -> bool {
+        self.open.contains(&step)
+    }
+
+    fn progress(&self, folder: &Path) -> (Vec<Shown>, Status) {
+        let status = self.status();
+        (shown_parts(&self.live, status, folder), status)
+    }
+
+    pub(crate) fn is_working(&self) -> bool {
+        self.status() == Status::Working
+    }
+
+    pub(crate) fn status(&self) -> Status {
+        match &self.live.end {
+            Some(End::Done | End::Failed | End::NotSent) => Status::Done,
+            Some(End::Stopped) => Status::Stopped,
+            None if self.stopped => Status::Stopped,
+            None if self.live.waiting() => Status::Waiting,
+            None => Status::Working,
+        }
+    }
+
+    fn now(&self, folder: &Path) -> Option<Now> {
+        match self.status() {
+            Status::Done | Status::Stopped => None,
+            Status::Waiting => Some(self.waiting_line(folder)),
+            Status::Working => working_line(&self.live, folder),
+        }
+    }
+
+    fn waiting_line(&self, folder: &Path) -> Now {
+        let words = match self.waiting_for(folder) {
+            Some(WaitingFor::Permission(_)) => "Waiting for your approval",
+            Some(WaitingFor::Answer(_) | WaitingFor::PlanApproval) | None => {
+                "Waiting for your answer"
+            }
+        };
+        Now {
+            words: words.into(),
+            target: SharedString::default(),
+            pace: Pace::Waiting,
+        }
+    }
+
+    pub(crate) fn waiting_for(&self, folder: &Path) -> Option<WaitingFor> {
+        if self.status() != Status::Waiting {
+            return None;
+        }
+        let permission = self
+            .undecided()
+            .next()
+            .map(|approval| approval_box::summary(&approval.request, folder));
+        permission.map(WaitingFor::Permission).or_else(|| {
+            self.open_question()
+                .map(|(_, sheet)| WaitingFor::Answer(sheet.headline()))
+        })
+    }
+
+    pub(crate) fn open_question(&self) -> Option<(&QuestionId, &AnswerSheet)> {
+        if self.stopped {
+            return None;
+        }
+        self.live.open_question()
+    }
+
+    pub(crate) fn stop(&mut self) {
+        if matches!(self.status(), Status::Working | Status::Waiting) {
+            self.stopped = true;
         }
     }
 
@@ -330,87 +398,15 @@ impl Turn {
         }
     }
 
-    pub(crate) fn is_step_open(&self, step: usize) -> bool {
-        self.open.contains(&step)
-    }
-
-    fn progress(&self, folder: &Path) -> (Vec<Shown>, Status) {
-        let status = self.status();
-        (shown_parts(&self.live, status, folder), status)
-    }
-
-    pub(crate) fn is_working(&self) -> bool {
-        self.status() == Status::Working
-    }
-
-    pub(crate) fn status(&self) -> Status {
-        live_status(&self.live, self.stopped)
-    }
-
-    fn now(&self, folder: &Path) -> Option<Now> {
-        match self.status() {
-            Status::Done | Status::Stopped => None,
-            Status::Waiting => Some(self.waiting_line(folder)),
-            Status::Working => working_line(&self.live, folder),
-        }
-    }
-
-    fn waiting_line(&self, folder: &Path) -> Now {
-        let words = match self.waiting_for(folder) {
-            Some(WaitingFor::Permission(_)) => "Waiting for your approval",
-            Some(WaitingFor::Answer(_) | WaitingFor::PlanApproval) | None => {
-                "Waiting for your answer"
-            }
-        };
-        Now {
-            words: words.into(),
-            target: SharedString::default(),
-            pace: Pace::Waiting,
-        }
-    }
-
-    pub(crate) fn live_step(&self, folder: &Path) -> Option<LiveStep> {
-        let status = self.status();
-        if matches!(status, Status::Done | Status::Stopped) {
-            return None;
-        }
-        let (words, pace) = match self.now(folder) {
-            Some(now) => (format!("{} {}", now.words, now.target), now.pace),
-            None => (String::new(), Pace::Working),
-        };
-        Some(LiveStep {
-            words: words.trim().to_owned().into(),
-            pace,
-            clock: self.live.clock,
-            todos: self.live.todos.clone(),
-        })
-    }
-
-    pub(crate) fn waiting_for(&self, folder: &Path) -> Option<WaitingFor> {
-        if self.status() != Status::Waiting {
-            return None;
-        }
-        let permission = self
-            .undecided()
-            .next()
-            .map(|approval| approval_box::summary(&approval.request, folder));
-        permission.map(WaitingFor::Permission).or_else(|| {
-            self.open_question()
-                .map(|(_, sheet)| WaitingFor::Answer(sheet.headline()))
-        })
-    }
-
-    pub(crate) fn open_question(&self) -> Option<(&QuestionId, &AnswerSheet)> {
-        if self.stopped {
-            return None;
-        }
-        self.live.open_question()
-    }
-
     pub(crate) fn put_answer_last(&mut self, id: &QuestionId) {
-        let Some(from) = self.live.parts.iter().position(|part| {
-            matches!(part, Part::Questions { id: own, stage: QuestionStage::Asking(_) } if own == id)
-        }) else {
+        let Some(from) = self
+            .live
+            .parts
+            .iter()
+            .position(|part| {
+                matches!(part, Part::Questions { id: own, stage: QuestionStage::Asking(_) } if own == id)
+            })
+        else {
             return;
         };
         let answered = self.live.parts.remove(from);
@@ -425,12 +421,6 @@ impl Turn {
         }
     }
 
-    pub(crate) fn stop(&mut self) {
-        if matches!(self.status(), Status::Working | Status::Waiting) {
-            self.stopped = true;
-        }
-    }
-
     pub(crate) fn toggle(&mut self, step: usize) {
         match self.open.iter().position(|&open| open == step) {
             Some(at) => {
@@ -440,20 +430,12 @@ impl Turn {
         }
     }
 
-    pub(crate) fn set_open(&mut self, run: usize, open: bool) {
-        self.folds.retain(|&(each, _)| each != run);
-        self.folds.push((run, open));
-    }
-
-    pub(crate) fn run_is_open(&self, run: usize, live: bool) -> bool {
-        self.folds
-            .iter()
-            .find(|&&(each, _)| each == run)
-            .map_or(live, |&(_, open)| open)
-    }
-
     pub(crate) fn fold_or_unfold(&mut self) {
-        self.set_open(0, !self.steps_are_open());
+        self.steps = match self.steps {
+            StepsFold::Folded => StepsFold::Open,
+            StepsFold::Open => StepsFold::Folded,
+            StepsFold::AlwaysOpen => StepsFold::AlwaysOpen,
+        };
     }
 
     fn is_step_shown_elsewhere(&self, step: usize) -> bool {
@@ -463,7 +445,7 @@ impl Turn {
     }
 
     fn steps_are_open(&self) -> bool {
-        self.steps == StepsFold::AlwaysOpen || self.run_is_open(0, false)
+        matches!(self.steps, StepsFold::Open | StepsFold::AlwaysOpen)
     }
 
     pub(crate) fn step_words(&self, id: &str, folder: &Path) -> StepWords {
@@ -506,37 +488,21 @@ impl Turn {
         edits.reduce(Lines::and)
     }
 
-    pub(crate) fn passages(&self, entry: usize, files: &ProjectFileLinks) -> Vec<Passage> {
-        self.progress(Path::new(""))
-            .0
-            .into_iter()
-            .enumerate()
-            .flat_map(|(index, shown)| match shown {
-                Shown::Said { note, .. } => {
-                    markdown::typed_words(&note.text, (entry, index), files)
-                }
-                Shown::Text(text) => markdown::replied(&text, (entry, index), files),
-                Shown::Compacted { step, end } if self.is_step_open(step) => end
-                    .summary()
-                    .map(|summary| markdown::replied(summary, (entry, index), files))
-                    .unwrap_or_default(),
-                Shown::Talk { talk, .. } if talk.kind.is_a_bubble() => {
-                    markdown::typed_words(&talk.text, (entry, index), files)
-                }
-                Shown::Talk { step, talk } if self.is_step_open(step) => {
-                    markdown::replied(&talk.text, (entry, index), files)
-                }
-                Shown::Trouble { step, trouble } => trouble
-                    .words(
-                        crate::trouble::Fold::of(self.is_step_open(step)),
-                        (entry, index),
-                    )
-                    .into_iter()
-                    .map(|(id, words)| Passage::plain(id, words.as_ref()))
-                    .collect(),
-                _ => Vec::new(),
-            })
-            .collect()
+    pub(crate) fn live_step(&self, folder: &Path) -> Option<LiveStep> {
+        let status = self.status();
+        if matches!(status, Status::Done | Status::Stopped) {
+            return None;
+        }
+        let (words, pace) = match self.now(folder) {
+            Some(now) => (format!("{} {}", now.words, now.target), now.pace),
+            None => (String::new(), Pace::Working),
+        };
+        Some(LiveStep {
+            words: words.trim().to_owned().into(),
+            pace,
+            clock: self.live.clock,
+            todos: self.live.todos.clone(),
+        })
     }
 
     pub(crate) fn text(&self) -> String {
@@ -552,6 +518,41 @@ impl Turn {
             })
             .collect();
         said.join("\n\n")
+    }
+
+    pub(crate) fn passages(
+        &self,
+        entry: usize,
+        files: &ProjectFileLinks,
+        folder: &Path,
+    ) -> Vec<Passage> {
+        self.progress(folder)
+            .0
+            .into_iter()
+            .enumerate()
+            .flat_map(|(index, shown)| match shown {
+                Shown::Text(text) => markdown::replied(&text, (entry, index), files),
+                Shown::Said { note, .. } => {
+                    markdown::typed_words(&note.text, (entry, index), files)
+                }
+                Shown::Compacted { step, end } if self.is_step_open(step) => end
+                    .summary()
+                    .map(|summary| markdown::replied(summary, (entry, index), files))
+                    .unwrap_or_default(),
+                Shown::Talk { talk, .. } if talk.kind.is_a_bubble() => {
+                    markdown::typed_words(&talk.text, (entry, index), files)
+                }
+                Shown::Talk { step, talk } if self.is_step_open(step) => {
+                    markdown::replied(&talk.text, (entry, index), files)
+                }
+                Shown::Trouble { step, trouble } => trouble
+                    .words(Fold::of(self.is_step_open(step)), (entry, index))
+                    .into_iter()
+                    .map(|(id, words)| Passage::plain(id, words.as_ref()))
+                    .collect(),
+                _ => Vec::new(),
+            })
+            .collect()
     }
 }
 
@@ -631,7 +632,7 @@ fn working_line(live: &Live, folder: &Path) -> Option<Now> {
 }
 
 fn reason_for(live: &Live, step: usize) -> Option<SharedString> {
-    let id = part_id(&live.parts[step])?;
+    let id = live.parts[step].step_id()?;
     let reason = &live.steps.get(id)?.reason;
     (!reason.is_empty()).then(|| reason.clone())
 }
@@ -686,16 +687,6 @@ fn unanswered(live: &Live) -> Option<SharedString> {
     }
 }
 
-fn live_status(live: &Live, stopped: bool) -> Status {
-    match &live.end {
-        Some(End::Done | End::Failed | End::NotSent) => Status::Done,
-        Some(End::Stopped) => Status::Stopped,
-        None if stopped => Status::Stopped,
-        None if live.waiting() => Status::Waiting,
-        None => Status::Working,
-    }
-}
-
 fn step_on_now(live: &Live) -> Option<usize> {
     match live.moment {
         Moment::OnStep { .. } => live.step_on_now(),
@@ -719,13 +710,8 @@ fn shown_parts(live: &Live, status: Status, folder: &Path) -> Vec<Shown> {
         .filter_map(|(step, part)| part_row(live, step, part, folder))
         .map(|shown| settled(shown, status))
         .collect();
-    if shown.is_empty() && on_now.is_none() && status == Status::Working {
-        let seconds = live
-            .clock
-            .so_far(std::time::SystemTime::now())
-            .unwrap_or_else(|| live.started.elapsed())
-            .as_secs()
-            .max(1);
+    if shown.is_empty() && status == Status::Working {
+        let seconds = live.started.elapsed().as_secs().max(1);
         return vec![Shown::Thinking {
             seconds: u32::try_from(seconds).unwrap_or(u32::MAX),
             done: false,
@@ -1003,23 +989,11 @@ mod tests {
         })
     }
 
-    pub(super) fn said_of(run: &[Shown]) -> String {
+    fn said_of(run: &[Shown]) -> String {
         counted(run.iter().filter_map(|step| match step {
             Shown::Call(call) => Some(call),
             _ => None,
         }))
-    }
-
-    #[test]
-    fn steps_rest_folded_and_a_click_opens_and_folds_them() {
-        let mut turn = Turn::live();
-        assert!(!turn.steps_are_open());
-        turn.fold_or_unfold();
-        assert!(turn.steps_are_open());
-        turn.live.end = Some(End::Done);
-        assert!(turn.steps_are_open(), "what you opened stays open");
-        turn.fold_or_unfold();
-        assert!(!turn.steps_are_open());
     }
 
     #[test]
@@ -1041,29 +1015,15 @@ mod tests {
     }
 
     #[test]
-    fn a_finished_run_rests_folded_and_a_click_opens_it() {
+    fn steps_rest_folded_and_a_click_opens_and_folds_them() {
         let mut turn = Turn::live();
+        assert!(!turn.steps_are_open());
+        turn.fold_or_unfold();
+        assert!(turn.steps_are_open());
         turn.live.end = Some(End::Done);
-        assert!(!turn.run_is_open(0, false));
-        turn.set_open(0, true);
-        assert!(turn.run_is_open(0, false));
-        turn.set_open(0, false);
-        assert!(!turn.run_is_open(0, false));
-    }
-
-    #[test]
-    fn the_live_run_rests_open_and_a_click_folds_it() {
-        let mut turn = Turn::live();
-        assert!(turn.run_is_open(0, true));
-        turn.set_open(0, false);
-        assert!(!turn.run_is_open(0, true));
-    }
-
-    #[test]
-    fn a_run_folded_while_live_stays_folded_once_it_finishes() {
-        let mut turn = Turn::live();
-        turn.set_open(0, false);
-        assert!(!turn.run_is_open(0, false));
+        assert!(turn.steps_are_open(), "what you opened stays open");
+        turn.fold_or_unfold();
+        assert!(!turn.steps_are_open());
     }
 
     #[test]
@@ -1075,9 +1035,7 @@ mod tests {
             },
             call(Tool::Run, "cargo test", 1),
         ];
-        let (title, detail) = run_summary(&run);
-        assert_eq!(title, "Thought process");
-        assert_eq!(detail, "ran 1 command");
+        assert_eq!(said_of(&run), "ran 1 command");
     }
 
     #[test]
@@ -1087,7 +1045,7 @@ mod tests {
             call(Tool::Read, "main.rs", 1),
             call(Tool::Read, "lib.rs", 2),
         ];
-        assert_eq!(run_summary(&run).1, "read 2 files");
+        assert_eq!(said_of(&run), "read 2 files");
     }
 
     #[test]
@@ -1456,7 +1414,7 @@ mod tests {
                 }),
             ]);
             let (shown, _) = turn.progress(folder());
-            let trouble = crate::trouble::Trouble::of_the_agent(error.into());
+            let trouble = Trouble::of_the_agent(error.into());
             assert_eq!(shown, [Shown::Trouble { step: 0, trouble }]);
         }
 

@@ -14,6 +14,9 @@ mod attaching;
 #[cfg(test)]
 mod checking_off;
 mod compacting;
+#[cfg(test)]
+mod connect_cards;
+mod connecting;
 mod conversation;
 mod deleting;
 mod editing;
@@ -35,12 +38,15 @@ mod mentioning;
 #[cfg(test)]
 mod mentions_in_the_box;
 #[cfg(test)]
+mod menu_keys;
+#[cfg(test)]
 mod message_box;
 mod message_hints;
 mod navigation;
 mod new_thread;
 #[cfg(test)]
 mod new_thread_box;
+mod noticing;
 mod on_screen;
 #[cfg(test)]
 mod own_helpers;
@@ -81,6 +87,7 @@ use kratos_protocol::{ApprovalId, TurnId};
 
 use self::{
     asking::QuestionBox,
+    connecting::{MESSAGE_HINT, ModelPick},
     conversation::composer_input,
     engine_connection::EngineConnection,
     mentioning::Mentions,
@@ -93,11 +100,12 @@ use self::{
 use crate::{
     access::{AccessPicker, Pick},
     advisor::{Switch, TurnAdvisorOff},
-    antigravity_models,
+    agent::OnAct,
     appearance::ThemeSettings,
     block_row::BlockRow,
     code::CodeStyle,
     composer::{self, AboveReply, HelperSlot, PromptSlot, reply_composer},
+    connect::ConnectAgents,
     context_panel::{ContextAsk, ContextMeter},
     environment::{Environment, EnvironmentEvent},
     helper_panel::HelperPanel,
@@ -123,12 +131,10 @@ use crate::{
     thread_view::{Jumps, thread},
     threads::{Place, Thread, ThreadDefaults, ThreadId, ThreadKind},
     title_bar::{self, title_bar},
-    tool_rules::ToolRuleList,
     tree::FileTree,
     ui::{self, WindowAction},
     updates::UpdateBanner,
     usage_alerts::ClosedAlerts,
-    viewer::{self, Viewer},
     wallpaper::{Backdrop, Chosen, WallpaperState},
     zed,
 };
@@ -141,9 +147,9 @@ type Callback2<A, B> = Rc<dyn Fn(A, B, &mut Window, &mut App)>;
 pub(super) enum Overlay {
     None,
     Palette(Palette),
-    Pictures(Viewer),
     ThreadMenu(ThreadId),
     Renaming(ThreadId, Entity<TextareaState>),
+    Pictures(crate::viewer::Viewer),
 }
 
 pub(super) enum CopyFeedback {
@@ -183,18 +189,19 @@ pub(crate) struct Shell {
     folded_approvals: HashSet<ApprovalId>,
     side_reply: Entity<TextareaState>,
     question_box: QuestionBox,
-    closed_alerts: ClosedAlerts,
-    missing_tests_said: BTreeMap<String, TurnId>,
     updates: Entity<UpdateBanner>,
     engine: EngineConnection,
+    connect: Entity<ConnectAgents>,
+    model_pick: ModelPick,
+    notices: noticing::Notices,
+    closed_alerts: ClosedAlerts,
+    missing_tests_said: BTreeMap<String, TurnId>,
     tree: FileTree,
     pulls: PullRequests,
     panes: PaneState,
     code_style: CodeStyle,
     sidebar: SidebarState,
     defaults: ThreadDefaults,
-    tool_rules: ToolRuleList,
-    tool_name: Entity<TextareaState>,
     settings: SettingsState,
     appearance: AppearanceState,
     picker: Entity<ModelPicker>,
@@ -209,13 +216,13 @@ pub(crate) struct Shell {
     helper_tiles: Entity<HelperTiles>,
     helper_panel: Entity<HelperPanel>,
     environment: Entity<Environment>,
-    find: finding::Find,
     copied: CopyFeedback,
     project_files: ProjectFiles,
     mentions: Mentions,
-    recall: recalling::Recall,
     hovering: hovering::Hovering,
     deleting: deleting::Deleting,
+    find: finding::Find,
+    recall: recalling::Recall,
     overlay: Overlay,
     focus: FocusHandle,
     window_place: WindowPlace,
@@ -241,14 +248,13 @@ impl Shell {
         {
             cx.set_global(crate::usage::Subscriptions(cached));
         }
-        let message = composer_input(composer::ROWS, "Ask anything", window, cx);
+        let message = composer_input(composer::ROWS, MESSAGE_HINT, window, cx);
         let reply = composer_input(composer::ROWS, conversation::REPLY_HINT, window, cx);
         let side_reply = side_chat::composer_input(window, cx);
         message.update(cx, |state, cx| state.focus(window, cx));
         let system_appearance = map_window_appearance(window.appearance());
         text_size::set(saved.text_size);
         let code_style = zed::code_style(saved.theme.appearance(system_appearance)).scaled();
-
         let panes = PaneState::new(&project, &saved, &code_style, window, cx);
         let appearance = AppearanceState::new(&saved, window, cx);
         let picker = cx.new(|cx| {
@@ -257,12 +263,14 @@ impl Shell {
             picker.recent = saved.recent_models.clone();
             picker
         });
+        let settings = SettingsState::new(window, cx);
         cx.subscribe_in(&picker, window, |shell, _, event, window, cx| {
             match *event {
-                PickerEvent::Chose(choice) => shell.apply_model_choice(choice, cx),
-                PickerEvent::Closed => shell
-                    .active_input()
-                    .update(cx, |state, cx| state.focus(window, cx)),
+                PickerEvent::Chose(choice) => {
+                    shell.apply_model_choice(choice, cx);
+                    shell.get_agent_ready(cx);
+                }
+                PickerEvent::Closed => shell.focus_typing(window, cx),
                 PickerEvent::SavedModelsChanged => shell.schedule_save(cx),
             }
             cx.notify();
@@ -306,10 +314,6 @@ impl Shell {
         })
         .detach();
         let context_meter = cx.new(|cx| ContextMeter::new(cx));
-        cx.subscribe(&context_meter, |shell, meter, ask: &ContextAsk, cx| {
-            shell.hear_context_meter(&meter, ask, cx);
-        })
-        .detach();
         let live_lines = [(); 2].map(|()| cx.new(LiveLine::new));
         for line in &live_lines {
             cx.subscribe(line, |_, _, _: &LoopOver, cx| cx.notify())
@@ -341,6 +345,13 @@ impl Shell {
             shell.hear_helpers(act, cx)
         })
         .detach();
+        cx.subscribe(&context_meter, |shell, meter, ask: &ContextAsk, cx| {
+            shell.hear_context_meter(&meter, ask, cx);
+        })
+        .detach();
+        let connect = cx.new(ConnectAgents::new);
+        cx.subscribe_in(&connect, window, Self::hear_connect)
+            .detach();
         let mut shell = Self {
             wallpaper: WallpaperState::new(wallpaper, saved.wallpaper_settings),
             threads: ThreadList::default(),
@@ -350,26 +361,20 @@ impl Shell {
             folded_approvals: HashSet::new(),
             side_reply,
             question_box: QuestionBox::new(window, cx),
-            closed_alerts: saved.closed_alerts.clone(),
-            missing_tests_said: saved.missing_tests_said.clone(),
             updates: cx.new(UpdateBanner::new),
             engine: EngineConnection::new(),
+            connect,
+            model_pick: ModelPick::of(&saved),
+            notices: noticing::Notices::new(window.window_handle(), saved.notices.clone()),
+            closed_alerts: saved.closed_alerts.clone(),
+            missing_tests_said: saved.missing_tests_said.clone(),
             tree: FileTree::new(project.clone()),
             pulls: PullRequests::new(pulls),
             panes,
             code_style,
             sidebar: SidebarState::new(saved.layout.sidebar_open),
             defaults: saved.defaults,
-            tool_rules: ToolRuleList::Unavailable,
-            tool_name: cx.new(|cx| {
-                ui::textarea(
-                    (1, 1),
-                    "Exact name, like mcp__github__create_issue",
-                    window,
-                    cx,
-                )
-            }),
-            settings: SettingsState::new(window, cx),
+            settings,
             appearance,
             picker,
             access_picker,
@@ -383,13 +388,13 @@ impl Shell {
             helper_tiles,
             helper_panel,
             environment,
-            find: finding::Find::Closed,
             copied: CopyFeedback::None,
             project_files: ProjectFiles::Unloaded,
             mentions: Mentions::new(),
-            recall: recalling::Recall::Nothing,
             hovering: hovering::Hovering::default(),
             deleting: deleting::Deleting::new(cx.focus_handle()),
+            find: finding::Find::Closed,
+            recall: recalling::Recall::Nothing,
             overlay: Overlay::None,
             focus: cx.focus_handle(),
             window_place: WindowPlace::of(window.window_bounds()),
@@ -402,6 +407,18 @@ impl Shell {
         shell.find_engine(cx);
         shell.find_skills(cx);
         Self::read_desktop_shade(window, cx);
+        Self::listen_to_system_notices(cx);
+        cx.observe_window_activation(window, |shell, window, cx| {
+            if window.is_window_active() {
+                shell.clear_desktop(cx);
+                shell
+                    .connect
+                    .update(cx, |connect, cx| connect.look_again(cx));
+            }
+        })
+        .detach();
+        cx.on_focus_lost(window, Self::take_back_lost_focus)
+            .detach();
         cx.observe_window_bounds(window, |shell, window, cx| {
             let place = WindowPlace::of(window.window_bounds());
             if place != shell.window_place {
@@ -410,11 +427,14 @@ impl Shell {
             }
         })
         .detach();
-        cx.on_focus_lost(window, Self::take_back_lost_focus)
-            .detach();
         let weak_close = cx.weak_entity();
         window.on_window_should_close(cx, move |_, cx| {
-            weak_close.update(cx, |shell, cx| shell.save_now(cx)).ok();
+            weak_close
+                .update(cx, |shell, cx| {
+                    shell.save_now(cx);
+                    shell.clear_desktop(cx);
+                })
+                .ok();
             true
         });
         shell
@@ -548,61 +568,14 @@ impl Shell {
             picker.colors = colors;
             picker.place = place;
         });
+        self.connect
+            .update(cx, |connect, _| connect.pick(defaults.model.subscription));
         self.access_picker.update(cx, |picker, _| {
-            picker.provider = defaults.model.subscription;
             picker.current = defaults.access;
+            picker.provider = defaults.model.subscription;
             picker.plan = defaults.plan;
             picker.place = place;
         });
-    }
-
-    fn list_antigravity_models(&self, cx: &mut Context<Self>) {
-        let cache = self
-            .persistence
-            .as_ref()
-            .map(|persistence| antigravity_models::cache_path(&persistence.path));
-        cx.spawn(async move |shell, cx| {
-            let refreshed = cx
-                .background_spawn(async move {
-                    std::env::var_os("AGY_EXE")
-                        .map(PathBuf::from)
-                        .or_else(|| {
-                            crate::cli::resolve_in_path("agy", std::env::var_os("PATH").as_deref())
-                        })
-                        .map(|agy| antigravity_models::refresh(&agy, cache.as_deref()))
-                })
-                .await;
-            if let Some(Err(error)) = refreshed {
-                eprintln!("kratos: Antigravity did not list its models: {error}");
-            }
-            shell
-                .update(cx, |shell, cx| shell.use_listed_models(cx))
-                .ok();
-        })
-        .detach();
-    }
-
-    pub(super) fn use_listed_models(&mut self, cx: &mut Context<Self>) {
-        if self.defaults.model == antigravity_models::AGY_PICKS {
-            self.defaults.set_model(antigravity_models::usual());
-        }
-        self.defaults.use_listed_model();
-        for thread in self.threads.iter_mut() {
-            thread.defaults.use_listed_model();
-        }
-        self.picker.update(cx, |picker, _| {
-            for model in picker.favorites.iter_mut().chain(&mut picker.recent) {
-                *model = model.as_listed();
-            }
-        });
-        self.schedule_save(cx);
-        cx.notify();
-    }
-
-    fn agent_color(&self, thread: &Thread) -> gpui::Rgba {
-        self.appearance
-            .agent_colors
-            .rgb(thread.in_charge().model.maker)
     }
 
     fn sync_live_lines(&self, behind_chat: Backing, cx: &mut Context<Self>) {
@@ -611,7 +584,7 @@ impl Shell {
             (&self.side_live_line, self.chat_in_panel(), Backing::Glass),
         ] {
             let step = thread.and_then(|thread| thread.live_step(&self.panes.folder));
-            let color = thread.map_or_else(theme::text, |thread| self.agent_color(thread));
+            let color = thread.map_or_else(theme::text, Self::agent_color);
             let chat = thread.map(|thread| thread.id);
             let is_asking = thread.is_some_and(|thread| self.asks_at_composer(thread));
             let advisor = thread.and_then(|thread| self.advisor_on_the_line(thread));
@@ -656,8 +629,11 @@ impl Shell {
             Place::Home => home(
                 &self.new_thread.message,
                 self.composer_controls(window, cx),
-                self.blocks.clone(),
-                self.environment.clone(),
+                (
+                    self.connect.clone(),
+                    self.blocks.clone(),
+                    self.environment.clone(),
+                ),
                 self.alert_on_new_thread(cx),
                 self.wallpaper.dim_fraction(),
             )
@@ -667,28 +643,29 @@ impl Shell {
                 let on_change = Self::callback(cx, Self::handle_settings_change);
                 settings_page(
                     &Settings {
+                        section: self.settings.section,
+                        notices: self.notices.switches.clone(),
                         model: self.defaults.model,
                         effort: self.defaults.effort(),
                         colors: self.appearance.effort_colors,
                         color_slot: self.appearance.color_slot,
                         color_hex: self.appearance.color_hex.clone(),
-                        agent_colors: self.appearance.agent_colors,
-                        agent_hex: self.appearance.agent_hex.clone(),
                         access: self.defaults.access,
                         plan: self.defaults.plan,
-                        tool_rules: self.tool_rules.clone(),
-                        tool_name: self.tool_name.clone(),
+                        agents: self.connect.read(cx).readiness(),
+                        tool_rules: self.settings.tool_rules.clone(),
                         deleted: self.settings.deleted_chats.clone(),
-                        projects: self.settings.projects.clone(),
-                        test_command: self.settings.test_command.clone(),
                         helpers: self.settings.helpers.clone(),
                         reviewer: self.settings.reviewer.clone(),
                         advisor: self.settings.advisor.clone(),
+                        projects: self.settings.projects.clone(),
+                        test_command: self.settings.test_command.clone(),
+                        tool_name: self.settings.tool_name.clone(),
                         wallpaper: self.wallpaper.path().map(ui::file_name),
                         wallpaper_settings: self.wallpaper.settings,
                         shells: terminal.shell_names(),
                         shell: terminal.default_shell(),
-                        scroll: self.appearance.settings_scroll.clone(),
+                        scroll: self.settings.scroll.clone(),
                         text_size: self.appearance.text_size,
                         themes: ThemeSettings {
                             themes: self.appearance.themes.clone(),
@@ -737,7 +714,7 @@ impl Shell {
                 thread(
                     current,
                     &scope,
-                    &Self::jumps_in(current.id, cx),
+                    &Self::jumps_in(id, cx),
                     left_of_chat,
                     (self.find_bar(id, cx), composer.into_any_element()),
                 )
@@ -783,7 +760,7 @@ impl Shell {
         }
     }
 
-    fn scope_of<'a>(&'a self, thread: &'a Thread, act: &'a crate::agent::OnAct) -> Scope<'a> {
+    fn scope_of<'a>(&'a self, thread: &'a Thread, act: &'a OnAct) -> Scope<'a> {
         Scope {
             style: &self.code_style,
             act,
@@ -815,7 +792,9 @@ impl Shell {
     }
 
     fn back_to_typing(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.place(), Place::Home | Place::Thread(_)) {
+        if matches!(self.place(), Place::Home | Place::Thread(_))
+            && !self.is_on_connect_cards(window, cx)
+        {
             self.focus_typing(window, cx);
         }
     }
@@ -844,13 +823,13 @@ impl Shell {
             AppCommand::OpenPalette => self.open_palette(window, cx),
             AppCommand::Find => self.open_find(window, cx),
             AppCommand::Settings => self.navigate_to(Place::Settings, window, cx),
-            AppCommand::TextSize(step) => {
-                self.set_text_size(self.appearance.text_size.stepped(step), window, cx);
-            }
             AppCommand::Fullscreen => window.toggle_fullscreen(),
             AppCommand::Tab(tab) => self.run_tab_command(tab, window, cx),
             AppCommand::History(step) => self.run_history_step(step, window, cx),
             AppCommand::Pane(pane) => self.run_pane_command(pane, window, cx),
+            AppCommand::TextSize(step) => {
+                self.set_text_size(self.appearance.text_size.stepped(step), window, cx);
+            }
         }
         cx.notify();
     }
@@ -875,7 +854,7 @@ impl Shell {
         match pane {
             PaneCommand::Sidebar => self.toggle_sidebar(cx),
             PaneCommand::Terminal => self.toggle_terminal(window, cx),
-            PaneCommand::Details => self.toggle_card(),
+            PaneCommand::Details => self.toggle_panel(),
             PaneCommand::Code => self.show_tab(PanelTab::Files),
             PaneCommand::Changes => self.show_tab(PanelTab::Changes),
         }
@@ -927,7 +906,7 @@ impl Render for Shell {
                 },
             )
             .into_any_element();
-        let content = self.wrap_with_panes(content, &layout, window, cx);
+        let content = self.wrap_with_panes(content, (&layout, backdrop.behind_chat()), window, cx);
         let overlay = match &self.overlay {
             Overlay::Palette(palette) => Some(
                 command_palette::render(
@@ -938,7 +917,7 @@ impl Render for Shell {
                 )
                 .into_any_element(),
             ),
-            Overlay::Pictures(viewer) => Some(viewer::viewer(
+            Overlay::Pictures(viewer) => Some(crate::viewer::viewer(
                 viewer,
                 window.viewport_size(),
                 &Self::callback(cx, Self::handle_viewer_action),
@@ -959,9 +938,7 @@ impl Render for Shell {
             .font_family(theme::UI_FONT)
             .text_size(px(14.))
             .on_action(cx.listener(|shell, _: &keys::BackToTyping, window, cx| {
-                if matches!(shell.place(), Place::Home | Place::Thread(_)) {
-                    shell.active_input().focus_handle(cx).focus(window, cx);
-                }
+                shell.back_to_typing(window, cx);
             }))
             .capture_action(cx.listener(|shell, _: &gpui_base::input::Copy, _, cx| {
                 if shell.copy_selection(cx) {
@@ -1054,13 +1031,11 @@ fn bind_commands(
             }));
         };
     }
-    on_cmd!(keys::BiggerText, AppCommand::TextSize(SizeStep::Bigger));
-    on_cmd!(keys::SmallerText, AppCommand::TextSize(SizeStep::Smaller));
     on_cmd!(keys::NewThread, AppCommand::NewThread);
     on_cmd!(keys::NewTab, AppCommand::Tab(TabCommand::New));
     on_cmd!(keys::CloseTab, AppCommand::Tab(TabCommand::Close));
-    on_cmd!(keys::FindInThread, AppCommand::Find);
     on_cmd!(keys::OpenPalette, AppCommand::OpenPalette);
+    on_cmd!(keys::FindInThread, AppCommand::Find);
     on_cmd!(keys::ToggleSidebar, AppCommand::Pane(PaneCommand::Sidebar));
     on_cmd!(
         keys::ToggleTerminal,
@@ -1068,6 +1043,8 @@ fn bind_commands(
     );
     on_cmd!(keys::ToggleDetails, AppCommand::Pane(PaneCommand::Details));
     on_cmd!(keys::ViewChanges, AppCommand::Pane(PaneCommand::Changes));
+    on_cmd!(keys::BiggerText, AppCommand::TextSize(SizeStep::Bigger));
+    on_cmd!(keys::SmallerText, AppCommand::TextSize(SizeStep::Smaller));
     on_cmd!(keys::GoBack, AppCommand::History(HistoryStep::Back));
     on_cmd!(keys::GoForward, AppCommand::History(HistoryStep::Forward));
     on_cmd!(keys::OpenSettings, AppCommand::Settings);
@@ -1186,30 +1163,6 @@ mod tests {
         );
     }
 
-    #[gpui::test]
-    fn save_now_flushes_a_pending_debounced_save(cx: &mut TestAppContext) {
-        cx.update(gpui_base::init);
-        let dir = tempfile::tempdir().unwrap();
-        let settings_path = dir.path().join("app-settings.json");
-        let initial = Saved::default();
-        crate::saved::store(&settings_path, &initial).unwrap();
-        let (shell, cx) = cx.add_window_view(|window, cx| {
-            Shell::new(
-                Chosen::None,
-                PathBuf::new(),
-                (initial.clone(), Some(settings_path.clone())),
-                window,
-                cx,
-            )
-        });
-        shell.update_in(cx, |shell, _, cx| {
-            shell.defaults.plan = !initial.defaults.plan;
-            shell.schedule_save(cx);
-            shell.save_now(cx);
-        });
-        let loaded = crate::saved::load(&settings_path);
-        assert_eq!(loaded.defaults.plan, !initial.defaults.plan);
-    }
     fn shell_saving_in<'a>(
         home: &std::path::Path,
         cx: &'a mut TestAppContext,
@@ -1289,5 +1242,30 @@ mod tests {
         });
         cx.run_until_parked();
         shell.read_with(cx, |shell, _| assert_eq!(shell.wallpaper.path(), None));
+    }
+
+    #[gpui::test]
+    fn save_now_flushes_a_pending_debounced_save(cx: &mut TestAppContext) {
+        cx.update(gpui_base::init);
+        let dir = tempfile::tempdir().unwrap();
+        let settings_path = dir.path().join("app-settings.json");
+        let initial = Saved::default();
+        crate::saved::store(&settings_path, &initial).unwrap();
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            Shell::new(
+                Chosen::None,
+                PathBuf::new(),
+                (initial.clone(), Some(settings_path.clone())),
+                window,
+                cx,
+            )
+        });
+        shell.update_in(cx, |shell, _, cx| {
+            shell.defaults.plan = !initial.defaults.plan;
+            shell.schedule_save(cx);
+            shell.save_now(cx);
+        });
+        let loaded = crate::saved::load(&settings_path);
+        assert_eq!(loaded.defaults.plan, !initial.defaults.plan);
     }
 }

@@ -36,7 +36,7 @@ fn bounds(selector: &'static str, cx: &mut VisualTestContext) -> Bounds<Pixels> 
         .unwrap_or_else(|| panic!("{selector} is drawn"))
 }
 
-pub(super) fn click(selector: &'static str, cx: &mut VisualTestContext) {
+fn click(selector: &'static str, cx: &mut VisualTestContext) {
     let button = bounds(selector, cx).center();
     cx.simulate_click(button, Modifiers::default());
     settle(cx);
@@ -270,7 +270,7 @@ fn a_message_sent_while_a_project_is_looked_at_waits_and_goes_to_that_project(
     cx: &mut TestAppContext,
 ) {
     cx.executor().allow_parking();
-    let folder = crate::shell::git_link::tests::repo_on("side-work");
+    let folder = crate::shell::session_card::tests::repo_on("side-work");
     let (shell, cx) = open_new_thread(cx);
     show_repo(&shell, cx);
     let before = shell.read_with(cx, |shell, _| shell.threads.len());

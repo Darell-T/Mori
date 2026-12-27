@@ -11,8 +11,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeStru
 use crate::{
     access::Access,
     effort::{self, Colors, Effort},
-    provider::{AgentColors, Model, Provider},
-    session, side_panel, sidebar, terminal_panel,
+    notifications::NoticeSwitches,
+    provider::{Model, Provider},
+    side_panel, sidebar, terminal_panel,
     text_size::TextSize,
     theme::Glass,
     theme_catalog::{Mode, ThemeChoice},
@@ -30,14 +31,10 @@ pub(crate) struct Saved {
     pub(crate) defaults: ThreadDefaults,
     #[serde(rename = "effortColors", with = "serde_colors")]
     pub(crate) colors: Colors,
-    #[serde(with = "serde_agent_colors")]
-    pub(crate) agent_colors: AgentColors,
-    #[serde(with = "serde_favorites")]
+    #[serde(with = "serde_models")]
     pub(crate) favorites: Vec<Model>,
-    #[serde(with = "serde_favorites")]
+    #[serde(with = "serde_models")]
     pub(crate) recent_models: Vec<Model>,
-    #[serde(deserialize_with = "deserialize_closed_alerts")]
-    pub(crate) closed_alerts: ClosedAlerts,
     pub(crate) wallpaper: Option<PathBuf>,
     #[serde(
         rename = "wallpaperLook",
@@ -50,6 +47,9 @@ pub(crate) struct Saved {
     #[serde(flatten)]
     pub(crate) theme: ThemeChoice,
     pub(crate) text_size: TextSize,
+    pub(crate) notices: NoticeSwitches,
+    #[serde(deserialize_with = "deserialize_closed_alerts")]
+    pub(crate) closed_alerts: ClosedAlerts,
     pub(crate) window: Option<WindowPlace>,
     #[serde(rename = "threads")]
     pub(crate) looks: BTreeMap<String, Look>,
@@ -61,6 +61,7 @@ pub(crate) struct Saved {
 pub(crate) struct Look {
     pub(crate) title: Option<String>,
     pub(crate) pinned: bool,
+    pub(crate) session_card: SessionCard,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) queued: Vec<WaitingMessage>,
 }
@@ -89,6 +90,23 @@ impl From<WaitingMessage> for QueuedMessage {
     fn from(waiting: WaitingMessage) -> Self {
         let files = waiting.files.into_iter().map(Into::into).collect();
         (waiting.text.into(), files)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum SessionCard {
+    #[default]
+    Shown,
+    Hidden,
+}
+
+impl SessionCard {
+    pub(crate) fn toggled(self) -> Self {
+        match self {
+            Self::Shown => Self::Hidden,
+            Self::Hidden => Self::Shown,
+        }
     }
 }
 
@@ -142,7 +160,6 @@ impl WindowPlace {
 pub(crate) struct Layout {
     pub(crate) sidebar_open: bool,
     pub(crate) sidebar_width: f32,
-    pub(crate) card_width: f32,
     pub(crate) column_width: f32,
     pub(crate) terminal_height: f32,
 }
@@ -152,7 +169,6 @@ impl Default for Layout {
         Self {
             sidebar_open: true,
             sidebar_width: sidebar::WIDTH,
-            card_width: session::WIDTH,
             column_width: side_panel::WIDTH,
             terminal_height: terminal_panel::HEIGHT,
         }
@@ -318,9 +334,17 @@ fn deserialize_named<'de, T: Copy + Default, D: Deserializer<'de>>(
 }
 
 fn deserialize_model<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Model, D::Error> {
-    Ok(Option::<ModelRef>::deserialize(deserializer)?
-        .and_then(ModelRef::resolve)
-        .unwrap_or_default())
+    let Some(saved) = Option::<ModelRef>::deserialize(deserializer)? else {
+        return Ok(Model::default());
+    };
+    let was_antigravity = saved.subscription == Provider::Antigravity.name();
+    Ok(saved.resolve().unwrap_or_else(|| {
+        if was_antigravity {
+            Provider::Antigravity.default_model()
+        } else {
+            Model::default()
+        }
+    }))
 }
 
 fn deserialize_effort<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Effort, D::Error> {
@@ -404,50 +428,14 @@ mod serde_colors {
     }
 }
 
-mod serde_agent_colors {
+mod serde_models {
     use super::*;
 
     pub(super) fn serialize<S: Serializer>(
-        colors: &AgentColors,
+        models: &[Model],
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        let map: BTreeMap<&str, String> = Provider::ALL
-            .iter()
-            .map(|provider| (provider.name(), format_hex(colors.get(*provider))))
-            .collect();
-        map.serialize(serializer)
-    }
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<AgentColors, D::Error> {
-        let entries =
-            Option::<BTreeMap<String, String>>::deserialize(deserializer)?.unwrap_or_default();
-        let mut colors = AgentColors::default();
-        for provider in Provider::ALL {
-            if let Some(color) = entries
-                .get(provider.name())
-                .and_then(|text| effort::parse_hex(text))
-            {
-                colors.set(provider, color);
-            }
-        }
-        Ok(colors)
-    }
-}
-
-mod serde_favorites {
-    use super::*;
-
-    pub(super) fn serialize<S: Serializer>(
-        favorites: &[Model],
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        let refs: Vec<ModelRef> = favorites
-            .iter()
-            .copied()
-            .map(ModelRef::from_model)
-            .collect();
+        let refs: Vec<ModelRef> = models.iter().copied().map(ModelRef::from_model).collect();
         refs.serialize(serializer)
     }
 
@@ -471,8 +459,6 @@ mod tests {
     fn sample_saved() -> Saved {
         let mut colors = Colors::default();
         colors.levels[2] = 0x123456;
-        let mut agent_colors = AgentColors::default();
-        agent_colors.set(Provider::GrokBuild, 0x123ABC);
         Saved {
             defaults: ThreadDefaults::new(
                 Provider::OpenAi.models()[2],
@@ -481,13 +467,11 @@ mod tests {
                 true,
             ),
             colors,
-            agent_colors,
-            recent_models: vec![Provider::OpenAi.models()[0]],
-            closed_alerts: ClosedAlerts::default(),
             favorites: vec![
                 Provider::Claude.models()[1],
                 Provider::GrokBuild.models()[0],
             ],
+            recent_models: vec![Provider::OpenAi.models()[0]],
             wallpaper: Some(PathBuf::from("pictures/wall.jpg")),
             wallpaper_settings: WallpaperSettings {
                 in_chats: InChats::Shown,
@@ -502,17 +486,21 @@ mod tests {
             layout: Layout {
                 sidebar_open: false,
                 sidebar_width: 333.,
-                card_width: 333.,
                 column_width: 777.,
                 terminal_height: 222.,
             },
-            text_size: TextSize::Large,
             theme: ThemeChoice {
                 mode: Mode::System,
                 light: "GitHub Light".into(),
                 dark: "Tokyo Night".into(),
                 glass: Glass::Solid,
             },
+            text_size: TextSize::Large,
+            notices: ["sound".to_owned()].to_vec().into(),
+            closed_alerts: serde_json::from_value(serde_json::json!([
+                { "provider": "claude", "period": "5-hour", "resetsAt": null }
+            ]))
+            .expect("a closed alert"),
             window: Some(WindowPlace {
                 x: 40.,
                 y: 30.,
@@ -525,7 +513,11 @@ mod tests {
                 Look {
                     title: Some("Renamed".to_owned()),
                     pinned: true,
-                    queued: Vec::new(),
+                    session_card: SessionCard::Hidden,
+                    queued: vec![WaitingMessage {
+                        text: "And the tests".to_owned(),
+                        files: vec!["stats.py:3".to_owned()],
+                    }],
                 },
             )]),
             missing_tests_said: BTreeMap::from([(
@@ -584,7 +576,8 @@ mod tests {
                 "effortColors": { "levels": ["#000000"], "lobes": [], "spark": "#FFFFFF" },
                 "agentColors": { "Claude": "orange", "Grok Build": "#00ff00", "Cursor": "#123456" },
                 "favorites": [{ "subscription": "Claude", "name": "Opus 5.5" }, { "subscription": "Gone", "name": "X" }],
-                "cardWidth": 300
+                "cardWidth": 280,
+                "columnWidth": 500
             }"##,
         )
         .unwrap();
@@ -592,19 +585,40 @@ mod tests {
         assert_eq!(saved.defaults.effort(), Effort::Ultrathink);
         assert_eq!(saved.defaults.access, Access::Yolo);
         assert_eq!(saved.colors, Colors::default());
-        assert_eq!(
-            saved.agent_colors.get(Provider::Claude),
-            Provider::Claude.color()
-        );
-        assert_eq!(saved.agent_colors.get(Provider::GrokBuild), 0x00FF00);
-        assert_eq!(
-            saved.agent_colors.get(Provider::OpenAi),
-            Provider::OpenAi.color()
-        );
         assert_eq!(saved.favorites, [Provider::Claude.models()[0]]);
-        assert_eq!(saved.layout.card_width, 300.);
+        assert_eq!(saved.layout.column_width, 500.);
         assert_eq!(saved.layout.terminal_height, terminal_panel::HEIGHT);
         assert_eq!(saved.wallpaper_settings, WallpaperSettings::default());
+    }
+
+    #[test]
+    fn picks_saved_before_a_model_was_renamed_or_retired_are_kept() {
+        for (subscription, name, engine_name) in [
+            ("Claude", "Sonnet 5.5", "sonnet"),
+            ("ChatGPT", "GPT-5.6-Terra", "gpt-5.6-terra"),
+        ] {
+            let pick = serde_json::json!({ "subscription": subscription, "name": name });
+            let saved: Saved = serde_json::from_value(serde_json::json!({
+                "model": pick, "favorites": [pick], "recentModels": [pick],
+            }))
+            .unwrap();
+            let kept = [&saved.favorites[..], &saved.recent_models[..]].concat();
+            assert_eq!(saved.defaults.model.engine_name, Some(engine_name));
+            assert_eq!(kept, [saved.defaults.model; 2]);
+        }
+    }
+
+    #[test]
+    fn an_antigravity_pick_that_is_no_longer_offered_stays_with_antigravity() {
+        for name in ["Default model", "Orchestrator (Neon)"] {
+            let saved: Saved = serde_json::from_value(serde_json::json!({
+                "model": { "subscription": "Antigravity", "name": name },
+                "favorites": [{ "subscription": "Antigravity", "name": name }],
+            }))
+            .unwrap();
+            assert_eq!(saved.defaults.model, Provider::Antigravity.default_model());
+            assert!(saved.favorites.is_empty());
+        }
     }
 
     #[test]

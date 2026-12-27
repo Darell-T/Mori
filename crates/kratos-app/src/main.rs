@@ -4,6 +4,7 @@ mod access;
 mod advisor;
 mod advisor_settings;
 mod agent;
+mod agent_check;
 mod alert;
 mod answers;
 mod antigravity_models;
@@ -22,6 +23,7 @@ mod compact_mark;
 mod compacted;
 mod compacting_blocks;
 mod composer;
+mod connect;
 mod context_panel;
 mod deleted;
 mod desktop;
@@ -59,6 +61,7 @@ mod mention;
 mod menu;
 mod motion;
 mod nearby;
+mod notifications;
 mod open_in;
 mod palette;
 mod picker;
@@ -84,7 +87,7 @@ mod reviewer_settings;
 mod ring;
 mod saved;
 mod selection;
-mod session;
+mod session_card;
 mod settings_page;
 mod shell;
 mod side_panel;
@@ -141,6 +144,9 @@ fn main() {
         .with_http_client(Arc::new(ReqwestClient::new()))
         .run(|cx: &mut App| {
             gpui_base::init(cx);
+            if !cfg!(windows) {
+                cx.set_app_identity("dev.kratos.app", "Kratos");
+            }
             keys::bind(cx);
             assets::load_fonts(cx);
             cx.set_hover_fade(motion::HOVER);
@@ -153,7 +159,7 @@ fn main() {
             .detach();
 
             let settings_path = saved::path();
-            if let Some(path) = settings_path.as_deref() {
+            if let Some(path) = &settings_path {
                 antigravity_models::load_cached(&antigravity_models::cache_path(path));
             }
             let saved = settings_path

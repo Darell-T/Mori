@@ -12,15 +12,16 @@ use kratos_protocol::HelperKind;
 use crate::{
     access::{self, Access},
     advisor_settings::{AdvisorChange, AdvisorChoices},
+    agent_check::Readiness,
     appearance::{ThemeSettings, theme_dropdown},
-    assets::Icon,
     deleted::{DeletedChats, deleted_section},
     effort::{self, Colors, Effort, Slot},
     helper_models::{HelperSettings, helpers_section},
     keys,
     motion::Glide,
+    notifications::{NoticeSwitch, NoticeSwitches},
     projects::{ProjectChange, Projects, projects_section},
-    provider::{AgentColors, Model, Provider, SWATCHES},
+    provider::{Model, Provider},
     reviewer_settings::{ReviewerChange, ReviewerSettings},
     slider::stepped_slider,
     text_box::TextBox,
@@ -32,10 +33,57 @@ use crate::{
     wallpaper::{InChats, WallpaperSettings, WallpaperSlider},
 };
 
-pub(crate) const PAGE_WIDTH: f32 = 680.;
+pub(crate) const PAGE_WIDTH: f32 = 620.;
+const SECTIONS_WIDTH: f32 = 196.;
+const ROW_HEIGHT: f32 = 58.;
+const NARROWEST_LABEL: f32 = 180.;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Section {
+    #[default]
+    Agents,
+    Projects,
+    NewThreads,
+    ToolRules,
+    Notices,
+    Appearance,
+    Terminal,
+    DeletedThreads,
+    Shortcuts,
+}
+
+impl Section {
+    const ALL: [Self; 9] = [
+        Self::Agents,
+        Self::Projects,
+        Self::NewThreads,
+        Self::ToolRules,
+        Self::Notices,
+        Self::Appearance,
+        Self::Terminal,
+        Self::DeletedThreads,
+        Self::Shortcuts,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Agents => "Agents",
+            Self::Projects => "Projects",
+            Self::NewThreads => "New threads",
+            Self::ToolRules => "Tool rules",
+            Self::Notices => "Notices",
+            Self::Appearance => "Appearance",
+            Self::Terminal => "Terminal",
+            Self::DeletedThreads => "Deleted threads",
+            Self::Shortcuts => "Shortcuts",
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Change {
+    Section(Section),
+    Notice(NoticeSwitch),
     Model(Model),
     Effort(Effort),
     Access(Access),
@@ -44,10 +92,10 @@ pub(crate) enum Change {
     Shell(usize),
     Palette(usize),
     ColorSlot(Slot),
-    AgentColor(Provider, u32),
     Theme(ThemeChange),
     TextSize(TextSize),
     ToolRule(ToolRuleChange),
+    Connect(Provider),
     HelperSameAsChat(HelperKind),
     Reviewer(ReviewerChange),
     Advisor(AdvisorChange),
@@ -73,15 +121,16 @@ pub(crate) enum WallpaperChange {
 pub(crate) type OnChange = Rc<dyn Fn(Change, &mut Window, &mut App)>;
 
 pub(crate) struct Settings {
+    pub(crate) section: Section,
+    pub(crate) notices: NoticeSwitches,
     pub(crate) model: Model,
     pub(crate) effort: Effort,
     pub(crate) colors: Colors,
     pub(crate) color_slot: Slot,
     pub(crate) color_hex: Entity<TextareaState>,
-    pub(crate) agent_colors: AgentColors,
-    pub(crate) agent_hex: [Entity<TextareaState>; Provider::ALL.len()],
     pub(crate) access: Access,
     pub(crate) plan: bool,
+    pub(crate) agents: Vec<(Provider, Readiness)>,
     pub(crate) tool_rules: ToolRuleList,
     pub(crate) tool_name: Entity<TextareaState>,
     pub(crate) wallpaper: Option<SharedString>,
@@ -89,8 +138,8 @@ pub(crate) struct Settings {
     pub(crate) shells: Vec<&'static str>,
     pub(crate) shell: usize,
     pub(crate) scroll: Glide,
-    pub(crate) themes: ThemeSettings,
     pub(crate) text_size: TextSize,
+    pub(crate) themes: ThemeSettings,
     pub(crate) deleted: DeletedChats,
     pub(crate) helpers: HelperSettings,
     pub(crate) reviewer: ReviewerSettings,
@@ -108,6 +157,150 @@ pub(crate) fn on_pick(
 }
 
 pub(crate) fn settings_page(settings: &Settings, on_change: &OnChange) -> Div {
+    let page = div()
+        .id("settings-page")
+        .size_full()
+        .overflow_y_scroll()
+        .track_scroll(&settings.scroll.handle)
+        .px(px(28.))
+        .pt(px(26.))
+        .pb(px(40.))
+        .child(
+            div()
+                .max_w(px(PAGE_WIDTH))
+                .flex()
+                .flex_col()
+                .gap(px(26.))
+                .children(chosen_section(settings, on_change)),
+        );
+    div()
+        .size_full()
+        .flex()
+        .child(section_list(settings.section, on_change))
+        .child(
+            div()
+                .relative()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .child(page)
+                .child(settings.scroll.wheel()),
+        )
+}
+
+fn section_list(chosen: Section, on_change: &OnChange) -> Div {
+    let names = Section::ALL.into_iter().map(|section| {
+        div()
+            .id(("settings-section", section as usize))
+            .debug_selector(move || format!("section-{}", section.name()))
+            .tab_index(0)
+            .h(px(31.))
+            .px(px(10.))
+            .flex()
+            .items_center()
+            .rounded(px(7.))
+            .cursor_pointer()
+            .map(|name| {
+                if section == chosen {
+                    name.bg(theme::hover()).text_color(theme::text())
+                } else {
+                    name.text_color(theme::text_muted())
+                        .hover(|style| style.text_color(theme::text()))
+                }
+            })
+            .on_click(on_pick(on_change, Change::Section(section)))
+            .child(section.name())
+    });
+    div()
+        .w(px(SECTIONS_WIDTH))
+        .flex_none()
+        .pt(px(24.))
+        .pl(px(16.))
+        .pr(px(10.))
+        .flex()
+        .flex_col()
+        .gap(px(1.))
+        .text_size(px(13.5))
+        .child(
+            div()
+                .px(px(10.))
+                .pb(px(13.))
+                .text_size(px(17.))
+                .font_weight(FontWeight::MEDIUM)
+                .child("Settings"),
+        )
+        .children(names)
+}
+
+fn chosen_section(settings: &Settings, on_change: &OnChange) -> Vec<Div> {
+    match settings.section {
+        Section::Agents => vec![
+            agents_section(&settings.agents, on_change),
+            helpers_section(
+                &settings.helpers,
+                (&settings.reviewer, &settings.advisor),
+                on_change,
+            ),
+        ],
+        Section::Projects => vec![projects_section(
+            &settings.projects,
+            &settings.reviewer,
+            &settings.test_command,
+            on_change,
+        )],
+        Section::NewThreads => vec![new_threads_section(settings, on_change)],
+        Section::ToolRules => vec![tool_rules_section(
+            &settings.tool_rules,
+            &settings.tool_name,
+            on_change,
+        )],
+        Section::Notices => vec![notices_section(&settings.notices, on_change)],
+        Section::Appearance => vec![
+            appearance_section(&settings.themes, settings.text_size, on_change),
+            wallpaper_section(settings, on_change),
+            effort_colors_section(settings, on_change),
+        ],
+        Section::Terminal => vec![terminal_section(settings, on_change)],
+        Section::DeletedThreads => vec![deleted_section(&settings.deleted, on_change)],
+        Section::Shortcuts => vec![shortcuts_section()],
+    }
+}
+
+fn notices_section(notices: &NoticeSwitches, on_change: &OnChange) -> Div {
+    let rows = NoticeSwitch::offered().iter().map(|&switch| {
+        row(
+            switch.label(),
+            switch.detail(),
+            switch_button(
+                switch.saved_as(),
+                notices.is_on(switch),
+                on_change,
+                Change::Notice(switch),
+            ),
+        )
+    });
+    section(
+        "Notices",
+        "Shown when you're in another app or another chat.",
+        rows.collect(),
+    )
+}
+
+fn shortcuts_section() -> Div {
+    let rows = keys::SHORTCUTS
+        .iter()
+        .map(|(_, _, description)| (keys::label(description), *description))
+        .chain(keys::COMPOSER_SHORTCUTS)
+        .map(|(binding, description)| shortcut_row(binding, description));
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        .child(heading("Shortcuts", ""))
+        .child(div().text_size(px(13.5)).children(rows))
+}
+
+fn new_threads_section(settings: &Settings, on_change: &OnChange) -> Div {
     let providers = Provider::ALL.into_iter().map(|provider| {
         option_button(
             ("provider", provider as usize),
@@ -152,7 +345,37 @@ pub(crate) fn settings_page(settings: &Settings, on_change: &OnChange) -> Div {
         .on_click(on_pick(on_change, Change::Effort(effort)))
         .into_any_element()
     });
-    let effort = (!settings.model.efforts.is_empty()).then(|| field("Effort", segmented(efforts)));
+    let effort =
+        (!settings.model.efforts.is_empty()).then(|| row("Effort", "", segmented(efforts)));
+    let agent = [
+        row("Agent", "", segmented(providers)),
+        row("Model", "", segmented(models)),
+    ];
+    let rows = agent.into_iter().chain(effort).chain([
+        row(
+            "Permission",
+            settings.access.detail(settings.model.subscription),
+            permission_options(settings.access, on_change),
+        ),
+        row(
+            "Plan first",
+            access::PLAN_DETAIL,
+            switch_button(
+                "plan",
+                settings.plan,
+                on_change,
+                Change::Plan(!settings.plan),
+            ),
+        ),
+    ]);
+    section(
+        "New threads",
+        "What a thread starts with. You can change it in any thread.",
+        rows.collect(),
+    )
+}
+
+fn terminal_section(settings: &Settings, on_change: &OnChange) -> Div {
     let shells = settings.shells.iter().enumerate().map(|(index, name)| {
         option_button(
             ("shell", index),
@@ -162,143 +385,80 @@ pub(crate) fn settings_page(settings: &Settings, on_change: &OnChange) -> Div {
         .on_click(on_pick(on_change, Change::Shell(index)))
         .into_any_element()
     });
-    let page = div()
-        .id("settings-page")
-        .size_full()
-        .overflow_y_scroll()
-        .track_scroll(&settings.scroll.handle)
-        .flex()
-        .flex_col()
-        .items_center()
-        .px(px(24.))
-        .py(px(40.))
-        .child(
-            div()
-                .flex_none()
-                .w(px(PAGE_WIDTH))
-                .max_w_full()
-                .flex()
-                .flex_col()
-                .gap(px(28.))
-                .child(
-                    div()
-                        .text_size(px(22.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("Settings"),
-                )
-                .child(projects_section(
-                    &settings.projects,
-                    &settings.reviewer,
-                    &settings.test_command,
-                    on_change,
-                ))
-                .child(helpers_section(
-                    &settings.helpers,
-                    (&settings.reviewer, &settings.advisor),
-                    on_change,
-                ))
-                .child(appearance_section(&settings.themes, settings.text_size, on_change))
-                .child(section(
-                    "New threads",
-                    "What a thread starts with. You can change each thread on its own from its composer.",
-                    [
-                        field("Provider", segmented(providers)),
-                        field("Model", segmented(models)),
-                    ].into_iter().chain(effort).chain([
-                        field("Permissions", permission_cards(settings.model.subscription, settings.access, on_change)),
-                        field(
-                            "Plan mode",
-                            div()
-                                .id("plan")
-                                .flex()
-                                .items_center()
-                                .gap(px(10.))
-                                .cursor_pointer()
-                                .on_click(on_pick(on_change, Change::Plan(!settings.plan)))
-                                .child(toggle_switch(settings.plan))
-                                .child(
-                                    div()
-                                        .text_color(theme::text_soft())
-                                        .child(access::PLAN_DETAIL),
-                                ),
-                        ),
-                    ]).collect(),
-                ))
-                .child(tool_rules_section(
-                    &settings.tool_rules,
-                    &settings.tool_name,
-                    on_change,
-                ))
-                .child(effort_colors_section(settings, on_change))
-                .child(agent_colors_section(settings, on_change))
-                .child(wallpaper_section(settings, on_change))
-                .child(section(
-                    "Terminal",
-                    "The shell a new terminal starts. The + menu in the terminal starts any of them.",
-                    vec![field("Default shell", segmented(shells))],
-                ))
-                .child(deleted_section(&settings.deleted, on_change))
-                .child(section(
-                    "Keyboard shortcuts",
-                    "",
-                    keys::SHORTCUTS
-                        .iter()
-                        .map(|(_, _, description)| (keys::label(description), *description))
-                        .chain(keys::COMPOSER_SHORTCUTS)
-                        .map(|(binding, description)| shortcut_row(binding, description))
-                        .collect(),
-                )),
-        );
-    div()
-        .relative()
-        .size_full()
-        .child(page)
-        .child(settings.scroll.wheel())
+    section(
+        "Terminal",
+        "",
+        vec![row(
+            "Opens with",
+            "The + menu in the terminal starts any of them.",
+            segmented(shells),
+        )],
+    )
 }
 
-fn permission_cards(provider: Provider, current: Access, on_change: &OnChange) -> Div {
-    let cards = Access::ALL.into_iter().map(|access| {
-        let selected = access == current;
+fn switch_button(
+    id: &'static str,
+    is_on: bool,
+    on_change: &OnChange,
+    change: Change,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .debug_selector(move || id.to_owned())
+        .tab_index(0)
+        .p(px(6.))
+        .rounded(px(8.))
+        .cursor_pointer()
+        .on_click(on_pick(on_change, change))
+        .child(toggle_switch(is_on))
+}
+
+fn agents_section(agents: &[(Provider, Readiness)], on_change: &OnChange) -> Div {
+    let rows = agents.iter().map(|&(provider, readiness)| {
+        let status = match readiness {
+            Readiness::Unchecked => "Checking",
+            Readiness::Connected => "Connected",
+            Readiness::SignedOut => "Signed out",
+            Readiness::NotInstalled => "Not installed",
+            Readiness::Unclear => "Couldn't check",
+        };
         div()
-            .id(("access", access as usize))
-            .flex_grow(1.)
-            .flex_basis(px(190.))
-            .min_w_0()
-            .p(px(12.))
+            .debug_selector(move || format!("agent-{}", provider.name()))
             .flex()
-            .flex_col()
-            .gap(px(6.))
-            .rounded(px(10.))
-            .border_1()
-            .cursor_pointer()
-            .map(|card| {
-                if selected {
-                    card.border_color(theme::ink(0.2)).bg(theme::hover())
-                } else {
-                    card.border_color(theme::ink(0.07))
-                        .hover(|style| style.bg(theme::on_glass()))
-                }
-            })
-            .debug_selector(|| format!("access-{}", access.name()))
-            .on_click(on_pick(on_change, Change::Access(access)))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(7.))
-                    .text_color(access.color())
-                    .child(access.icon().render(13., access.color()))
-                    .child(access.name()),
-            )
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .line_height(px(17.))
-                    .text_color(theme::text_muted())
-                    .child(access.detail(provider)),
-            )
+            .items_center()
+            .gap(px(12.))
+            .child(provider.logo(18.))
+            .child(label(provider.name(), status).flex_1().min_w_0())
+            .children(readiness.next_step().map(|step| {
+                ui::pill_button(("set-up-agent", provider as usize), None, step.name())
+                    .debug_selector(move || format!("set-up-{}", provider.name()))
+                    .on_click(on_pick(on_change, Change::Connect(provider)))
+            }))
+            .into_any_element()
     });
-    div().flex().flex_wrap().gap(px(8.)).children(cards)
+    section(
+        "Agents",
+        "The agents Kratos can run on this computer.",
+        rows.collect(),
+    )
+}
+
+fn permission_options(current: Access, on_change: &OnChange) -> Div {
+    segmented(Access::ALL.into_iter().map(|access| {
+        option_button(
+            ("access", access as usize),
+            access == current,
+            div()
+                .flex()
+                .items_center()
+                .gap(px(7.))
+                .child(access.icon().render(13., access.color()))
+                .child(access.name()),
+        )
+        .debug_selector(|| format!("access-{}", access.name()))
+        .on_click(on_pick(on_change, Change::Access(access)))
+        .into_any_element()
+    }))
 }
 
 fn text_sizes(current: TextSize, on_change: &OnChange) -> Div {
@@ -353,20 +513,19 @@ fn appearance_section(themes: &ThemeSettings, text_size: TextSize, on_change: &O
     };
     section(
         "Appearance",
-        "How Kratos looks on this computer. Themes come from Kratos, a few popular ones, and the VS Code and Zed themes you have installed.",
+        "",
         vec![
-            field("Mode", with_description(segmented(modes), mode_detail)),
-            field(theme_label, theme_dropdown(themes, on_change)),
-            field(
-                "Text size",
-                with_description(
-                    text_sizes(text_size, on_change),
-                    "Messages, code and the message box.",
-                ),
+            row("Theme", mode_detail, segmented(modes)),
+            row(
+                theme_label,
+                "Includes the VS Code and Zed themes you have installed.",
+                theme_dropdown(themes, on_change),
             ),
-            field(
-                "Window",
-                with_description(segmented(glass_options), glass_detail),
+            row("Window", glass_detail, segmented(glass_options)),
+            row(
+                "Text size",
+                "Messages, code and the message box.",
+                text_sizes(text_size, on_change),
             ),
         ],
     )
@@ -446,11 +605,11 @@ fn effort_colors_section(settings: &Settings, on_change: &OnChange) -> Div {
     });
     section(
         "Effort colors",
-        "The colors of the effort slider's dots, from Low to Max. Sparks light up the Ultra levels.",
+        "The colors that fill the effort slider, and the lines that run through it.",
         vec![
-            field("Palette", segmented(presets.chain(custom_option))),
-            field("Preview", preview),
-            field(
+            wide_row("Palette", segmented(presets.chain(custom_option))),
+            wide_row("Preview", preview),
+            wide_row(
                 "Customize",
                 div()
                     .flex()
@@ -477,7 +636,7 @@ fn effort_colors_section(settings: &Settings, on_change: &OnChange) -> Div {
                                     .rounded(px(7.))
                                     .bg(theme::on_glass())
                                     .font_family(theme::MONO_FONT)
-                                    .child(TextBox::new(&settings.color_hex)),
+                                    .child(div().flex_1().child(TextBox::new(&settings.color_hex))),
                             ),
                     ),
             ),
@@ -485,136 +644,35 @@ fn effort_colors_section(settings: &Settings, on_change: &OnChange) -> Div {
     )
 }
 
-fn agent_colors_section(settings: &Settings, on_change: &OnChange) -> Div {
-    let rows = Provider::ALL
-        .into_iter()
-        .zip(&settings.agent_hex)
-        .map(|(provider, hex_input)| {
-            agent_color_row(
-                provider,
-                settings.agent_colors.get(provider),
-                hex_input,
-                on_change,
-            )
-        })
-        .collect();
-    section(
-        "Agent colors",
-        "The color of each company's working ring in chat and its working grid in the sidebar and on tabs. Pick one, or type \
-         any color as hex.",
-        rows,
-    )
-}
-
-fn agent_color_row(
-    provider: Provider,
-    color: u32,
-    hex_input: &Entity<TextareaState>,
-    on_change: &OnChange,
-) -> AnyElement {
-    let swatch_id_prefix = SharedString::from(format!("agent-swatch-{}", provider.name()));
-    let swatches = SWATCHES.iter().enumerate().map(|(index, &swatch_hex)| {
-        div()
-            .id((swatch_id_prefix.clone(), index))
-            .size(px(18.))
-            .rounded(px(5.))
-            .bg(rgb(swatch_hex))
-            .cursor_pointer()
-            .when(swatch_hex == color, |chosen| {
-                chosen.border_2().border_color(theme::text())
-            })
-            .on_click(on_pick(on_change, Change::AgentColor(provider, swatch_hex)))
-    });
-    div()
-        .h(px(40.))
-        .flex()
-        .items_center()
-        .gap(px(12.))
-        .border_b_1()
-        .border_color(theme::divider())
-        .child(
-            div()
-                .w(px(64.))
-                .text_color(theme::text_soft())
-                .child(provider.name()),
-        )
-        .child(div().ml(px(6.)).flex().gap(px(8.)).children(swatches))
-        .child(div().flex_1())
-        .child(
-            div()
-                .w(px(96.))
-                .h(px(28.))
-                .px(px(8.))
-                .flex()
-                .items_center()
-                .gap(px(2.))
-                .rounded(px(7.))
-                .bg(theme::on_glass())
-                .font_family(theme::MONO_FONT)
-                .child(div().text_color(theme::text_muted()).child("#"))
-                .child(div().flex_1().child(TextBox::new(hex_input))),
-        )
-        .when(color != provider.color(), |row| {
-            let reset_id = SharedString::from(format!("agent-reset-{}", provider.name()));
-            row.child(ui::pill_button(reset_id, None, "Reset").on_click(on_pick(
-                on_change,
-                Change::AgentColor(provider, provider.color()),
-            )))
-        })
-        .into_any_element()
-}
-
-fn switch_button(
-    id: &'static str,
-    is_on: bool,
-    on_change: &OnChange,
-    change: Change,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .debug_selector(move || id.to_owned())
-        .tab_index(0)
-        .p(px(6.))
-        .rounded(px(8.))
-        .cursor_pointer()
-        .on_click(on_pick(on_change, change))
-        .child(toggle_switch(is_on))
-}
-
 fn wallpaper_section(settings: &Settings, on_change: &OnChange) -> Div {
     let wallpaper_settings = settings.wallpaper_settings;
-    let picture_row = field(
+    let picture_row = row(
         "Picture",
+        settings.wallpaper.clone().unwrap_or("None".into()),
         div()
             .flex()
             .items_center()
             .gap(px(8.))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(theme::text_soft())
-                    .child(settings.wallpaper.clone().unwrap_or("None".into())),
-            )
-            .child(
-                ui::pill_button("choose-wallpaper", Some(Icon::IMAGE), "Choose picture…").on_click(
-                    on_pick(on_change, Change::Wallpaper(WallpaperChange::Choose)),
-                ),
-            )
-            .when(settings.wallpaper.is_some(), |row| {
-                row.child(
+            .when(settings.wallpaper.is_some(), |buttons| {
+                buttons.child(
                     ui::text_button("remove-wallpaper", "Remove").on_click(on_pick(
                         on_change,
                         Change::Wallpaper(WallpaperChange::Remove),
                     )),
                 )
-            }),
+            })
+            .child(
+                ui::pill_button("choose-wallpaper", None, "Choose picture").on_click(on_pick(
+                    on_change,
+                    Change::Wallpaper(WallpaperChange::Choose),
+                )),
+            ),
     );
     let switched = |settings| Change::Wallpaper(WallpaperChange::Settings(settings));
     let in_chats_row = settings.wallpaper.as_ref().map(|_| {
-        field(
+        row(
             "Show in chats",
+            "The same picture behind every chat.",
             switch_button(
                 "wallpaper-in-chats",
                 wallpaper_settings.in_chats == InChats::Shown,
@@ -626,23 +684,18 @@ fn wallpaper_section(settings: &Settings, on_change: &OnChange) -> Div {
             ),
         )
     });
-    let toggled_settings = WallpaperSettings {
-        dither: !wallpaper_settings.dither,
-        ..wallpaper_settings
-    };
-    let dither_row = field(
-        "Dither",
-        div()
-            .id("dither")
-            .cursor_pointer()
-            .on_click(on_pick(
-                on_change,
-                Change::Wallpaper(WallpaperChange::Settings(toggled_settings)),
-            ))
-            .child(with_description(
-                toggle_switch(wallpaper_settings.dither),
-                "Draw the picture as a fine pattern of dots. Off, it shows as it is.",
-            )),
+    let dither_row = row(
+        "Draw it in dots",
+        "",
+        switch_button(
+            "dither",
+            wallpaper_settings.dither,
+            on_change,
+            switched(WallpaperSettings {
+                dither: !wallpaper_settings.dither,
+                ..wallpaper_settings
+            }),
+        ),
     );
     let shows_in_chats =
         settings.wallpaper.is_some() && wallpaper_settings.in_chats == InChats::Shown;
@@ -680,28 +733,17 @@ fn wallpaper_section(settings: &Settings, on_change: &OnChange) -> Div {
 
 fn shortcut_row(binding: &'static str, description: &'static str) -> AnyElement {
     div()
-        .h(px(32.))
+        .h(px(42.))
         .flex()
         .items_center()
         .border_b_1()
         .border_color(theme::divider())
+        .child(div().flex_1().child(description))
         .child(
             div()
-                .flex_1()
-                .text_color(theme::text_soft())
-                .child(description),
-        )
-        .child(
-            div()
-                .px(px(7.))
-                .py(px(2.))
-                .rounded(px(5.))
-                .border_1()
-                .border_color(theme::ink(0.1))
-                .bg(theme::on_glass())
                 .font_family(theme::MONO_FONT)
-                .text_size(px(11.5))
-                .text_color(theme::text_soft())
+                .text_size(px(12.))
+                .text_color(theme::text_muted())
                 .child(binding),
         )
         .into_any_element()
@@ -711,47 +753,53 @@ fn color_swatch(color: u32) -> Div {
     div().size(px(10.)).bg(rgb(color))
 }
 
+fn heading(title: &'static str, description: &'static str) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .child(
+            div()
+                .text_size(px(15.))
+                .font_weight(FontWeight::MEDIUM)
+                .child(title),
+        )
+        .when(!description.is_empty(), |heading| {
+            heading.child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(theme::text_muted())
+                    .child(description),
+            )
+        })
+}
+
 pub(crate) fn section(
     title: &'static str,
     description: &'static str,
     rows: Vec<AnyElement>,
 ) -> Div {
+    let last = rows.len().saturating_sub(1);
+    let rows = rows.into_iter().enumerate().map(|(index, row)| {
+        div()
+            .min_h(px(ROW_HEIGHT))
+            .py(px(10.))
+            .flex()
+            .flex_col()
+            .justify_center()
+            .when(index < last, |row| {
+                row.border_b_1().border_color(theme::divider())
+            })
+            .child(row)
+    });
     div()
         .flex()
         .flex_col()
-        .gap(px(14.))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(4.))
-                .child(
-                    div()
-                        .text_size(px(15.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(title),
-                )
-                .when(!description.is_empty(), |heading| {
-                    heading.child(
-                        div()
-                            .text_size(px(12.5))
-                            .text_color(theme::text_muted())
-                            .child(description),
-                    )
-                }),
-        )
-        .child(
-            ui::card()
-                .p(px(16.))
-                .flex()
-                .flex_col()
-                .gap(px(16.))
-                .text_size(px(13.))
-                .children(rows),
-        )
+        .gap(px(6.))
+        .child(heading(title, description))
+        .child(div().flex().flex_col().text_size(px(13.)).children(rows))
 }
 
-const NARROWEST_LABEL: f32 = 180.;
 pub(crate) fn label(title: impl Into<SharedString>, detail: impl Into<SharedString>) -> Div {
     let detail = detail.into();
     div()
@@ -791,34 +839,14 @@ pub(crate) fn row(
         .into_any_element()
 }
 
-fn field(label: &'static str, control: impl IntoElement) -> AnyElement {
+fn wide_row(title: &'static str, control: impl IntoElement) -> AnyElement {
     div()
         .flex()
         .flex_col()
-        .gap(px(8.))
-        .child(
-            div()
-                .text_size(px(12.))
-                .text_color(theme::text_muted())
-                .child(label),
-        )
+        .gap(px(10.))
+        .child(label(title, ""))
         .child(control)
         .into_any_element()
-}
-
-fn with_description(control: Div, description: impl Into<SharedString>) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(12.))
-        .child(control.flex_none())
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_color(theme::text_muted())
-                .child(description.into()),
-        )
 }
 
 pub(crate) fn segmented(options: impl IntoIterator<Item = AnyElement>) -> Div {
@@ -839,6 +867,7 @@ pub(crate) fn option_button(
 ) -> Stateful<Div> {
     div()
         .id(id)
+        .tab_index(0)
         .h(px(30.))
         .px(px(12.))
         .flex()
@@ -935,15 +964,16 @@ mod tests {
     }
 
     #[gpui::test]
-    fn permission_cards_sit_side_by_side_at_page_width(cx: &mut TestAppContext) {
+    fn permission_options_sit_side_by_side_at_page_width(cx: &mut TestAppContext) {
         let (_, cx) = cx.add_window_view(|_, _| {
             SettingsPreview(|on_change| {
                 section(
                     "New threads",
                     "",
-                    vec![field(
-                        "Permissions",
-                        permission_cards(Provider::Claude, Access::Ask, on_change),
+                    vec![row(
+                        "Permission",
+                        Access::Ask.detail(Provider::Claude),
+                        permission_options(Access::Ask, on_change),
                     )],
                 )
             })
@@ -954,7 +984,7 @@ mod tests {
         );
         assert!(
             tops.iter().all(|top| *top == tops[0]),
-            "the cards start at {tops:?}"
+            "the options start at {tops:?}"
         );
     }
 }

@@ -7,6 +7,7 @@ use gpui_base::input::TextareaState;
 use crate::{
     block_row::BlockRow,
     composer::{ComposerControls, composer},
+    connect::ConnectAgents,
     environment::Environment,
 };
 
@@ -15,6 +16,7 @@ const HORIZONTAL_PADDING: f32 = 34.;
 pub(crate) const MAX_PANEL_WIDTH: f32 = COMPOSER_WIDTH + HORIZONTAL_PADDING * 2.;
 const WALLPAPER_FOCUS_Y_OFFSET: f32 = 176.;
 const SPACE_ABOVE: f32 = 0.42;
+const GAP_BELOW_CARDS: f32 = 16.;
 const GAP_BELOW_ALERT: f32 = 8.;
 const MIN_BOTTOM_PADDING: f32 = 20.;
 
@@ -28,8 +30,7 @@ pub(crate) fn wallpaper_focus(panel: Size<Pixels>) -> Point<Pixels> {
 pub(crate) fn home(
     message: &Entity<TextareaState>,
     controls: ComposerControls,
-    blocks: Entity<BlockRow>,
-    environment: Entity<Environment>,
+    (connect, blocks, environment): (Entity<ConnectAgents>, Entity<BlockRow>, Entity<Environment>),
     alert: Option<AnyElement>,
     backdrop_dim: f32,
 ) -> impl IntoElement {
@@ -56,6 +57,8 @@ pub(crate) fn home(
                         .bottom(relative(1.))
                         .flex()
                         .flex_col()
+                        .child(connect)
+                        .child(div().h(px(GAP_BELOW_CARDS)))
                         .children(alert.map(|alert| div().pb(px(GAP_BELOW_ALERT)).child(alert)))
                         .child(blocks),
                 )

@@ -3367,7 +3367,10 @@ dependencies = [
  "gpui-base",
  "gpui_platform",
  "image",
+ "kratos-acp-client",
  "kratos-api-client",
+ "kratos-claude-client",
+ "kratos-codex-client",
  "kratos-process",
  "kratos-protocol",
  "kratos-test-runs",
@@ -3376,6 +3379,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "windows 0.61.3",
  "windows-sys 0.61.2",
 ]
 

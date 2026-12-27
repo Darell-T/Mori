@@ -74,6 +74,10 @@ impl EngineConnection {
         self.following.remove(&id);
     }
 
+    pub(super) fn forget_ready_agent(&mut self) {
+        self.got_ready = None;
+    }
+
     pub(super) fn agent_to_wake(&mut self, wanted: Option<GetReady>) -> Option<GetReady> {
         if wanted == self.got_ready {
             return None;

@@ -4,7 +4,7 @@ use gpui_base::input::TextareaState;
 use super::{Shell, approving::DENY_HINT, conversation::REPLY_HINT, side_chat};
 use crate::{plan::PlanWork, threads::Thread};
 
-const MESSAGE_HINT: &str = "Ask anything";
+const HELPER_HINT: &str = "Message this helper";
 const PLAN_HINT: &str = "Say what to change in the plan";
 
 fn show_hint(
@@ -20,7 +20,7 @@ fn show_hint(
 
 impl Shell {
     pub(super) fn show_message_hints(&self, window: &mut Window, cx: &mut Context<Self>) {
-        show_hint(&self.new_thread.message, MESSAGE_HINT.into(), window, cx);
+        show_hint(&self.new_thread.message, self.message_hint(cx), window, cx);
         show_hint(&self.reply, self.reply_hint().into(), window, cx);
         show_hint(&self.side_reply, self.side_hint().into(), window, cx);
     }
@@ -38,8 +38,11 @@ impl Shell {
     }
 
     fn side_hint(&self) -> &'static str {
-        self.hint_while_asked(self.chat_in_panel())
-            .unwrap_or(side_chat::HINT)
+        let usual = match self.helper_chat_on_screen() {
+            Some(_) => HELPER_HINT,
+            None => side_chat::HINT,
+        };
+        self.hint_while_asked(self.chat_in_panel()).unwrap_or(usual)
     }
 
     fn hint_while_asked(&self, thread: Option<&Thread>) -> Option<&'static str> {

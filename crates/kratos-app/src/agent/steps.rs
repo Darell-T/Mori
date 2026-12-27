@@ -158,6 +158,7 @@ fn laid_out(shown: Vec<Shown>) -> Vec<Row> {
         rows.extend(
             others
                 .into_iter()
+                .filter(|(_, step)| !matches!(step, Shown::Thinking { done: false, .. }))
                 .map(|(offset, step)| Row::Part(start + offset, step)),
         );
         let lines = joined(calls.into_iter().filter_map(|(_, step)| match step {
@@ -192,7 +193,7 @@ pub(super) fn rows(turn: &Turn, shown: Vec<Shown>, entry: usize, scope: &Scope) 
         .collect();
     let folded = match turn.steps {
         StepsFold::AlwaysOpen => 0,
-        StepsFold::Folded => folded_away(every.len(), is_over),
+        StepsFold::Folded | StepsFold::Open => folded_away(every.len(), is_over),
     };
     let mut fold = (folded > 0).then(|| {
         let heading = if is_over {

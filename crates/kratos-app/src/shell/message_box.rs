@@ -4,7 +4,7 @@ use gpui_base::input::TextareaState;
 use super::{
     Shell,
     long_thread::{open_threads, settle},
-    new_thread_box::click,
+    own_helpers::click,
 };
 use crate::{
     access::Access,

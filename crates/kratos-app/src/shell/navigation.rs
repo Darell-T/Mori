@@ -1,8 +1,10 @@
-use std::{path::PathBuf, rc::Rc};
+use std::path::PathBuf;
+
+use std::rc::Rc;
 
 use gpui::{App, AppContext, Context, IntoElement, Rgba, SharedString, Window};
 
-use super::{Overlay, Shell};
+use super::{Overlay, Shell, panes::CardOverChat};
 use crate::{
     agent::WaitingFor,
     assets::Icon,
@@ -38,7 +40,7 @@ impl Shell {
         self.finish_navigation(left, window, cx);
     }
 
-    fn is_in_front_of_you(&self, id: ThreadId, window: &Window) -> bool {
+    pub(super) fn is_in_front_of_you(&self, id: ThreadId, window: &Window) -> bool {
         let is_open_chat = self.place() == Place::Thread(id) && !self.is_chat_covered(window);
         let is_in_panel = self
             .chat_on_panel_screen()
@@ -89,6 +91,7 @@ impl Shell {
         if matches!(self.overlay, Overlay::ThreadMenu(_)) {
             self.overlay = Overlay::None;
         }
+        self.panes.card_over_chat = CardOverChat::Closed;
         self.load_deleted_chats(cx);
         let input = self.active_input().clone();
         input.update(cx, |state, cx| state.focus(window, cx));
@@ -220,7 +223,7 @@ impl Shell {
 
     fn new_thread_in_project(
         &mut self,
-        folder: PathBuf,
+        folder: std::path::PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -251,6 +254,7 @@ impl Shell {
         let look = Look {
             title: Some(thread.title.to_string()),
             pinned: thread.pinned,
+            session_card: thread.session_card,
             queued: WaitingMessage::all_of(&thread.reply_mode),
         };
         self.looks.insert(remote.as_str().to_owned(), look);
@@ -319,6 +323,15 @@ impl Shell {
     }
 
     pub(super) fn title_bar_props(&self, window: &Window, cx: &Context<Self>) -> TitleBarProps {
+        let shown = self.notice_in_title_bar(cx);
+        let is_already_said = shown
+            .as_ref()
+            .is_some_and(|shown| shown.headline.needs_you());
+        let waiting = if is_already_said {
+            Waiting::Nothing
+        } else {
+            self.waiting_elsewhere(window, cx)
+        };
         let tabs = self
             .tabs
             .places()
@@ -366,14 +379,15 @@ impl Shell {
                 active: self.sidebar.is_open(),
                 action: Self::action(cx, |shell, _, cx| shell.toggle_sidebar(cx)),
             },
-            waiting: self.waiting_elsewhere(window, cx),
+            notice: shown.map(|shown| shown.pill),
+            waiting,
             panel: Toggle {
                 active: self.panes.dock.is_panel_open(),
                 action: Self::action(cx, |shell, _, _| shell.toggle_panel()),
             },
-            session: self.current().is_some().then(|| Toggle {
-                active: self.is_card_visible(),
-                action: Self::action(cx, |shell, _, _| shell.toggle_card()),
+            session_card: self.current().map(|_| Toggle {
+                active: self.is_session_card_open(window),
+                action: Self::action(cx, Self::toggle_session_card),
             }),
             terminal: Toggle {
                 active: self.panes.dock.is_terminal_open(),
@@ -406,7 +420,7 @@ impl Shell {
                 ThreadRow {
                     id: thread.id,
                     title: thread.title.clone(),
-                    activity: row_activity(thread, self.agent_color(thread)),
+                    activity: row_activity(thread, gpui::rgb(agent.color())),
                     pinned: thread.pinned,
                     selected: if self.deleting.is_fading(thread.id) {
                         RowSelection::Leaving

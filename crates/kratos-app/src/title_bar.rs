@@ -2,7 +2,7 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, Div, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    AnyElement, App, Div, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
     ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, Svg, Transformation,
     Window, WindowControlArea, div, percentage, px,
 };
@@ -85,9 +85,10 @@ pub(crate) struct TitleBarProps {
     pub(crate) forward: NavButton,
     pub(crate) sidebar: Toggle,
     pub(crate) sidebar_width: f32,
+    pub(crate) notice: Option<AnyElement>,
     pub(crate) waiting: Waiting,
     pub(crate) panel: Toggle,
-    pub(crate) session: Option<Toggle>,
+    pub(crate) session_card: Option<Toggle>,
     pub(crate) terminal: Toggle,
     pub(crate) drop_pull: PullDrop,
     pub(crate) chrome: WindowChrome,
@@ -103,9 +104,10 @@ pub(crate) fn title_bar(props: TitleBarProps) -> impl IntoElement {
         forward,
         sidebar,
         sidebar_width,
+        notice,
         waiting,
         panel,
-        session,
+        session_card,
         terminal,
         drop_pull,
         chrome,
@@ -200,13 +202,22 @@ pub(crate) fn title_bar(props: TitleBarProps) -> impl IntoElement {
                 )
                 .child(div().flex_1().min_w(px(24.))),
         )
+        .children(notice)
         .children(waiting_button(waiting))
-        .children(session.map(|toggle| {
+        .children(session_card.map(|toggle| {
+            let (id, explained) = if toggle.active {
+                ("hide-session-card", "Hide the session card")
+            } else {
+                ("show-session-card", "Show the session card")
+            };
             pane_toggle_button(
-                "session-toggle",
+                "session-card-toggle",
                 Icon::DETAILS.render(16., theme::text_muted()),
                 toggle,
             )
+            .debug_selector(|| "session-card-toggle".to_owned())
+            .relative()
+            .child(div().id(id).absolute().inset_0().tooltip(hint(explained)))
         }))
         .child(
             pane_toggle_button(

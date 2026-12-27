@@ -22,7 +22,6 @@ pub(crate) enum BranchPull {
 }
 
 impl BranchPull {
-    #[expect(dead_code, reason = "session card reads the branch pull request next")]
     pub(crate) fn found(&self) -> Option<&PullRequest> {
         match self {
             Self::Unwatched => None,
@@ -77,10 +76,6 @@ impl BranchPull {
     }
 
     #[cfg(test)]
-    #[expect(
-        dead_code,
-        reason = "session card tests seed a branch pull request next"
-    )]
     pub(crate) fn already_found(folder: &Path, pull: PullRequest) -> Self {
         Self::Watched {
             folder: folder.to_path_buf(),

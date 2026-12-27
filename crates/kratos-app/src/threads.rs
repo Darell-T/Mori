@@ -23,69 +23,21 @@ use crate::{
     engine,
     helpers::{Helpers, News, Talk, TalkKind},
     live::{self, Live, Note, Part, QuestionStage},
+    markdown::without_backticks,
     motion::Glide,
     nearby::NearbyEntries,
+    notifications::Headline,
     plan::{self, PlanStage, PlanWork, Proposal, StartedBy},
     proof::CheckedWork,
     provider::{Model, Provider},
     review::ShownReview,
+    saved::SessionCard,
+    selection::TextSelection,
     takeover::{AgentName, Takeover},
     test_runs::{RunningTest, TestsNow},
 };
 
 const TEST_NEWS: &str = "[Kratos ran `";
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct NoteOnItsWay {
-    message: MessageId,
-    entry: usize,
-    parts_before: usize,
-}
-
-fn words_in(input: &[MessageInput]) -> String {
-    input
-        .iter()
-        .filter_map(|part| match part {
-            MessageInput::Text { text } => Some(text.as_str()),
-            MessageInput::Image { .. } | MessageInput::File { .. } => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn queued(followed: &Followed) -> Option<(&[MessageInput], &MessageOrigin)> {
-    match followed {
-        Followed::Event(ThreadEvent {
-            event: ThreadEventBody::MessageQueued { input, origin, .. },
-            ..
-        }) => Some((input, origin)),
-        _ => None,
-    }
-}
-
-fn after_note(text: &str) -> &str {
-    match text.split_once("]\n\n") {
-        Some((note, words)) if note.starts_with('[') => words,
-        _ => text,
-    }
-}
-
-fn written_by_you<'a>(input: &'a [MessageInput], origin: &MessageOrigin) -> &'a [MessageInput] {
-    let sent = match origin {
-        MessageOrigin::SideChat { .. } | MessageOrigin::Handoff { .. } => {
-            input.get(1..).unwrap_or_default()
-        }
-        _ => input,
-    };
-    match sent {
-        [MessageInput::Text { text }, yours @ ..]
-            if !yours.is_empty() && text.as_str().starts_with(TEST_NEWS) =>
-        {
-            yours
-        }
-        _ => sent,
-    }
-}
 
 pub(crate) type ThreadId = u32;
 pub(crate) type QueuedMessage = (SharedString, Vec<SharedString>);
@@ -187,24 +139,6 @@ impl WorkspaceTarget {
                 ..
             } => format!("{name}, {label}").into(),
             Self::NoProject | Self::Project { .. } => self.project_label(),
-        }
-    }
-
-    pub(crate) fn worktree_label(&self) -> &'static str {
-        match self {
-            Self::NoProject
-            | Self::Project {
-                place: ProjectPlace::LocalCheckout,
-                ..
-            } => "Local checkout",
-            Self::Project {
-                place: ProjectPlace::NewWorktree,
-                ..
-            } => "New worktree",
-            Self::Project {
-                place: ProjectPlace::ExistingWorktree { .. },
-                ..
-            } => "Existing worktree",
         }
     }
 }
@@ -327,12 +261,12 @@ pub(crate) struct ThreadBackend {
     pub(crate) remote: Option<kratos_protocol::ThreadId>,
     pub(crate) start: Start,
     pub(crate) history: History,
-    notes: Vec<NoteOnItsWay>,
     pub(crate) unechoed: Unechoed,
     pub(crate) last_sent: LastSent,
     pub(crate) allowance: Allowance,
     pub(crate) compacting: CompactAsk,
     pub(crate) own_limit: OwnLimit,
+    notes: Vec<NoteOnItsWay>,
     heard: Vec<Talk>,
     advice: Vec<(MessageId, Talk)>,
 }
@@ -430,17 +364,11 @@ pub(crate) enum CompactAsk {
     OnItsWay,
 }
 
-#[expect(
-    clippy::large_enum_variant,
-    reason = "a turn gets smaller when its run folds go next"
-)]
-pub(crate) enum Entry {
-    You {
-        text: SharedString,
-        files: Vec<SharedString>,
-    },
-    Agent(Turn),
-    TookOver(Takeover),
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NoteOnItsWay {
+    message: MessageId,
+    entry: usize,
+    parts_before: usize,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -480,24 +408,31 @@ pub(crate) enum Unopened {
     StoppedWithError,
 }
 
+pub(crate) enum Entry {
+    You {
+        text: SharedString,
+        files: Vec<SharedString>,
+    },
+    Agent(Turn),
+    TookOver(Takeover),
+}
+
 pub(crate) struct Thread {
-    visit: Visit,
-    unopened: Unopened,
-    shown_since: SystemTime,
-    pub(crate) draft: Draft,
     pub(crate) id: ThreadId,
     pub(crate) title: SharedString,
     pub(crate) entries: Vec<Entry>,
-    pub(crate) nearby: NearbyEntries,
-    pub(crate) transcript: Glide,
-    pub(crate) selection: crate::selection::TextSelection,
     pub(crate) defaults: ThreadDefaults,
     pub(crate) workspace: WorkspaceTarget,
     pub(crate) context: ContextLevel,
     pub(crate) pinned: bool,
+    pub(crate) session_card: SessionCard,
     pub(crate) when: &'static str,
     pub(crate) reply_mode: ReplyMode,
     pub(crate) backend: ThreadBackend,
+    pub(crate) draft: Draft,
+    pub(crate) transcript: Glide,
+    pub(crate) nearby: NearbyEntries,
+    pub(crate) selection: TextSelection,
     pub(crate) decision_change: DecisionChange,
     pub(crate) kind: ThreadKind,
     pub(crate) unsent_side_chat: SharedString,
@@ -506,6 +441,10 @@ pub(crate) struct Thread {
     pub(crate) projects_test_command: Option<String>,
     pub(crate) review_choice: ChatReviewChoice,
     pub(crate) advisor: AdvisorInChat,
+    visit: Visit,
+    unopened: Unopened,
+    fresh_news: Option<Headline>,
+    shown_since: SystemTime,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -556,6 +495,39 @@ pub(crate) struct Unechoed {
 }
 
 impl Thread {
+    pub(crate) fn new(id: ThreadId, title: SharedString, model: Model) -> Self {
+        let transcript = Glide::new();
+        Self {
+            id,
+            title: without_backticks(&title),
+            entries: Vec::new(),
+            defaults: ThreadDefaults::new(model, Effort::default(), Access::default(), false),
+            workspace: WorkspaceTarget::NoProject,
+            context: ContextLevel::Unknown,
+            pinned: false,
+            session_card: SessionCard::default(),
+            when: "now",
+            reply_mode: ReplyMode::default(),
+            backend: ThreadBackend::default(),
+            draft: Draft::default(),
+            nearby: NearbyEntries::new(transcript.clone()),
+            transcript,
+            selection: TextSelection::default(),
+            decision_change: DecisionChange::default(),
+            kind: ThreadKind::OnItsOwn,
+            unsent_side_chat: SharedString::default(),
+            helpers: Helpers::default(),
+            tests: TestsNow::default(),
+            projects_test_command: None,
+            review_choice: ChatReviewChoice::default(),
+            advisor: AdvisorInChat::default(),
+            visit: Visit::default(),
+            unopened: Unopened::default(),
+            fresh_news: None,
+            shown_since: SystemTime::now(),
+        }
+    }
+
     pub(crate) fn arrive(&mut self) {
         if self.visit == Visit::NotOpenedYet {
             self.transcript.scroll_to_bottom();
@@ -582,37 +554,6 @@ impl Thread {
         match self.visit {
             Visit::OnScreenWithNews { from } => Some(from),
             Visit::NotOpenedYet | Visit::OnScreen | Visit::Left { .. } => None,
-        }
-    }
-
-    pub(crate) fn new(id: ThreadId, title: SharedString, model: Model) -> Self {
-        let transcript = Glide::new();
-        Self {
-            nearby: NearbyEntries::new(transcript.clone()),
-            transcript,
-            id,
-            title: crate::markdown::without_backticks(&title),
-            visit: Visit::default(),
-            unopened: Unopened::default(),
-            shown_since: SystemTime::now(),
-            draft: Draft::default(),
-            selection: Default::default(),
-            entries: Vec::new(),
-            defaults: ThreadDefaults::new(model, Effort::default(), Access::default(), false),
-            workspace: WorkspaceTarget::NoProject,
-            context: ContextLevel::Unknown,
-            pinned: false,
-            when: "now",
-            reply_mode: ReplyMode::default(),
-            backend: ThreadBackend::default(),
-            decision_change: DecisionChange::default(),
-            kind: ThreadKind::OnItsOwn,
-            unsent_side_chat: SharedString::default(),
-            helpers: Helpers::default(),
-            tests: TestsNow::default(),
-            projects_test_command: None,
-            review_choice: ChatReviewChoice::default(),
-            advisor: AdvisorInChat::default(),
         }
     }
 
@@ -653,10 +594,10 @@ impl Thread {
         self.backend.unechoed.turns += 1;
     }
 
-    pub(crate) fn send_failed(&mut self, reason: live::Trouble) {
+    pub(crate) fn send_failed(&mut self, trouble: live::Trouble) {
         self.backend.unechoed = Unechoed::default();
         if let Some(live) = self.running_live() {
-            live.fail(reason);
+            live.fail(trouble);
         }
     }
 
@@ -737,6 +678,20 @@ impl Thread {
         false
     }
 
+    fn follow_answer(&mut self, followed: &Followed) -> bool {
+        let Followed::Event(event) = followed else {
+            return false;
+        };
+        let (ThreadEventBody::QuestionAnswered { question_id }
+        | ThreadEventBody::QuestionClosed { question_id, .. }) = &event.event
+        else {
+            return false;
+        };
+        self.put_answer_last(question_id);
+        self.live_asking(question_id)
+            .is_some_and(|live| live.question_event(event.event.clone()))
+    }
+
     pub(crate) fn unopened(&self) -> Unopened {
         self.unopened
     }
@@ -745,10 +700,15 @@ impl Thread {
         let is_new =
             matches!(&followed, Followed::Event(event) if event.at.instant() >= self.shown_since);
         let was_busy = self.is_busy();
+        let news_before = self.news();
         let changed = self.follow_one(followed);
         if changed {
             self.nearby
                 .changed_from(self.entries.len().saturating_sub(2));
+        }
+        let news = self.news();
+        if news != news_before {
+            self.fresh_news = news.filter(|_| is_new);
         }
         if self.is_busy() {
             self.unopened = Unopened::Nothing;
@@ -756,6 +716,28 @@ impl Thread {
             self.unopened = self.how_it_ended();
         }
         changed
+    }
+
+    pub(crate) fn news(&self) -> Option<Headline> {
+        if self.kind != ThreadKind::OnItsOwn {
+            return None;
+        }
+        match self.waiting_for() {
+            Some(WaitingFor::Permission(_)) => Some(Headline::NeedsApproval),
+            Some(WaitingFor::Answer(_)) => Some(Headline::HasQuestion),
+            Some(WaitingFor::PlanApproval) => Some(Headline::HasPlan),
+            None if self.is_busy() => None,
+            None => match self.how_it_ended() {
+                Unopened::Finished => Some(Headline::Finished),
+                Unopened::StoppedWithError => Some(Headline::StoppedWithError),
+                Unopened::Nothing => None,
+            },
+        }
+    }
+
+    pub(crate) fn take_fresh_news(&mut self) -> Option<Headline> {
+        let fresh = self.fresh_news.take()?;
+        (self.news() == Some(fresh)).then_some(fresh)
     }
 
     fn is_out_of_sight(&self) -> bool {
@@ -1123,28 +1105,6 @@ impl Thread {
         self.entries.insert(at, entry);
     }
 
-    fn follow_answer(&mut self, followed: &Followed) -> bool {
-        let Followed::Event(event) = followed else {
-            return false;
-        };
-        let (ThreadEventBody::QuestionAnswered { question_id }
-        | ThreadEventBody::QuestionClosed { question_id, .. }) = &event.event
-        else {
-            return false;
-        };
-        self.put_answer_last(question_id);
-        self.live_asking(question_id)
-            .is_some_and(|live| live.question_event(event.event.clone()))
-    }
-
-    fn keep_question_behind_draft(&mut self) {
-        if !self.draft.text.trim().is_empty()
-            && let Some(sheet) = self.open_sheet_mut()
-        {
-            sheet.place = SheetPlace::Hidden;
-        }
-    }
-
     fn follow_allowance(&mut self, followed: &Followed) {
         let Followed::Event(event) = followed else {
             return;
@@ -1260,6 +1220,14 @@ impl Thread {
         }
     }
 
+    fn keep_question_behind_draft(&mut self) {
+        if !self.draft.text.trim().is_empty()
+            && let Some(sheet) = self.open_sheet_mut()
+        {
+            sheet.place = SheetPlace::Hidden;
+        }
+    }
+
     fn echo_message(&mut self, id: &MessageId, input: &[MessageInput]) -> bool {
         self.start_plan_outside_plan_mode();
         if self.backend.unechoed.messages > 0 {
@@ -1321,6 +1289,11 @@ impl Thread {
         for note in &mut self.backend.notes {
             note.entry -= usize::from(note.entry > at);
         }
+        if let Visit::OnScreenWithNews { from: first } | Visit::Left { entries: first } =
+            &mut self.visit
+        {
+            *first -= usize::from(*first > at);
+        }
         Some(self.entries.remove(at))
     }
 
@@ -1342,6 +1315,14 @@ impl Thread {
             Entry::Agent(turn) if turn.live.end.is_none() => Some(&mut turn.live),
             _ => None,
         })
+    }
+
+    pub(crate) fn live_step(&self, folder: &Path) -> Option<LiveStep> {
+        let turn = self.entries.iter().rev().find_map(|entry| match entry {
+            Entry::Agent(turn) => Some(turn),
+            Entry::You { .. } | Entry::TookOver(_) => None,
+        })?;
+        turn.live_step(folder)
     }
 
     pub(crate) fn last_prompt(&self) -> Option<String> {
@@ -1482,14 +1463,6 @@ impl Thread {
         self.turns().last().map_or(Status::Done, Turn::status)
     }
 
-    pub(crate) fn live_step(&self, folder: &Path) -> Option<LiveStep> {
-        let turn = self.entries.iter().rev().find_map(|entry| match entry {
-            Entry::Agent(turn) => Some(turn),
-            Entry::You { .. } | Entry::TookOver(_) => None,
-        })?;
-        turn.live_step(folder)
-    }
-
     pub(crate) fn is_working(&self) -> bool {
         self.status() == Status::Working
     }
@@ -1616,6 +1589,51 @@ impl Thread {
     }
 }
 
+fn queued(followed: &Followed) -> Option<(&[MessageInput], &MessageOrigin)> {
+    match followed {
+        Followed::Event(ThreadEvent {
+            event: ThreadEventBody::MessageQueued { input, origin, .. },
+            ..
+        }) => Some((input, origin)),
+        _ => None,
+    }
+}
+
+fn words_in(input: &[MessageInput]) -> String {
+    input
+        .iter()
+        .filter_map(|part| match part {
+            MessageInput::Text { text } => Some(text.as_str()),
+            MessageInput::Image { .. } | MessageInput::File { .. } => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn after_note(text: &str) -> &str {
+    match text.split_once("]\n\n") {
+        Some((note, words)) if note.starts_with('[') => words,
+        _ => text,
+    }
+}
+
+fn written_by_you<'a>(input: &'a [MessageInput], origin: &MessageOrigin) -> &'a [MessageInput] {
+    let sent = match origin {
+        MessageOrigin::SideChat { .. } | MessageOrigin::Handoff { .. } => {
+            input.get(1..).unwrap_or_default()
+        }
+        _ => input,
+    };
+    match sent {
+        [MessageInput::Text { text }, yours @ ..]
+            if !yours.is_empty() && text.as_str().starts_with(TEST_NEWS) =>
+        {
+            yours
+        }
+        _ => sent,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Asked {
     ByAgent(QuestionId),
@@ -1719,8 +1737,7 @@ impl Tab {
 #[cfg(test)]
 mod tests {
     use kratos_protocol::{
-        AgentItem, MessageId, MessageOrigin, RequiredText, Seq, ThreadEvent, Timestamp,
-        TurnChanges, TurnId, TurnOutcome,
+        AgentItem, MessageOrigin, RequiredText, Seq, Timestamp, TurnChanges, TurnOutcome,
     };
 
     use super::*;
@@ -1753,12 +1770,12 @@ mod tests {
 
     fn said(text: &str) -> Followed {
         event(ThreadEventBody::ItemCompleted {
-            reason: None,
             turn_id: TurnId::new("turn".into()),
             item: AgentItem::Message {
                 id: format!("i-{text}"),
                 text: text.into(),
             },
+            reason: None,
         })
     }
 

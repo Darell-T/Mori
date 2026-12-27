@@ -61,7 +61,7 @@ mod tests {
 
     use super::super::{
         long_thread::{open_threads, settle},
-        new_thread_box::click,
+        own_helpers::click,
     };
     use super::*;
     use crate::{engine::fake::FakeEngine, threads::Thread};

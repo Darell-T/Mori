@@ -18,6 +18,7 @@ use crate::{
     live::Part,
     review::samples::{found, review},
     reviewer_settings::samples::overview,
+    settings_page::Section,
     threads::{Entry, Place},
 };
 
@@ -353,6 +354,7 @@ fn the_reviewers_settings_are_saved(cx: &mut TestAppContext) {
     shell.update_in(cx, |shell, window, cx| {
         shell.show_helper_models(Ok(kratos_protocol::HelperModels::default()));
         shell.show_reviews(Ok(overview(ReviewWhen::Never)));
+        shell.settings.section = Section::Agents;
         shell.navigate_to(Place::Settings, window, cx);
     });
     settle(cx);
@@ -386,6 +388,7 @@ fn a_long_review_file_name_never_pushes_remove_away(cx: &mut TestAppContext) {
     shell.update_in(cx, |shell, window, cx| {
         shell.show_helper_models(Ok(kratos_protocol::HelperModels::default()));
         shell.show_reviews(Ok(long));
+        shell.settings.section = Section::Agents;
         shell.navigate_to(Place::Settings, window, cx);
     });
     cx.simulate_resize(gpui::size(gpui::px(760.), gpui::px(900.)));

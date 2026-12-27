@@ -23,7 +23,6 @@ use crate::{
     assets::Icon,
     cli::CommandError,
     code::CodeStyle,
-    composer,
     diff::{self, Diff},
     github, motion, pull_side,
     pulls::{self, Check, Commit, Conflicts, Details, Outcome, PullRequest, Review, State},
@@ -140,11 +139,9 @@ impl PullPage {
         cx: &mut Context<Self>,
     ) -> Self {
         let reply = cx.new(|cx| {
-            let mut state = TextareaState::new(window, cx)
+            TextareaState::new(window, cx)
                 .auto_grow(1, 8)
-                .placeholder("Leave a comment");
-            state.set_editor_style(composer::editor_style());
-            state
+                .placeholder("Leave a comment")
         });
         let reply_changed = cx.subscribe(&reply, |_, _, event: &InputEvent, cx| {
             if matches!(

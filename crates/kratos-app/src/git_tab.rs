@@ -333,7 +333,6 @@ impl GitTab {
         }
     }
 
-    #[expect(dead_code, reason = "session card reads diff line totals next")]
     pub(crate) fn lines_changed(&self) -> (u32, u32) {
         let files = self
             .snapshot()

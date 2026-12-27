@@ -20,7 +20,10 @@ impl Shell {
 pub(super) mod tests {
     use gpui::{Entity, TestAppContext, VisualTestContext};
 
-    use super::super::long_thread::{open_threads, settle};
+    use super::super::{
+        long_thread::settle,
+        own_helpers::{CHAT, click, with_engine},
+    };
     use super::*;
     use crate::side_panel::PanelTab;
 
@@ -51,15 +54,50 @@ pub(super) mod tests {
         assert!(place == Place::Home, "a new thread after {after}");
     }
 
+    fn sending_while_working(cx: &mut TestAppContext) -> (Entity<Shell>, &mut VisualTestContext) {
+        let (shell, _engine, cx) = with_engine(cx);
+        shell.update(cx, |shell, cx| {
+            shell.send_to_thread(CHAT, "later".into(), Vec::new(), cx);
+            cx.notify();
+        });
+        settle(cx);
+        (shell, cx)
+    }
+
+    #[gpui::test]
+    fn shortcuts_work_after_send_now(cx: &mut TestAppContext) {
+        let (shell, cx) = sending_while_working(cx);
+        click("send-now", cx);
+        shell.read_with(cx, |shell, _| {
+            let chat = shell.thread(CHAT).expect("the chat");
+            assert!(chat.reply_mode.queued().is_empty());
+        });
+        assert_shortcuts_work(&shell, "Send now", cx);
+    }
+
+    #[gpui::test]
+    fn shortcuts_work_after_an_edit_is_cancelled(cx: &mut TestAppContext) {
+        let (shell, _engine, cx) = with_engine(cx);
+        shell.update_in(cx, |shell, window, cx| {
+            let chat = shell.thread_mut(CHAT).expect("the chat");
+            chat.last_turn().expect("a turn").live.end = Some(crate::live::End::Done);
+            shell.edit_message(CHAT, 0, window, cx);
+            cx.notify();
+        });
+        settle(cx);
+        click("cancel-edit", cx);
+        assert_shortcuts_work(&shell, "Cancel", cx);
+    }
+
     #[gpui::test]
     fn shortcuts_work_on_pages_without_a_message_box(cx: &mut TestAppContext) {
-        let (shell, cx) = open_threads(cx, [2]);
+        let (shell, _engine, cx) = with_engine(cx);
         for place in [Place::Settings, Place::PullRequests] {
             shell.update_in(cx, |shell, window, cx| shell.navigate_to(place, window, cx));
             assert_shortcuts_work(&shell, "opening a page", cx);
         }
         shell.update_in(cx, |shell, window, cx| {
-            shell.navigate_to(Place::Thread(0), window, cx);
+            shell.navigate_to(Place::Thread(CHAT), window, cx);
             shell.show_tab(PanelTab::Files);
             shell.panes.dock.toggle_panel_full();
             cx.notify();

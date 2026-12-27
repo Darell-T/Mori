@@ -59,6 +59,7 @@ impl Shell {
                 .and_then(|remote| self.looks.get(remote.as_str()))
             {
                 thread.pinned = look.pinned;
+                thread.session_card = look.session_card;
                 if let Some(title) = &look.title {
                     thread.title = title.clone().into();
                 }
@@ -249,6 +250,7 @@ impl Shell {
         })
         .detach();
     }
+
     pub(super) fn sent_live(
         &mut self,
         id: ThreadId,
@@ -332,9 +334,8 @@ impl Shell {
         if sends_queued {
             self.drain_queued(id, cx);
         }
-        if changed {
-            self.find_in_new_words(id, cx);
-        }
+        self.find_in_new_words(id, cx);
+        self.tell_news(id, cx);
         self.say_once_that_tests_are_missing(id, cx);
         for helper in self.helpers_at_work(id, &batch) {
             self.load_helper_chat(&helper, cx);
@@ -414,7 +415,7 @@ pub(super) fn runner(engine: &EngineState, thread: &Thread) -> Runner {
         )),
         EngineState::Restarting => Runner::Missing(Trouble::not_sent(SENT_WHILE_RESTARTING)),
         EngineState::Unavailable { problem } => Runner::Missing(
-            Trouble::not_sent("The engine is off, so nothing ran. Kratos could not start it. Run kratos-engine, then reopen Kratos.")
+            Trouble::not_sent("The engine won't start. Reopen Kratos to try again.")
                 .because(problem.clone()),
         ),
     }
@@ -437,13 +438,18 @@ pub(super) fn why_not_sent(error: &ClientError) -> Trouble {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::provider::Model;
+    use super::super::long_thread::{open_threads, settle};
+    use super::{super::conversation::append_message, *};
+    use crate::provider::{Model, Provider};
 
-    use super::super::{
-        conversation::append_message,
-        long_thread::{open_threads, settle},
-    };
+    fn missing(engine: &EngineState, model: Model) -> Option<String> {
+        let thread = Thread::new(0, "t".into(), model);
+        match runner(engine, &thread) {
+            Runner::Missing(trouble) => Some(trouble.in_full().to_string()),
+            Runner::Engine => None,
+        }
+    }
+
     #[gpui::test]
     fn typing_gets_the_agent_ready_once(cx: &mut gpui::TestAppContext) {
         const GET_READY: &str = "/api/agents/get-ready";
@@ -476,14 +482,6 @@ mod tests {
         });
         let new_chat = serde_json::to_string(&GetReady::NewChat { provider }).expect("JSON");
         assert_eq!(fake.sent_to(GET_READY)[1..], [new_chat]);
-    }
-
-    fn missing(engine: &EngineState, model: Model) -> Option<String> {
-        let thread = Thread::new(0, "t".into(), model);
-        match runner(engine, &thread) {
-            Runner::Missing(trouble) => Some(trouble.in_full().to_string()),
-            Runner::Engine => None,
-        }
     }
 
     #[test]
@@ -525,7 +523,7 @@ mod tests {
     fn a_message_that_cannot_run_says_why_instead_of_playing_a_sample() {
         let claude = Provider::Claude.default_model();
         let said = missing(&off(), claude).expect("nothing runs");
-        assert!(said.contains("engine is off"), "{said}");
+        assert!(said.contains("engine won't start"), "{said}");
         assert!(said.contains("The port is taken."), "{said}");
         let grok = missing(&off(), Provider::GrokBuild.default_model()).expect("nothing runs");
         assert!(grok.contains("cannot run Grok"), "{grok}");

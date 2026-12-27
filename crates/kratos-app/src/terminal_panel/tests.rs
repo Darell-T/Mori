@@ -217,3 +217,74 @@ fn each_folder_keeps_its_own_terminals(cx: &mut TestAppContext) {
         );
     });
 }
+
+#[gpui::test]
+fn a_set_up_command_waits_for_enter_in_every_shell(cx: &mut TestAppContext) {
+    use crate::{
+        agent_check::Step,
+        connect::{SetUp, made_up},
+        provider::Provider,
+        terminal::ShellFamily,
+    };
+    let (panel, cx) = open(cx);
+    let ended = Rc::new(RefCell::new(0));
+    let heard = ended.clone();
+    let _listen = cx.update(|_, cx| {
+        cx.subscribe(&panel, move |_, event: &TerminalEvent, _| {
+            if matches!(event, TerminalEvent::SetUpEnded(_)) {
+                *heard.borrow_mut() += 1;
+            }
+        })
+    });
+    let shells: Vec<_> = terminal::shells().into_iter().enumerate().collect();
+    let mut runs = 0;
+    for (index, shell) in shells {
+        if shell.family == ShellFamily::Wsl {
+            continue;
+        }
+        panel.update_in(cx, |panel, window, cx| {
+            panel.set_default(index);
+            let set_up = SetUp {
+                connection: made_up(Provider::Claude),
+                step: Step::SignIn,
+            };
+            panel.begin(set_up, window, cx);
+        });
+        let started = Instant::now();
+        while panel
+            .read_with(cx, |panel, _| panel.set_up_hint())
+            .is_none()
+        {
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "{} never got the command",
+                shell.name
+            );
+            thread::sleep(Duration::from_millis(50));
+            cx.run_until_parked();
+            cx.executor().advance_clock(Duration::from_millis(50));
+        }
+        wait_for(&panel, cx, "the typed command", |shown| {
+            shown.contains("echo kratos-signs-in")
+        });
+        thread::sleep(Duration::from_millis(500));
+        cx.run_until_parked();
+        let printed = |shown: &str| shown.matches("kratos-signs-in").count();
+        assert_eq!(printed(&screen(&panel, cx)), 1, "{} ran it", shell.name);
+        assert_eq!(*ended.borrow(), runs);
+
+        cx.simulate_keystrokes("enter");
+        wait_for(&panel, cx, "its output", |shown| printed(shown) == 2);
+        runs += 1;
+        let started = Instant::now();
+        while *ended.borrow() < runs {
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "{} did not say the command ended",
+                shell.name
+            );
+            thread::sleep(Duration::from_millis(50));
+            cx.run_until_parked();
+        }
+    }
+}

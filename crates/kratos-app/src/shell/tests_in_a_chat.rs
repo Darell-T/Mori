@@ -16,6 +16,7 @@ use super::{
 use crate::{
     live::End,
     proof::samples::{proof_with, run_of},
+    settings_page::Section,
     side_panel::PanelTab,
     test_runs::samples::started,
     threads::{Entry, Place, ProjectPlace, ThreadId, WorkspaceTarget},
@@ -429,6 +430,7 @@ fn a_project_without_tests_says_so_once_and_leads_to_settings(cx: &mut TestAppCo
     click("set-test-command", cx);
     shell.read_with(cx, |shell, _| {
         assert_eq!(shell.place(), Place::Settings);
+        assert_eq!(shell.settings.section, Section::Projects);
     });
 }
 

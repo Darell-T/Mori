@@ -20,14 +20,13 @@ use crate::{
     helper_models::HelperSettings,
     motion::Glide,
     projects::Projects,
-    provider::{AgentColors, Provider},
     reviewer_settings::ReviewerSettings,
     saved::{self, Layout, Saved},
-    settings_page::{Change, ThemeChange, WallpaperChange},
+    settings_page::{Change, Section, ThemeChange, WallpaperChange},
     text_size::TextSize,
     theme,
     theme_catalog::{self, Theme, ThemeChoice},
-    tool_rules::ToolRuleChange,
+    tool_rules::{ToolRuleChange, ToolRuleList},
     ui,
     wallpaper::{self, OwnCopy},
 };
@@ -69,15 +68,12 @@ pub(super) struct AppearanceState {
     pub(super) effort_colors: Colors,
     pub(super) color_slot: Slot,
     pub(super) color_hex: Entity<TextareaState>,
-    pub(super) agent_colors: AgentColors,
-    pub(super) agent_hex: [Entity<TextareaState>; Provider::ALL.len()],
-    pub(super) settings_scroll: Glide,
     pub(super) theme_list_scroll: ScrollHandle,
     pub(super) theme_menu_open: bool,
     pub(super) themes: Rc<Vec<Theme>>,
-    pub(super) text_size: TextSize,
     pub(super) theme_choice: ThemeChoice,
     pub(super) system_appearance: theme::Appearance,
+    pub(super) text_size: TextSize,
 }
 
 impl AppearanceState {
@@ -94,22 +90,10 @@ impl AppearanceState {
                     .set(shell.appearance.color_slot, color);
             },
         );
-        let agent_hex = Provider::ALL.map(|provider| {
-            hex_input(
-                "D97757",
-                saved.agent_colors.get(provider),
-                window,
-                cx,
-                move |shell, color| shell.appearance.agent_colors.set(provider, color),
-            )
-        });
         Self {
             effort_colors: saved.colors,
             color_slot: Slot::Level(0),
             color_hex,
-            agent_colors: saved.agent_colors,
-            agent_hex,
-            settings_scroll: Glide::new(),
             theme_list_scroll: ScrollHandle::new(),
             theme_menu_open: false,
             themes: Rc::new(theme_catalog::all()),
@@ -121,6 +105,10 @@ impl AppearanceState {
 }
 
 pub(super) struct SettingsState {
+    pub(super) section: Section,
+    pub(super) scroll: Glide,
+    pub(super) tool_rules: ToolRuleList,
+    pub(super) tool_name: Entity<TextareaState>,
     pub(super) helpers: HelperSettings,
     pub(super) reviewer: ReviewerSettings,
     pub(super) advisor: AdvisorChoices,
@@ -131,7 +119,12 @@ pub(super) struct SettingsState {
 
 impl SettingsState {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Shell>) -> Self {
+        let example = "Exact name, like mcp__github__create_issue";
         Self {
+            section: Section::default(),
+            scroll: Glide::new(),
+            tool_rules: ToolRuleList::Unavailable,
+            tool_name: cx.new(|cx| ui::textarea((1, 1), example, window, cx)),
             helpers: helper_picking::helper_settings(window, cx),
             reviewer: ReviewerSettings::default(),
             advisor: AdvisorChoices::default(),
@@ -282,6 +275,11 @@ impl Shell {
     ) {
         if let Change::BringBack(row) = change {
             self.bring_back(row, window, cx);
+        } else if let Change::Section(section) = change {
+            self.show_section(section);
+            if section == Section::Projects {
+                self.load_projects(window, cx);
+            }
         } else if let Change::Reviewer(change) = change {
             self.handle_reviewer_change(change, cx);
         } else if let Change::Advisor(change) = change {
@@ -292,12 +290,19 @@ impl Shell {
         cx.notify();
     }
 
+    pub(super) fn show_section(&mut self, section: Section) {
+        self.settings.section = section;
+        self.appearance.theme_menu_open = false;
+        self.settings.scroll.jump_to(0.);
+    }
+
     fn apply_default_change(&mut self, change: Change, cx: &mut Context<Self>) -> bool {
         match change {
             Change::Model(model) => self.defaults.set_model(model),
             Change::Effort(effort) => self.defaults.set_effort(effort),
             Change::Access(access) => self.defaults.access = access,
             Change::Plan(enabled) => self.defaults.plan = enabled,
+            Change::Notice(switch) => self.notices.switches.toggle(switch),
             Change::Shell(index) => self
                 .panes
                 .terminal
@@ -306,20 +311,25 @@ impl Shell {
                 self.handle_wallpaper_change(wallpaper, cx);
                 return true;
             }
+            Change::Connect(provider) => {
+                self.connect
+                    .update(cx, |connect, cx| connect.start(provider, cx));
+                return true;
+            }
             Change::HelperSameAsChat(kind) => {
                 self.save_helper_model(kind, HelperModel::SameAsChat, cx);
                 return true;
             }
             Change::Palette(_)
             | Change::ColorSlot(_)
-            | Change::TextSize(_)
             | Change::Theme(_)
+            | Change::TextSize(_)
             | Change::ToolRule(_)
             | Change::BringBack(_)
             | Change::Project(_)
             | Change::Reviewer(_)
             | Change::Advisor(_)
-            | Change::AgentColor(..) => {
+            | Change::Section(_) => {
                 return false;
             }
         }
@@ -343,26 +353,22 @@ impl Shell {
                 self.appearance.color_slot = slot;
                 self.sync_slot_hex(window, cx);
             }
-            Change::TextSize(size) => self.set_text_size(size, window, cx),
             Change::Theme(change) => self.handle_theme_change(change, window, cx),
+            Change::TextSize(size) => self.set_text_size(size, window, cx),
             Change::ToolRule(change) => self.handle_tool_rule_change(change, window, cx),
             Change::Project(change) => self.handle_project_change(change, window, cx),
-            Change::AgentColor(provider, color) => {
-                self.appearance.agent_colors.set(provider, color);
-                self.appearance.agent_hex[provider as usize].update(cx, |state, cx| {
-                    state.set_value(format!("{color:06X}"), window, cx);
-                });
-                self.schedule_save(cx);
-            }
             Change::Model(_)
             | Change::Effort(_)
             | Change::Access(_)
             | Change::Plan(_)
             | Change::Shell(_)
+            | Change::Connect(_)
             | Change::HelperSameAsChat(_)
             | Change::Reviewer(_)
             | Change::Advisor(_)
             | Change::BringBack(_)
+            | Change::Section(_)
+            | Change::Notice(_)
             | Change::Wallpaper(_) => {}
         }
     }
@@ -373,12 +379,13 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let typed = self.tool_name.read(cx).value();
-        let Some(request) = self.tool_rules.request(change, &typed) else {
+        let typed = self.settings.tool_name.read(cx).value();
+        let Some(request) = self.settings.tool_rules.request(change, &typed) else {
             return;
         };
         if matches!(change, ToolRuleChange::AddTyped(_)) {
-            self.tool_name
+            self.settings
+                .tool_name
                 .update(cx, |state, cx| state.set_value("", window, cx));
         }
         self.save_tool_rule(request, cx);
@@ -459,10 +466,8 @@ impl Shell {
         Saved {
             defaults: self.defaults,
             colors: self.appearance.effort_colors,
-            agent_colors: self.appearance.agent_colors,
             favorites: self.picker.read(cx).favorites.clone(),
             recent_models: self.picker.read(cx).recent.clone(),
-            closed_alerts: self.closed_alerts.clone(),
             wallpaper: self.wallpaper.path().map(Path::to_path_buf),
             wallpaper_settings: self.wallpaper.settings,
             shell: terminal
@@ -471,13 +476,14 @@ impl Shell {
                 .map(|name| (*name).to_owned()),
             theme: self.appearance.theme_choice.clone(),
             text_size: self.appearance.text_size,
+            notices: self.notices.switches.clone(),
+            closed_alerts: self.closed_alerts.clone(),
             window: Some(self.window_place),
             looks: self.looks.clone(),
             missing_tests_said: self.missing_tests_said.clone(),
             layout: Layout {
                 sidebar_open: self.sidebar.is_open(),
                 sidebar_width: self.panes.sidebar_width,
-                card_width: self.panes.card_width,
                 column_width: self.panes.column_width,
                 terminal_height: self.panes.terminal_height,
             },

@@ -1,14 +1,12 @@
 use std::time::Duration;
 
-use gpui::ElementId;
-
 use super::*;
 use crate::{
     compacted::{LineAt, SummaryFold, compacted_line},
     file_icon::FileIcon,
     helper_line::talk_line,
     markdown::without_backticks,
-    ui,
+    trouble::trouble_pill,
     viewer::Pictures,
 };
 
@@ -16,7 +14,7 @@ pub(crate) type OpenFile = Rc<dyn Fn(SharedString, &mut Window, &mut App)>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Act {
-    OpenLink(crate::file_link::FileLink),
+    OpenLink(FileLink),
     SeePictures(Pictures),
     Toggle(usize),
     Fold,
@@ -106,13 +104,6 @@ fn stopped() -> Div {
         .child("Stopped")
 }
 
-pub(super) fn worked_for(worked: Duration) -> String {
-    format!(
-        "Worked for {}",
-        steps::in_two_units(worked.as_secs().max(1))
-    )
-}
-
 pub(super) fn part(
     shown: Shown,
     index: usize,
@@ -121,13 +112,7 @@ pub(super) fn part(
     scope: &Scope,
 ) -> AnyElement {
     match shown {
-        Shown::Thinking {
-            seconds,
-            done: true,
-        } => status_row(Icon::THOUGHT.render(ICON_SIDE, theme::text_muted()))
-            .text_color(theme::text_muted())
-            .child(format!("Thought for {seconds}s"))
-            .into_any_element(),
+        Shown::Thinking { seconds, .. } => thought(seconds).into_any_element(),
         Shown::Answered { summary, answer } => answered(summary, answer),
         Shown::Decided {
             step,
@@ -158,16 +143,13 @@ pub(super) fn part(
 fn can_open(shown: Shown, index: usize, turn: &Turn, entry: usize, scope: &Scope) -> AnyElement {
     match shown {
         Shown::Talk { step, talk } => {
-            let fold = crate::trouble::Fold::of(turn.is_step_open(step));
+            let fold = turn.fold_of(step);
             talk_line(&talk, fold, (entry, index, step), scope)
         }
-        Shown::Trouble { step, trouble } => crate::trouble::trouble_pill(
-            &trouble,
-            crate::trouble::Fold::of(turn.is_step_open(step)),
-            (entry, index, step),
-            scope,
-        )
-        .into_any_element(),
+        Shown::Trouble { step, trouble } => {
+            let fold = turn.fold_of(step);
+            trouble_pill(&trouble, fold, (entry, index, step), scope).into_any_element()
+        }
         Shown::Compacted { step, end } => {
             let fold = SummaryFold::of(turn.is_step_open(step));
             let at = LineAt {
@@ -181,6 +163,15 @@ fn can_open(shown: Shown, index: usize, turn: &Turn, entry: usize, scope: &Scope
     }
 }
 
+pub(super) fn worked_for(worked: Duration) -> String {
+    format!(
+        "Worked for {}",
+        steps::in_two_units(worked.as_secs().max(1))
+    )
+}
+
+const TREE_INSET: f32 = ICON_COLUMN / 2. - 0.5;
+const BRANCH_REACH: f32 = 22.;
 pub(crate) fn copy_note(
     (entry, part): (usize, usize),
     text: SharedString,
@@ -284,6 +275,12 @@ fn step_name(target: SharedString) -> Div {
         .child(target)
 }
 
+fn thought(seconds: u32) -> impl IntoElement {
+    status_row(Icon::THOUGHT.render(ICON_SIDE, theme::text_muted()))
+        .text_color(theme::text_muted())
+        .child(format!("Thought for {seconds}s"))
+}
+
 fn answered(summary: SharedString, answer: Answer) -> AnyElement {
     let icon = match answer {
         Answer::Allow | Answer::AlwaysAllow => Icon::CHECK,
@@ -295,9 +292,6 @@ fn answered(summary: SharedString, answer: Answer) -> AnyElement {
         .child(step_name(summary).debug_selector(|| "answered".to_owned()))
         .into_any_element()
 }
-
-const TREE_INSET: f32 = ICON_COLUMN / 2. - 0.5;
-const BRANCH_REACH: f32 = 22.;
 
 fn plan_row(plan: &Proposal, stage: PlanStage, entry: usize, scope: &Scope) -> AnyElement {
     let line = plan_line(plan, entry, scope);

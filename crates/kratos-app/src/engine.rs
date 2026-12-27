@@ -315,6 +315,18 @@ impl Engine {
         self.post_message(thread, text).map(drop)
     }
 
+    fn post_message(&self, thread: &ThreadId, text: &str) -> Result<Message, ClientError> {
+        let message = SendMessage {
+            message_id: None,
+            input: vec![MessageInput::Text {
+                text: required(text, "Continue"),
+            }],
+        };
+        self.client
+            .post(&routes::thread_messages(thread), &message)?
+            .parse()
+    }
+
     pub(crate) fn steer(&self, thread: &ThreadId, text: &str) -> Result<(), ClientError> {
         let message = self.post_message(thread, text)?;
         self.client
@@ -334,18 +346,6 @@ impl Engine {
             .post(&routes::question(question), &AnswerQuestion { answers })?
             .parse::<serde_json::Value>()
             .map(drop)
-    }
-
-    fn post_message(&self, thread: &ThreadId, text: &str) -> Result<Message, ClientError> {
-        let message = SendMessage {
-            message_id: None,
-            input: vec![MessageInput::Text {
-                text: required(text, "Continue"),
-            }],
-        };
-        self.client
-            .post(&routes::thread_messages(thread), &message)?
-            .parse()
     }
 
     pub(crate) fn usage(&self) -> Result<UsageReport, ClientError> {
@@ -867,23 +867,6 @@ mod tests {
     }
 
     #[test]
-    fn a_model_runs_by_the_name_its_cli_knows() {
-        let alias = |provider, name| {
-            subscription_of(provider)
-                .model_named(name)
-                .and_then(|model| model.engine_name)
-        };
-        assert_eq!(alias(EngineProvider::Claude, "Opus 5.5"), Some("opus"));
-        assert_eq!(alias(EngineProvider::Claude, "Fable 5.2"), Some("fable"));
-        assert_eq!(alias(EngineProvider::Claude, "Haiku 5.5"), Some("haiku"));
-        assert_eq!(alias(EngineProvider::Claude, "Mythos"), None);
-        assert_eq!(
-            alias(EngineProvider::Codex, "GPT-6-Luna"),
-            Some("gpt-6-luna")
-        );
-    }
-
-    #[test]
     fn every_model_that_can_run_reopens_by_the_name_its_agent_knows() {
         for provider in Provider::ALL.into_iter().filter(|each| can_run(*each)) {
             let engine_provider = EngineProvider::try_from(provider).expect("it runs");
@@ -1206,31 +1189,6 @@ mod tests {
                 crate::threads::Entry::You { .. } | crate::threads::Entry::TookOver(_) => None,
             })
             .unwrap_or_default()
-    }
-    #[test]
-    fn archived_threads_are_not_in_the_saved_list() {
-        let engine = fake::FakeEngine::start();
-        let mut helper = fake::thread_details("h");
-        helper["helperOf"] = serde_json::json!({ "parent": "t", "kind": "builder" });
-        let mut chat = fake::thread_details("c");
-        for details in [&mut helper, &mut chat] {
-            details["archivedAt"] = "2026-12-24T00:00:00.000Z".into();
-        }
-        let at = "2026-12-23T00:00:00.000Z";
-        let workspace = serde_json::json!({
-            "id": "w", "name": "kratos", "path": "C:/kratos", "createdAt": at,
-        });
-        engine.answer(routes::WORKSPACES, 200, &serde_json::json!([workspace]));
-        let path = routes::threads_in(&kratos_protocol::WorkspaceId::new("w".into()));
-        engine.answer(&path, 200, &serde_json::json!([helper, chat]));
-        engine.answer("/api/threads/h", 200, &helper);
-        engine.answer("/api/threads/c", 200, &chat);
-        let saved = engine.engine().saved_threads().expect("the list");
-        let ids: Vec<_> = saved
-            .iter()
-            .map(|saved| saved.details.thread.id.as_str())
-            .collect();
-        assert!(ids.is_empty());
     }
 
     #[test]

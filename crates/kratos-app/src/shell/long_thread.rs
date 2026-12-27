@@ -15,6 +15,7 @@ use crate::{
     live::{End, Part},
     provider::Model,
     saved::Saved,
+    settings_page::Section,
     side_panel::PanelTab,
     threads::{Entry, Place, ProjectPlace, Thread, ThreadId, WorkspaceTarget},
     wallpaper::{Chosen, InChats, WallpaperSettings, WallpaperSlider},
@@ -67,6 +68,14 @@ fn thread_with(id: ThreadId, messages: usize) -> Thread {
         thread.entries.push(Entry::Agent(turn));
     }
     thread
+}
+
+fn word(item: &str, text: &str) -> Followed {
+    Followed::Live(LiveUpdate::ReplyDelta {
+        turn_id: TurnId::new("turn".into()),
+        item_id: item.into(),
+        delta: text.into(),
+    })
 }
 
 fn shell(window: &mut Window, cx: &mut Context<Shell>) -> Shell {
@@ -122,6 +131,18 @@ fn shown(messages: usize, cx: &mut VisualTestContext) -> Vec<(usize, Pixels)> {
         .collect()
 }
 
+fn same_place(top: Pixels, expected: Pixels) -> bool {
+    f32::from(top - expected).abs() <= 1.
+}
+
+fn same_places(tops: &[(usize, Pixels)], expected: &[(usize, Pixels)]) -> bool {
+    tops.len() == expected.len()
+        && tops
+            .iter()
+            .zip(expected)
+            .all(|(top, expected)| top.0 == expected.0 && same_place(top.1, expected.1))
+}
+
 pub(super) fn scroll_at(position: Point<Pixels>, distance: f32, cx: &mut VisualTestContext) {
     cx.simulate_event(ScrollWheelEvent {
         position,
@@ -133,57 +154,6 @@ pub(super) fn scroll_at(position: Point<Pixels>, distance: f32, cx: &mut VisualT
 
 fn scroll(distance: f32, cx: &mut VisualTestContext) {
     scroll_at(point(px(800.), px(300.)), distance, cx);
-}
-
-#[gpui::test]
-fn there_is_one_dot_per_turn(cx: &mut TestAppContext) {
-    let (_shell, cx) = open_threads(cx, [12]);
-    settle(cx);
-    let dots = (0..12).filter(|entry| {
-        cx.debug_bounds(format!("turn-mark-{entry}").leak())
-            .is_some()
-    });
-    assert_eq!(dots.collect::<Vec<_>>(), [0, 2, 4, 6, 8, 10]);
-}
-
-#[gpui::test]
-fn a_chat_with_two_messages_has_no_dots(cx: &mut TestAppContext) {
-    let (_shell, cx) = open_threads(cx, [2]);
-    settle(cx);
-    assert!(cx.debug_bounds("turn-mark-0").is_none());
-}
-
-#[gpui::test]
-fn a_very_long_chat_draws_only_what_is_near_the_screen(cx: &mut TestAppContext) {
-    let (_shell, cx) = open_threads(cx, [300]);
-    let drawn = shown(300, cx);
-    assert_eq!(drawn.last().map(|(entry, _)| *entry), Some(299));
-    assert!(drawn.len() < 40, "{} messages are drawn", drawn.len());
-    scroll(4000., cx);
-    assert!(cx.debug_bounds("entry-299").is_none());
-    let drawn = shown(300, cx);
-    assert!(drawn.first().is_some_and(|(_, top)| *top < px(0.)));
-    assert!(drawn.last().is_some_and(|(_, top)| *top > px(900.)));
-}
-
-fn word(item: &str, text: &str) -> Followed {
-    Followed::Live(LiveUpdate::ReplyDelta {
-        turn_id: TurnId::new("turn".into()),
-        item_id: item.into(),
-        delta: text.into(),
-    })
-}
-
-fn same_place(top: Pixels, expected: Pixels) -> bool {
-    f32::from(top - expected).abs() <= 1.
-}
-
-fn same_places(tops: &[(usize, Pixels)], expected: &[(usize, Pixels)]) -> bool {
-    tops.len() == expected.len()
-        && tops
-            .iter()
-            .zip(expected)
-            .all(|(top, expected)| top.0 == expected.0 && same_place(top.1, expected.1))
 }
 
 #[gpui::test]
@@ -247,6 +217,24 @@ fn new_words_move_the_chat_only_while_the_reader_is_at_the_bottom(cx: &mut TestA
 }
 
 #[gpui::test]
+fn opening_the_side_panel_keeps_the_newest_message_in_view(cx: &mut TestAppContext) {
+    let (shell, cx) = open_threads(cx, [12]);
+    let newest_bottom = |cx: &mut VisualTestContext| {
+        cx.debug_bounds("entry-11")
+            .expect("the newest message")
+            .bottom()
+    };
+    let before = newest_bottom(cx);
+    shell.update(cx, |shell, cx| {
+        shell.show_tab(crate::side_panel::PanelTab::Files);
+        cx.notify();
+    });
+    settle(cx);
+    let after = newest_bottom(cx);
+    assert!(same_place(after, before), "{after:?} instead of {before:?}");
+}
+
+#[gpui::test]
 fn scrolling_up_during_a_run_shows_jump_to_newest(cx: &mut TestAppContext) {
     let (shell, cx) = open_threads(cx, [30]);
     start_turn(&shell, 0, cx);
@@ -266,6 +254,24 @@ fn jump_to_newest_scrolls_to_the_end_and_hides_itself(cx: &mut TestAppContext) {
     settle(cx);
     assert!(same_place(entry_top(29, cx), newest));
     assert!(cx.debug_bounds("jump-to-newest").is_none());
+}
+
+#[gpui::test]
+fn there_is_one_dot_per_turn(cx: &mut TestAppContext) {
+    let (_shell, cx) = open_threads(cx, [12]);
+    settle(cx);
+    let dots = (0..12).filter(|entry| {
+        cx.debug_bounds(format!("turn-mark-{entry}").leak())
+            .is_some()
+    });
+    assert_eq!(dots.collect::<Vec<_>>(), [0, 2, 4, 6, 8, 10]);
+}
+
+#[gpui::test]
+fn a_chat_with_two_messages_has_no_dots(cx: &mut TestAppContext) {
+    let (_shell, cx) = open_threads(cx, [2]);
+    settle(cx);
+    assert!(cx.debug_bounds("turn-mark-0").is_none());
 }
 
 fn chat_in_views(shell: &Entity<Shell>, views: f32, cx: &mut VisualTestContext) {
@@ -326,6 +332,63 @@ fn the_preview_of_a_turn_opens_beside_the_dots(cx: &mut TestAppContext) {
     settle(cx);
     let preview = cx.debug_bounds("turn-preview").expect("the preview");
     assert!(preview.left() >= dot.right(), "{preview:?} covers {dot:?}");
+}
+
+#[gpui::test]
+fn settings_show_one_section_at_a_time_from_its_top(cx: &mut TestAppContext) {
+    let (shell, cx) = open_threads(cx, [2]);
+    shell.update_in(cx, |shell, window, cx| {
+        shell.navigate_to(Place::Settings, window, cx);
+        shell.show_section(Section::Appearance);
+        shell.settings.scroll.jump_to(400.);
+    });
+    settle(cx);
+    assert!(cx.debug_bounds("dither").is_some());
+    let notices = cx.debug_bounds("section-Notices").expect("the section");
+    cx.simulate_click(notices.center(), Modifiers::none());
+    settle(cx);
+    assert!(cx.debug_bounds("dither").is_none());
+    let switch = cx.debug_bounds("needsYou").expect("the switch");
+    assert!(switch.top() > px(40.) && switch.bottom() < px(400.));
+}
+
+#[gpui::test]
+fn a_chat_shows_the_wallpaper_only_when_asked_to(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().expect("a temp folder");
+    let picture = folder.path().join("wall.png");
+    image::RgbaImage::from_pixel(64, 36, image::Rgba([40, 60, 120, 255]))
+        .save(&picture)
+        .expect("a picture");
+    let (shell, cx) = open_threads(cx, [4]);
+    let has_picture = |cx: &mut VisualTestContext| cx.debug_bounds("chat-picture").is_some();
+    let show_settings = |cx: &mut VisualTestContext| {
+        shell.update_in(cx, |shell, window, cx| {
+            shell.navigate_to(Place::Settings, window, cx);
+            shell.show_section(Section::Appearance);
+        });
+        settle(cx);
+    };
+    show_settings(cx);
+    assert!(cx.debug_bounds("wallpaper-in-chats").is_none());
+
+    let loaded = crate::wallpaper::load(&picture).expect("it loads");
+    shell.update(cx, |shell, _| shell.wallpaper.set_image(loaded, picture));
+    open(&shell, 0, cx);
+    assert!(!has_picture(cx), "off until it is switched on");
+
+    show_settings(cx);
+    let switch = cx.debug_bounds("wallpaper-in-chats").expect("the switch");
+    shell.update(cx, |shell, cx| {
+        let above = f32::from(switch.top()) - 300.;
+        shell.settings.scroll.jump_to(above);
+        cx.notify();
+    });
+    settle(cx);
+    let switch = cx.debug_bounds("wallpaper-in-chats").expect("the switch");
+    cx.simulate_click(switch.center(), Modifiers::none());
+    assert!(!has_picture(cx), "settings keep their own background");
+    open(&shell, 0, cx);
+    assert!(has_picture(cx));
 }
 
 #[gpui::test]
@@ -390,6 +453,19 @@ fn a_dot_jumps_to_its_turn(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_very_long_chat_draws_only_what_is_near_the_screen(cx: &mut TestAppContext) {
+    let (_shell, cx) = open_threads(cx, [300]);
+    let drawn = shown(300, cx);
+    assert_eq!(drawn.last().map(|(entry, _)| *entry), Some(299));
+    assert!(drawn.len() < 40, "{} messages are drawn", drawn.len());
+    scroll(4000., cx);
+    assert!(cx.debug_bounds("entry-299").is_none());
+    let drawn = shown(300, cx);
+    assert!(drawn.first().is_some_and(|(_, top)| *top < px(0.)));
+    assert!(drawn.last().is_some_and(|(_, top)| *top > px(900.)));
+}
+
+#[gpui::test]
 fn measuring_the_rest_of_a_long_chat_never_moves_what_you_read(cx: &mut TestAppContext) {
     let (_shell, cx) = open_threads(cx, [1600]);
     scroll(500., cx);
@@ -423,15 +499,6 @@ fn a_dot_far_up_a_long_chat_jumps_to_its_turn(cx: &mut TestAppContext) {
     });
     let from_top = f32::from(entry_top(entry, cx) - viewport.top());
     assert!((19. ..=21.).contains(&from_top), "{from_top}px");
-}
-
-pub(super) fn say(shell: &Entity<Shell>, part: Part, cx: &mut VisualTestContext) {
-    shell.update(cx, |shell, cx| {
-        let turn = shell.thread_mut(0).and_then(Thread::last_turn);
-        turn.expect("a turn").live.parts = vec![part];
-        cx.notify();
-    });
-    settle(cx);
 }
 
 #[gpui::test]
@@ -477,73 +544,6 @@ fn a_draft_stays_with_its_thread_after_switching(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn right_clicking_a_sidebar_row_opens_its_menu(cx: &mut TestAppContext) {
-    let (shell, cx) = open_threads(cx, [2, 2]);
-    let row = cx.debug_bounds("thread-1").expect("the row shows");
-    cx.simulate_mouse_down(row.center(), MouseButton::Right, Modifiers::none());
-    cx.simulate_mouse_up(row.center(), MouseButton::Right, Modifiers::none());
-    shell.read_with(cx, |shell, _| {
-        assert!(matches!(shell.overlay, Overlay::ThreadMenu(1)));
-    });
-}
-
-#[gpui::test]
-fn a_chat_shows_the_wallpaper_only_when_asked_to(cx: &mut TestAppContext) {
-    let folder = tempfile::tempdir().expect("a temp folder");
-    let picture = folder.path().join("wall.png");
-    image::RgbaImage::from_pixel(64, 36, image::Rgba([40, 60, 120, 255]))
-        .save(&picture)
-        .expect("a picture");
-    let (shell, cx) = open_threads(cx, [4]);
-    let has_picture = |cx: &mut VisualTestContext| cx.debug_bounds("chat-picture").is_some();
-    let show_settings = |cx: &mut VisualTestContext| {
-        shell.update_in(cx, |shell, window, cx| {
-            shell.navigate_to(Place::Settings, window, cx);
-        });
-        settle(cx);
-    };
-    show_settings(cx);
-    assert!(cx.debug_bounds("wallpaper-in-chats").is_none());
-
-    let loaded = crate::wallpaper::load(&picture).expect("it loads");
-    shell.update(cx, |shell, _| shell.wallpaper.set_image(loaded, picture));
-    open(&shell, 0, cx);
-    assert!(!has_picture(cx), "off until it is switched on");
-
-    show_settings(cx);
-    let switch = cx.debug_bounds("wallpaper-in-chats").expect("the switch");
-    shell.update(cx, |shell, cx| {
-        let above = f32::from(switch.top()) - 300.;
-        shell.appearance.settings_scroll.jump_to(above);
-        cx.notify();
-    });
-    settle(cx);
-    let switch = cx.debug_bounds("wallpaper-in-chats").expect("the switch");
-    cx.simulate_click(switch.center(), Modifiers::none());
-    assert!(!has_picture(cx), "settings keep their own background");
-    open(&shell, 0, cx);
-    assert!(has_picture(cx));
-}
-
-#[gpui::test]
-fn opening_the_side_panel_keeps_the_newest_message_in_view(cx: &mut TestAppContext) {
-    let (shell, cx) = open_threads(cx, [12]);
-    let newest_bottom = |cx: &mut VisualTestContext| {
-        cx.debug_bounds("entry-11")
-            .expect("the newest message")
-            .bottom()
-    };
-    let before = newest_bottom(cx);
-    shell.update(cx, |shell, cx| {
-        shell.show_tab(PanelTab::Files);
-        cx.notify();
-    });
-    settle(cx);
-    let after = newest_bottom(cx);
-    assert!(same_place(after, before), "{after:?} instead of {before:?}");
-}
-
-#[gpui::test]
 fn the_panels_use_the_open_threads_worktree(cx: &mut TestAppContext) {
     let folder = tempfile::tempdir().expect("a temp folder");
     let worktree = folder.path().join("worktree");
@@ -568,6 +568,17 @@ fn the_panels_use_the_open_threads_worktree(cx: &mut TestAppContext) {
     });
     open(&shell, 0, cx);
     shell.read_with(cx, |shell, _| assert_ne!(shell.panes.folder, worktree));
+}
+
+#[gpui::test]
+fn right_clicking_a_sidebar_row_opens_its_menu(cx: &mut TestAppContext) {
+    let (shell, cx) = open_threads(cx, [2, 2]);
+    let row = cx.debug_bounds("thread-1").expect("the row shows");
+    cx.simulate_mouse_down(row.center(), MouseButton::Right, Modifiers::none());
+    cx.simulate_mouse_up(row.center(), MouseButton::Right, Modifiers::none());
+    shell.read_with(cx, |shell, _| {
+        assert!(matches!(shell.overlay, Overlay::ThreadMenu(1)));
+    });
 }
 
 #[gpui::test]
@@ -597,7 +608,7 @@ fn a_panel_over_the_whole_chat_leaves_none_of_it_showing(cx: &mut TestAppContext
     assert!(cx.debug_bounds("entry-11").is_some());
 
     shell.update(cx, |shell, cx| {
-        shell.show_tab(PanelTab::Files);
+        shell.show_tab(crate::side_panel::PanelTab::Files);
         cx.notify();
     });
     settle(cx);
@@ -642,6 +653,15 @@ fn click_within_one_frame(selector: &'static str, cx: &mut VisualTestContext) {
         window.dispatch_event(PlatformInput::MouseUp(up), cx);
     });
     cx.run_until_parked();
+}
+
+pub(super) fn say(shell: &Entity<Shell>, part: Part, cx: &mut VisualTestContext) {
+    shell.update(cx, |shell, cx| {
+        let turn = shell.thread_mut(0).and_then(Thread::last_turn);
+        turn.expect("a turn").live.parts = vec![part];
+        cx.notify();
+    });
+    settle(cx);
 }
 
 #[gpui::test]

@@ -329,7 +329,7 @@ impl Shell {
                     shell.stop_turn(id, cx);
                 }
             }),
-            agent: chat.map_or_else(theme::text, |chat| self.agent_color(chat)),
+            agent: chat.map_or_else(theme::text, Self::agent_color),
             attaching: Attaching::Nothing,
             picker: self.picker.clone(),
             access: self.access_picker.clone(),

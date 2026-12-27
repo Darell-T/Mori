@@ -25,16 +25,18 @@ use gpui::{
 
 mod find;
 mod ime;
+mod set_up;
 #[cfg(test)]
 mod tests;
 
 use crate::{
     assets::Icon,
     code::CodeStyle,
+    connect::SetUp,
     file_link::FileLink,
     menu,
     terminal::{self, GridSize, Press, Session, ShellKind},
-    terminal_panel::find::Search,
+    terminal_panel::{find::Search, set_up::Work},
     theme, ui,
 };
 
@@ -51,6 +53,7 @@ pub(crate) enum TerminalEvent {
     Empty,
     Open(FileLink),
     SendToChat(String),
+    SetUpEnded(SetUp),
     Close,
 }
 
@@ -59,6 +62,7 @@ struct Tab {
     shell: &'static str,
     folder: PathBuf,
     session: Rc<RefCell<Session>>,
+    work: Work,
     _events: Task<()>,
 }
 
@@ -194,6 +198,7 @@ impl TerminalPanel {
             shell: shell.name,
             folder: self.folder.clone(),
             session: Rc::new(RefCell::new(session)),
+            work: Work::Yours,
             _events: listen,
         });
         self.active = self.tabs.len() - 1;
@@ -224,6 +229,7 @@ impl TerminalPanel {
                 other => session.borrow().answer(&other, &self.ansi),
             }
         }
+        self.follow_set_up(index, cx);
         cx.notify();
     }
 
@@ -232,6 +238,9 @@ impl TerminalPanel {
             return;
         }
         let closed = self.tabs.remove(index);
+        if let Work::Running { set_up, .. } = closed.work {
+            cx.emit(TerminalEvent::SetUpEnded(set_up));
+        }
         if self.active > index {
             self.active -= 1;
         }
@@ -268,6 +277,9 @@ impl TerminalPanel {
         let Some(session) = self.session() else {
             return;
         };
+        if event.keystroke.key == "enter" {
+            self.run_set_up();
+        }
         if !self.handle_key(&event.keystroke, &session.borrow(), cx) {
             return;
         }
@@ -525,6 +537,14 @@ impl TerminalPanel {
                     .overflow_x_scroll()
                     .children(tabs),
             )
+            .children(self.set_up_hint().map(|hint| {
+                div()
+                    .debug_selector(|| "terminal-hint".to_owned())
+                    .flex_none()
+                    .px(px(6.))
+                    .text_color(theme::text_muted())
+                    .child(hint)
+            }))
             .children(self.session().map(|_| {
                 ui::text_button("send-terminal-to-chat", "Send to chat")
                     .debug_selector(|| "send-terminal-to-chat".to_owned())

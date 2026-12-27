@@ -6,33 +6,32 @@ use gpui::{
     MouseButton, MouseDownEvent, ParentElement, Pixels, Point, ScrollHandle, SharedString, Size,
     Styled, Window, div, px, size,
 };
-
 use gpui_base::input::Position;
 
 use super::{Shell, side_chat::SideBox, sidebar_edge::within_limits};
 use crate::{
     branch_pull::BranchPull,
     code::CodeStyle,
-    diff::Diff,
     file_link::{FileLink, ProjectFileLinks},
     files_tab::{self, FileView},
     git_tab::{GitEvent, GitTab},
     motion::{Glide, Presence},
     open_in::OpenIn,
     project_search::ProjectSearch,
-    saved::Saved,
-    session::{self, Section},
+    saved::{Saved, SessionCard},
+    session_card,
     side_panel::{self, PanelAct, PanelSize, PanelTab, PanelView, SidePanel, Views},
     terminal_panel::{self, TerminalEvent, TerminalPanel},
     theme,
     threads::Place,
-    title_bar, ui,
+    title_bar,
 };
 
-const PANE_GAP: f32 = 10.;
+pub(super) const PANE_GAP: f32 = 10.;
 const PANE_RADIUS: f32 = 12.;
 const MIN_CONTENT_WIDTH: f32 = 480.;
 const MAX_CONVERSATION_WIDTH: f32 = 768.;
+const CARD_ROOM: f32 = session_card::WIDTH + PANE_GAP * 2.;
 const RESIZE_HANDLE_WIDTH: f32 = 8.;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,21 +76,20 @@ impl ColumnContent {
 pub(super) enum RightDock {
     #[default]
     Closed,
-    SessionCard,
     Column(ColumnContent),
 }
 
 impl RightDock {
     fn panel(&self) -> Option<&OpenPanel> {
         match self {
-            Self::Closed | Self::SessionCard => None,
+            Self::Closed => None,
             Self::Column(content) => content.panel(),
         }
     }
 
     fn panel_mut(&mut self) -> Option<&mut OpenPanel> {
         match self {
-            Self::Closed | Self::SessionCard => None,
+            Self::Closed => None,
             Self::Column(content) => content.panel_mut(),
         }
     }
@@ -135,9 +133,6 @@ impl RightDock {
     }
 
     pub(super) fn close_panel(&mut self) {
-        if !self.is_panel_open() {
-            return;
-        }
         *self = if self.is_terminal_open() {
             Self::Column(ColumnContent::Terminal)
         } else {
@@ -168,9 +163,6 @@ impl RightDock {
     }
 
     pub(super) fn close_terminal(&mut self) {
-        if !self.is_terminal_open() {
-            return;
-        }
         *self = match self.panel().cloned() {
             Some(panel) => Self::Column(ColumnContent::Panel(panel)),
             None => Self::Closed,
@@ -181,7 +173,6 @@ impl RightDock {
 #[derive(Clone, Copy)]
 pub(super) enum ResizeTarget {
     SidebarWidth,
-    Card,
     ColumnWidth,
     TerminalHeight,
 }
@@ -200,6 +191,29 @@ pub(super) enum DragState {
     Active(ResizeDrag),
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum CardOverChat {
+    #[default]
+    Closed,
+    Open,
+}
+
+impl CardOverChat {
+    fn toggled(self) -> Self {
+        match self {
+            Self::Closed => Self::Open,
+            Self::Open => Self::Closed,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CardPlace {
+    Away,
+    BesideChat,
+    OverChat,
+}
+
 pub(super) struct PaneState {
     pub(super) folder: PathBuf,
     pub(super) file_links: ProjectFileLinks,
@@ -207,22 +221,22 @@ pub(super) struct PaneState {
     pub(super) panel: SidePanel,
     pub(super) file: Option<FileView>,
     pub(super) git: Entity<GitTab>,
-    pub(super) branch_pull: Entity<BranchPull>,
     pub(super) terminal: Entity<TerminalPanel>,
     pub(super) terminal_height: f32,
-    collapsed_sections: Vec<Section>,
-    pub(super) card_width: f32,
     pub(super) column_width: f32,
     pub(super) sidebar_width: f32,
-    pub(super) covered_right: f32,
     chat_widths: (f32, f32),
+    pub(super) covered_right: f32,
     pub(super) drag: DragState,
     pub(super) open_in: Entity<OpenIn>,
+    pub(super) open_folder_in: Entity<OpenIn>,
+    pub(super) branch_pull: Entity<BranchPull>,
     pub(super) search: Entity<ProjectSearch>,
     pub(super) file_scroll: Glide,
     pub(super) plan_scroll: ScrollHandle,
     pub(super) side_box: SideBox,
     pub(super) helper_scroll: Glide,
+    pub(super) card_over_chat: CardOverChat,
     card_motion: Presence,
     column_motion: Presence,
     last_column: ColumnContent,
@@ -238,7 +252,7 @@ impl PaneState {
 
     pub(super) fn grab(&mut self, target: ResizeTarget, start_size: f32, at: Point<Pixels>) {
         let start_pos = match target {
-            ResizeTarget::SidebarWidth | ResizeTarget::Card | ResizeTarget::ColumnWidth => at.x,
+            ResizeTarget::SidebarWidth | ResizeTarget::ColumnWidth => at.x,
             ResizeTarget::TerminalHeight => at.y,
         };
         self.drag = DragState::Active(ResizeDrag {
@@ -272,8 +286,15 @@ impl PaneState {
             &terminal,
             window,
             |shell, _, event: &TerminalEvent, window, cx| match event {
-                TerminalEvent::Empty | TerminalEvent::Close => shell.hide_terminal(window, cx),
+                TerminalEvent::Empty => shell.hide_terminal(window, cx),
                 TerminalEvent::Open(link) => shell.open_link(link.clone(), cx),
+                TerminalEvent::Close => shell.hide_terminal(window, cx),
+                TerminalEvent::SetUpEnded(set_up) => {
+                    let ended = *set_up;
+                    shell
+                        .connect
+                        .update(cx, |connect, cx| connect.finished(ended, cx));
+                }
                 TerminalEvent::SendToChat(text) => shell.quote_in_message(text, window, cx),
             },
         )
@@ -293,23 +314,23 @@ impl PaneState {
             panel: SidePanel::default(),
             file: None,
             git,
-            branch_pull,
             terminal,
             terminal_height: saved.layout.terminal_height,
-            collapsed_sections: Vec::new(),
-            card_width: saved.layout.card_width,
             column_width: saved.layout.column_width,
             sidebar_width: within_limits(saved.layout.sidebar_width),
-            covered_right: 0.,
             chat_widths: (0., 0.),
+            covered_right: 0.,
             drag: DragState::Idle,
             open_in: cx.new(|_| OpenIn::new()),
+            open_folder_in: cx.new(|_| OpenIn::named(project.to_path_buf())),
+            branch_pull,
             search,
             file_scroll: Glide::new(),
             plan_scroll: ScrollHandle::new(),
             side_box: SideBox::default(),
             helper_scroll: Glide::new(),
-            card_motion: Presence::new(false),
+            card_over_chat: CardOverChat::default(),
+            card_motion: Presence::new(true),
             column_motion: Presence::new(false),
             last_column: ColumnContent::Panel(OpenPanel {
                 size: PanelSize::Beside,
@@ -412,20 +433,6 @@ impl Shell {
         cx.notify();
     }
 
-    pub(super) fn watch_branch_pull(&mut self, cx: &mut Context<Self>) {
-        let branch = self
-            .current()
-            .and_then(|_| self.panes.git.read(cx).feature_branch())
-            .map(str::to_owned);
-        let folder = self.panes.folder.clone();
-        self.panes.branch_pull.update(cx, |pull, cx| {
-            pull.watch(
-                branch.as_deref().map(|branch| (folder.as_path(), branch)),
-                cx,
-            );
-        });
-    }
-
     pub(super) fn toggle_panel(&mut self) {
         if self.panes.dock.is_panel_open() {
             self.panes.dock.close_panel();
@@ -437,25 +444,6 @@ impl Shell {
     pub(super) fn show_tab(&mut self, tab: PanelTab) {
         self.panes.panel.show(tab);
         self.panes.dock.open_panel(PanelView::Tabs);
-    }
-
-    pub(super) fn is_card_visible(&self) -> bool {
-        self.panes.dock == RightDock::SessionCard
-    }
-
-    pub(super) fn toggle_card(&mut self) {
-        if self.current().is_none() {
-            return;
-        }
-        self.panes.dock = if self.is_card_visible() {
-            RightDock::Closed
-        } else {
-            RightDock::SessionCard
-        };
-    }
-
-    fn toggle_section(&mut self, section: Section) {
-        ui::toggle_item(&mut self.panes.collapsed_sections, section);
     }
 
     pub(super) fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -486,10 +474,6 @@ impl Shell {
         match drag.target {
             ResizeTarget::SidebarWidth => {
                 self.drag_sidebar_to(px(drag.start_size) + cursor.x - drag.start_pos);
-            }
-            ResizeTarget::Card => {
-                let width = drag.start_size + f32::from(drag.start_pos - cursor.x);
-                self.panes.card_width = width.clamp(session::NARROWEST, session::WIDEST);
             }
             ResizeTarget::ColumnWidth => {
                 let width = drag.start_size + f32::from(drag.start_pos - cursor.x);
@@ -704,12 +688,56 @@ impl Shell {
         )
     }
 
+    pub(super) fn card_place(&self, window: &Window) -> CardPlace {
+        let Some(thread) = self.current() else {
+            return CardPlace::Away;
+        };
+        let panel_width = f32::from(panel_size(window, self.panel_left(window)).width);
+        let has_room = self.has_room_for_card(panel_width);
+        match (has_room, thread.session_card, self.panes.card_over_chat) {
+            (true, SessionCard::Shown, _) => CardPlace::BesideChat,
+            (false, _, CardOverChat::Open) => CardPlace::OverChat,
+            (true, SessionCard::Hidden, _) | (false, _, CardOverChat::Closed) => CardPlace::Away,
+        }
+    }
+
+    pub(super) fn toggle_session_card(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let panel_width = f32::from(panel_size(window, self.panel_left(window)).width);
+        let has_room = self.has_room_for_card(panel_width);
+        if has_room {
+            if let Some(thread) = self.current_mut() {
+                thread.session_card = thread.session_card.toggled();
+                let id = thread.id;
+                self.remember_look(id, cx);
+            }
+        } else {
+            self.panes.card_over_chat = self.panes.card_over_chat.toggled();
+        }
+        cx.notify();
+    }
+
+    fn has_room_for_card(&self, panel_width: f32) -> bool {
+        self.panes.dock == RightDock::Closed && panel_width >= MIN_CONTENT_WIDTH + CARD_ROOM
+    }
+
+    pub(super) fn is_chat_covered(&self, window: &Window) -> bool {
+        let RightDock::Column(column) = &self.panes.dock else {
+            return false;
+        };
+        let panel_width = f32::from(panel_size(window, self.panel_left(window)).width);
+        self.width_of(column, panel_width) + PANE_GAP * 2. >= panel_width
+    }
+
     pub(super) fn chat_width(&self, window: &Window) -> f32 {
         let panel_width = f32::from(panel_size(window, self.panel_left(window)).width);
         match &self.panes.dock {
-            RightDock::Closed | RightDock::SessionCard => panel_width,
+            RightDock::Closed => panel_width,
             RightDock::Column(column) => panel_width - self.width_of(column, panel_width),
         }
+    }
+
+    pub(super) fn has_room_for_updates(&self, window: &Window) -> bool {
+        self.place() == Place::Home && !self.is_chat_covered(window)
     }
 
     fn keep_chats_at_end(&mut self, widths: (f32, f32)) {
@@ -729,13 +757,6 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> PaneLayout {
-        let in_thread = self.current().is_some();
-        if !in_thread {
-            self.panes.card_motion = Presence::new(false);
-        }
-        self.panes
-            .card_motion
-            .set_visible(in_thread && self.is_card_visible());
         let column_visible = if let RightDock::Column(content) = &self.panes.dock {
             self.panes.last_column = content.clone();
             true
@@ -743,54 +764,52 @@ impl Shell {
             false
         };
         self.panes.column_motion.set_visible(column_visible);
-        let card_progress = self.panes.card_motion.progress(window);
-        let column_progress = self.panes.column_motion.progress(window);
+        let progress = self.panes.column_motion.progress(window);
         let panel_width = f32::from(panel_size(window, self.panel_left(window)).width);
         let last_column = self.panes.last_column.clone();
-        let col_width = self.width_of(&last_column, panel_width);
+        let width = self.width_of(&last_column, panel_width);
         let changes_width = match self.panes.panel.views {
-            Views::One => col_width,
-            Views::Two => col_width / 2.,
+            Views::One => width,
+            Views::Two => width / 2.,
         };
         self.panes
             .git
             .update(cx, |git, cx| git.set_width(changes_width, cx));
-        let covered_right = (col_width + PANE_GAP * 2.) * column_progress;
+        let covered_right = (width + PANE_GAP * 2.) * progress;
         self.panes.covered_right = covered_right;
-        let covered_right = covered_right.max((self.panes.card_width + 24.) * card_progress);
+        let card_place = self.card_place(window);
+        if card_place != CardPlace::OverChat {
+            self.panes.card_over_chat = CardOverChat::Closed;
+        }
+        self.panes
+            .card_motion
+            .set_visible(card_place == CardPlace::BesideChat);
+        let card_shown = match self.place() {
+            Place::Thread(_) => self.panes.card_motion.progress(window),
+            Place::Home | Place::Settings | Place::PullRequests | Place::PullRequest(_) => 0.,
+        };
+        let covered_right = covered_right.max(CARD_ROOM * card_shown);
         let (left_inset, right_inset) =
             content_insets(panel_width, max_content_width(self.place()), covered_right);
-        self.keep_chats_at_end((panel_width - left_inset - right_inset, col_width));
+        self.keep_chats_at_end((panel_width - left_inset - right_inset, width));
         PaneLayout {
             column: Column {
                 shows: last_column,
-                width: col_width,
-                progress: column_progress,
+                width,
+                progress,
             },
-            card_shown: card_progress,
+            card_shown,
             left_inset,
             right_inset,
             covers_chat: covered_right >= panel_width,
         }
     }
 
-    pub(super) fn has_room_for_updates(&self, window: &Window) -> bool {
-        self.place() == Place::Home && !self.is_chat_covered(window)
-    }
-
-    pub(super) fn is_chat_covered(&self, window: &Window) -> bool {
-        let RightDock::Column(column) = &self.panes.dock else {
-            return false;
-        };
-        let panel_width = f32::from(panel_size(window, self.panel_left(window)).width);
-        self.width_of(column, panel_width) + PANE_GAP * 2. >= panel_width
-    }
-
     pub(super) fn wrap_with_panes(
         &mut self,
         content: AnyElement,
-        layout: &PaneLayout,
-        window: &Window,
+        (layout, behind_cards): (&PaneLayout, theme::Backing),
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Column {
@@ -798,7 +817,6 @@ impl Shell {
             width,
             progress,
         } = &layout.column;
-        let changes: [&'static Diff; 0] = [];
         div()
             .relative()
             .size_full()
@@ -814,84 +832,31 @@ impl Shell {
                     .when(layout.covers_chat, |chat| chat.invisible())
                     .child(content),
             )
-            .when(layout.card_shown > 0., |container| {
-                container.child(self.session_card(layout.card_shown, &changes, cx))
-            })
+            .children(theme::drawn_over(behind_cards, || {
+                theme::on_card(|| self.card_beside_chat(layout.card_shown, cx))
+            }))
             .when(*progress > 0., |container| {
                 container.child(self.right_column(*width, *progress, shows, window, cx))
             })
+            .children(theme::drawn_over(behind_cards, || {
+                theme::on_card(|| self.card_over_chat(window, cx))
+            }))
             .into_any_element()
     }
+}
 
-    fn session_facts(&self, cx: &Context<Self>) -> session::Facts {
-        let environment = self.environment.read(cx);
-        let thread = self.current();
-        let workspace = thread.map_or_else(
-            || {
-                environment
-                    .workspace_target()
-                    .unwrap_or(crate::threads::WorkspaceTarget::NoProject)
-            },
-            |thread| thread.workspace.clone(),
-        );
-        let defaults = thread.map_or(self.defaults, |thread| thread.defaults);
-        session::Facts {
-            project: workspace.project_label(),
-            worktree: workspace.worktree_label(),
-            model: defaults.model,
-            effort: defaults.effort(),
-            access: defaults.access,
-        }
-    }
+struct Column {
+    shows: ColumnContent,
+    width: f32,
+    progress: f32,
+}
 
-    fn session_card(&self, progress: f32, changes: &[&'static Diff], cx: &Context<Self>) -> Div {
-        let actions = session::Actions {
-            open: Self::callback(cx, |shell, path, _, cx| shell.open_file(path, cx)),
-            view_code: Self::action(cx, |shell, _, _| shell.show_tab(PanelTab::Files)),
-            toggle: Self::callback(cx, |shell, section, _, cx| {
-                shell.toggle_section(section);
-                cx.notify();
-            }),
-        };
-        let width = self.panes.card_width;
-        div()
-            .occlude()
-            .absolute()
-            .top(px(12.))
-            .opacity(progress)
-            .right(px(12. - 24. * (1. - progress)))
-            .w(px(width + RESIZE_HANDLE_WIDTH))
-            .flex()
-            .child(
-                div()
-                    .id("card-edge")
-                    .w(px(RESIZE_HANDLE_WIDTH))
-                    .flex_none()
-                    .cursor_col_resize()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        Self::start_resize(ResizeTarget::Card, width, cx),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .child(session::card(
-                        &session::Contents {
-                            changes,
-                            context_used: self
-                                .current()
-                                .and_then(|thread| thread.context.fraction()),
-                            hidden: &self.panes.collapsed_sections,
-                            facts: self.session_facts(cx),
-                        },
-                        &actions,
-                    )),
-            )
-    }
+pub(super) struct PaneLayout {
+    column: Column,
+    card_shown: f32,
+    pub(super) left_inset: f32,
+    right_inset: f32,
+    covers_chat: bool,
 }
 
 pub(super) const FRAME_MARGIN: f32 = 8.;
@@ -911,9 +876,9 @@ pub(super) fn panel_size(window: &Window, left: f32) -> Size<Pixels> {
 
 fn max_content_width(place: Place) -> f32 {
     match place {
-        Place::PullRequests | Place::PullRequest(_) => f32::INFINITY,
+        Place::PullRequests | Place::PullRequest(_) | Place::Settings => f32::INFINITY,
         Place::Home => crate::home::MAX_PANEL_WIDTH,
-        Place::Settings | Place::Thread(_) => MAX_CONVERSATION_WIDTH,
+        Place::Thread(_) => MAX_CONVERSATION_WIDTH,
     }
 }
 
@@ -941,20 +906,6 @@ fn column_width(panel_width: f32, (preferred, min_width): (f32, f32), full_width
 fn end_of(text: &str) -> Position {
     let last_line = u32::try_from(text.matches('\n').count()).unwrap_or(u32::MAX);
     Position::new(last_line, u32::MAX)
-}
-
-struct Column {
-    shows: ColumnContent,
-    width: f32,
-    progress: f32,
-}
-
-pub(super) struct PaneLayout {
-    column: Column,
-    card_shown: f32,
-    pub(super) left_inset: f32,
-    right_inset: f32,
-    covers_chat: bool,
 }
 
 #[cfg(test)]
@@ -991,11 +942,13 @@ mod tests {
     }
 
     #[test]
-    fn pull_requests_fill_panel_while_conversation_centers() {
-        assert_eq!(
-            content_insets(1600., max_content_width(Place::PullRequests), 0.),
-            (0., 0.)
-        );
+    fn pull_requests_and_settings_fill_panel_while_conversation_centers() {
+        for place in [Place::PullRequests, Place::Settings] {
+            assert_eq!(
+                content_insets(1600., max_content_width(place), 0.),
+                (0., 0.)
+            );
+        }
         assert_eq!(
             content_insets(1600., max_content_width(Place::Thread(1)), 0.),
             (416., 416.)

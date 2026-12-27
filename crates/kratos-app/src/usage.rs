@@ -291,65 +291,6 @@ fn limit_row(index: usize, limit: &Limit, now: &DateTime<Local>) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use crate::motion::Presence;
-    use gpui::Hsla;
-    fn most_constrained(subscription: &Subscription) -> Option<&Limit> {
-        subscription
-            .limits
-            .iter()
-            .max_by(|a, b| a.used.total_cmp(&b.used))
-    }
-
-    fn resets_in(limit: &Limit, now: SystemTime) -> String {
-        let Some(left) = limit.resets_at.and_then(|at| at.duration_since(now).ok()) else {
-            return "now".to_owned();
-        };
-        let minutes = left.as_secs() / 60;
-        match (minutes / 1440, minutes / 60 % 24, minutes % 60) {
-            (0, 0, minutes) => format!("{minutes}m"),
-            (0, hours, minutes) => format!("{hours}h {minutes}m"),
-            (days, _, _) => format!("{days}d"),
-        }
-    }
-
-    pub(crate) struct UsageStack {
-        open: bool,
-        fan_transition: Presence,
-    }
-
-    impl Default for UsageStack {
-        fn default() -> Self {
-            Self {
-                open: false,
-                fan_transition: Presence::new(false),
-            }
-        }
-    }
-
-    fn usage_color(used: f32) -> Hsla {
-        const GREEN_HUE: f32 = 130. / 360.;
-        gpui::hsla(GREEN_HUE * (1. - used.clamp(0., 1.)), 0.55, 0.6, 1.)
-    }
-
-    #[test]
-    fn usage_color_runs_from_green_to_red() {
-        assert!((usage_color(0.).h * 360. - 130.).abs() < 0.01);
-        assert_eq!(usage_color(1.).h, 0.);
-        assert!(usage_color(0.3).h > usage_color(0.6).h);
-        assert_eq!(usage_color(1.5), usage_color(1.));
-    }
-
-    #[test]
-    fn usage_stack_starts_closed_and_tracks_hover_fan_state() {
-        let mut stack = UsageStack::default();
-        assert!(!stack.open);
-        assert!(!stack.fan_transition.is_visible());
-        stack.fan_transition.set_visible(true);
-        assert!(stack.fan_transition.is_visible());
-        stack.fan_transition.set_visible(false);
-        assert!(!stack.fan_transition.is_visible());
-    }
-
     use super::*;
 
     #[test]
@@ -408,20 +349,7 @@ mod tests {
                 (Provider::Claude, "Pro", vec![("5-hour", 9), ("Weekly", 99)]),
             ]
         );
-        let tightest = most_constrained(&shown[1]).unwrap();
-        assert_eq!(tightest.period, "Weekly");
-        assert_eq!(tightest.left_percent(), 1);
-        let resets = shown[0].limits[0].resets_at.unwrap();
-        let day = std::time::Duration::from_secs(86_400);
-        assert_eq!(resets_in(&shown[0].limits[0], resets - day * 3), "3d");
-        assert_eq!(
-            resets_in(
-                &shown[0].limits[0],
-                resets - std::time::Duration::from_secs(5_400)
-            ),
-            "1h 30m"
-        );
-        assert_eq!(resets_in(&shown[1].limits[0], resets), "now");
+        assert_eq!(shown[1].limits[1].left_percent(), 1);
     }
 
     #[test]

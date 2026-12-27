@@ -5,6 +5,7 @@ use kratos_protocol::{ProjectTests, RunTestsWhen};
 use super::Shell;
 use crate::{
     projects::ProjectChange,
+    settings_page::Section,
     threads::{Place, ThreadId},
     ui,
 };
@@ -26,6 +27,7 @@ pub(super) fn command_input(window: &mut Window, cx: &mut Context<Shell>) -> Ent
 
 impl Shell {
     pub(super) fn show_projects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_section(Section::Projects);
         self.navigate_to(Place::Settings, window, cx);
     }
 

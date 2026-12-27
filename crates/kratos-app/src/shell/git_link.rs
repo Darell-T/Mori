@@ -60,7 +60,8 @@ impl Shell {
     ) {
         let is_following = self.place() == Place::Thread(id)
             && self.panes.dock.is_panel_open()
-            && self.panes.panel.follows_agent();
+            && self.panes.panel.follows_agent()
+            && !self.is_showing_helpers();
         if !is_following {
             return;
         }
@@ -100,7 +101,7 @@ impl Shell {
 }
 
 #[cfg(test)]
-pub(in crate::shell) mod tests {
+mod tests {
     use std::fs;
 
     use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
@@ -110,27 +111,14 @@ pub(in crate::shell) mod tests {
 
     use super::*;
     use crate::{
-        cli::run,
         live::sample_event,
-        shell::long_thread::{open_threads, settle},
+        shell::{
+            long_thread::{open_threads, settle},
+            session_card::tests::repo_on,
+        },
         side_panel::Views,
         threads::{ProjectPlace, WorkspaceTarget},
     };
-
-    pub(in crate::shell) fn repo_on(branch: &str) -> tempfile::TempDir {
-        let folder = tempfile::tempdir().expect("a temp folder");
-        for args in [
-            &["init", "--quiet", "--initial-branch=main"][..],
-            &["config", "user.name", "Test"],
-            &["config", "user.email", "test@example.com"],
-            &["config", "commit.gpgsign", "false"],
-            &["commit", "--quiet", "--allow-empty", "--message", "first"],
-            &["switch", "--quiet", "--create", branch],
-        ] {
-            run("git", folder.path(), args).expect("git runs");
-        }
-        folder
-    }
 
     fn in_repo<'a>(
         folder: &tempfile::TempDir,

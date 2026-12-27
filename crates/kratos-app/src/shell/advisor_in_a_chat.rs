@@ -16,6 +16,7 @@ use crate::{
     engine::{Started, fake::FakeEngine},
     helpers::{Talk, TalkKind},
     live::Part,
+    settings_page::Section,
     threads::{Entry, Place, ProjectPlace},
 };
 
@@ -281,6 +282,7 @@ fn its_settings_are_saved(cx: &mut TestAppContext) {
     engine.answer(SETTINGS, 200, &json!(turned_on));
     shell.update_in(cx, |shell, window, cx| {
         shell.show_helper_models(Ok(kratos_protocol::HelperModels::default()));
+        shell.settings.section = Section::Agents;
         shell.navigate_to(Place::Settings, window, cx);
     });
     shows_settings(&shell, AdvisorSettings::default(), cx);

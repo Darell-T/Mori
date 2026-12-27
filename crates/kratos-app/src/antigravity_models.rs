@@ -1,14 +1,11 @@
 use std::{
-    env, fs, io,
+    fs, io,
     path::{Path, PathBuf},
-    process::{Child, Stdio},
     sync::{PoisonError, RwLock},
-    thread,
-    time::{Duration, Instant},
 };
 
 use crate::{
-    cli,
+    agent_check,
     effort::Effort,
     provider::{Model, Provider},
 };
@@ -28,58 +25,6 @@ const EFFORT_ENDINGS: [(&str, &str, Effort); 4] = [
     ("-high", " (High)", Effort::High),
     ("-xhigh", " (XHigh)", Effort::ExtraHigh),
 ];
-
-const ANSWER_WITHIN: Duration = Duration::from_secs(10);
-const LOOK_AGAIN: Duration = Duration::from_millis(25);
-
-pub(crate) fn said_by(program: &Path, args: &[&str]) -> io::Result<String> {
-    match answer(program, args, ANSWER_WITHIN)? {
-        Answer::Succeeded(words) => Ok(words),
-        Answer::Refused(words) => Err(io::Error::other(words)),
-        Answer::Late => Err(io::ErrorKind::TimedOut.into()),
-    }
-}
-
-enum Answer {
-    Succeeded(String),
-    Refused(String),
-    Late,
-}
-
-fn answer(program: &Path, args: &[&str], within: Duration) -> io::Result<Answer> {
-    let mut child = cli::command(program)
-        .args(args)
-        .current_dir(env::temp_dir())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    if !ends_within(&mut child, within)? {
-        child.kill()?;
-        child.wait()?;
-        return Ok(Answer::Late);
-    }
-    let said = child.wait_with_output()?;
-    if said.status.success() {
-        return Ok(Answer::Succeeded(
-            String::from_utf8_lossy(&said.stdout).into_owned(),
-        ));
-    }
-    let mut words = String::from_utf8_lossy(&[said.stdout, said.stderr].concat()).into_owned();
-    words.retain(|letter| !letter.is_whitespace());
-    Ok(Answer::Refused(words))
-}
-
-fn ends_within(child: &mut Child, limit: Duration) -> io::Result<bool> {
-    let deadline = Instant::now() + limit;
-    while child.try_wait()?.is_none() {
-        if Instant::now() >= deadline {
-            return Ok(false);
-        }
-        thread::sleep(LOOK_AGAIN);
-    }
-    Ok(true)
-}
 
 static LISTED: RwLock<&[Model]> = RwLock::new(&[]);
 
@@ -117,7 +62,7 @@ pub(crate) fn unlisted(engine_name: &str, effort: Option<Effort>) -> Model {
 }
 
 pub(crate) fn refresh(program: &Path, cache: Option<&Path>) -> io::Result<()> {
-    let answer = said_by(program, &["models"])?;
+    let answer = agent_check::said_by(program, &["models"])?;
     if list(&answer)
         && let Some(cache) = cache
         && let Err(error) = crate::saved::write_atomic(cache, answer)

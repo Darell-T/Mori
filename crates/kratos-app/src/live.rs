@@ -232,18 +232,6 @@ pub(crate) fn context_used(followed: &Followed) -> Option<ContextSize> {
     ContextSize::of(usage)
 }
 
-pub(crate) struct Live {
-    pub(crate) steps: HashMap<String, StepFacts>,
-    pub(crate) started: Instant,
-    pub(crate) clock: WorkClock,
-    pub(crate) moment: Moment,
-    pub(crate) turn: Option<TurnId>,
-    pub(crate) parts: Vec<Part>,
-    pub(crate) todos: Arc<[Todo]>,
-    pub(crate) end: Option<End>,
-    tests: Box<AgentsTests>,
-}
-
 pub(crate) fn edited_file(followed: &Followed) -> Option<&str> {
     let Followed::Event(event) = followed else {
         return None;
@@ -301,15 +289,27 @@ pub(crate) fn plan_as_reply(followed: Followed) -> Followed {
     }
 }
 
+pub(crate) struct Live {
+    pub(crate) started: Instant,
+    pub(crate) clock: WorkClock,
+    pub(crate) turn: Option<TurnId>,
+    pub(crate) moment: Moment,
+    pub(crate) parts: Vec<Part>,
+    pub(crate) steps: HashMap<String, StepFacts>,
+    pub(crate) todos: Arc<[Todo]>,
+    pub(crate) end: Option<End>,
+    tests: Box<AgentsTests>,
+}
+
 impl Live {
     pub(crate) fn new() -> Self {
         Self {
-            steps: HashMap::new(),
             started: Instant::now(),
             clock: WorkClock::default(),
-            moment: Moment::Starting,
             turn: None,
+            moment: Moment::Starting,
             parts: Vec::new(),
+            steps: HashMap::new(),
             todos: Arc::default(),
             end: None,
             tests: Box::default(),
@@ -344,56 +344,6 @@ impl Live {
                 changed
             }
         }
-    }
-
-    pub(crate) fn fail(&mut self, trouble: Trouble) {
-        self.report(trouble);
-        self.end = Some(End::Failed);
-    }
-
-    pub(crate) fn not_sent(&mut self, trouble: Trouble) {
-        self.report(trouble);
-        self.end = Some(End::NotSent);
-    }
-
-    pub(crate) fn report(&mut self, trouble: Trouble) {
-        let is_known = self.parts.iter().any(|part| match part {
-            Part::Trouble(known) => *known == trouble,
-            Part::Compacted(CompactEnd::Failed(reason)) => {
-                !reason.is_empty() && *reason == trouble.said
-            }
-            _ => false,
-        });
-        if !is_known {
-            self.parts.push(Part::Trouble(trouble));
-        }
-    }
-
-    pub(crate) fn compact_ended(&mut self, end: CompactEnd) {
-        if let CompactEnd::Failed(reason) = &end {
-            self.parts
-                .retain(|part| !matches!(part, Part::Trouble(known) if known.said == *reason));
-        }
-        self.parts.push(Part::Compacted(end));
-        if matches!(self.moment, Moment::Compacting | Moment::Starting) {
-            self.moment = Moment::Thinking { heading: None };
-        }
-    }
-
-    pub(crate) fn failed_to_compact(&self, reason: &SharedString) -> bool {
-        self.end.is_some()
-            && self
-                .parts
-                .iter()
-                .all(|part| matches!(part, Part::Trouble(known) if known.said == *reason))
-    }
-
-    pub(crate) fn only_compacted(&self) -> bool {
-        !self.parts.is_empty()
-            && self
-                .parts
-                .iter()
-                .all(|part| matches!(part, Part::Compacted(_)))
     }
 
     fn note_step(&mut self, followed: &Followed) {
@@ -586,6 +536,56 @@ impl Live {
         });
     }
 
+    pub(crate) fn fail(&mut self, trouble: Trouble) {
+        self.report(trouble);
+        self.end = Some(End::Failed);
+    }
+
+    pub(crate) fn not_sent(&mut self, trouble: Trouble) {
+        self.report(trouble);
+        self.end = Some(End::NotSent);
+    }
+
+    pub(crate) fn report(&mut self, trouble: Trouble) {
+        let is_known = self.parts.iter().any(|part| match part {
+            Part::Trouble(known) => *known == trouble,
+            Part::Compacted(CompactEnd::Failed(reason)) => {
+                !reason.is_empty() && *reason == trouble.said
+            }
+            _ => false,
+        });
+        if !is_known {
+            self.parts.push(Part::Trouble(trouble));
+        }
+    }
+
+    pub(crate) fn compact_ended(&mut self, end: CompactEnd) {
+        if let CompactEnd::Failed(reason) = &end {
+            self.parts
+                .retain(|part| !matches!(part, Part::Trouble(known) if known.said == *reason));
+        }
+        self.parts.push(Part::Compacted(end));
+        if matches!(self.moment, Moment::Compacting | Moment::Starting) {
+            self.moment = Moment::Thinking { heading: None };
+        }
+    }
+
+    pub(crate) fn failed_to_compact(&self, reason: &SharedString) -> bool {
+        self.end.is_some()
+            && self
+                .parts
+                .iter()
+                .all(|part| matches!(part, Part::Trouble(known) if known.said == *reason))
+    }
+
+    pub(crate) fn only_compacted(&self) -> bool {
+        !self.parts.is_empty()
+            && self
+                .parts
+                .iter()
+                .all(|part| matches!(part, Part::Compacted(_)))
+    }
+
     pub(crate) fn waiting(&self) -> bool {
         self.parts
             .iter()
@@ -688,6 +688,10 @@ impl Live {
                 };
                 true
             }
+            LiveUpdate::OutputDelta { item_id, delta, .. } => {
+                self.tests.output_grew(&item_id, &delta);
+                self.output_grew(&item_id, &delta)
+            }
             LiveUpdate::Todos { todos, .. } => {
                 self.todos = todos.into();
                 true
@@ -696,11 +700,11 @@ impl Live {
                 self.moment = Moment::Compacting;
                 true
             }
-            LiveUpdate::OutputDelta { item_id, delta, .. } => {
-                self.tests.output_grew(&item_id, &delta);
-                self.output_grew(&item_id, &delta)
-            }
-            _ => false,
+            LiveUpdate::Context { .. }
+            | LiveUpdate::Waiting { .. }
+            | LiveUpdate::TestsStarted { .. }
+            | LiveUpdate::TestOutput { .. }
+            | LiveUpdate::TestsEnded { .. } => false,
         }
     }
 
@@ -943,6 +947,39 @@ impl Live {
     }
 }
 
+fn step_state(status: ItemStatus, finished: bool) -> StepState {
+    match status {
+        ItemStatus::InProgress if finished => StepState::Done,
+        status => status.into(),
+    }
+}
+
+pub(crate) const KEPT_OUTPUT: usize = 16 * 1024;
+const ANNOUNCED: &str = "tool_use:";
+
+enum StepMove {
+    Began(String),
+    Ended(String),
+}
+
+fn moment_of(item: &AgentItem, finished: bool) -> Option<StepMove> {
+    let (id, is_over) = match item {
+        AgentItem::Command { id, .. } | AgentItem::FileChanges { id, .. } => (id, finished),
+        AgentItem::Other {
+            id, provider_type, ..
+        } => (id, finished && !provider_type.starts_with(ANNOUNCED)),
+        AgentItem::Message { .. } | AgentItem::Plan { .. } | AgentItem::Report { .. } => {
+            return None;
+        }
+    };
+    let moves = if is_over {
+        StepMove::Ended
+    } else {
+        StepMove::Began
+    };
+    Some(moves(id.clone()))
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum WorkClock {
     #[default]
@@ -1016,39 +1053,16 @@ impl WorkClock {
     }
 }
 
-fn step_state(status: ItemStatus, finished: bool) -> StepState {
-    match status {
-        ItemStatus::InProgress if finished => StepState::Done,
-        status => status.into(),
+impl Part {
+    pub(crate) fn step_id(&self) -> Option<&str> {
+        match self {
+            Self::Command { id, .. } | Self::Changes { id, .. } | Self::Used { id, .. } => Some(id),
+            _ => None,
+        }
     }
 }
 
-const ANNOUNCED: &str = "tool_use:";
-
-enum StepMove {
-    Began(String),
-    Ended(String),
-}
-
-fn moment_of(item: &AgentItem, finished: bool) -> Option<StepMove> {
-    let (id, is_over) = match item {
-        AgentItem::Command { id, .. } | AgentItem::FileChanges { id, .. } => (id, finished),
-        AgentItem::Other {
-            id, provider_type, ..
-        } => (id, finished && !provider_type.starts_with(ANNOUNCED)),
-        AgentItem::Message { .. } | AgentItem::Plan { .. } | AgentItem::Report { .. } => {
-            return None;
-        }
-    };
-    let moves = if is_over {
-        StepMove::Ended
-    } else {
-        StepMove::Began
-    };
-    Some(moves(id.clone()))
-}
-
-pub(crate) fn part_id(part: &Part) -> Option<&str> {
+fn part_id(part: &Part) -> Option<&str> {
     match part {
         Part::Reply { id, .. }
         | Part::Command { id, .. }
@@ -1064,7 +1078,6 @@ pub(crate) fn part_id(part: &Part) -> Option<&str> {
     }
 }
 
-pub(crate) const KEPT_OUTPUT: usize = 16 * 1024;
 fn paused(reason: PauseReason) -> Trouble {
     match reason {
         PauseReason::TurnFailed { error, .. }
@@ -1101,15 +1114,6 @@ mod tests {
         TurnId::new("turn-1".into())
     }
 
-    fn event(body: ThreadEventBody) -> Followed {
-        Followed::Event(kratos_protocol::ThreadEvent {
-            thread_id: kratos_protocol::ThreadId::new("t".into()),
-            seq: kratos_protocol::Seq::new(1),
-            at: kratos_protocol::Timestamp::now().expect("the clock reads"),
-            event: body,
-        })
-    }
-
     #[test]
     fn a_pause_for_the_usage_limit_says_what_happens_next() {
         let limit = paused(PauseReason::UsageLimit {
@@ -1139,7 +1143,7 @@ mod tests {
             turn_id: turn(),
             usage: usage(50_000, Some(200_000)),
         });
-        let after = event(ThreadEventBody::TurnCompleted {
+        let after = sample_event(ThreadEventBody::TurnCompleted {
             turn_id: turn(),
             outcome: TurnOutcome::Completed,
             changes: kratos_protocol::TurnChanges::default(),
@@ -1180,13 +1184,13 @@ mod tests {
         assert!(live.apply(delta("m1", "The side")));
         assert!(live.apply(delta("m1", "bar shrinks")));
         assert_eq!(texts(&live), ["The sidebar shrinks"]);
-        live.apply(event(ThreadEventBody::ItemCompleted {
-            reason: None,
+        live.apply(sample_event(ThreadEventBody::ItemCompleted {
             turn_id: turn(),
             item: AgentItem::Message {
                 id: "m1".into(),
                 text: "The sidebar shrinks now.".into(),
             },
+            reason: None,
         }));
         assert_eq!(
             texts(&live),
@@ -1218,11 +1222,11 @@ mod tests {
     #[test]
     fn a_request_waits_until_decided_and_the_turn_ends_once() {
         let mut live = Live::new();
-        live.apply(event(ThreadEventBody::ApprovalRequested {
+        live.apply(sample_event(ThreadEventBody::ApprovalRequested {
             approval: kratos_protocol::Approval {
-                item_id: None,
                 id: ApprovalId::new("a1".into()),
                 turn_id: turn(),
+                item_id: None,
                 request: ApprovalRequest::Command {
                     command: "cargo test".into(),
                     cwd: None,
@@ -1233,12 +1237,12 @@ mod tests {
             },
         }));
         assert!(live.waiting());
-        live.apply(event(ThreadEventBody::ApprovalDecided {
+        live.apply(sample_event(ThreadEventBody::ApprovalDecided {
             approval_id: ApprovalId::new("a1".into()),
             decision: ApprovalDecision::Accept,
         }));
         assert!(!live.waiting());
-        live.apply(event(ThreadEventBody::TurnCompleted {
+        live.apply(sample_event(ThreadEventBody::TurnCompleted {
             turn_id: turn(),
             outcome: TurnOutcome::Completed,
             changes: kratos_protocol::TurnChanges::default(),
@@ -1254,17 +1258,17 @@ mod tests {
     #[test]
     fn usage_limit_pause_stays_resumable_and_thread_resumed_allows_continuation() {
         let mut live = Live::new();
-        assert!(live.apply(event(ThreadEventBody::ThreadPaused {
+        assert!(live.apply(sample_event(ThreadEventBody::ThreadPaused {
             reason: PauseReason::UsageLimit {
                 turn_id: turn(),
                 resets_at: None,
             },
         })));
         assert_eq!(live.end, None);
-        assert!(live.apply(event(ThreadEventBody::ThreadResumed)));
+        assert!(live.apply(sample_event(ThreadEventBody::ThreadResumed)));
         assert!(live.apply(delta("m1", "After reset")));
         assert_eq!(texts(&live), ["After reset"]);
-        assert!(live.apply(event(ThreadEventBody::TurnCompleted {
+        assert!(live.apply(sample_event(ThreadEventBody::TurnCompleted {
             turn_id: turn(),
             outcome: TurnOutcome::Completed,
             changes: kratos_protocol::TurnChanges::default(),
@@ -1272,6 +1276,7 @@ mod tests {
         })));
         assert_eq!(live.end, Some(End::Done));
     }
+
     #[test]
     fn time_spent_waiting_for_you_is_not_work() {
         let start = SystemTime::UNIX_EPOCH;

@@ -3,11 +3,11 @@ use std::{rc::Rc, time::Duration};
 use gpui::{
     AnyElement, App, AppContext, ClipboardItem, Context, Div, ElementId, Entity, Focusable,
     InteractiveElement, IntoElement, ParentElement, Rgba, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    StatefulInteractiveElement, Styled, Window, div, px, rgb,
 };
 use gpui_base::input::{InputEvent, TextareaState};
 
-use super::{CopyFeedback, Shell, live_link::Runner};
+use super::{CopyFeedback, Shell, connecting::ModelPick, live_link::Runner};
 use crate::{
     access::Access,
     agent::{self, Act, Answer, Turn},
@@ -219,7 +219,8 @@ impl Shell {
         else {
             return false;
         };
-        let passages = crate::thread_view::passages(thread, &self.panes.file_links);
+        let passages =
+            crate::thread_view::passages(thread, &self.panes.file_links, &self.panes.folder);
         let copied = thread.selection.copied_from(&passages);
         cx.write_to_clipboard(ClipboardItem::new_string(copied));
         true
@@ -337,6 +338,9 @@ impl Shell {
                 &mut thread.defaults
             }
             Place::Home | Place::Settings | Place::PullRequests | Place::PullRequest(_) => {
+                if matches!(choice, Choice::Model(_)) {
+                    self.model_pick = ModelPick::Yours;
+                }
                 &mut self.defaults
             }
         };
@@ -370,7 +374,7 @@ impl Shell {
 
     fn picked_color(&self) -> Rgba {
         let defaults = self.current().map_or(self.defaults, |chat| chat.defaults);
-        self.appearance.agent_colors.rgb(defaults.model.maker)
+        rgb(defaults.model.maker.color())
     }
 
     pub(super) fn sync_blocks(&self, cx: &mut Context<Self>) {
@@ -647,7 +651,7 @@ fn banner_row() -> Div {
         .text_color(theme::text_muted())
 }
 
-fn banner_button(id: impl Into<ElementId>, label: &'static str) -> Stateful<Div> {
+pub(super) fn banner_button(id: impl Into<ElementId>, label: &'static str) -> Stateful<Div> {
     div()
         .id(id)
         .h(px(26.))

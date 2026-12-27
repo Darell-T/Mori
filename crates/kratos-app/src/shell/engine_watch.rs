@@ -34,7 +34,6 @@ impl Shell {
         if cfg!(test) {
             return;
         }
-        self.list_antigravity_models(cx);
         let cache = self
             .persistence
             .as_ref()
@@ -128,8 +127,8 @@ impl Shell {
 
     pub(super) fn show_tool_rules(&mut self, rules: Result<Vec<SavedToolRule>, ClientError>) {
         match rules {
-            Ok(saved) => self.tool_rules = ToolRuleList::Loaded(saved),
-            Err(error) => self.tool_rules.fail(&error.to_string()),
+            Ok(saved) => self.settings.tool_rules = ToolRuleList::Loaded(saved),
+            Err(error) => self.settings.tool_rules.fail(&error.to_string()),
         }
     }
 }

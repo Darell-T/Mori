@@ -1,5 +1,10 @@
-use std::rc::Rc;
+use std::{path::Path, rc::Rc};
 
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    AnyElement, App, Div, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, px,
+};
 use kratos_protocol::AdviceWeight;
 
 use crate::{
@@ -25,16 +30,12 @@ use crate::{
     ui::WindowAction,
     viewer::Pictures,
 };
-use gpui::prelude::FluentBuilder as _;
-use gpui::{
-    AnyElement, App, Div, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, StyledImage as _, Window, div, px,
-};
+
+const SENT_PICTURE: (f32, f32) = (176., 98.);
 const WIDTH: f32 = 720.;
 const BUBBLE_WIDTH: f32 = 520.;
 const BUBBLE_RADIUS: f32 = 16.;
 const BUBBLE_TEXT: f32 = 14.;
-const SENT_PICTURE: (f32, f32) = (176., 98.);
 const JUMP_BUTTON: f32 = 32.;
 const TITLE_LENGTH: usize = 40;
 
@@ -166,6 +167,7 @@ pub(crate) fn thread(
         .child(transcript_view)
         .child(composer_place(composer))
 }
+
 fn proof_under(
     thread: &Thread,
     turn: &Turn,
@@ -228,6 +230,19 @@ fn above_chat(find_bar: AnyElement) -> impl IntoElement {
         )
 }
 
+pub(crate) fn passages(thread: &Thread, files: &ProjectFileLinks, folder: &Path) -> Vec<Passage> {
+    thread
+        .entries
+        .iter()
+        .enumerate()
+        .flat_map(|(index, entry)| match entry {
+            Entry::You { text, .. } => markdown::typed_words(text, (index, 0), files),
+            Entry::Agent(turn) => turn.passages(index, files, folder),
+            Entry::TookOver(_) => Vec::new(),
+        })
+        .collect()
+}
+
 pub(crate) fn composer_place(composer: AnyElement) -> impl IntoElement {
     div()
         .flex()
@@ -280,19 +295,6 @@ fn jump_button(jump_to_newest: WindowAction) -> impl IntoElement {
                 .on_click(move |_, window, cx| jump_to_newest(window, cx))
                 .child(Icon::ARROW_DOWN.render(15., theme::text_soft())),
         )
-}
-
-pub(crate) fn passages(thread: &Thread, files: &ProjectFileLinks) -> Vec<Passage> {
-    thread
-        .entries
-        .iter()
-        .enumerate()
-        .flat_map(|(index, entry)| match entry {
-            Entry::You { text, .. } => markdown::typed_words(text, (index, 0), files),
-            Entry::Agent(turn) => turn.passages(index, files),
-            Entry::TookOver(_) => Vec::new(),
-        })
-        .collect()
 }
 
 fn bubble(
@@ -424,22 +426,6 @@ fn your_words(
         .children(words)
 }
 
-fn sent_file(name: &SharedString) -> AnyElement {
-    div()
-        .h(px(26.))
-        .px(px(8.))
-        .flex()
-        .items_center()
-        .gap(px(6.))
-        .rounded(px(8.))
-        .bg(theme::on_glass())
-        .text_size(px(12.))
-        .text_color(theme::text_soft())
-        .child(attached::icon(&attached::label(name)).render(13.))
-        .child(attached::label(name))
-        .into_any_element()
-}
-
 fn sent_picture(
     file: &SharedString,
     ((entry, part), index): ((usize, usize), usize),
@@ -456,11 +442,26 @@ fn sent_picture(
             picture::preview(file)
                 .w(px(SENT_PICTURE.0))
                 .h(px(SENT_PICTURE.1))
-                .object_fit(gpui::ObjectFit::Cover)
                 .rounded(px(12.))
                 .border_1()
                 .border_color(theme::ink(0.1)),
         )
+        .into_any_element()
+}
+
+fn sent_file(name: &SharedString) -> AnyElement {
+    div()
+        .h(px(26.))
+        .px(px(8.))
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .rounded(px(8.))
+        .bg(theme::on_glass())
+        .text_size(px(12.))
+        .text_color(theme::text_soft())
+        .child(attached::icon(&attached::label(name)).render(13.))
+        .child(attached::label(name))
         .into_any_element()
 }
 

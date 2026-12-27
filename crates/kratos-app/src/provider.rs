@@ -1,4 +1,4 @@
-use gpui::{AnyElement, IntoElement as _, Rgba, Transformation, radians, rgb};
+use gpui::{AnyElement, IntoElement as _, Rgba, Transformation, radians};
 
 use serde::{Deserialize, Serialize};
 
@@ -100,33 +100,6 @@ impl Provider {
         }
     }
 }
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct AgentColors([u32; Provider::ALL.len()]);
-
-impl Default for AgentColors {
-    fn default() -> Self {
-        Self(Provider::ALL.map(Provider::color))
-    }
-}
-
-impl AgentColors {
-    pub(crate) fn get(self, provider: Provider) -> u32 {
-        self.0[provider as usize]
-    }
-
-    pub(crate) fn rgb(self, provider: Provider) -> Rgba {
-        rgb(self.get(provider))
-    }
-
-    pub(crate) fn set(&mut self, provider: Provider, color: u32) {
-        self.0[provider as usize] = color;
-    }
-}
-
-pub(crate) const SWATCHES: [u32; 8] = [
-    0xD97757, 0x19C37D, 0xA99CF2, 0x5FC4D9, 0xE07A9A, 0x6C9BF2, 0xA6D26A, 0xE8E4DC,
-];
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Model {

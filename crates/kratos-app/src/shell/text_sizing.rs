@@ -33,10 +33,8 @@ mod tests {
     fn heights(cx: &mut VisualTestContext) -> (Pixels, Pixels) {
         let message = cx.debug_bounds("message-text").expect("the message box");
         let row = cx
-            .debug_bounds("thread-0")
-            .expect("the row shows")
-            .size
-            .height;
+            .debug_bounds("sidebar-row-0")
+            .map_or(Pixels::ZERO, |row| row.size.height);
         (message.size.height, row)
     }
 

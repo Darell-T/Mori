@@ -69,7 +69,7 @@ impl Shell {
 
     fn passages_in(&self, chat: ThreadId) -> Vec<Passage> {
         self.thread(chat).map_or_else(Vec::new, |thread| {
-            crate::thread_view::passages(thread, &self.panes.file_links)
+            crate::thread_view::passages(thread, &self.panes.file_links, &self.panes.folder)
         })
     }
 
@@ -93,8 +93,7 @@ impl Shell {
     ) {
         if action == FindAction::Close {
             self.close_find();
-            self.active_input()
-                .update(cx, |state, cx| state.focus(window, cx));
+            self.focus_typing(window, cx);
             cx.notify();
             return;
         }

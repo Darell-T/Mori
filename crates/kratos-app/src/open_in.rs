@@ -48,7 +48,6 @@ impl OpenIn {
         }
     }
 
-    #[expect(dead_code, reason = "session card wires folder open-in next")]
     pub(crate) fn named(folder: PathBuf) -> Self {
         Self {
             target: Target::Folder(folder),
@@ -57,8 +56,21 @@ impl OpenIn {
         }
     }
 
+    pub(crate) fn aim_at_folder(&mut self, folder: PathBuf) {
+        self.target = Target::Folder(folder);
+    }
+
     pub(crate) fn aim(&mut self, path: PathBuf, line: u32) {
         self.target = Target::Line(path, line);
+    }
+
+    pub(crate) fn is_menu_open(&self) -> bool {
+        self.open
+    }
+
+    #[cfg(test)]
+    pub(crate) fn offer(&mut self, editors: Vec<Editor>) {
+        self.editors = editors;
     }
 
     fn launch(&self, editor: Editor, cx: &App) {

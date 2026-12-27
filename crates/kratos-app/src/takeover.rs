@@ -1,13 +1,13 @@
 use gpui::{
-    AnyElement, App, Div, ElementId, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
-    Window, div, px,
+    AnyElement, App, Div, ElementId, InteractiveElement as _, IntoElement, ParentElement as _,
+    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use kratos_protocol::{Provider as EngineProvider, RequiredText};
 
 use crate::{
     engine,
     frost::{drop_shadow, floating_card},
+    notifications::pill_words,
     provider::{Model, Provider},
     theme,
 };
@@ -99,33 +99,6 @@ pub(crate) fn next_agent_pill(
     let mark = maker.logo(14.).into_any_element();
     let words = pill_words(mark, next.model.name.into(), next.when);
     above_message_box(words.pr(px(4.)).child(button))
-}
-
-fn pill_words(mark: AnyElement, strong: SharedString, rest: SharedString) -> Div {
-    let words = div()
-        .min_w_0()
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme::text())
-                .child(strong),
-        )
-        .children(
-            (!rest.is_empty())
-                .then(|| div().flex_none().text_color(theme::text_soft()).child(rest)),
-        );
-    div()
-        .min_w_0()
-        .flex()
-        .items_center()
-        .gap(px(9.))
-        .child(mark)
-        .child(words)
 }
 
 pub(crate) fn pill_button(id: impl Into<ElementId>, label: SharedString) -> Stateful<Div> {

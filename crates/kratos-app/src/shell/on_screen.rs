@@ -6,6 +6,7 @@ use super::{ProjectFiles, Shell};
 use crate::{
     advisor::Switched,
     file_link::ProjectFileLinks,
+    settings_page::Section,
     threads::{Place, ThreadId, WorkspaceTarget},
     tree::FileTree,
 };
@@ -25,13 +26,15 @@ impl Shell {
         self.close_find();
         self.panes.dock.leave_helpers();
         self.settle_side_chat(window, cx);
+        if let Place::Thread(id) = place {
+            self.notices.forget(id);
+        }
         if let Some(thread) = self.current_mut() {
             thread.arrive();
             let draft = thread.draft.text.clone();
             self.reply
                 .update(cx, |reply, cx| reply.set_value(draft, window, cx));
         }
-        self.sync_panes_folder(window, cx);
         self.read_what_is_new(window, cx);
     }
 
@@ -41,7 +44,7 @@ impl Shell {
             self.ask_about_reviews(id, cx);
             self.ask_about_advisor(id, cx);
         }
-        if self.place() == Place::Settings {
+        if self.place() == Place::Settings && self.settings.section == Section::Projects {
             self.load_projects(window, cx);
         }
     }
@@ -119,6 +122,9 @@ impl Shell {
         self.panes
             .terminal
             .update(cx, |terminal, cx| terminal.set_folder(folder.clone(), cx));
+        self.panes
+            .open_folder_in
+            .update(cx, |open_in, _| open_in.aim_at_folder(folder.clone()));
         self.panes.file_links = ProjectFileLinks::new(folder.clone());
         self.panes.folder = folder;
         self.find_skills(cx);
