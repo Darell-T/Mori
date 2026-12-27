@@ -245,7 +245,7 @@ impl UpdateBanner {
                 .border_1()
                 .border_color(theme::ink(0.1))
                 .bg(theme::floating())
-                .child(provider.mark().render(12., provider.tint()))
+                .child(provider.logo(12.))
         });
         let badges_width = (BADGE_SIZE - BADGE_OVERLAP) * count as f32 + BADGE_OVERLAP + 8.;
         let chevron = Icon::CHEVRON_DOWN
@@ -379,7 +379,7 @@ fn render_row(index: usize, entry: &UpdateEntry, cx: &mut Context<UpdateBanner>)
         .when(index > 0, |row| {
             row.border_t_1().border_color(theme::divider())
         })
-        .child(provider.mark().render(18., provider.tint()))
+        .child(provider.logo(18.))
         .child(
             div()
                 .flex_1()

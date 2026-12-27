@@ -1,23 +1,21 @@
-mod math;
-
 use std::time::Instant;
 
-use gpui::{Bounds, Hsla, Pixels, Point, Rgba, Window, fill, point, px, rgb, size};
+use gpui::{
+    BorderStyle, Bounds, PathBuilder, Pixels, Rgba, Window, fill, linear_color_stop,
+    linear_gradient, point, px, quad, rgb, size,
+};
 
 use crate::{provider::Model, theme};
 
-pub(crate) const METER_HEIGHT: f32 = 28.;
-const DOT: f32 = 2.;
-const TRACK: f32 = 14.;
-const EDGE: f32 = BLOCK_WIDTH / 2. + 1.5;
-const BLOCK_WIDTH: f32 = 9.;
-const BAR_WIDTH: f32 = 3.;
-const CARET_HEIGHT: f32 = 20.;
-const GRIP_CHANGE: f32 = 0.14;
-const ULTRA_GAP: f32 = 0.4;
+pub(crate) const METER_HEIGHT: f32 = 24.;
+const STOP_INSET: f32 = 14.;
+const STOP_DOT: f32 = 3.;
+const STRANDS: usize = 7;
+const STRAND_STEP: f32 = 4.;
+const STRAND_SWING: f32 = 6.5;
+const TOP_COLOR: u32 = 0xE8785A;
 const GLIDE: f32 = 0.22;
-pub(crate) const BAYER: [[u8; 4]; 4] =
-    [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Effort {
     Low,
@@ -95,7 +93,7 @@ impl Effort {
         if offered.contains(&self) {
             self
         } else {
-            offered[offered.len() - 1]
+            offered.last().copied().unwrap_or(self)
         }
     }
 
@@ -106,8 +104,8 @@ impl Effort {
             Self::High => 3.,
             Self::ExtraHigh => 4.,
             Self::Max => 5.,
-            Self::Ultra | Self::Ultrathink => 6. + ULTRA_GAP,
-            Self::Ultracode => 7. + ULTRA_GAP,
+            Self::Ultra | Self::Ultrathink => 6.,
+            Self::Ultracode => 7.,
         }
     }
 }
@@ -125,12 +123,21 @@ fn span(levels: &[Effort]) -> f32 {
 }
 
 pub(crate) fn at_x(meter: Bounds<Pixels>, x: Pixels, levels: &[Effort]) -> f32 {
-    let run = f32::from(meter.size.width) - EDGE * 2.;
+    let width = f32::from(meter.size.width);
     let span = span(levels);
-    if run <= 0. || span <= 1. {
+    if width <= 0. || span <= 1. {
         return 1.;
     }
-    ((f32::from(x - meter.origin.x) - EDGE) / run * (span - 1.) + 1.).clamp(1., span)
+    ((f32::from(x - meter.origin.x) + STOP_INSET) / width * span).clamp(1., span)
+}
+
+fn stop_x(at: f32, span: f32, width: f32) -> f32 {
+    width * at / span - STOP_INSET
+}
+
+fn fill_width(at: f32, span: f32, width: f32) -> f32 {
+    let into_last_step = (at - (span - 1.)).clamp(0., 1.);
+    stop_x(at, span, width) + STOP_INSET * into_last_step
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,7 +170,7 @@ impl Slot {
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Level(level) => Effort::ALL[level].name(),
-            Self::Spark => "Sparks",
+            Self::Spark => "Lines",
         }
     }
 }
@@ -194,6 +201,12 @@ impl Colors {
         let level = level.clamp(0., 3.);
         let low = (level.floor() as usize).min(2);
         mix(self.levels[low], self.levels[low + 1], level - low as f32)
+    }
+
+    fn glow(&self, at: f32) -> Rgba {
+        let extra_high = Effort::ExtraHigh.stop();
+        let beyond = (at - extra_high) / (Effort::Ultracode.stop() - extra_high);
+        theme::blend(self.tone(at - 1.), rgb(TOP_COLOR), beyond.clamp(0., 1.))
     }
 }
 
@@ -264,36 +277,9 @@ fn mix(from: u32, to: u32, amount: f32) -> Rgba {
     theme::blend(rgb(from), rgb(to), amount)
 }
 
-fn faded(color: Rgba, alpha: f32) -> Hsla {
-    Hsla::from(Rgba {
-        a: alpha.clamp(0., 1.),
-        ..color
-    })
-}
-
-fn noise(a: usize, b: usize, c: usize) -> f32 {
-    let mut hash = (a as u32).wrapping_mul(0x9E37_79B1)
-        ^ (b as u32).wrapping_mul(0x85EB_CA77)
-        ^ (c as u32).wrapping_mul(0xC2B2_AE3D);
-    hash ^= hash >> 15;
-    hash = hash.wrapping_mul(0x2C1B_3C6D);
-    hash ^= hash >> 12;
-    hash as f32 / u32::MAX as f32
-}
-
-fn inked(column: usize, row: usize, density: f32) -> bool {
-    (f32::from(BAYER[row % 4][column % 4]) + 0.5) / 16. < density
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum GlideKind {
-    Steady,
-    Landing,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum ThumbState {
-    Gliding { from: f32, to: f32, kind: GlideKind },
+    Gliding { from: f32, to: f32 },
     Held(f32),
 }
 
@@ -311,7 +297,6 @@ impl Thumb {
             state: ThumbState::Gliding {
                 from: stop,
                 to: stop,
-                kind: GlideKind::Steady,
             },
         }
     }
@@ -324,51 +309,30 @@ impl Thumb {
     }
 
     pub(crate) fn hold(&mut self, at: f32) {
-        if !matches!(self.state, ThumbState::Held(_)) {
-            self.since = Instant::now();
-        }
         self.state = ThumbState::Held(at);
     }
 
     fn at(self, now: Instant) -> f32 {
         match self.state {
             ThumbState::Held(at) => at,
-            ThumbState::Gliding { from, to, .. } => {
+            ThumbState::Gliding { from, to } => {
                 let done = (now.duration_since(self.since).as_secs_f32() / GLIDE).min(1.);
                 from + (to - from) * ease_out(done)
             }
         }
     }
 
-    fn width(self, now: Instant) -> f32 {
-        let done = ease_out((now.duration_since(self.since).as_secs_f32() / GRIP_CHANGE).min(1.));
-        match self.state {
-            ThumbState::Gliding {
-                kind: GlideKind::Steady,
-                ..
-            } => BLOCK_WIDTH,
-            ThumbState::Held(_) => BLOCK_WIDTH + (BAR_WIDTH - BLOCK_WIDTH) * done,
-            ThumbState::Gliding {
-                kind: GlideKind::Landing,
-                ..
-            } => BAR_WIDTH + (BLOCK_WIDTH - BAR_WIDTH) * done,
-        }
-    }
-
     pub(crate) fn glide_to(&mut self, effort: Effort) {
         let next = effort.stop();
-        let kind = match self.state {
-            ThumbState::Gliding { to, .. } if to == next => return,
-            ThumbState::Gliding { .. } => GlideKind::Steady,
-            ThumbState::Held(_) => GlideKind::Landing,
-        };
+        if matches!(self.state, ThumbState::Gliding { to, .. } if to == next) {
+            return;
+        }
         let now = Instant::now();
         *self = Self {
             since: now,
             state: ThumbState::Gliding {
                 from: self.at(now),
                 to: next,
-                kind,
             },
         };
     }
@@ -385,142 +349,90 @@ pub(crate) struct Meter {
     pub(crate) colors: Colors,
 }
 
-#[derive(Clone, Copy)]
-struct Stage {
-    level: f32,
-    ultra: f32,
-    code: f32,
-}
-
-impl Stage {
-    fn at(at: f32) -> Self {
-        let max = Effort::Max.stop();
-        let think = Effort::Ultrathink.stop();
-        Self {
-            level: (at - 1.).clamp(0., 4.),
-            ultra: ((at - max) / (think - max)).clamp(0., 1.),
-            code: ((at - think) / (Effort::Ultracode.stop() - think)).clamp(0., 1.),
-        }
-    }
-}
-
 pub(crate) fn paint_meter(bounds: Bounds<Pixels>, meter: &Meter, time: f32, window: &mut Window) {
-    let now = Instant::now();
-    let at = meter.thumb.at(now);
-    let stage = Stage::at(at);
-    let left = f32::from(bounds.origin.x);
+    let at = meter.thumb.at(Instant::now());
     let width = f32::from(bounds.size.width);
     let span = span(meter.levels);
-    let x_of = |stop: f32| {
-        let ratio = if span <= 1. {
-            0.
-        } else {
-            (stop - 1.) / (span - 1.)
-        };
-        left + EDGE + (width - EDGE * 2.).max(0.) * ratio
-    };
-    let track = Bounds::new(
-        point(bounds.origin.x, bounds.center().y - px(TRACK / 2.)),
-        size(bounds.size.width, px(TRACK)),
-    );
-    window.paint_quad(fill(track, theme::on_glass()).corner_radii(px(5.)));
-    if meter
-        .levels
-        .iter()
-        .any(|level| level.stop() > Effort::Max.stop())
-    {
-        let from = x_of(Effort::Max.stop() + ULTRA_GAP / 2.);
-        let stretch = Bounds::new(
-            point(px(from), track.origin.y),
-            size(track.right() - px(from), px(TRACK)),
-        );
-        let tint = faded(rgb(meter.colors.levels[3]), 0.05);
-        window.paint_quad(fill(stretch, tint).corner_radii(px(5.)));
-    }
-    let thumb = x_of(at);
-    let ink = Ink {
-        colors: meter.colors,
-        stage,
-        effort: nearest(meter.levels, at),
-        time,
-        full: x_of(Effort::Max.stop()) - left,
-    };
-    paint_fill(track, thumb, &ink, window);
-    for stop in meter.levels.iter().map(|level| x_of(level.stop())) {
-        if stop > thumb + BLOCK_WIDTH + 4. {
-            let tick = Bounds::new(
-                point(px(stop), bounds.center().y - px(3.)),
-                size(px(1.), px(6.)),
+    window.paint_quad(quad(
+        bounds,
+        bounds.size.height / 2.,
+        theme::on_glass(),
+        px(1.),
+        theme::divider(),
+        BorderStyle::default(),
+    ));
+    let filled = fill_width(at, span, width).clamp(METER_HEIGHT, width.max(METER_HEIGHT));
+    for stop in meter.levels.iter().map(|level| level.stop()) {
+        let x = stop_x(stop, span, width);
+        if x > filled + STOP_DOT * 2. {
+            let dot = Bounds::centered_at(
+                point(bounds.origin.x + px(x), bounds.center().y),
+                size(px(STOP_DOT), px(STOP_DOT)),
             );
-            window.paint_quad(fill(tick, theme::text_faint()));
+            window.paint_quad(fill(dot, theme::text_faint()).corner_radii(px(STOP_DOT / 2.)));
         }
     }
-    paint_caret(
-        point(px(thumb), bounds.center().y),
-        meter.thumb.width(now),
-        window,
-    );
+    let filled = Bounds::new(bounds.origin, size(px(filled), bounds.size.height));
+    paint_glow(filled, &meter.colors, at, time, window);
 }
 
-fn paint_caret(center: Point<Pixels>, width: f32, window: &mut Window) {
-    let caret = Bounds::new(
-        center - point(px(width / 2.), px(CARET_HEIGHT / 2.)),
-        size(px(width), px(CARET_HEIGHT)),
+fn paint_glow(bounds: Bounds<Pixels>, colors: &Colors, at: f32, time: f32, window: &mut Window) {
+    let gradient = linear_gradient(
+        90.,
+        linear_color_stop(colors.glow(at - 2.), 0.),
+        linear_color_stop(colors.glow(at), 1.),
     );
-    let outline = Bounds::new(
-        caret.origin - point(px(1.), px(1.)),
-        caret.size + size(px(2.), px(2.)),
-    );
-    window.paint_quad(fill(outline, gpui::black().opacity(0.4)).corner_radii(px(3.5)));
-    window.paint_quad(fill(caret, theme::text()).corner_radii(px(2.5)));
+    window.paint_quad(fill(bounds, gradient).corner_radii(bounds.size.height / 2.));
+    let heat = (at - 1.) / (Effort::Ultracode.stop() - 1.);
+    for index in 0..STRANDS {
+        let strand = Strand { index, heat, time };
+        let shown = (at - index as f32).clamp(0., 1.);
+        if shown > 0. {
+            strand.paint(
+                bounds,
+                theme::with_alpha(rgb(colors.spark), strand.strength() * shown),
+                window,
+            );
+        }
+    }
 }
 
-struct Ink {
-    colors: Colors,
-    stage: Stage,
-    effort: Effort,
+struct Strand {
+    index: usize,
+    heat: f32,
     time: f32,
-    full: f32,
 }
 
-impl Ink {
-    fn fill_dot(&self, x: f32, column: usize, row: usize, filled: f32) -> Rgba {
-        let Stage { level, ultra, code } = self.stage;
-        let mut color = self.colors.tone(level);
-        if noise(column, row, (self.time * 12.) as usize) < 0.06 * ultra {
-            color = rgb(self.colors.spark);
-        }
-        let packet = (0..3).any(|each| {
-            let ahead = (self.time * 0.5 + each as f32 / 3.).fract() * filled;
-            (x - ahead).abs() < 5.
-        });
-        if code > 0. && packet {
-            color = theme::blend(color, rgb(self.colors.spark), code);
-        }
-        color
+impl Strand {
+    fn is_bold(&self) -> bool {
+        self.index % 2 == 1
     }
 
-    fn density(&self, x: f32) -> f32 {
-        let ripple = (0.05 + 0.08 * self.stage.level / 4.) * (x / 9. - self.time * 3.2).sin();
-        0.15 + 0.85 * (x / self.full).min(1.) + ripple
+    fn strength(&self) -> f32 {
+        0.1 + 0.42 * self.heat * if self.is_bold() { 1. } else { 0.6 }
     }
-}
 
-fn paint_fill(track: Bounds<Pixels>, thumb: f32, ink: &Ink, window: &mut Window) {
-    const INSET: f32 = 2.;
-    let origin = track.origin + point(px(INSET), px(INSET));
-    let filled = thumb - f32::from(origin.x);
-    let rows = ((TRACK - INSET * 2.) / DOT) as usize;
-    for column in 0..(filled.max(0.) / DOT) as usize {
-        let x = column as f32 * DOT;
-        let density = ink.density(x);
-        let kept = |&row: &usize| {
-            inked(column, row, density) && !math::etched(ink.effort, column, row, ink.time)
-        };
-        for row in (0..rows).filter(kept) {
-            let at = origin + point(px(x), px(row as f32 * DOT));
-            let color = ink.fill_dot(x, column, row, filled);
-            window.paint_quad(fill(Bounds::new(at, size(px(DOT), px(DOT))), color));
+    fn sway(&self, x: f32, width: f32) -> f32 {
+        let phase = self.index as f32;
+        let wave = (x * 0.024 * (1. + phase * 0.13) - self.time * (0.5 + self.heat * 1.6)
+            + phase * 1.9)
+            .sin();
+        let swell = (x * 0.009 + phase + self.time * 0.3).cos();
+        let inside_the_round_ends = (x.min(width - x) / (METER_HEIGHT / 2.)).clamp(0., 1.);
+        STRAND_SWING * wave * swell * inside_the_round_ends
+    }
+
+    fn paint(&self, bounds: Bounds<Pixels>, color: Rgba, window: &mut Window) {
+        let width = f32::from(bounds.size.width);
+        let middle = point(bounds.origin.x, bounds.center().y);
+        let mut line = PathBuilder::stroke(px(if self.is_bold() { 1.3 } else { 0.8 }));
+        line.move_to(middle);
+        for step in 1..=(width / STRAND_STEP) as usize {
+            let x = step as f32 * STRAND_STEP;
+            line.line_to(middle + point(px(x), px(self.sway(x, width))));
+        }
+        if let Ok(line) = line.build() {
+            window.paint_path(line, color);
         }
     }
 }
@@ -530,22 +442,14 @@ pub(crate) fn paint_levels(bounds: Bounds<Pixels>, colors: &Colors, window: &mut
     let levels = &Effort::ALL[..5];
     let step = f32::from(bounds.size.width) / levels.len() as f32;
     for (index, &effort) in levels.iter().enumerate() {
-        let track = Bounds::new(
+        let pill = Bounds::new(
             point(
                 bounds.origin.x + px(step * index as f32 + GUTTER),
-                bounds.center().y - px(TRACK / 2.),
+                bounds.center().y - px(METER_HEIGHT / 2.),
             ),
-            size(px(step - GUTTER * 2.), px(TRACK)),
+            size(px(step - GUTTER * 2.), px(METER_HEIGHT)),
         );
-        window.paint_quad(fill(track, theme::on_glass()).corner_radii(px(5.)));
-        let ink = Ink {
-            colors: *colors,
-            stage: Stage::at(effort.stop()),
-            effort,
-            time: 0.,
-            full: (step - GUTTER * 2.) * levels.len() as f32 / (index + 1) as f32,
-        };
-        paint_fill(track, f32::from(track.right()), &ink, window);
+        paint_glow(pill, colors, effort.stop(), 0., window);
     }
 }
 
@@ -556,43 +460,28 @@ mod tests {
     use super::*;
     use crate::provider::Provider;
 
-    fn dots_at(density: f32) -> usize {
-        (0..4)
-            .flat_map(|row| (0..4).map(move |column| (column, row)))
-            .filter(|&(column, row)| inked(column, row, density))
-            .count()
-    }
-
     #[test]
-    fn the_dither_inks_more_dots_as_the_density_grows() {
-        assert_eq!(dots_at(0.), 0, "no density inks nothing");
-        assert_eq!(dots_at(0.5), 8, "half inks half the dots");
-        assert_eq!(dots_at(1.), 16, "full density is solid");
-        assert!(
-            (1..=16).all(|step| { dots_at(step as f32 / 16.) >= dots_at((step - 1) as f32 / 16.) })
-        );
-    }
-
-    #[test]
-    fn each_level_sits_further_along_with_a_gap_before_the_ultra_levels() {
+    fn each_level_sits_one_even_step_past_the_one_before() {
         for levels in [CLAUDE_ULTRA, OPENAI_ULTRA, UP_TO_MAX, UP_TO_XHIGH] {
             let stops: Vec<f32> = levels.iter().copied().map(Effort::stop).collect();
-            assert!(stops.windows(2).all(|pair| pair[0] < pair[1]));
+            assert!(stops.windows(2).all(|pair| pair[1] - pair[0] == 1.));
             for &level in levels {
                 assert_eq!(nearest(levels, level.stop()), level);
             }
         }
-        let step = Effort::Max.stop() - Effort::ExtraHigh.stop();
-        assert!(Effort::Ultra.stop() - Effort::Max.stop() > step);
-        assert!(Effort::Ultrathink.stop() - Effort::Max.stop() > step);
     }
 
     #[test]
     fn each_model_clamps_effort_to_its_own_highest_level() {
         for provider in Provider::ALL {
             for &model in provider.models() {
-                let top = *model.efforts.last().unwrap();
-                assert_eq!(Effort::Ultracode.within(model), top, "{}", model.name);
+                let top = model.efforts.last().copied();
+                assert_eq!(
+                    Effort::Ultracode.within(model),
+                    top.unwrap_or(Effort::Ultracode),
+                    "{}",
+                    model.name
+                );
             }
         }
         let grok = Provider::GrokBuild.default_model();
@@ -646,27 +535,78 @@ mod tests {
     }
 
     #[test]
-    fn the_block_thins_to_a_bar_while_held_and_widens_back_when_it_lands() {
-        let later = |thumb: Thumb| thumb.width(Instant::now() + Duration::from_secs(1));
+    fn the_fill_follows_the_pointer_and_glides_to_the_level_on_release() {
         let mut thumb = Thumb::new(Effort::High);
-        assert_eq!(thumb.width(Instant::now()), BLOCK_WIDTH);
         thumb.hold(2.6);
         assert_eq!(thumb.held(), Some(2.6));
-        assert_eq!(later(thumb), BAR_WIDTH);
+        assert_eq!(thumb.at(Instant::now()), 2.6);
         thumb.glide_to(Effort::High);
         assert_eq!(thumb.held(), None);
-        assert!(thumb.width(Instant::now()) < BLOCK_WIDTH);
-        assert_eq!(later(thumb), BLOCK_WIDTH);
+        assert!(thumb.at(Instant::now()) < Effort::High.stop());
+        let landed = Instant::now() + Duration::from_secs(1);
+        assert_eq!(thumb.at(landed), Effort::High.stop());
+    }
+
+    #[test]
+    fn the_fill_grows_with_each_level_and_only_the_last_one_fills_the_pill() {
+        for levels in [CLAUDE_ULTRA, OPENAI_ULTRA, UP_TO_MAX, UP_TO_XHIGH] {
+            let widths: Vec<f32> = levels
+                .iter()
+                .map(|level| fill_width(level.stop(), span(levels), 380.))
+                .collect();
+            assert!(
+                widths.windows(2).all(|pair| pair[0] < pair[1]),
+                "{widths:?}"
+            );
+            assert!(widths[0] >= METER_HEIGHT, "{widths:?}");
+            assert!((widths[widths.len() - 1] - 380.).abs() < 0.01, "{widths:?}");
+        }
+    }
+
+    #[test]
+    fn the_levels_past_extra_high_keep_getting_warmer() {
+        let colors = Colors::default();
+        let warmth = |effort: Effort| {
+            let color = colors.glow(effort.stop());
+            color.r - color.b
+        };
+        let past = [
+            Effort::ExtraHigh,
+            Effort::Max,
+            Effort::Ultrathink,
+            Effort::Ultracode,
+        ];
+        assert!(
+            past.windows(2)
+                .all(|pair| warmth(pair[0]) < warmth(pair[1]))
+        );
+    }
+
+    #[test]
+    fn the_lines_stay_inside_the_pill() {
+        for index in 0..STRANDS {
+            let strand = Strand {
+                index,
+                heat: 1.,
+                time: 3.7,
+            };
+            assert_eq!(strand.sway(0., 200.), 0.);
+            assert_eq!(strand.sway(200., 200.), 0.);
+            assert!((0..200).all(|x| strand.sway(x as f32, 200.).abs() < METER_HEIGHT / 2.));
+        }
     }
 
     #[test]
     fn the_last_level_reaches_the_end_of_the_track() {
         let meter = Bounds::new(point(px(0.), px(0.)), size(px(300.), px(METER_HEIGHT)));
         assert_eq!(
-            at_x(meter, px(300. - EDGE), &Effort::ALL),
+            at_x(meter, px(300. - STOP_INSET), &Effort::ALL),
             Effort::Ultracode.stop()
         );
-        assert_eq!(at_x(meter, px(EDGE), &Effort::ALL), Effort::Low.stop());
+        assert_eq!(
+            at_x(meter, px(STOP_INSET), &Effort::ALL),
+            Effort::Low.stop()
+        );
     }
 
     #[test]
@@ -685,5 +625,320 @@ mod tests {
         let wide = Bounds::new(point(px(0.), px(0.)), size(px(200.), px(METER_HEIGHT)));
         assert_eq!(at_x(wide, px(100.), &[Effort::Low]), 1.);
         assert_eq!(at_x(wide, px(100.), &[]), 1.);
+    }
+}
+
+#[cfg(test)]
+mod math {
+    use std::sync::LazyLock;
+
+    use super::Effort;
+
+    const DRIFT: f32 = 2.2;
+    const WIDEST_GAP: usize = 34;
+
+    const POOLS: [&[&str]; 7] = [
+        &["dx"],
+        &["∂f", "λ", "dx"],
+        &["∫f dx", "Av=λv", "∂f"],
+        &["∂f/∂x", "∑λ", "[::]", "∫f dx"],
+        &["∇·F", "det A", "∫∫f", "[::]", "Av=λv"],
+        &["∇×F", "∑∞", "Av=λv", "∫∫f dx", "[::]"],
+        &["∇·F", "∫∫f dx", "[::][::]", "∂f/∂x", "Av=λv", "∑∞"],
+    ];
+
+    static TAPES: LazyLock<Vec<Vec<u8>>> = LazyLock::new(|| {
+        POOLS
+            .iter()
+            .enumerate()
+            .map(|(level, pool)| tape(pool, WIDEST_GAP - 3 * level))
+            .collect()
+    });
+
+    fn tier(effort: Effort) -> usize {
+        match effort {
+            Effort::Low => 0,
+            Effort::Medium => 1,
+            Effort::High => 2,
+            Effort::ExtraHigh => 3,
+            Effort::Max => 4,
+            Effort::Ultra | Effort::Ultrathink => 5,
+            Effort::Ultracode => 6,
+        }
+    }
+
+    pub(super) fn etched(effort: Effort, column: usize, row: usize, time: f32) -> bool {
+        let tape = &TAPES[tier(effort)];
+        let at = (column + (time * DRIFT) as usize) % tape.len();
+        row < 8 && tape[at] & (1 << row) != 0
+    }
+
+    fn tape(pool: &[&str], gap: usize) -> Vec<u8> {
+        let mut columns = Vec::new();
+        for expression in pool {
+            for symbol in expression.chars() {
+                columns.extend(glyph(symbol).map_or(vec![0], |rows| strokes(&rows)));
+                columns.push(0);
+            }
+            columns.extend(std::iter::repeat_n(0, gap));
+        }
+        columns
+    }
+
+    fn strokes(rows: &[&str; 5]) -> Vec<u8> {
+        (0..rows[0].len())
+            .map(|column| {
+                rows.iter()
+                    .enumerate()
+                    .filter(|(_, line)| line.as_bytes()[column] == b'#')
+                    .fold(0, |mask, (row, _)| mask | 1 << row)
+            })
+            .collect()
+    }
+
+    fn glyph(symbol: char) -> Option<[&'static str; 5]> {
+        Some(match symbol {
+            '∫' => ["..#", ".#.", ".#.", ".#.", "#.."],
+            '∂' => [".##.", "...#", ".###", "#..#", ".##."],
+            '∑' => ["####", "#...", ".#..", "#...", "####"],
+            '∇' => ["#####", "#...#", ".#.#.", ".#.#.", "..#.."],
+            'λ' => ["#...", ".#..", ".##.", "#..#", "#..#"],
+            '∞' => [".....", ".#.#.", "#.#.#", ".#.#.", "....."],
+            '[' => ["##", "#.", "#.", "#.", "##"],
+            ']' => ["##", ".#", ".#", ".#", "##"],
+            ':' => [".", "#", ".", "#", "."],
+            'd' => ["..#", "..#", ".##", "#.#", ".##"],
+            'x' => ["...", "#.#", ".#.", "#.#", "..."],
+            'f' => [".##", "#..", "###", "#..", "#.."],
+            '=' => ["...", "###", "...", "###", "..."],
+            'v' => ["...", "#.#", "#.#", ".#.", "..."],
+            'A' => [".#.", "#.#", "###", "#.#", "#.#"],
+            'F' => ["###", "#..", "##.", "#..", "#.."],
+            'e' => [".#.", "#.#", "###", "#..", ".##"],
+            't' => [".#.", "###", ".#.", ".#.", ".##"],
+            '/' => ["..#", "..#", ".#.", "#..", "#.."],
+            '·' => [".", ".", "#", ".", "."],
+            '×' => ["...", "#.#", ".#.", "#.#", "..."],
+            _ => return None,
+        })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn etched_share(effort: Effort) -> f32 {
+            let tape = &TAPES[tier(effort)];
+            tape.iter().filter(|&&column| column != 0).count() as f32 / tape.len() as f32
+        }
+
+        #[test]
+        fn every_symbol_in_the_pools_has_a_glyph_five_rows_tall() {
+            for symbol in POOLS
+                .iter()
+                .flat_map(|pool| pool.iter())
+                .flat_map(|text| text.chars())
+            {
+                if symbol == ' ' {
+                    continue;
+                }
+                let rows = glyph(symbol).unwrap_or_else(|| panic!("no glyph for {symbol}"));
+                assert!(
+                    rows.iter().all(|line| line.len() == rows[0].len()),
+                    "{symbol}"
+                );
+            }
+        }
+
+        #[test]
+        fn higher_effort_carries_more_math_through_the_fill() {
+            let shares: Vec<f32> = Effort::ALL.into_iter().map(etched_share).collect();
+            assert!(
+                shares.windows(2).all(|pair| pair[0] <= pair[1]),
+                "{shares:?}"
+            );
+            assert!(shares[0] < 0.2, "Low stays sparse: {}", shares[0]);
+        }
+
+        #[test]
+        fn the_symbols_drift_along_the_fill_over_time() {
+            let cut = |time: f32| -> Vec<bool> {
+                (0..60)
+                    .flat_map(|column| (0..5).map(move |row| (column, row)))
+                    .map(|(column, row)| etched(Effort::Max, column, row, time))
+                    .collect()
+            };
+            assert!(cut(0.).iter().any(|&gone| gone));
+            assert_ne!(cut(0.), cut(1.));
+            assert_eq!(cut(0.), cut(0.2), "it moves slowly, not every frame");
+        }
+    }
+}
+#[cfg(test)]
+mod previous_meter {
+    use super::*;
+    use std::time::Duration;
+    const BLOCK_WIDTH: f32 = 9.;
+    const BAR_WIDTH: f32 = 3.;
+    const GRIP_CHANGE: f32 = 0.14;
+    const ULTRA_GAP: f32 = 0.4;
+    pub(crate) const BAYER: [[u8; 4]; 4] =
+        [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
+    fn inked(column: usize, row: usize, density: f32) -> bool {
+        (f32::from(BAYER[row % 4][column % 4]) + 0.5) / 16. < density
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum GlideKind {
+        Steady,
+        Landing,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub(crate) enum ThumbState {
+        Gliding { from: f32, to: f32, kind: GlideKind },
+        Held(f32),
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct Thumb {
+        since: Instant,
+        state: ThumbState,
+    }
+
+    impl Thumb {
+        pub(crate) fn new(effort: Effort) -> Self {
+            let stop = effort.stop();
+            Self {
+                since: Instant::now(),
+                state: ThumbState::Gliding {
+                    from: stop,
+                    to: stop,
+                    kind: GlideKind::Steady,
+                },
+            }
+        }
+
+        pub(crate) fn held(self) -> Option<f32> {
+            match self.state {
+                ThumbState::Held(at) => Some(at),
+                ThumbState::Gliding { .. } => None,
+            }
+        }
+
+        pub(crate) fn hold(&mut self, at: f32) {
+            if !matches!(self.state, ThumbState::Held(_)) {
+                self.since = Instant::now();
+            }
+            self.state = ThumbState::Held(at);
+        }
+
+        fn at(self, now: Instant) -> f32 {
+            match self.state {
+                ThumbState::Held(at) => at,
+                ThumbState::Gliding { from, to, .. } => {
+                    let done = (now.duration_since(self.since).as_secs_f32() / GLIDE).min(1.);
+                    from + (to - from) * ease_out(done)
+                }
+            }
+        }
+
+        fn width(self, now: Instant) -> f32 {
+            let done =
+                ease_out((now.duration_since(self.since).as_secs_f32() / GRIP_CHANGE).min(1.));
+            match self.state {
+                ThumbState::Gliding {
+                    kind: GlideKind::Steady,
+                    ..
+                } => BLOCK_WIDTH,
+                ThumbState::Held(_) => BLOCK_WIDTH + (BAR_WIDTH - BLOCK_WIDTH) * done,
+                ThumbState::Gliding {
+                    kind: GlideKind::Landing,
+                    ..
+                } => BAR_WIDTH + (BLOCK_WIDTH - BAR_WIDTH) * done,
+            }
+        }
+
+        pub(crate) fn glide_to(&mut self, effort: Effort) {
+            let next = effort.stop();
+            let kind = match self.state {
+                ThumbState::Gliding { to, .. } if to == next => return,
+                ThumbState::Gliding { .. } => GlideKind::Steady,
+                ThumbState::Held(_) => GlideKind::Landing,
+            };
+            let now = Instant::now();
+            *self = Self {
+                since: now,
+                state: ThumbState::Gliding {
+                    from: self.at(now),
+                    to: next,
+                    kind,
+                },
+            };
+        }
+    }
+
+    fn stop(level: Effort) -> f32 {
+        match level {
+            Effort::Low => 1.,
+            Effort::Medium => 2.,
+            Effort::High => 3.,
+            Effort::ExtraHigh => 4.,
+            Effort::Max => 5.,
+            Effort::Ultra | Effort::Ultrathink => 6. + ULTRA_GAP,
+            Effort::Ultracode => 7. + ULTRA_GAP,
+        }
+    }
+    pub(crate) fn nearest(levels: &[Effort], at: f32) -> Effort {
+        levels
+            .iter()
+            .copied()
+            .min_by(|a, b| (stop(*a) - at).abs().total_cmp(&(stop(*b) - at).abs()))
+            .unwrap_or_default()
+    }
+
+    fn dots_at(density: f32) -> usize {
+        (0..4)
+            .flat_map(|row| (0..4).map(move |column| (column, row)))
+            .filter(|&(column, row)| inked(column, row, density))
+            .count()
+    }
+
+    #[test]
+    fn the_dither_inks_more_dots_as_the_density_grows() {
+        assert_eq!(dots_at(0.), 0, "no density inks nothing");
+        assert_eq!(dots_at(0.5), 8, "half inks half the dots");
+        assert_eq!(dots_at(1.), 16, "full density is solid");
+        assert!(
+            (1..=16).all(|step| { dots_at(step as f32 / 16.) >= dots_at((step - 1) as f32 / 16.) })
+        );
+    }
+
+    #[test]
+    fn each_level_sits_further_along_with_a_gap_before_the_ultra_levels() {
+        for levels in [CLAUDE_ULTRA, OPENAI_ULTRA, UP_TO_MAX, UP_TO_XHIGH] {
+            let stops: Vec<f32> = levels.iter().copied().map(stop).collect();
+            assert!(stops.windows(2).all(|pair| pair[0] < pair[1]));
+            for &level in levels {
+                assert_eq!(nearest(levels, stop(level)), level);
+            }
+        }
+        let step = stop(Effort::Max) - stop(Effort::ExtraHigh);
+        assert!(stop(Effort::Ultra) - stop(Effort::Max) > step);
+        assert!(stop(Effort::Ultrathink) - stop(Effort::Max) > step);
+    }
+
+    #[test]
+    fn the_block_thins_to_a_bar_while_held_and_widens_back_when_it_lands() {
+        let later = |thumb: Thumb| thumb.width(Instant::now() + Duration::from_secs(1));
+        let mut thumb = Thumb::new(Effort::High);
+        assert_eq!(thumb.width(Instant::now()), BLOCK_WIDTH);
+        thumb.hold(2.6);
+        assert_eq!(thumb.held(), Some(2.6));
+        assert_eq!(later(thumb), BAR_WIDTH);
+        thumb.glide_to(Effort::High);
+        assert_eq!(thumb.held(), None);
+        assert!(thumb.width(Instant::now()) < BLOCK_WIDTH);
+        assert_eq!(later(thumb), BLOCK_WIDTH);
     }
 }

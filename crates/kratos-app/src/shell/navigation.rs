@@ -389,7 +389,6 @@ impl Shell {
                 active: self.panes.dock.is_terminal_open(),
                 action: Self::action(cx, Self::toggle_terminal),
             },
-            usage: self.usage.clone(),
             drop_pull: if cx.has_active_drag() {
                 let shell = cx.weak_entity();
                 let on_drop: OnDropPull = Rc::new(move |DraggedPull(pull), window, cx| {
@@ -437,13 +436,17 @@ impl Shell {
                     facts: Facts {
                         project: thread.workspace.project_label(),
                         worktree: thread.workspace.worktree_label(),
-                        model: format!(
-                            "{} · {}",
-                            thread.defaults.model.name,
-                            thread.defaults.effort().name()
-                        )
-                        .into(),
-                        mark: thread.defaults.model.maker.mark(),
+                        model: if thread.defaults.model.efforts.is_empty() {
+                            thread.defaults.model.name.into()
+                        } else {
+                            format!(
+                                "{} · {}",
+                                thread.defaults.model.name,
+                                thread.defaults.effort().name()
+                            )
+                            .into()
+                        },
+                        mark: thread.defaults.model.maker,
                     },
                 }
             })

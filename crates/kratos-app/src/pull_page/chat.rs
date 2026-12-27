@@ -418,12 +418,7 @@ fn notices(
             let line = div().flex().items_center().gap(px(5.));
             match *event {
                 Event::Pushed(at, commit) => line
-                    .children(
-                        commit
-                            .agents
-                            .iter()
-                            .map(|agent| agent.mark().render(12., agent.tint())),
-                    )
+                    .children(commit.agents.iter().map(|agent| agent.logo(12.)))
                     .child(github::avatar(&commit.author, 16.))
                     .child(who(&commit.author))
                     .child("committed")

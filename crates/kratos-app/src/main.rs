@@ -2,6 +2,8 @@
 
 mod access;
 mod agent;
+mod alert;
+mod antigravity_models;
 mod appearance;
 mod as_shown;
 mod assets;
@@ -65,6 +67,7 @@ mod tree;
 mod ui;
 mod updates;
 mod usage;
+mod usage_alerts;
 mod wallpaper;
 mod working;
 mod zed;
@@ -102,6 +105,9 @@ fn main() {
             .detach();
 
             let settings_path = saved::path();
+            if let Some(path) = settings_path.as_deref() {
+                antigravity_models::load_cached(&antigravity_models::cache_path(path));
+            }
             let saved = settings_path
                 .as_deref()
                 .map(saved::load)

@@ -53,7 +53,7 @@ pub(crate) struct Facts {
     pub(crate) project: SharedString,
     pub(crate) worktree: &'static str,
     pub(crate) model: SharedString,
-    pub(crate) mark: Icon,
+    pub(crate) mark: crate::provider::Provider,
 }
 
 struct Peek {
@@ -63,12 +63,12 @@ struct Peek {
 
 impl Render for Peek {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        let fact = |icon: Icon, text: SharedString| {
+        let fact = |icon: AnyElement, text: SharedString| {
             div()
                 .flex()
                 .items_center()
                 .gap(px(8.))
-                .child(icon.render(12., theme::text_faint()))
+                .child(icon)
                 .child(div().min_w_0().truncate().child(text))
         };
         let facts = self.facts.clone();
@@ -93,10 +93,25 @@ impl Render for Peek {
                     .text_color(theme::text())
                     .child(self.title.clone()),
             )
-            .child(fact(Icon::FOLDER, facts.project))
-            .child(fact(Icon::MONITOR, environment::machine_name()))
-            .child(fact(Icon::BRANCH, facts.worktree.into()))
-            .child(fact(facts.mark, facts.model))
+            .child(fact(
+                Icon::FOLDER
+                    .render(12., theme::text_faint())
+                    .into_any_element(),
+                facts.project,
+            ))
+            .child(fact(
+                Icon::MONITOR
+                    .render(12., theme::text_faint())
+                    .into_any_element(),
+                environment::machine_name(),
+            ))
+            .child(fact(
+                Icon::BRANCH
+                    .render(12., theme::text_faint())
+                    .into_any_element(),
+                facts.worktree.into(),
+            ))
+            .child(fact(facts.mark.logo(12.), facts.model))
     }
 }
 
@@ -757,7 +772,7 @@ mod tests {
                     project: "kratos".into(),
                     worktree: "Local checkout",
                     model: "Opus 5.5 · High".into(),
-                    mark: Icon::CLAUDE,
+                    mark: crate::provider::Provider::Claude,
                 },
             };
             let answered = self.answered.clone();
@@ -796,7 +811,7 @@ mod tests {
                 project: folder.into(),
                 worktree: "Local checkout",
                 model: "Opus 5.5 · High".into(),
-                mark: Icon::CLAUDE,
+                mark: crate::provider::Provider::Claude,
             },
         };
         let (groups, loose) = group_by_project(&[], std::path::Path::new(""));

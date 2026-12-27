@@ -23,6 +23,7 @@ impl Shell {
         if cfg!(test) {
             return;
         }
+        self.list_antigravity_models(cx);
         cx.spawn(async move |shell, cx| {
             let found = cx
                 .background_spawn(async {
@@ -82,6 +83,19 @@ impl Shell {
                 .ok();
         })
         .detach();
+    }
+
+    pub(super) fn show_usage(&mut self, found: Vec<usage::Subscription>, cx: &mut Context<Self>) {
+        let unchanged = cx
+            .try_global::<usage::Subscriptions>()
+            .is_some_and(|existing| {
+                existing.0 == found || (found.is_empty() && !existing.0.is_empty())
+            });
+        if !unchanged {
+            self.closed_alerts.forget_recovered(&found);
+            cx.set_global(usage::Subscriptions(found));
+            cx.refresh_windows();
+        }
     }
 
     fn watch_usage(&mut self, engine: Engine, cx: &mut Context<Self>) {
@@ -385,17 +399,7 @@ fn apply_usage_report(
             .detach();
     }
     shell
-        .update(cx, |_, cx| {
-            let unchanged = cx
-                .try_global::<usage::Subscriptions>()
-                .is_some_and(|existing| {
-                    existing.0 == found || (found.is_empty() && !existing.0.is_empty())
-                });
-            if !unchanged {
-                cx.set_global(usage::Subscriptions(found));
-                cx.refresh_windows();
-            }
-        })
+        .update(cx, |shell, cx| shell.show_usage(found, cx))
         .is_ok()
 }
 

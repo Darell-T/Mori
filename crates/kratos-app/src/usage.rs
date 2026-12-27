@@ -1,37 +1,38 @@
-use gpui::prelude::FluentBuilder as _;
-use gpui::{
-    Anchor, AnchoredPositionMode, AnimationExt as _, App, BoxShadow, Context, Global, Hsla,
-    InteractiveElement, IntoElement, MouseButton, ParentElement, Render,
-    StatefulInteractiveElement, Styled, Window, anchored, deferred, div, point, px,
-};
-
 use std::{
     fs,
     path::{Path, PathBuf},
     time::SystemTime,
 };
 
+use chrono::{DateTime, Local, TimeDelta, TimeZone};
+use gpui::{
+    App, Div, FontWeight, Global, InteractiveElement as _, ParentElement as _, Styled as _, div,
+    px, relative,
+};
 use kratos_protocol::{Allowance, UsageBucket, UsageReport};
 
-use crate::{
-    frost::{drop_shadow, floating_card},
-    motion::{self, Presence},
-    provider::Provider,
-    theme,
-};
+use crate::{engine, provider::Provider, theme};
 
-const CARD_SIZE: f32 = 22.;
-const CARD_SPACING: f32 = 14.;
-const CARD_SPACING_HOVERED: f32 = 26.;
-const CARD_LIFT_STEP: f32 = 1.;
-const MAX_VISIBLE_CARDS: usize = 6;
-const PANEL_WIDTH: f32 = 330.;
+const LOW_PERCENT: u32 = 25;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Limit {
-    period: String,
-    used: f32,
-    resets_at: Option<SystemTime>,
+    pub(crate) period: String,
+    pub(crate) used: f32,
+    pub(crate) resets_at: Option<SystemTime>,
+}
+
+impl Limit {
+    pub(crate) fn left_percent(&self) -> u32 {
+        (100. - (self.used.clamp(0., 1.) * 100.).round()).max(0.) as u32
+    }
+
+    fn title(&self, now: &DateTime<Local>) -> String {
+        match self.resets_at.map(DateTime::<Local>::from) {
+            Some(at) if at > *now => format!("{}, resets {}", self.period, reset_time(&at, now)),
+            Some(_) | None => self.period.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -40,6 +41,33 @@ pub(crate) struct Subscription {
     pub(crate) plan: String,
     pub(crate) blocked: bool,
     pub(crate) limits: Vec<Limit>,
+}
+
+impl Subscription {
+    pub(crate) fn outage(&self, now: SystemTime) -> Option<Outage> {
+        if !self.blocked {
+            return None;
+        }
+        let spent = self.limits.iter().filter(|limit| limit.left_percent() == 0);
+        Outage::now(spent.filter_map(|limit| limit.resets_at).max(), now)
+    }
+}
+
+pub(crate) struct Outage {
+    pub(crate) resets_at: Option<SystemTime>,
+}
+
+impl Outage {
+    pub(crate) fn now(resets_at: Option<SystemTime>, now: SystemTime) -> Option<Self> {
+        let is_over = resets_at.is_some_and(|at| at <= now);
+        (!is_over).then_some(Self { resets_at })
+    }
+
+    pub(crate) fn resets(&self, now: &DateTime<Local>) -> String {
+        self.resets_at
+            .map(|at| format!("Resets {}.", reset_time(&at.into(), now)))
+            .unwrap_or_default()
+    }
 }
 
 #[derive(Default)]
@@ -75,9 +103,9 @@ pub(crate) fn subscriptions(report: &UsageReport) -> Vec<Subscription> {
     report
         .accounts
         .iter()
-        .filter_map(|account| {
-            let provider = Provider::try_from(account.provider).ok()?;
-            Some(Subscription {
+        .map(|account| {
+            let provider = engine::subscription_of(account.provider);
+            Subscription {
                 provider,
                 plan: account
                     .plan
@@ -86,7 +114,7 @@ pub(crate) fn subscriptions(report: &UsageReport) -> Vec<Subscription> {
                     .unwrap_or_default(),
                 blocked: matches!(account.allowance, Allowance::Blocked),
                 limits: account.buckets.iter().flat_map(limits).collect(),
-            })
+            }
         })
         .filter(|subscription| {
             !subscription.plan.is_empty() || !subscription.limits.is_empty() || subscription.blocked
@@ -100,6 +128,7 @@ fn plan_name(provider: Provider, plan: &str) -> String {
     let prefixes: &[&str] = match provider {
         Provider::Claude => &["claude "],
         Provider::OpenAi => &["openai ", "chatgpt "],
+        Provider::Antigravity => &["antigravity ", "google "],
         Provider::GrokBuild => &["grok build ", "grok "],
     };
     let bare = prefixes
@@ -115,17 +144,6 @@ fn plan_name(provider: Provider, plan: &str) -> String {
         .next()
         .map(|first| first.to_uppercase().chain(letters).collect())
         .unwrap_or_default()
-}
-
-fn left_percent(limit: &Limit) -> u32 {
-    (100. - (limit.used.clamp(0., 1.) * 100.).round()).max(0.) as u32
-}
-
-fn most_constrained(subscription: &Subscription) -> Option<&Limit> {
-    subscription
-        .limits
-        .iter()
-        .max_by(|a, b| a.used.total_cmp(&b.used))
 }
 
 fn limits(bucket: &UsageBucket) -> impl Iterator<Item = Limit> + '_ {
@@ -157,19 +175,35 @@ fn period_name(minutes: Option<i64>) -> String {
         Some(43_200) => "Monthly".to_owned(),
         Some(minutes) if minutes % 1440 == 0 => format!("{}-day", minutes / 1440),
         Some(minutes) => format!("{}-hour", minutes / 60),
-        None => "Limit".to_owned(),
+        None => "Current".to_owned(),
     }
 }
 
-fn resets_in(limit: &Limit, now: SystemTime) -> String {
-    let Some(left) = limit.resets_at.and_then(|at| at.duration_since(now).ok()) else {
-        return "now".to_owned();
+pub(crate) fn reset_time<Zone: TimeZone>(at: &DateTime<Zone>, now: &DateTime<Zone>) -> String
+where
+    Zone::Offset: std::fmt::Display,
+{
+    let away = at.clone() - now.clone();
+    let format = if away < TimeDelta::hours(24) {
+        "%-I:%M %p"
+    } else if away < TimeDelta::days(6) {
+        "%A"
+    } else {
+        "%b %-d"
     };
-    let minutes = left.as_secs() / 60;
-    match (minutes / 1440, minutes / 60 % 24, minutes % 60) {
-        (0, 0, minutes) => format!("{minutes}m"),
-        (0, hours, minutes) => format!("{hours}h {minutes}m"),
-        (days, _, _) => format!("{days}d"),
+    at.format(format).to_string()
+}
+
+#[cfg(test)]
+pub(crate) fn resume_time<Zone: TimeZone>(at: &DateTime<Zone>, now: &DateTime<Zone>) -> String
+where
+    Zone::Offset: std::fmt::Display,
+{
+    let time = reset_time(at, now);
+    if at.clone() - now.clone() < TimeDelta::hours(24) {
+        format!("at {time}")
+    } else {
+        time
     }
 }
 
@@ -181,303 +215,142 @@ pub(crate) fn subscription(provider: Provider, cx: &App) -> Option<Subscription>
         .cloned()
 }
 
-pub(crate) struct UsageStack {
-    open: bool,
-    fan_transition: Presence,
-}
-
-impl Default for UsageStack {
-    fn default() -> Self {
-        Self {
-            open: false,
-            fan_transition: Presence::new(false),
-        }
+pub(crate) fn plan_of(provider: Provider, cx: &App) -> Option<Div> {
+    let known = subscription(provider, cx);
+    if known.is_none() && !engine::can_run(provider) {
+        return None;
     }
-}
-
-impl Render for UsageStack {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let open = self.open;
-        let entries = cx
-            .try_global::<Subscriptions>()
-            .map(|subscriptions| subscriptions.0.clone())
-            .unwrap_or_default();
-        if entries.is_empty() {
-            return div();
+    let plan = known.as_ref().map_or("", |known| known.plan.as_str());
+    let name = format!("{} {plan}", provider.name()).trim_end().to_owned();
+    let now = Local::now();
+    let details: Vec<Div> = match known {
+        Some(known) if !known.limits.is_empty() => known
+            .limits
+            .iter()
+            .enumerate()
+            .map(|(index, limit)| limit_row(index, limit, &now))
+            .collect(),
+        Some(known) if known.blocked => {
+            vec![div().text_color(theme::orange()).child("Limit reached")]
         }
-        let visible_count = entries.len().min(MAX_VISIBLE_CARDS);
-        let overflow_count = entries.len() - visible_count;
-        let fan_progress = self.fan_transition.progress(window);
-        let spacing = CARD_SPACING + (CARD_SPACING_HOVERED - CARD_SPACING) * fan_progress;
-        let stack_width = CARD_SIZE + spacing * (visible_count - 1) as f32;
-        let stack = div()
-            .id("subscriptions")
-            .occlude()
-            .relative()
-            .h(px(CARD_SIZE))
-            .w(px(stack_width))
-            .cursor_pointer()
-            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                this.fan_transition.set_visible(*hovered);
-                cx.notify();
-            }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
-                    if !open {
-                        this.open = true;
-                        cx.notify();
-                    }
-                }),
-            )
-            .children(
-                entries[..visible_count]
-                    .iter()
-                    .enumerate()
-                    .rev()
-                    .map(|(index, entry)| {
-                        let lift_y = CARD_LIFT_STEP * fan_progress * (visible_count - index) as f32;
-                        stacked_card(spacing * index as f32, lift_y, entry)
-                    }),
-            )
-            .when(self.open, |stack| {
-                stack.child(deferred(
-                    anchored()
-                        .position_mode(AnchoredPositionMode::Local)
-                        .anchor(Anchor::TopRight)
-                        .position(point(px(stack_width), px(CARD_SIZE + 10.)))
-                        .snap_to_window_with_margin(px(8.))
-                        .child(
-                            div()
-                                .id("usage-panel")
-                                .occlude()
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                                    this.open = false;
-                                    cx.notify();
-                                }))
-                                .child(usage_panel(&entries))
-                                .with_animation(
-                                    "appear",
-                                    motion::appear(motion::QUICK_DURATION),
-                                    |panel, shown| panel.opacity(shown).mt(px(-4. * (1. - shown))),
-                                ),
-                        ),
-                ))
-            });
+        Some(_) | None => vec![div().child("Can't read its limits right now")],
+    };
+    Some(
         div()
-            .mr(px(12.))
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .child(stack)
-            .when(overflow_count > 0, |row| {
-                row.child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(theme::text_muted())
-                        .child(format!("+{overflow_count}")),
-                )
-            })
-    }
-}
-
-fn stacked_card(offset_x: f32, lift_y: f32, entry: &Subscription) -> impl IntoElement {
-    div()
-        .absolute()
-        .top(px(-lift_y))
-        .left(px(offset_x))
-        .size(px(CARD_SIZE))
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(6.))
-        .border_1()
-        .border_color(theme::ink(0.18))
-        .bg(theme::surface(1.))
-        .shadow(vec![BoxShadow {
-            color: Hsla::black().opacity(0.6),
-            offset: point(px(3.), px(0.)),
-            blur_radius: px(5.),
-            spread_radius: px(0.),
-            inset: false,
-        }])
-        .child(entry.provider.mark().render(13., entry.provider.tint()))
-}
-
-fn usage_color(used: f32) -> Hsla {
-    const GREEN_HUE: f32 = 130. / 360.;
-    gpui::hsla(GREEN_HUE * (1. - used.clamp(0., 1.)), 0.55, 0.6, 1.)
-}
-
-fn usage_panel(entries: &[Subscription]) -> impl IntoElement {
-    floating_card(
-        14.,
-        drop_shadow(14., 36., 0.45),
-        div()
-            .w(px(PANEL_WIDTH))
+            .debug_selector(|| "plan".to_owned())
             .flex()
             .flex_col()
-            .gap(px(4.))
-            .p(px(8.))
+            .gap(px(6.))
+            .text_size(px(12.))
+            .text_color(theme::text_muted())
             .child(
                 div()
-                    .px(px(8.))
-                    .pt(px(4.))
-                    .pb(px(2.))
-                    .text_size(px(12.))
-                    .text_color(theme::text_muted())
-                    .child("Subscriptions"),
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::text())
+                    .child(name),
             )
-            .children(entries.iter().map(subscription_row)),
+            .children(details),
     )
 }
 
-fn subscription_row(entry: &Subscription) -> impl IntoElement {
+fn limit_row(index: usize, limit: &Limit, now: &DateTime<Local>) -> Div {
+    let left = limit.left_percent();
+    let (words_color, bar_color) = if left <= LOW_PERCENT {
+        (theme::orange(), theme::orange())
+    } else {
+        (theme::text(), theme::text_soft())
+    };
     div()
+        .debug_selector(move || format!("plan-limit-{index}"))
         .flex()
-        .gap(px(10.))
-        .p(px(8.))
-        .rounded(px(9.))
-        .hover(|style| style.bg(theme::hover()))
+        .flex_col()
+        .gap(px(4.))
         .child(
             div()
-                .size(px(28.))
-                .flex_none()
                 .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(7.))
-                .bg(theme::on_glass())
-                .child(entry.provider.mark().render(15., entry.provider.tint())),
-        )
-        .child(
-            div()
-                .flex_1()
-                .flex()
-                .flex_col()
-                .gap(px(6.))
+                .justify_between()
+                .gap(px(8.))
+                .child(div().min_w_0().truncate().child(limit.title(now)))
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .text_size(px(13.))
-                        .child(entry.provider.name())
-                        .child(
-                            div()
-                                .text_color(theme::text_muted())
-                                .child(entry.plan.clone()),
-                        ),
-                )
-                .children(entry.limits.iter().map(limit_line)),
+                        .flex_none()
+                        .text_color(words_color)
+                        .child(format!("{left}% left")),
+                ),
         )
-}
-
-pub(crate) fn headline(subscription: Subscription) -> Option<gpui::Div> {
-    let title = format!("{} {}", subscription.provider.name(), subscription.plan)
-        .trim_end()
-        .to_owned();
-    let row = div()
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .text_size(px(11.5))
-        .text_color(theme::text_muted())
-        .child(title);
-    let Some(limit) = most_constrained(&subscription).cloned() else {
-        return (!subscription.plan.is_empty() || subscription.blocked).then(|| {
-            row.when(subscription.blocked, |row| {
-                row.child(div().text_color(usage_color(1.)).child("Limit reached"))
-            })
-        });
-    };
-    let (bar_used, status, color, done) =
-        usage_status(&limit, subscription.blocked, "Limit reached");
-    let prefix = if done { "" } else { "of " };
-    let detail = format!(
-        "{prefix}{} · resets in {}",
-        limit.period.to_lowercase(),
-        resets_in(&limit, SystemTime::now())
-    );
-    Some(
-        row.child(usage_bar(bar_used, 3.).w(px(80.)).flex_none())
-            .child(
+        .child(
+            div().h(px(3.)).rounded_full().bg(theme::ink(0.12)).child(
                 div()
-                    .flex_none()
-                    .font_family(theme::MONO_FONT)
-                    .text_size(px(11.))
-                    .text_color(color)
-                    .child(status),
-            )
-            .child(div().min_w_0().truncate().child(detail)),
-    )
-}
-
-pub(crate) fn limit_line(limit: &Limit) -> impl IntoElement {
-    let (bar_used, status, color, _) = usage_status(limit, false, "Done");
-    div()
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .text_size(px(11.))
-        .text_color(theme::text_muted())
-        .child(div().w(px(46.)).flex_none().child(limit.period.clone()))
-        .child(usage_bar(bar_used, 4.).flex_1())
-        .child(
-            div()
-                .w(px(56.))
-                .flex_none()
-                .flex()
-                .justify_end()
-                .font_family(theme::MONO_FONT)
-                .text_color(color)
-                .child(status),
-        )
-        .child(
-            div()
-                .w(px(44.))
-                .flex_none()
-                .flex()
-                .justify_end()
-                .child(resets_in(limit, SystemTime::now())),
-        )
-}
-
-fn usage_status(
-    limit: &Limit,
-    blocked: bool,
-    done_label: &'static str,
-) -> (f32, String, Hsla, bool) {
-    let left = left_percent(limit);
-    if left == 0 || blocked {
-        (1., done_label.to_owned(), usage_color(1.), true)
-    } else {
-        (
-            limit.used,
-            format!("{left}% left"),
-            Hsla::from(theme::text_soft()),
-            false,
-        )
-    }
-}
-
-fn usage_bar(used: f32, height: f32) -> gpui::Div {
-    div()
-        .h(px(height))
-        .rounded_full()
-        .bg(theme::on_glass())
-        .child(
-            div()
-                .h_full()
-                .w(gpui::relative(used))
-                .rounded_full()
-                .bg(usage_color(used)),
+                    .h_full()
+                    .w(relative(left as f32 / 100.))
+                    .rounded_full()
+                    .bg(bar_color),
+            ),
         )
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::motion::Presence;
+    use gpui::Hsla;
+    fn most_constrained(subscription: &Subscription) -> Option<&Limit> {
+        subscription
+            .limits
+            .iter()
+            .max_by(|a, b| a.used.total_cmp(&b.used))
+    }
+
+    fn resets_in(limit: &Limit, now: SystemTime) -> String {
+        let Some(left) = limit.resets_at.and_then(|at| at.duration_since(now).ok()) else {
+            return "now".to_owned();
+        };
+        let minutes = left.as_secs() / 60;
+        match (minutes / 1440, minutes / 60 % 24, minutes % 60) {
+            (0, 0, minutes) => format!("{minutes}m"),
+            (0, hours, minutes) => format!("{hours}h {minutes}m"),
+            (days, _, _) => format!("{days}d"),
+        }
+    }
+
+    pub(crate) struct UsageStack {
+        open: bool,
+        fan_transition: Presence,
+    }
+
+    impl Default for UsageStack {
+        fn default() -> Self {
+            Self {
+                open: false,
+                fan_transition: Presence::new(false),
+            }
+        }
+    }
+
+    fn usage_color(used: f32) -> Hsla {
+        const GREEN_HUE: f32 = 130. / 360.;
+        gpui::hsla(GREEN_HUE * (1. - used.clamp(0., 1.)), 0.55, 0.6, 1.)
+    }
+
+    #[test]
+    fn usage_color_runs_from_green_to_red() {
+        assert!((usage_color(0.).h * 360. - 130.).abs() < 0.01);
+        assert_eq!(usage_color(1.).h, 0.);
+        assert!(usage_color(0.3).h > usage_color(0.6).h);
+        assert_eq!(usage_color(1.5), usage_color(1.));
+    }
+
+    #[test]
+    fn usage_stack_starts_closed_and_tracks_hover_fan_state() {
+        let mut stack = UsageStack::default();
+        assert!(!stack.open);
+        assert!(!stack.fan_transition.is_visible());
+        stack.fan_transition.set_visible(true);
+        assert!(stack.fan_transition.is_visible());
+        stack.fan_transition.set_visible(false);
+        assert!(!stack.fan_transition.is_visible());
+    }
+
     use super::*;
 
     #[test]
@@ -538,7 +411,7 @@ mod tests {
         );
         let tightest = most_constrained(&shown[1]).unwrap();
         assert_eq!(tightest.period, "Weekly");
-        assert_eq!(left_percent(tightest), 1);
+        assert_eq!(tightest.left_percent(), 1);
         let resets = shown[0].limits[0].resets_at.unwrap();
         let day = std::time::Duration::from_secs(86_400);
         assert_eq!(resets_in(&shown[0].limits[0], resets - day * 3), "3d");
@@ -553,21 +426,64 @@ mod tests {
     }
 
     #[test]
-    fn usage_color_runs_from_green_to_red() {
-        assert!((usage_color(0.).h * 360. - 130.).abs() < 0.01);
-        assert_eq!(usage_color(1.).h, 0.);
-        assert!(usage_color(0.3).h > usage_color(0.6).h);
-        assert_eq!(usage_color(1.5), usage_color(1.));
+    fn a_reset_is_named_by_its_time_then_its_day_then_its_date() {
+        let at = |text: &str| DateTime::parse_from_rfc3339(text).expect("a time");
+        let now = at("2026-12-25T13:00:00Z");
+        for (reset, words) in [
+            ("2026-12-25T16:20:00Z", "4:20 PM"),
+            ("2026-12-26T09:05:00Z", "9:05 AM"),
+            ("2026-12-28T09:00:00Z", "Monday"),
+            ("2027-01-01T13:00:00Z", "Jan 1"),
+        ] {
+            assert_eq!(reset_time(&at(reset), &now), words);
+        }
+        assert_eq!(resume_time(&at("2026-12-25T16:20:00Z"), &now), "at 4:20 PM");
+        assert_eq!(resume_time(&at("2026-12-28T09:00:00Z"), &now), "Monday");
     }
 
     #[test]
-    fn usage_stack_starts_closed_and_tracks_hover_fan_state() {
-        let mut stack = UsageStack::default();
-        assert!(!stack.open);
-        assert!(!stack.fan_transition.is_visible());
-        stack.fan_transition.set_visible(true);
-        assert!(stack.fan_transition.is_visible());
-        stack.fan_transition.set_visible(false);
-        assert!(!stack.fan_transition.is_visible());
+    fn a_blocked_plan_is_out_until_its_last_spent_limit_resets() {
+        let now = SystemTime::now();
+        let in_minutes = |minutes: u64| Some(now + std::time::Duration::from_secs(minutes * 60));
+        let limit = |used, resets_at| Limit {
+            period: "5-hour".into(),
+            used,
+            resets_at,
+        };
+        let mut plan = Subscription {
+            provider: Provider::Claude,
+            plan: "Max".into(),
+            blocked: true,
+            limits: vec![
+                limit(1., in_minutes(5)),
+                limit(1., in_minutes(90)),
+                limit(0.4, in_minutes(900)),
+            ],
+        };
+        let outage = plan.outage(now).expect("nothing is left");
+        assert_eq!(outage.resets_at, in_minutes(90));
+        let later = now + std::time::Duration::from_secs(91 * 60);
+        assert!(plan.outage(later).is_none(), "the reading is too old");
+        plan.blocked = false;
+        assert!(plan.outage(now).is_none());
+    }
+
+    #[test]
+    fn a_reset_that_is_unknown_or_over_is_left_out() {
+        let now = Local::now();
+        let mut limit = Limit {
+            period: "5-hour".into(),
+            used: 0.4,
+            resets_at: None,
+        };
+        assert_eq!(limit.title(&now), "5-hour");
+        limit.resets_at = Some((now - TimeDelta::minutes(1)).into());
+        assert_eq!(limit.title(&now), "5-hour");
+        let soon = now + TimeDelta::minutes(5);
+        limit.resets_at = Some(soon.into());
+        assert_eq!(
+            limit.title(&now),
+            format!("5-hour, resets {}", soon.format("%-I:%M %p"))
+        );
     }
 }

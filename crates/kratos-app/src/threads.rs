@@ -43,6 +43,10 @@ impl ThreadDefaults {
         self.effort = self.effort.within(model);
     }
 
+    pub(crate) fn use_listed_model(&mut self) {
+        self.set_model(self.model.as_listed());
+    }
+
     pub(crate) fn set_effort(&mut self, effort: Effort) {
         self.effort = effort.within(self.model);
     }

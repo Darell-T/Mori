@@ -8,9 +8,11 @@ use gpui::{
 
 use crate::{
     assets::Icon,
+    escape::back_to_typing,
     menu::{self, MenuState},
     motion,
     picker::ChipPlace,
+    provider::Provider,
     theme,
     ui::toggle_switch,
 };
@@ -35,8 +37,11 @@ impl Access {
         }
     }
 
-    pub(crate) fn detail(self) -> &'static str {
+    pub(crate) fn detail(self, provider: Provider) -> &'static str {
         match self {
+            Self::Ask if provider == Provider::Antigravity => {
+                "Asks before every command. Antigravity edits files in the folder without asking."
+            }
             Self::Ask => "Asks before every edit and command.",
             Self::Approve => "Edits the workspace on its own. Asks before risky commands.",
             Self::Yolo => "No sandbox. Runs everything without asking, unless you set a tool rule.",
@@ -63,8 +68,7 @@ pub(crate) fn plan_color() -> Rgba {
     theme::dark_or_light(0x8FB3E8, 0x3366B0)
 }
 
-pub(crate) const PLAN_DETAIL: &str =
-    "Reads and plans first, then waits for your go-ahead before it changes anything.";
+pub(crate) const PLAN_DETAIL: &str = "Reads and plans first. With Ask me it then waits for your go-ahead. Otherwise it starts on the plan by itself.";
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Pick {
@@ -76,6 +80,7 @@ pub(crate) type OnPick = Rc<dyn Fn(Pick, &mut Window, &mut App)>;
 
 pub(crate) struct AccessPicker {
     pub(crate) current: Access,
+    pub(crate) provider: Provider,
     pub(crate) plan: bool,
     pub(crate) place: ChipPlace,
     menu: MenuState,
@@ -87,6 +92,7 @@ impl AccessPicker {
     pub(crate) fn new(on_pick: OnPick, cx: &mut Context<Self>) -> Self {
         Self {
             current: Access::default(),
+            provider: Provider::default(),
             plan: false,
             place: ChipPlace::NewThread,
             menu: MenuState::Closed,
@@ -100,22 +106,20 @@ impl Render for AccessPicker {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let open = self.menu == MenuState::Open;
         let current = self.current;
-        let compact = self.place == ChipPlace::Thread;
-        let (height, radius) = match self.place {
-            ChipPlace::Thread => (24., 6.),
-            ChipPlace::NewThread => (28., 8.),
-        };
+        let provider = self.provider;
+        let (height, padding, radius) = (28., 8., 8.);
         let items = Access::ALL.into_iter().map(|access| {
             menu::described(
                 access.name(),
                 (access.icon(), access.color()),
                 access.name(),
-                access.detail(),
+                access.detail(provider),
                 access == current,
             )
             .on_click(cx.listener(move |picker, _, window, cx| {
                 picker.menu = MenuState::Closed;
                 (picker.on_pick)(Pick::Access(access), window, cx);
+                back_to_typing(window, cx);
                 cx.notify();
             }))
             .into_any_element()
@@ -128,17 +132,18 @@ impl Render for AccessPicker {
             PLAN_DETAIL,
             false,
         )
+        .debug_selector(|| "plan-switch".to_owned())
         .child(div().pt(px(1.)).child(toggle_switch(plan_enabled)))
         .on_click(cx.listener(move |picker, _, window, cx| {
             (picker.on_pick)(Pick::Plan(!plan_enabled), window, cx);
             cx.notify();
         }))
         .into_any_element();
-        let opening = cx.weak_entity();
         let (anchor, offset) = match self.place {
             ChipPlace::Thread => (Anchor::BottomRight, point(px(0.), px(-6.))),
-            ChipPlace::NewThread => (Anchor::TopRight, point(px(0.), px(height + 6.))),
+            ChipPlace::NewThread => (Anchor::TopRight, point(px(0.), px(height + 10.))),
         };
+        let opening = cx.weak_entity();
         div()
             .relative()
             .flex_none()
@@ -150,7 +155,7 @@ impl Render for AccessPicker {
                     div()
                         .id("plan-chip")
                         .h(px(height))
-                        .px(px(8.))
+                        .px(px(padding))
                         .flex()
                         .items_center()
                         .gap(px(6.))
@@ -170,14 +175,15 @@ impl Render for AccessPicker {
                 menu::opens_menu(
                     div()
                         .id("access")
+                        .debug_selector(|| "access".to_owned())
                         .h(px(height))
-                        .px(px(8.))
+                        .px(px(padding))
                         .flex()
                         .items_center()
-                        .gap(px(6.))
+                        .gap(px(8.))
                         .rounded(px(radius))
                         .cursor_pointer()
-                        .text_color(current.color())
+                        .text_color(theme::text_soft())
                         .when(open, |button| button.bg(theme::hover()))
                         .hover(|style| style.bg(theme::hover())),
                     open,
@@ -191,17 +197,11 @@ impl Render for AccessPicker {
                             .ok();
                     },
                 )
-                .when(!compact, |button| {
-                    button.child(current.icon().render(12., current.color()))
-                })
                 .child(div().child(current.name()).with_animation(
                     current.name(),
                     motion::appear(motion::QUICK_DURATION),
                     Styled::opacity,
-                ))
-                .when(!compact, |button| {
-                    button.child(Icon::CHEVRON_DOWN.render(10., current.color()))
-                }),
+                )),
             )
             .when(open, |button| {
                 button.child(menu::corner_popover(
@@ -221,5 +221,18 @@ impl Render for AccessPicker {
                     )],
                 ))
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ask_me_says_antigravity_edits_without_asking_and_others_do_not() {
+        let without_asking = |provider| Access::Ask.detail(provider).contains("without asking");
+        assert!(without_asking(Provider::Antigravity));
+        assert!(!without_asking(Provider::Claude));
+        assert!(!without_asking(Provider::OpenAi));
     }
 }

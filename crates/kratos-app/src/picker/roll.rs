@@ -8,7 +8,7 @@ const ENTER: f32 = 0.2;
 const LEAVE: f32 = 0.12;
 const STAGGER: f32 = 0.016;
 const RISE: f32 = 7.;
-const LINE: f32 = 15.;
+const LINE: f32 = 16.;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct NameRoll {
@@ -55,6 +55,7 @@ impl NameRoll {
         div()
             .relative()
             .h(px(LINE))
+            .line_height(px(LINE))
             .overflow_hidden()
             .flex()
             .justify_end()

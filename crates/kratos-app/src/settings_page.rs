@@ -99,21 +99,20 @@ pub(crate) fn settings_page(settings: &Settings, on_change: &OnChange) -> Div {
                 .flex()
                 .items_center()
                 .gap(px(7.))
-                .child(provider.mark().render(13., provider.tint()))
+                .child(provider.logo(13.))
                 .child(provider.name()),
         )
         .on_click(on_pick(on_change, Change::Model(provider.default_model())))
         .into_any_element()
     });
-    let models = settings
-        .model
-        .subscription
-        .models()
+    let offered = settings.model.subscription.models();
+    let kept = (!offered.contains(&settings.model)).then_some(&settings.model);
+    let models = offered
         .iter()
+        .chain(kept)
         .enumerate()
         .map(|(index, &model)| {
-            let maker_icon = (model.maker != model.subscription)
-                .then(|| model.maker.mark().render(12., model.maker.tint()));
+            let maker_icon = (model.maker != model.subscription).then(|| model.maker.logo(12.));
             option_button(
                 ("model", index),
                 model == settings.model,
@@ -136,6 +135,7 @@ pub(crate) fn settings_page(settings: &Settings, on_change: &OnChange) -> Div {
         .on_click(on_pick(on_change, Change::Effort(effort)))
         .into_any_element()
     });
+    let effort = (!settings.model.efforts.is_empty()).then(|| field("Effort", segmented(efforts)));
     let shells = settings.shells.iter().enumerate().map(|(index, name)| {
         option_button(
             ("shell", index),
@@ -173,11 +173,11 @@ pub(crate) fn settings_page(settings: &Settings, on_change: &OnChange) -> Div {
                 .child(section(
                     "New threads",
                     "What a thread starts with. You can change each thread on its own from its composer.",
-                    vec![
+                    [
                         field("Provider", segmented(providers)),
                         field("Model", segmented(models)),
-                        field("Effort", segmented(efforts)),
-                        field("Permissions", permission_cards(settings.access, on_change)),
+                    ].into_iter().chain(effort).chain([
+                        field("Permissions", permission_cards(settings.model.subscription, settings.access, on_change)),
                         field(
                             "Plan mode",
                             div()
@@ -194,7 +194,7 @@ pub(crate) fn settings_page(settings: &Settings, on_change: &OnChange) -> Div {
                                         .child(access::PLAN_DETAIL),
                                 ),
                         ),
-                    ],
+                    ]).collect(),
                 ))
                 .child(tool_rules_section(
                     &settings.tool_rules,
@@ -227,7 +227,7 @@ pub(crate) fn settings_page(settings: &Settings, on_change: &OnChange) -> Div {
         .child(settings.scroll.wheel())
 }
 
-fn permission_cards(current: Access, on_change: &OnChange) -> Div {
+fn permission_cards(provider: Provider, current: Access, on_change: &OnChange) -> Div {
     let cards = Access::ALL.into_iter().map(|access| {
         let selected = access == current;
         div()
@@ -266,7 +266,7 @@ fn permission_cards(current: Access, on_change: &OnChange) -> Div {
                     .text_size(px(12.))
                     .line_height(px(17.))
                     .text_color(theme::text_muted())
-                    .child(access.detail()),
+                    .child(access.detail(provider)),
             )
     });
     div().flex().flex_wrap().gap(px(8.)).children(cards)
@@ -876,7 +876,7 @@ mod tests {
                     "",
                     vec![field(
                         "Permissions",
-                        permission_cards(Access::Ask, on_change),
+                        permission_cards(Provider::Claude, Access::Ask, on_change),
                     )],
                 )
             })

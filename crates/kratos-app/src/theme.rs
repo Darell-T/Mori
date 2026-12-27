@@ -444,6 +444,10 @@ pub(crate) fn green() -> Rgba {
     dark_or_light(0x7FD18B, 0x2E8540)
 }
 
+pub(crate) fn orange() -> Rgba {
+    dark_or_light(0xF0A030, 0xB86E00)
+}
+
 pub(crate) fn coral() -> Rgba {
     dark_or_light(0xF08A6C, 0xC2502F)
 }

@@ -19,6 +19,7 @@ use kratos_protocol::{
 
 use crate::{
     access::Access,
+    antigravity_models,
     effort::Effort,
     provider::{Model, Provider},
     threads::{self, ProjectPlace, Thread, ThreadDefaults, WorkspaceTarget},
@@ -294,20 +295,17 @@ impl TryFrom<Provider> for EngineProvider {
         match provider {
             Provider::Claude => Ok(Self::Claude),
             Provider::OpenAi => Ok(Self::Codex),
+            Provider::Antigravity => Ok(Self::Antigravity),
             Provider::GrokBuild => Err(()),
         }
     }
 }
 
-impl TryFrom<EngineProvider> for Provider {
-    type Error = ();
-
-    fn try_from(provider: EngineProvider) -> Result<Self, Self::Error> {
-        match provider {
-            EngineProvider::Claude => Ok(Self::Claude),
-            EngineProvider::Codex => Ok(Self::OpenAi),
-            EngineProvider::Antigravity => Err(()),
-        }
+pub(crate) fn subscription_of(provider: EngineProvider) -> Provider {
+    match provider {
+        EngineProvider::Claude => Provider::Claude,
+        EngineProvider::Codex => Provider::OpenAi,
+        EngineProvider::Antigravity => Provider::Antigravity,
     }
 }
 
@@ -384,10 +382,10 @@ pub(crate) fn order(thread: &Thread) -> Option<Order> {
     Some(Order {
         provider,
         settings: ThreadSettings {
-            model: model_alias(provider, model.name).and_then(|name| RequiredText::new(&name)),
+            model: model.engine_name.and_then(RequiredText::new),
             permission: thread.defaults.access.into(),
             plan_mode: thread.defaults.plan,
-            effort: Some(thread.defaults.effort().into()),
+            effort: (!model.efforts.is_empty()).then(|| thread.defaults.effort().into()),
             ..ThreadSettings::default()
         },
         place: (&thread.workspace).into(),
@@ -405,8 +403,7 @@ fn engine_program() -> PathBuf {
 
 pub(crate) fn saved_thread(id: threads::ThreadId, saved: Saved) -> Option<Thread> {
     let details = &saved.details;
-    let subscription = Provider::try_from(details.thread.provider).ok()?;
-    let model = saved_model(subscription, details);
+    let model = saved_model(details);
     let mut thread = Thread::new(id, details.thread.title.clone().into(), model);
     thread.defaults = ThreadDefaults::new(
         model,
@@ -424,13 +421,42 @@ pub(crate) fn saved_thread(id: threads::ThreadId, saved: Saved) -> Option<Thread
     Some(thread)
 }
 
-fn saved_model(subscription: Provider, details: &ThreadDetails) -> Model {
-    let chosen = details.settings.model.as_ref().and_then(|model| {
-        subscription.models().iter().copied().find(|known| {
-            model_alias(details.thread.provider, known.name).as_deref() == Some(model.as_str())
-        })
-    });
-    chosen.unwrap_or_else(|| subscription.default_model())
+fn saved_model(details: &ThreadDetails) -> Model {
+    let settings = &details.settings;
+    chosen_model(
+        details.thread.provider,
+        settings.model.as_ref(),
+        settings.effort,
+    )
+}
+
+pub(crate) fn chosen_model(
+    provider: EngineProvider,
+    name: Option<&RequiredText>,
+    effort: Option<EngineEffort>,
+) -> Model {
+    let Some(name) = name else {
+        return match provider {
+            EngineProvider::Antigravity => antigravity_models::AGY_PICKS,
+            EngineProvider::Claude | EngineProvider::Codex => {
+                subscription_of(provider).default_model()
+            }
+        };
+    };
+    model_called(provider, name.as_str()).unwrap_or_else(|| match provider {
+        EngineProvider::Antigravity => {
+            antigravity_models::unlisted(name.as_str(), effort.map(Effort::from))
+        }
+        EngineProvider::Claude | EngineProvider::Codex => subscription_of(provider).default_model(),
+    })
+}
+
+pub(crate) fn model_called(provider: EngineProvider, name: &str) -> Option<Model> {
+    subscription_of(provider).find_model(|known| known.engine_name == Some(name))
+}
+
+pub(crate) fn can_run(provider: Provider) -> bool {
+    EngineProvider::try_from(provider).is_ok()
 }
 
 fn workspace_from_saved(saved: &Saved) -> WorkspaceTarget {
@@ -456,18 +482,6 @@ fn workspace_from_saved(saved: &Saved) -> WorkspaceTarget {
     }
 }
 
-fn model_alias(provider: EngineProvider, name: &str) -> Option<String> {
-    let name = name.to_lowercase();
-    match provider {
-        EngineProvider::Claude => ["opus", "fable", "sonnet", "haiku"]
-            .into_iter()
-            .find(|alias| name.contains(alias))
-            .map(str::to_owned),
-        EngineProvider::Codex => Some(name),
-        EngineProvider::Antigravity => None,
-    }
-}
-
 fn required(text: &str, fallback: &str) -> RequiredText {
     RequiredText::new(text.trim())
         .or_else(|| RequiredText::new(fallback))
@@ -481,22 +495,17 @@ mod tests {
 
     #[test]
     fn a_model_runs_by_the_name_its_cli_knows() {
-        let alias = |provider, name| model_alias(provider, name);
-        assert_eq!(
-            alias(EngineProvider::Claude, "Opus 5.5").as_deref(),
-            Some("opus")
-        );
-        assert_eq!(
-            alias(EngineProvider::Claude, "Fable 5.2").as_deref(),
-            Some("fable")
-        );
-        assert_eq!(
-            alias(EngineProvider::Claude, "Haiku 5.5").as_deref(),
-            Some("haiku")
-        );
+        let alias = |provider, name| {
+            subscription_of(provider)
+                .model_named(name)
+                .and_then(|model| model.engine_name)
+        };
+        assert_eq!(alias(EngineProvider::Claude, "Opus 5.5"), Some("opus"));
+        assert_eq!(alias(EngineProvider::Claude, "Fable 5.2"), Some("fable"));
+        assert_eq!(alias(EngineProvider::Claude, "Haiku 5.5"), Some("haiku"));
         assert_eq!(alias(EngineProvider::Claude, "Mythos"), None);
         assert_eq!(
-            alias(EngineProvider::Codex, "GPT-6-Luna").as_deref(),
+            alias(EngineProvider::Codex, "GPT-6-Luna"),
             Some("gpt-6-luna")
         );
     }
@@ -567,6 +576,86 @@ mod tests {
                 .workspace,
             WorkspaceTarget::NoProject
         );
+    }
+
+    #[test]
+    fn every_model_that_can_run_reopens_by_the_name_its_agent_knows() {
+        for provider in Provider::ALL.into_iter().filter(|each| can_run(*each)) {
+            let engine_provider = EngineProvider::try_from(provider).expect("it runs");
+            for model in provider.models() {
+                if let Some(name) = model.engine_name {
+                    assert_eq!(model_called(engine_provider, name), Some(*model));
+                }
+            }
+        }
+        assert_eq!(model_called(EngineProvider::Claude, "mythos"), None);
+    }
+
+    #[test]
+    fn a_chat_on_a_model_no_longer_offered_keeps_it() {
+        let name = RequiredText::new("gpt-5.6-terra").expect("a name");
+        let model = chosen_model(EngineProvider::Codex, Some(&name), None);
+        assert_eq!(model.name, "GPT-5.6-Terra");
+        assert!(!Provider::OpenAi.models().contains(&model));
+        let order = order(&Thread::new(0, "Check".into(), model)).expect("it still runs");
+        assert_eq!(order.settings.model, Some(name));
+    }
+
+    #[test]
+    fn a_model_with_no_effort_levels_sends_no_effort() {
+        let model = Model {
+            efforts: &[],
+            ..Provider::Antigravity.default_model()
+        };
+        let thread = Thread::new(0, "Check".into(), model);
+        let order = order(&thread).expect("Antigravity runs in the engine");
+        assert_eq!(order.provider, EngineProvider::Antigravity);
+        assert_eq!(order.settings.effort, None);
+    }
+
+    #[test]
+    fn reopening_an_antigravity_thread_before_models_load_keeps_its_model_and_effort() {
+        use kratos_protocol::{Timestamp, WorkspaceId};
+        let now = Timestamp::now().unwrap();
+        let saved = Saved {
+            project: "repo".into(),
+            folder: "/tmp/repo".into(),
+            details: ThreadDetails {
+                thread: EngineThread {
+                    id: ThreadId::new("t-agy".into()),
+                    workspace_id: WorkspaceId::new("w1".into()),
+                    title: "Antigravity chat".into(),
+                    provider: EngineProvider::Antigravity,
+                    created_at: now.clone(),
+                    updated_at: now,
+                },
+                place: Place::ProjectFolder,
+                side_chat_of: None,
+                helper_of: None,
+                archived_at: None,
+                settings: ThreadSettings {
+                    model: RequiredText::new("gemini-4-neon"),
+                    effort: Some(EngineEffort::High),
+                    ..ThreadSettings::default()
+                },
+                paused: None,
+                running_turn: None,
+                queue: Vec::new(),
+                drafts: Vec::new(),
+                approvals: Vec::new(),
+                questions: Vec::new(),
+                last_seq: Seq::BEFORE_FIRST,
+            },
+        };
+        let reopened = saved_thread(2, saved).expect("supported provider");
+        let mapped = order(&reopened).expect("Antigravity runs in the engine");
+        assert_eq!(
+            mapped.settings.model.as_ref().map(RequiredText::as_str),
+            Some("gemini-4-neon"),
+            "reopened thread lost its model and fell back to {:?}",
+            reopened.defaults.model.name,
+        );
+        assert_eq!(mapped.settings.effort, Some(EngineEffort::High));
     }
 
     fn settle(

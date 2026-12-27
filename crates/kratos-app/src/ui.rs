@@ -136,6 +136,16 @@ pub(crate) fn primary_button(
         .hover(|style| style.bg(theme::text_soft()))
 }
 
+pub(crate) fn quiet_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+) -> Stateful<Div> {
+    small_button(id, label)
+        .bg(theme::on_glass())
+        .text_color(theme::text())
+        .hover(|style| style.bg(theme::hover()))
+}
+
 pub(crate) fn wide_button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,

@@ -17,6 +17,7 @@ use crate::{
     theme::Glass,
     theme_catalog::{Mode, ThemeChoice},
     threads::ThreadDefaults,
+    usage_alerts::ClosedAlerts,
     wallpaper::WallpaperSettings,
 };
 
@@ -33,6 +34,10 @@ pub(crate) struct Saved {
     pub(crate) agent_colors: AgentColors,
     #[serde(with = "serde_favorites")]
     pub(crate) favorites: Vec<Model>,
+    #[serde(with = "serde_favorites")]
+    pub(crate) recent_models: Vec<Model>,
+    #[serde(deserialize_with = "deserialize_closed_alerts")]
+    pub(crate) closed_alerts: ClosedAlerts,
     pub(crate) wallpaper: Option<PathBuf>,
     #[serde(
         rename = "wallpaperLook",
@@ -192,11 +197,7 @@ impl ModelRef {
 
     fn resolve(self) -> Option<Model> {
         let subscription = find_by_name(&Provider::ALL, &self.subscription, Provider::name)?;
-        subscription
-            .models()
-            .iter()
-            .find(|model| model.name == self.name)
-            .copied()
+        subscription.model_named(&self.name)
     }
 }
 
@@ -313,6 +314,13 @@ fn deserialize_access<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Acce
         Some(FORMER_YOLO_NAME) => Access::Yolo,
         Some(name) => find_by_name(&Access::ALL, name, Access::name).unwrap_or(Access::STRICTEST),
     })
+}
+
+fn deserialize_closed_alerts<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<ClosedAlerts, D::Error> {
+    let saved = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(saved).unwrap_or_default())
 }
 
 fn deserialize_wallpaper_look<'de, D: Deserializer<'de>>(
@@ -444,6 +452,8 @@ mod tests {
             ),
             colors,
             agent_colors,
+            recent_models: vec![Provider::OpenAi.models()[0]],
+            closed_alerts: ClosedAlerts::default(),
             favorites: vec![
                 Provider::Claude.models()[1],
                 Provider::GrokBuild.models()[0],

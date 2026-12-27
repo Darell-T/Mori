@@ -2,7 +2,7 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, Div, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    App, Div, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
     ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, Window,
     WindowControlArea, div, px,
 };
@@ -13,7 +13,6 @@ use crate::{
     pulls_page::DraggedPull,
     sidebar, theme,
     ui::WindowAction,
-    usage::UsageStack,
     working::{breathing, sheen},
 };
 
@@ -82,7 +81,6 @@ pub(crate) struct TitleBarProps {
     pub(crate) sidebar: Toggle,
     pub(crate) session: Option<Toggle>,
     pub(crate) terminal: Toggle,
-    pub(crate) usage: Entity<UsageStack>,
     pub(crate) drop_pull: PullDrop,
     pub(crate) chrome: WindowChrome,
     pub(crate) tab_scroll: ScrollHandle,
@@ -98,7 +96,6 @@ pub(crate) fn title_bar(props: TitleBarProps) -> impl IntoElement {
         sidebar,
         session,
         terminal,
-        usage,
         drop_pull,
         chrome,
         tab_scroll,
@@ -198,8 +195,7 @@ pub(crate) fn title_bar(props: TitleBarProps) -> impl IntoElement {
             terminal,
         ))
         .children(session.map(|toggle| pane_toggle_button("session-toggle", Icon::DETAILS, toggle)))
-        .child(div().w(px(6.)))
-        .child(usage);
+        .child(div().w(px(6.)));
     let bar = if cfg!(target_os = "windows") {
         bar.window_control_area(WindowControlArea::Drag)
     } else {
@@ -268,21 +264,16 @@ fn tab_element(index: usize, item: TabItem, on_tab: &OnTabAction) -> impl IntoEl
     let select = on_tab.clone();
     let close_middle = on_tab.clone();
     let icon = match item.icon {
-        TabIcon::Provider(provider, ThreadActivity::Idle) => provider
-            .mark()
-            .render(TAB_ICON_SIZE, provider.tint())
-            .into_any_element(),
+        TabIcon::Provider(provider, ThreadActivity::Idle) => provider.logo(TAB_ICON_SIZE),
         TabIcon::Provider(provider, ThreadActivity::Working) => sheen(
-            move || provider.mark().render(TAB_ICON_SIZE, provider.tint()),
+            move || provider.logo(TAB_ICON_SIZE),
             TAB_ICON_SIZE,
             ("tab-working", index),
         )
         .into_any_element(),
-        TabIcon::Provider(provider, ThreadActivity::NeedsYou) => breathing(
-            provider.mark().render(TAB_ICON_SIZE, provider.tint()),
-            ("tab-needs-you", index),
-        )
-        .into_any_element(),
+        TabIcon::Provider(provider, ThreadActivity::NeedsYou) => {
+            breathing(provider.logo(TAB_ICON_SIZE), ("tab-needs-you", index)).into_any_element()
+        }
         TabIcon::Icon(icon) => icon
             .render(TAB_ICON_SIZE, theme::text_muted())
             .into_any_element(),

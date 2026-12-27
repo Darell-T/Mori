@@ -147,13 +147,15 @@ fn facts(facts: &Facts) -> impl IntoElement {
                 .flex()
                 .items_center()
                 .gap(px(6.))
-                .child(subscription.mark().render(12., subscription.tint()))
+                .child(subscription.logo(12.))
                 .child(facts.model.name)
-                .child(
-                    div()
-                        .text_color(theme::text_muted())
-                        .child(facts.effort.within(facts.model).name()),
-                )
+                .when(!facts.model.efforts.is_empty(), |row| {
+                    row.child(
+                        div()
+                            .text_color(theme::text_muted())
+                            .child(facts.effort.within(facts.model).name()),
+                    )
+                })
                 .into_any_element(),
         ))
         .child(fact(

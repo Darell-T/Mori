@@ -25,6 +25,7 @@ pub(crate) fn home(
     message: &Entity<TextareaState>,
     controls: ComposerControls,
     environment: Entity<Environment>,
+    alert: Option<gpui::AnyElement>,
     backdrop_dim: f32,
 ) -> impl IntoElement {
     div()
@@ -36,11 +37,12 @@ pub(crate) fn home(
         .px(px(HORIZONTAL_PADDING))
         .pb(px(MIN_BOTTOM_PADDING))
         .child(div().flex_grow(TOP_SPACER_GROW))
-        .child(div().w_full().max_w(px(COMPOSER_WIDTH)).child(composer(
-            message,
-            controls,
-            environment,
-            backdrop_dim,
-        )))
+        .child(
+            div()
+                .w_full()
+                .max_w(px(COMPOSER_WIDTH))
+                .children(alert)
+                .child(composer(message, controls, environment, backdrop_dim)),
+        )
         .child(div().flex_grow(BOTTOM_SPACER_GROW))
 }

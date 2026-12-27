@@ -699,12 +699,7 @@ fn commit_row(
                 .items_center()
                 .gap(px(6.))
                 .text_color(theme::text_muted())
-                .children(
-                    commit
-                        .agents
-                        .iter()
-                        .map(|agent| agent.mark().render(13., agent.tint())),
-                )
+                .children(commit.agents.iter().map(|agent| agent.logo(13.)))
                 .child(github::avatar(&commit.author, 20.))
                 .child(commit.author.clone()),
         )

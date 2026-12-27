@@ -424,6 +424,8 @@ impl Shell {
             colors: self.appearance.effort_colors,
             agent_colors: self.appearance.agent_colors,
             favorites: self.picker.read(cx).favorites.clone(),
+            recent_models: self.picker.read(cx).recent.clone(),
+            closed_alerts: self.closed_alerts.clone(),
             wallpaper: self.wallpaper.path().map(Path::to_path_buf),
             wallpaper_settings: self.wallpaper.settings,
             shell: terminal

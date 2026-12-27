@@ -5,9 +5,9 @@ use std::{
 };
 
 use gpui::{
-    Animation, AnimationExt, App, Bounds, Div, ElementId, IntoElement, ParentElement, PathBuilder,
-    Pixels, Point, Rgba, SharedString, Styled, Svg, TextAlign, TextRun, Transformation, Window,
-    canvas, div, fill, point, px, size, transparent_black,
+    Animation, AnimationExt, AnyElement, App, Bounds, Div, ElementId, IntoElement, ParentElement,
+    PathBuilder, Pixels, Point, Rgba, SharedString, Styled, TextAlign, TextRun, Window, canvas,
+    div, fill, point, px, size, transparent_black,
 };
 
 use crate::{motion, theme};
@@ -57,7 +57,7 @@ impl Mark {
 }
 
 pub(crate) fn sheen(
-    icon: impl Fn() -> Svg + 'static,
+    icon: impl Fn() -> AnyElement + 'static,
     side: f32,
     id: impl Into<ElementId>,
 ) -> impl IntoElement {
@@ -68,7 +68,7 @@ pub(crate) fn sheen(
             let reach = 1. + SHEEN_LAYERS[0].0 * 2.;
             let middle = (ease(cycle / SHEEN_SWEEP) * reach - SHEEN_LAYERS[0].0) * side;
             sheen
-                .child(icon().absolute().opacity(SHEEN_DIM))
+                .child(div().absolute().opacity(SHEEN_DIM).child(icon()))
                 .children(SHEEN_LAYERS.iter().map(|&(half, strength)| {
                     let left = middle - half * side;
                     div()
@@ -78,23 +78,26 @@ pub(crate) fn sheen(
                         .w(px(half * side * 2.))
                         .h(px(side))
                         .overflow_hidden()
-                        .child(icon().absolute().top_0().left(px(-left)).opacity(strength))
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left(px(-left))
+                                .opacity(strength)
+                                .child(icon()),
+                        )
                 }))
         },
     )
 }
 
-pub(crate) fn breathing(icon: Svg, id: impl Into<ElementId>) -> impl IntoElement {
-    icon.with_animation(
+pub(crate) fn breathing(icon: AnyElement, id: impl Into<ElementId>) -> impl IntoElement {
+    div().child(icon).with_animation(
         id,
         Animation::new(Duration::from_secs_f32(BREATH)).repeat(),
         |icon, cycle| {
             let full = 0.5 + 0.5 * (TAU * cycle).cos();
             icon.opacity(0.3 + 0.7 * full)
-                .with_transformation(Transformation::scale(size(
-                    0.82 + 0.18 * full,
-                    0.82 + 0.18 * full,
-                )))
         },
     )
 }

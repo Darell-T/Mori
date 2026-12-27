@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use gpui::{App, AssetSource, Result, Rgba, SharedString, Styled, Svg, px, svg};
+use gpui::{App, AssetSource, Img, Result, Rgba, SharedString, Styled, Svg, img, px, svg};
 
 use crate::file_icon::FileIcon;
 
@@ -258,7 +258,12 @@ impl Icon {
         bytes: include_bytes!("../assets/icons/providers/openai.svg"),
     };
 
-    const ALL: [Self; 57] = [
+    pub(crate) const ALERT: Self = Self {
+        path: "icons/alert.svg",
+        bytes: include_bytes!("../assets/icons/alert.svg"),
+    };
+    const ALL: [Self; 58] = [
+        Self::ALERT,
         Self::ARROW_UP,
         Self::BRANCH,
         Self::CHEVRON_DOWN,
@@ -331,6 +336,10 @@ const ANTIGRAVITY_LOGO: (&str, &[u8]) = (
     "icons/providers/antigravity-color.svg",
     include_bytes!("../assets/icons/providers/antigravity-color.svg"),
 );
+
+pub(crate) fn antigravity_logo(size: f32) -> Img {
+    img(ANTIGRAVITY_LOGO.0).size(px(size)).flex_none()
+}
 
 pub(crate) struct Assets;
 
