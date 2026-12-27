@@ -278,7 +278,7 @@ fn mix(from: u32, to: u32, amount: f32) -> Rgba {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum ThumbState {
+enum ThumbState {
     Gliding { from: f32, to: f32 },
     Held(f32),
 }

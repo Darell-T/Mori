@@ -39,7 +39,7 @@ pub(super) enum PathPick {
 }
 
 #[derive(Default)]
-pub(super) enum SaveState {
+enum SaveState {
     #[default]
     Clean,
     Dirty,
@@ -490,8 +490,8 @@ impl Shell {
         }
     }
 
-    pub(super) fn read_desktop_shade(window: &mut Window, cx: &mut Context<Self>) {
-        if cfg!(test) {
+    pub(super) fn read_desktop_shade(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mode == super::RunMode::Test {
             return;
         }
         cx.spawn_in(window, async move |shell, cx| {

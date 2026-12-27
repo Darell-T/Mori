@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use gpui::{AppContext as _, Context, SharedString, Task};
+use gpui::{AppContext as _, Context, SharedString, Task, Window};
 use kratos_protocol::GetReady;
 
 use super::Shell;
@@ -102,6 +102,27 @@ impl Shell {
         cx.spawn(async move |shell, cx| {
             let answer = task.await;
             shell.update(cx, |shell, cx| then(shell, answer, cx)).ok();
+        })
+        .detach();
+        true
+    }
+
+    pub(super) fn spawn_engine_in<T: Send + 'static>(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        ask: impl FnOnce(&Engine) -> T + Send + 'static,
+        then: impl FnOnce(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
+    ) -> bool {
+        let Some(engine) = self.engine.connected().cloned() else {
+            return false;
+        };
+        let task = cx.background_spawn(async move { ask(&engine) });
+        cx.spawn_in(window, async move |shell, cx| {
+            let answer = task.await;
+            shell
+                .update_in(cx, |shell, window, cx| then(shell, answer, window, cx))
+                .ok();
         })
         .detach();
         true

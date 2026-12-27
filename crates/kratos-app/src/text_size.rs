@@ -34,7 +34,7 @@ impl TextSize {
         }
     }
 
-    pub(crate) fn points(self) -> f32 {
+    fn points(self) -> f32 {
         match self {
             Self::Small => 13.,
             Self::Normal => 14.,

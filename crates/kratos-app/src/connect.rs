@@ -12,6 +12,7 @@ use crate::{
     menu,
     motion::Presence,
     provider::Provider,
+    shell::RunMode,
     theme,
 };
 
@@ -127,9 +128,13 @@ pub(crate) struct ConnectAgents {
 impl EventEmitter<ConnectEvent> for ConnectAgents {}
 
 impl ConnectAgents {
-    pub(crate) fn new(cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(mode: RunMode, cx: &mut Context<Self>) -> Self {
         let look: Look = Arc::new(|connection| connection.look(&kratos_process::search_path()));
-        let connections = if cfg!(test) { Vec::new() } else { offered() };
+        let connections = if mode == RunMode::Test {
+            Vec::new()
+        } else {
+            offered()
+        };
         let mut agents = Self {
             agents: Vec::new(),
             look,
@@ -506,7 +511,7 @@ mod tests {
     fn signed_out_claude(cx: &mut TestAppContext) -> (Entity<ConnectAgents>, Arc<AtomicUsize>) {
         let looks = Arc::new(AtomicUsize::new(0));
         let counted = looks.clone();
-        let agents = cx.new(ConnectAgents::new);
+        let agents = cx.new(|cx| ConnectAgents::new(RunMode::Test, cx));
         agents.update(cx, |agents, cx| {
             let look = move |_: &Connection| {
                 counted.fetch_add(1, Ordering::Relaxed);

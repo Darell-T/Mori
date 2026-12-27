@@ -162,7 +162,7 @@ impl RightDock {
         });
     }
 
-    pub(super) fn close_terminal(&mut self) {
+    fn close_terminal(&mut self) {
         *self = match self.panel().cloned() {
             Some(panel) => Self::Column(ColumnContent::Panel(panel)),
             None => Self::Closed,

@@ -24,7 +24,7 @@ impl Default for LastLayout {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Caret {
+struct Caret {
     offset: usize,
     top: Pixels,
     bottom: Pixels,

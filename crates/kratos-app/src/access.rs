@@ -76,7 +76,7 @@ pub(crate) enum Pick {
     Plan(bool),
 }
 
-pub(crate) type OnPick = Rc<dyn Fn(Pick, &mut Window, &mut App)>;
+type OnPick = Rc<dyn Fn(Pick, &mut Window, &mut App)>;
 
 pub(crate) struct AccessPicker {
     pub(crate) current: Access,

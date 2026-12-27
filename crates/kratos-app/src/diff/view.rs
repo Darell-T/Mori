@@ -30,8 +30,8 @@ pub(crate) enum Shape {
     SideBySide,
 }
 
-pub(crate) type UndoHunk = Rc<dyn Fn(usize, &mut Window, &mut App)>;
-pub(crate) type ShowMore = Rc<dyn Fn(Gap, &mut Window, &mut App)>;
+type UndoHunk = Rc<dyn Fn(usize, &mut Window, &mut App)>;
+type ShowMore = Rc<dyn Fn(Gap, &mut Window, &mut App)>;
 pub(crate) type PickLine = Rc<dyn Fn(u32, bool, &mut Window, &mut App)>;
 
 pub(crate) struct Inline {

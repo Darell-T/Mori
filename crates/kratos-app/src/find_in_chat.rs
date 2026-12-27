@@ -18,7 +18,7 @@ use crate::{
     ui::{hint, icon_button},
 };
 
-pub(crate) type OnFind = Rc<dyn Fn(FindAction, &mut Window, &mut App)>;
+type OnFind = Rc<dyn Fn(FindAction, &mut Window, &mut App)>;
 
 const WIDTH: f32 = 350.;
 const HEIGHT: f32 = 40.;

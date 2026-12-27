@@ -97,7 +97,7 @@ pub(crate) struct Viewer {
     pub(crate) focus: FocusHandle,
 }
 
-pub(crate) type OnView = Rc<dyn Fn(ViewerAction, &mut Window, &mut App)>;
+type OnView = Rc<dyn Fn(ViewerAction, &mut Window, &mut App)>;
 
 pub(crate) fn clipboard_picture(file: &Path) -> Option<ClipboardItem> {
     let bytes = std::fs::read(file).ok()?;

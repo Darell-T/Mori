@@ -492,7 +492,7 @@ fn luminance(color: Rgba) -> f32 {
     0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b)
 }
 
-pub(crate) fn contrast(first: Rgba, second: Rgba) -> f32 {
+fn contrast(first: Rgba, second: Rgba) -> f32 {
     let (first, second) = (luminance(first), luminance(second));
     (first.max(second) + 0.05) / (first.min(second) + 0.05)
 }

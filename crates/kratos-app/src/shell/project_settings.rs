@@ -32,27 +32,24 @@ impl Shell {
     }
 
     pub(super) fn load_projects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(engine) = self.engine.connected().cloned() else {
+        if self.engine.connected().is_none() {
             let off = "Kratos can't read your projects until its engine is on.";
             self.settings.projects.fail(off.into());
             return;
-        };
+        }
         self.save_project_row(None, window, cx);
         self.settings.projects.close();
-        let read = cx.background_spawn(async move { engine.projects() });
-        cx.spawn(async move |shell, cx| {
-            let projects = read.await;
-            shell
-                .update(cx, |shell, cx| {
-                    match projects {
-                        Ok(projects) => shell.settings.projects.show(projects),
-                        Err(error) => shell.settings.projects.fail(error.to_string().into()),
-                    }
-                    cx.notify();
-                })
-                .ok();
-        })
-        .detach();
+        self.spawn_engine(
+            cx,
+            |engine| engine.projects(),
+            |shell, projects, cx| {
+                match projects {
+                    Ok(projects) => shell.settings.projects.show(projects),
+                    Err(error) => shell.settings.projects.fail(error.to_string().into()),
+                }
+                cx.notify();
+            },
+        );
     }
 
     pub(super) fn handle_project_change(
@@ -93,29 +90,24 @@ impl Shell {
         let Some((project, request)) = self.settings.projects.wanted(&typed, run_when) else {
             return;
         };
-        let Some(engine) = self.engine.connected().cloned() else {
-            return;
-        };
-        let save = cx.background_spawn(async move { engine.set_project_tests(&project, &request) });
-        cx.spawn_in(window, async move |shell, cx| {
-            let saved = save.await;
-            shell
-                .update_in(cx, |shell, window, cx| {
-                    match saved {
-                        Ok(tests) => {
-                            shell.show_saved_command(&typed, &tests, window, cx);
-                            shell.settings.projects.saved(tests);
-                        }
-                        Err(error) => {
-                            let problem = format!("Not saved: {error}");
-                            shell.settings.projects.fail(problem.into());
-                        }
+        self.spawn_engine_in(
+            window,
+            cx,
+            move |engine| engine.set_project_tests(&project, &request),
+            move |shell, saved, window, cx| {
+                match saved {
+                    Ok(tests) => {
+                        shell.show_saved_command(&typed, &tests, window, cx);
+                        shell.settings.projects.saved(tests);
                     }
-                    cx.notify();
-                })
-                .ok();
-        })
-        .detach();
+                    Err(error) => {
+                        let problem = format!("Not saved: {error}");
+                        shell.settings.projects.fail(problem.into());
+                    }
+                }
+                cx.notify();
+            },
+        );
     }
 
     fn show_saved_command(
@@ -140,31 +132,25 @@ impl Shell {
         command: String,
         cx: &mut Context<Self>,
     ) {
-        let (Some(engine), Some(remote)) = (self.engine.connected().cloned(), self.remote_of(chat))
-        else {
-            return;
-        };
-        let save = cx.background_spawn(async move { engine.count_as_test(&remote, &command) });
-        cx.spawn(async move |shell, cx| {
-            let saved = save.await;
-            shell
-                .update(cx, |shell, cx| {
-                    let thread = shell.thread_mut(chat);
-                    match (thread, saved) {
-                        (Some(thread), Ok(tests)) => {
-                            let command = tests.test_command.command().map(str::to_owned);
-                            thread.projects_test_command = command;
-                        }
-                        (Some(thread), Err(error)) => {
-                            let problem = format!("The test command wasn't saved: {error}");
-                            thread.tests.could_not(problem.into());
-                        }
-                        (None, _) => {}
+        self.spawn_for_chat(
+            chat,
+            cx,
+            move |engine, remote| engine.count_as_test(remote, &command),
+            move |shell, saved, cx| {
+                let thread = shell.thread_mut(chat);
+                match (thread, saved) {
+                    (Some(thread), Ok(tests)) => {
+                        let command = tests.test_command.command().map(str::to_owned);
+                        thread.projects_test_command = command;
                     }
-                    cx.notify();
-                })
-                .ok();
-        })
-        .detach();
+                    (Some(thread), Err(error)) => {
+                        let problem = format!("The test command wasn't saved: {error}");
+                        thread.tests.could_not(problem.into());
+                    }
+                    (None, _) => {}
+                }
+                cx.notify();
+            },
+        );
     }
 }

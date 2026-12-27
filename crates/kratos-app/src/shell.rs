@@ -357,7 +357,7 @@ impl Shell {
             shell.hear_context_meter(&meter, ask, cx);
         })
         .detach();
-        let connect = cx.new(ConnectAgents::new);
+        let connect = cx.new(|cx| ConnectAgents::new(mode, cx));
         cx.subscribe_in(&connect, window, Self::hear_connect)
             .detach();
         let mut shell = Self {
@@ -370,7 +370,7 @@ impl Shell {
             folded_approvals: HashSet::new(),
             side_reply,
             question_box: QuestionBox::new(window, cx),
-            updates: cx.new(UpdateBanner::new),
+            updates: cx.new(|cx| UpdateBanner::new(mode, cx)),
             engine: EngineConnection::new(),
             connect,
             model_pick: ModelPick::of(&saved),
@@ -399,7 +399,7 @@ impl Shell {
             environment,
             copied: CopyFeedback::None,
             project_files: ProjectFiles::Unloaded,
-            mentions: Mentions::new(),
+            mentions: Mentions::new(mode),
             hovering: hovering::Hovering::default(),
             deleting: deleting::Deleting::new(cx.focus_handle()),
             find: finding::Find::Closed,
@@ -415,7 +415,7 @@ impl Shell {
         shell.apply_theme(window, cx);
         shell.find_engine(cx);
         shell.find_skills(cx);
-        Self::read_desktop_shade(window, cx);
+        shell.read_desktop_shade(window, cx);
         Self::listen_to_system_notices(cx);
         cx.observe_window_activation(window, |shell, window, cx| {
             if window.is_window_active() {

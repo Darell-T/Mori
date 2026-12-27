@@ -86,7 +86,7 @@ pub(crate) enum Views {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum FollowAgent {
+enum FollowAgent {
     #[default]
     On,
     Off,
@@ -103,7 +103,7 @@ pub(crate) enum ToolsMenu {
 pub(crate) struct SidePanel {
     pub(crate) tab: PanelTab,
     pub(crate) views: Views,
-    pub(crate) follow: FollowAgent,
+    follow: FollowAgent,
     pub(crate) tools: ToolsMenu,
 }
 

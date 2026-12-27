@@ -27,7 +27,7 @@ pub(crate) enum PlanAct {
     ChangeDecision(usize),
 }
 
-pub(crate) type OnPlanAct = Rc<dyn Fn(PlanAct, &mut Window, &mut App)>;
+type OnPlanAct = Rc<dyn Fn(PlanAct, &mut Window, &mut App)>;
 
 pub(crate) struct Contents<'a> {
     pub(crate) plan: &'a Proposal,

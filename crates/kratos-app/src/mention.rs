@@ -58,7 +58,7 @@ pub(crate) enum Choice {
     Path { path: SharedString, kind: PathKind },
 }
 
-pub(crate) const ASIDE: &str = "btw";
+const ASIDE: &str = "btw";
 pub(crate) const ADVISOR: &str = "advisor";
 
 pub(crate) fn command_in(text: &str) -> Option<&'static str> {

@@ -17,6 +17,7 @@ use crate::{
     frost::{floating_card, floating_shadow},
     loading_animation::shimmer,
     motion::Presence,
+    shell::RunMode,
     theme,
     ui::icon_button,
 };
@@ -95,8 +96,8 @@ impl UpdateBanner {
             .to_vec();
     }
 
-    pub(crate) fn new(cx: &mut Context<Self>) -> Self {
-        if !cfg!(test) {
+    pub(crate) fn new(mode: RunMode, cx: &mut Context<Self>) -> Self {
+        if mode == RunMode::Live {
             cx.spawn(async move |banner, cx| {
                 let found = cx.background_spawn(async { check_all_agents() }).await;
                 banner

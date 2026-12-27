@@ -203,7 +203,6 @@ impl Shell {
     }
 
     fn delete_in_engine(&mut self, id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
-        let engine = self.engine.connected().cloned();
         let Some(removed) = self.deleting.removed(id) else {
             return;
         };
@@ -211,30 +210,25 @@ impl Shell {
             self.deleted_in_engine(id, Ok(()), window, cx);
             return;
         };
-        let Some(engine) = engine else {
-            self.deleted_in_engine(id, Err(Note::NotDeleted), window, cx);
-            return;
-        };
         let side_chat = removed
             .side_chat
             .as_ref()
             .and_then(|side| side.remote().cloned());
-        let deleted = cx.background_spawn(async move {
-            engine.archive(&chat).map_err(|error| why_not(&error))?;
-            if let Some(Err(error)) = side_chat.map(|side| engine.archive(&side)) {
-                eprintln!("kratos: the side chat was not archived: {error}");
-            }
-            Ok(())
-        });
-        cx.spawn_in(window, async move |shell, cx| {
-            let deleted = deleted.await;
-            shell
-                .update_in(cx, |shell, window, cx| {
-                    shell.deleted_in_engine(id, deleted, window, cx);
-                })
-                .ok();
-        })
-        .detach();
+        let started = self.spawn_engine_in(
+            window,
+            cx,
+            move |engine| {
+                engine.archive(&chat).map_err(|error| why_not(&error))?;
+                if let Some(Err(error)) = side_chat.map(|side| engine.archive(&side)) {
+                    eprintln!("kratos: the side chat was not archived: {error}");
+                }
+                Ok(())
+            },
+            move |shell, deleted, window, cx| shell.deleted_in_engine(id, deleted, window, cx),
+        );
+        if !started {
+            self.deleted_in_engine(id, Err(Note::NotDeleted), window, cx);
+        }
     }
 
     fn deleted_in_engine(
@@ -420,25 +414,20 @@ impl Shell {
         if self.place() != Place::Settings {
             return;
         }
-        let Some(engine) = self.engine.connected().cloned() else {
+        let started = self.spawn_engine(
+            cx,
+            |engine| engine.deleted_threads(),
+            |shell, deleted, cx| {
+                shell.settings.deleted_chats = match deleted {
+                    Ok(deleted) => DeletedChats::Loaded(shell.name_deleted(deleted)),
+                    Err(_) => DeletedChats::Unavailable,
+                };
+                cx.notify();
+            },
+        );
+        if !started {
             self.settings.deleted_chats = DeletedChats::Unavailable;
-            return;
-        };
-        cx.spawn(async move |shell, cx| {
-            let deleted = cx
-                .background_spawn(async move { engine.deleted_threads() })
-                .await;
-            shell
-                .update(cx, |shell, cx| {
-                    shell.settings.deleted_chats = match deleted {
-                        Ok(deleted) => DeletedChats::Loaded(shell.name_deleted(deleted)),
-                        Err(_) => DeletedChats::Unavailable,
-                    };
-                    cx.notify();
-                })
-                .ok();
-        })
-        .detach();
+        }
     }
 
     fn name_deleted(&self, deleted: Vec<Saved>) -> Vec<DeletedChat> {
@@ -458,9 +447,9 @@ impl Shell {
     }
 
     pub(super) fn bring_back(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(engine) = self.engine.connected().cloned() else {
+        if self.engine.connected().is_none() {
             return;
-        };
+        }
         let Some(chat) = self.settings.deleted_chats.get_mut(row) else {
             return;
         };
@@ -470,18 +459,14 @@ impl Shell {
             self.undo_delete(window, cx);
             return;
         }
-        cx.spawn(async move |shell, cx| {
-            let (saved, restored) = cx
-                .background_spawn(async move {
-                    let restored = restore(&engine, &saved);
-                    (saved, restored)
-                })
-                .await;
-            shell
-                .update(cx, |shell, cx| shell.brought_back(saved, restored, cx))
-                .ok();
-        })
-        .detach();
+        self.spawn_engine(
+            cx,
+            move |engine| {
+                let restored = restore(engine, &saved);
+                (saved, restored)
+            },
+            |shell, (saved, restored), cx| shell.brought_back(saved, restored, cx),
+        );
         cx.notify();
     }
 

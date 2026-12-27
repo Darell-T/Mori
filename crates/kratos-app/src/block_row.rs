@@ -14,7 +14,7 @@ use crate::{
     theme::{self, Appearance},
 };
 
-pub(crate) const ROOM: f32 = 44.;
+const ROOM: f32 = 44.;
 const STANDS_ABOVE_BOX: f32 = 5.;
 const SCALE: f32 = 1.15;
 const BESIDE: f32 = 28.5;

@@ -52,8 +52,8 @@ pub(crate) fn border_color(focused: bool) -> Rgba {
     rgba(if focused { 0xFFFFFF33 } else { 0xFFFFFF1A })
 }
 
-pub(crate) type OnDropFiles = Rc<dyn Fn(&ExternalPaths, &mut Window, &mut App)>;
-pub(crate) type OnPasteFiles = Rc<dyn Fn(&mut Window, &mut App) -> bool>;
+type OnDropFiles = Rc<dyn Fn(&ExternalPaths, &mut Window, &mut App)>;
+type OnPasteFiles = Rc<dyn Fn(&mut Window, &mut App) -> bool>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SendButton {
@@ -73,7 +73,7 @@ impl SendButton {
         }
     }
 
-    pub(crate) fn spoken(self) -> &'static str {
+    fn spoken(self) -> &'static str {
         match self {
             Self::Send => "Send",
             Self::Waiting => "Sending",

@@ -18,12 +18,12 @@ const BAND: f32 = 3.;
 type DrawIcon = Box<dyn Fn() -> AnyElement>;
 
 #[derive(IntoElement)]
-pub(crate) struct Sheen {
+struct Sheen {
     icon: DrawIcon,
     side: f32,
 }
 
-pub(crate) fn sheen(icon: impl Fn() -> AnyElement + 'static, side: f32) -> Sheen {
+pub(crate) fn sheen(icon: impl Fn() -> AnyElement + 'static, side: f32) -> impl IntoElement {
     Sheen {
         icon: Box::new(icon),
         side,

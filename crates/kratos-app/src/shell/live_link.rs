@@ -80,24 +80,19 @@ impl Shell {
     }
 
     pub(super) fn load_helper_chat(&mut self, helper: &HelperId, cx: &mut Context<Self>) {
-        let is_loaded = self.helper_chat(helper).is_some();
-        let Some(engine) = self.engine.connected().cloned().filter(|_| !is_loaded) else {
+        if self.helper_chat(helper).is_some() {
             return;
-        };
+        }
         let remote = kratos_protocol::ThreadId::new(helper.as_str().to_owned());
-        cx.spawn(async move |shell, cx| {
-            let found = cx
-                .background_spawn(async move { engine.helper_chat(&remote) })
-                .await;
-            shell
-                .update(cx, |shell, cx| {
-                    if let Some(saved) = found {
-                        shell.show_helper_chat(saved, cx);
-                    }
-                })
-                .ok();
-        })
-        .detach();
+        self.spawn_engine(
+            cx,
+            move |engine| engine.helper_chat(&remote),
+            |shell, found, cx| {
+                if let Some(saved) = found {
+                    shell.show_helper_chat(saved, cx);
+                }
+            },
+        );
     }
 
     fn show_helper_chat(&mut self, saved: engine::Saved, cx: &mut Context<Self>) {

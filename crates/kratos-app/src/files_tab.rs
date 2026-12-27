@@ -92,7 +92,7 @@ impl FileView {
     }
 }
 
-pub(crate) type OpenLine = Rc<dyn Fn(SharedString, u32, &mut Window, &mut App)>;
+type OpenLine = Rc<dyn Fn(SharedString, u32, &mut Window, &mut App)>;
 
 pub(crate) struct Actions {
     pub(crate) open: OpenFile,

@@ -8,7 +8,7 @@ use gpui::{
 };
 use gpui_base::input::TextareaState;
 
-use super::{ProjectFiles, Shell};
+use super::{ProjectFiles, RunMode, Shell};
 use crate::{
     advisor::Switch,
     composer::ShownMentions,
@@ -48,9 +48,9 @@ pub(super) struct Mentions {
 }
 
 impl Mentions {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(mode: RunMode) -> Self {
         Self {
-            home: (!cfg!(test)).then(env::home_dir).flatten(),
+            home: (mode == RunMode::Live).then(env::home_dir).flatten(),
             skills: Vec::new(),
             picked: Picked::default(),
             menu: MentionMenu::Closed,
@@ -133,7 +133,10 @@ impl Shell {
     }
 
     pub(super) fn find_skills(&mut self, cx: &mut Context<Self>) {
-        if cfg!(test) && self.mentions.home.is_none() && self.panes.folder.as_os_str().is_empty() {
+        if self.mode == RunMode::Test
+            && self.mentions.home.is_none()
+            && self.panes.folder.as_os_str().is_empty()
+        {
             return;
         }
         let folder = self.panes.folder.clone();

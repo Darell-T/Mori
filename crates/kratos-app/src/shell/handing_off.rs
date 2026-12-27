@@ -1,6 +1,6 @@
 use std::time::SystemTime;
 
-use gpui::{AnyElement, AppContext as _, Context};
+use gpui::{AnyElement, Context};
 use kratos_protocol::Timestamp;
 
 use super::{Shell, live_link::why_not_sent};
@@ -26,9 +26,9 @@ impl Shell {
     }
 
     fn continue_now(&mut self, id: ThreadId, cx: &mut Context<Self>) {
-        let Some(engine) = self.engine.connected().cloned() else {
+        if self.engine.connected().is_none() {
             return;
-        };
+        }
         let Some(thread) = self.thread_mut(id) else {
             return;
         };
@@ -42,23 +42,19 @@ impl Shell {
         thread.backend.unechoed.turns += 1;
         let sent_before = thread.send_with_picked_model();
         thread.transcript.scroll_to_bottom();
-        cx.spawn(async move |shell, cx| {
-            let moved = cx
-                .background_spawn(async move { engine.hand_off(&remote, &order, None) })
-                .await;
-            shell
-                .update(cx, |shell, cx| {
-                    if let Err(error) = moved {
-                        shell.keep_agent(id, sent_before);
-                        if let Some(thread) = shell.thread_mut(id) {
-                            thread.send_failed(why_not_sent(&error));
-                        }
-                        cx.notify();
+        self.spawn_engine(
+            cx,
+            move |engine| engine.hand_off(&remote, &order, None),
+            move |shell, moved, cx| {
+                if let Err(error) = moved {
+                    shell.keep_agent(id, sent_before);
+                    if let Some(thread) = shell.thread_mut(id) {
+                        thread.send_failed(why_not_sent(&error));
                     }
-                })
-                .ok();
-        })
-        .detach();
+                    cx.notify();
+                }
+            },
+        );
         cx.notify();
     }
 

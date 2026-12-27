@@ -66,7 +66,7 @@ impl Search {
         }
     }
 
-    pub(super) fn has_match(&self) -> bool {
+    fn has_match(&self) -> bool {
         self.compiled
             .as_ref()
             .is_some_and(|compiled| compiled.found.is_some())
@@ -78,7 +78,7 @@ impl Search {
             .and_then(|compiled| compiled.found.as_ref())
     }
 
-    pub(super) fn retype<T>(&mut self, query: String, term: &Term<T>) {
+    fn retype<T>(&mut self, query: String, term: &Term<T>) {
         self.compiled = (!query.is_empty())
             .then(|| RegexSearch::new(&literal(&query)).ok())
             .flatten()

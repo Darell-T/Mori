@@ -48,7 +48,7 @@ pub(crate) enum TabAction {
     Close,
 }
 
-pub(crate) type OnTabAction = Rc<dyn Fn(usize, TabAction, &mut Window, &mut App)>;
+type OnTabAction = Rc<dyn Fn(usize, TabAction, &mut Window, &mut App)>;
 pub(crate) type OnDropPull = Rc<dyn Fn(&DraggedPull, &mut Window, &mut App)>;
 
 pub(crate) struct Toggle {

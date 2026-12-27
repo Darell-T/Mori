@@ -13,7 +13,7 @@ pub(crate) fn closes_on_escape(
     id: impl Into<ElementId>,
     dismiss: Dismiss,
     popup: impl IntoElement,
-) -> ClosesOnEscape {
+) -> impl IntoElement {
     ClosesOnEscape {
         id: id.into(),
         dismiss,
@@ -21,7 +21,7 @@ pub(crate) fn closes_on_escape(
     }
 }
 
-pub(crate) struct ClosesOnEscape {
+struct ClosesOnEscape {
     id: ElementId,
     dismiss: Dismiss,
     popup: AnyElement,

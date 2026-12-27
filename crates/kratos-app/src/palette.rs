@@ -73,7 +73,7 @@ impl Palette {
     }
 }
 
-pub(crate) fn score(label: &str, query: &str) -> Option<i32> {
+fn score(label: &str, query: &str) -> Option<i32> {
     let label = label.to_lowercase();
     let query = query.trim().to_lowercase();
     if query.is_empty() {
@@ -103,7 +103,7 @@ pub(crate) fn filter(commands: Vec<Command>, query: &str) -> Vec<Command> {
         .collect()
 }
 
-pub(crate) type OnRun = Rc<dyn Fn(Run, &mut Window, &mut App)>;
+type OnRun = Rc<dyn Fn(Run, &mut Window, &mut App)>;
 
 pub(crate) fn render(
     palette: &Palette,

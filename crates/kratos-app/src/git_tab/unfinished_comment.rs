@@ -83,7 +83,7 @@ impl UnfinishedComments {
         }
     }
 
-    pub(super) fn put_open_aside(&mut self, cx: &Context<GitTab>) {
+    fn put_open_aside(&mut self, cx: &Context<GitTab>) {
         let written = self.open.take().filter(|open| open.words(cx).is_some());
         self.set_aside.extend(written);
     }

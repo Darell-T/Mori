@@ -18,10 +18,6 @@ impl Render for PullsPage {
 
 pub(crate) use crate::ui::pill_button as button;
 
-pub(crate) fn panel() -> Div {
-    crate::ui::card()
-}
-
 pub(crate) fn notice(text: impl Into<SharedString>) -> Div {
     div()
         .flex()
@@ -34,7 +30,7 @@ pub(crate) fn notice(text: impl Into<SharedString>) -> Div {
 
 pub(super) fn code_card(code: SharedString, url: String, cx: &mut Context<PullsPage>) -> Div {
     let copied = code.clone();
-    panel()
+    ui::card()
         .w(px(320.))
         .p(px(16.))
         .flex()

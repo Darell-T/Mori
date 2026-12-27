@@ -42,7 +42,7 @@ fn paint(bounds: Bounds<Pixels>, used: f32, window: &mut Window) {
     }
 }
 
-pub(crate) fn stroke_arc(
+fn stroke_arc(
     center: Point<Pixels>,
     radius: f32,
     stroke: f32,
@@ -78,7 +78,7 @@ pub(crate) fn stroke_arc(
     }
 }
 
-pub(crate) fn on_circle(center: Point<Pixels>, radius: f32, fraction: f32) -> Point<Pixels> {
+fn on_circle(center: Point<Pixels>, radius: f32, fraction: f32) -> Point<Pixels> {
     let angle = fraction * TAU - FRAC_PI_2;
     point(
         center.x + px(radius * angle.cos()),

@@ -271,24 +271,18 @@ impl Shell {
             return;
         };
         let id = side_chat.id;
-        let (Some(engine), Some(remote)) = (
-            self.engine.connected().cloned(),
-            side_chat.remote().cloned(),
-        ) else {
+        let Some(remote) = side_chat.remote().cloned() else {
             return;
         };
-        cx.spawn_in(window, async move |shell, cx| {
-            let promoted = cx
-                .background_spawn(async move { engine.promote(&remote) })
-                .await;
-            shell
-                .update_in(cx, |shell, window, cx| match promoted {
-                    Ok(()) => shell.show_promoted(id, window, cx),
-                    Err(error) => shell.say_not_promoted(id, &error, cx),
-                })
-                .ok();
-        })
-        .detach();
+        self.spawn_engine_in(
+            window,
+            cx,
+            move |engine| engine.promote(&remote),
+            move |shell, promoted, window, cx| match promoted {
+                Ok(()) => shell.show_promoted(id, window, cx),
+                Err(error) => shell.say_not_promoted(id, &error, cx),
+            },
+        );
     }
 
     fn show_promoted(&mut self, id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {

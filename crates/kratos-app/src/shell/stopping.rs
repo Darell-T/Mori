@@ -1,4 +1,4 @@
-use gpui::{AppContext as _, Context};
+use gpui::Context;
 
 use super::Shell;
 use crate::threads::{Start, Thread, ThreadId};
@@ -11,34 +11,27 @@ impl Shell {
         }
     }
 
-    pub(super) fn stop_live(&mut self, id: ThreadId, cx: &mut Context<Self>) {
-        let Some(engine) = self.engine.connected().cloned() else {
+    fn stop_live(&mut self, id: ThreadId, cx: &mut Context<Self>) {
+        if self.engine.connected().is_none() {
             return;
-        };
-        let Some(thread) = self.thread_mut(id) else {
-            return;
-        };
-        let Some(remote) = thread.remote().cloned() else {
+        }
+        let started = self.spawn_for_chat(
+            id,
+            cx,
+            |engine, remote| engine.stop(remote),
+            move |shell, stopped, cx| {
+                if let Err(error) = stopped {
+                    eprintln!("kratos: the agent was not stopped: {error}");
+                    if let Some(thread) = shell.thread_mut(id) {
+                        thread.could_not_stop();
+                    }
+                    cx.notify();
+                }
+            },
+        );
+        if !started && let Some(thread) = self.thread_mut(id) {
             thread.backend.start.stop_once_started();
-            return;
-        };
-        cx.spawn(async move |shell, cx| {
-            let stopped = cx
-                .background_spawn(async move { engine.stop(&remote) })
-                .await;
-            if let Err(error) = stopped {
-                eprintln!("kratos: the agent was not stopped: {error}");
-                shell
-                    .update(cx, |shell, cx| {
-                        if let Some(thread) = shell.thread_mut(id) {
-                            thread.could_not_stop();
-                        }
-                        cx.notify();
-                    })
-                    .ok();
-            }
-        })
-        .detach();
+        }
     }
 
     pub(super) fn stop_if_asked_early(&mut self, id: ThreadId, cx: &mut Context<Self>) {

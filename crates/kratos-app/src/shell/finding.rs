@@ -85,7 +85,7 @@ impl Shell {
         self.show_hits(hits, cx);
     }
 
-    pub(super) fn handle_find_action(
+    fn handle_find_action(
         &mut self,
         action: FindAction,
         window: &mut Window,
