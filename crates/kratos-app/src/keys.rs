@@ -22,6 +22,7 @@ actions!(
         FocusPrevious,
         ToggleFullscreen,
         BackToTyping,
+        CopySelection,
     ]
 );
 
@@ -71,6 +72,7 @@ pub(crate) fn bind(cx: &mut App) {
         smaller_text,
     ] = SHORTCUTS.map(|(binding, ..)| binding);
     cx.bind_keys([
+        KeyBinding::new("secondary-c", CopySelection, Some("!Terminal && !Input")),
         KeyBinding::new(new_thread, NewThread, binding_context(new_thread)),
         KeyBinding::new(new_tab, NewTab, binding_context(new_tab)),
         KeyBinding::new(close_tab, CloseTab, binding_context(close_tab)),

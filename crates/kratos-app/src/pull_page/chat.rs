@@ -178,6 +178,9 @@ impl PullPage {
             act: &self.copy,
             copied: None,
             agent_color: theme::text_muted(),
+            folder: self.folder(),
+            files: &crate::file_link::ProjectFileLinks::nowhere(),
+            selection: None,
             code: InlineCode::Plain,
             text_size: TEXT_SIZE,
         };

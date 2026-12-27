@@ -177,6 +177,7 @@ impl Shell {
 
     pub(super) fn sync_project_panes(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
         self.tree = FileTree::new(folder.clone());
+        self.panes.file_links = crate::file_link::ProjectFileLinks::new(folder.clone());
         self.panes.search.state = SearchState::Idle;
         self.project_files = ProjectFiles::Unloaded;
         self.panes.view = None;

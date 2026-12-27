@@ -8,11 +8,12 @@ use crate::{
     agent::{self, Act},
     assets::Icon,
     attached,
+    file_link::ProjectFileLinks,
     frost::frosted,
-    markdown::Scope,
+    markdown::{self, Passage, Scope},
     motion::{self, Glide},
     theme,
-    threads::Entry,
+    threads::{Entry, Thread},
 };
 
 const WIDTH: f32 = 720.;
@@ -45,40 +46,46 @@ pub(crate) fn thread(
         .flex()
         .flex_col()
         .child(
-            transcript.over(
-                div()
-                    .id("transcript")
-                    .track_scroll(&transcript.handle)
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .pt(px(28.))
-                    .pb(px(12.))
-                    .px(px(24.))
-                    .child(
-                        div()
-                            .w_full()
-                            .max_w(px(WIDTH))
-                            .flex()
-                            .flex_col()
-                            .gap(px(18.))
-                            .children(entries.iter().enumerate().map(|(index, entry)| {
-                                let shown = match entry {
-                                    Entry::You { text, files } => {
-                                        bubble(text.clone(), files, index, scope).into_any_element()
-                                    }
-                                    Entry::Agent(turn) => {
-                                        agent::turn(turn, index, last_turn == Some(index), scope)
-                                            .into_any_element()
-                                    }
-                                };
-                                motion::rise_in(div().child(shown), ("entry", index), 0)
-                            })),
-                    ),
-            ),
+            transcript
+                .over(
+                    div()
+                        .id("transcript")
+                        .track_scroll(&transcript.handle)
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .pt(px(28.))
+                        .pb(px(12.))
+                        .px(px(24.))
+                        .child(
+                            div()
+                                .w_full()
+                                .max_w(px(WIDTH))
+                                .flex()
+                                .flex_col()
+                                .gap(px(18.))
+                                .children(entries.iter().enumerate().map(|(index, entry)| {
+                                    let shown = match entry {
+                                        Entry::You { text, files } => {
+                                            bubble(text.clone(), files, index, scope)
+                                                .into_any_element()
+                                        }
+                                        Entry::Agent(turn) => agent::turn(
+                                            turn,
+                                            index,
+                                            last_turn == Some(index),
+                                            scope,
+                                        )
+                                        .into_any_element(),
+                                    };
+                                    motion::rise_in(div().child(shown), ("entry", index), 0)
+                                })),
+                        ),
+                )
+                .children(scope.selection.map(|selection| selection.mouse(transcript))),
         )
         .child(
             div()
@@ -89,6 +96,18 @@ pub(crate) fn thread(
                 .px(px(24.))
                 .child(div().w_full().max_w(px(WIDTH)).child(composer)),
         )
+}
+
+pub(crate) fn passages(thread: &Thread, files: &ProjectFileLinks) -> Vec<Passage> {
+    thread
+        .entries
+        .iter()
+        .enumerate()
+        .flat_map(|(index, entry)| match entry {
+            Entry::You { text, .. } => markdown::typed_words(text, (index, 0), files),
+            Entry::Agent(turn) => turn.passages(index, files),
+        })
+        .collect()
 }
 
 fn bubble(
@@ -135,7 +154,12 @@ fn bubble(
                 .bg(theme::glass())
                 .text_size(px(crate::text_size::scaled(14.)))
                 .line_height(px(crate::text_size::scaled(21.)))
-                .child(text),
+                .child(markdown::as_typed(
+                    text,
+                    crate::text_size::scaled(14.),
+                    (entry, 0),
+                    scope,
+                )),
         ))
         .child(agent::actions(
             entry,

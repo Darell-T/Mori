@@ -6,6 +6,7 @@ pub(crate) type OpenFile = Rc<dyn Fn(SharedString, &mut Window, &mut App)>;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Act {
     Open(SharedString),
+    OpenLink(crate::file_link::FileLink),
     Toggle(usize),
     Fold(usize, bool),
     Answer(Answer),
@@ -104,6 +105,10 @@ fn part(
                     moving,
                     color: scope.agent_color,
                 }
+            };
+            let target = match tool {
+                Tool::Read | Tool::Changed => crate::as_shown::path(&target, scope.folder),
+                Tool::Search | Tool::Run => target,
             };
             call(tool, target, state, (entry, step), scope.act).into_any_element()
         }

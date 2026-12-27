@@ -200,6 +200,7 @@ pub(crate) struct Hooks {
 }
 
 pub(crate) fn body(diff: &Diff, style: &CodeStyle, hooks: Option<&Hooks>) -> Columns {
+    let style = &style.reading(crate::language::Language::of_file(&diff.path));
     let mut columns = Columns::new(style);
     let mut next_old = None;
     let undo = hooks.and_then(|hooks| hooks.undo.as_ref());

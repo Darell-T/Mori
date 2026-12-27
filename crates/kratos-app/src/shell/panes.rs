@@ -12,6 +12,7 @@ use super::Shell;
 use crate::{
     code::CodeStyle,
     diff::Diff,
+    file_link::{FileLink, ProjectFileLinks},
     git_tab::{GitEvent, GitTab},
     motion::{Glide, Presence},
     saved::Saved,
@@ -199,6 +200,7 @@ pub(super) struct PaneState {
     pub(super) terminal_width: f32,
     pub(super) drag: DragState,
     pub(super) open_in: Entity<OpenIn>,
+    pub(super) file_links: ProjectFileLinks,
     pub(super) search: ProjectSearch,
     pub(super) sheet_scroll: Glide,
     card_motion: Presence,
@@ -266,6 +268,7 @@ impl PaneState {
             terminal_width: saved.layout.terminal_width,
             drag: DragState::Idle,
             open_in: cx.new(|_| OpenIn::new()),
+            file_links: ProjectFileLinks::new(project.to_path_buf()),
             search: ProjectSearch {
                 input: search_input,
                 state: SearchState::Idle,
@@ -322,6 +325,13 @@ impl Shell {
         });
         self.panes.search.state = SearchState::Searching { query, _task: task };
         cx.notify();
+    }
+
+    pub(super) fn open_link(&mut self, link: FileLink, cx: &mut Context<Self>) {
+        match link.line {
+            Some(line) => self.open_line(link.path, line, cx),
+            None => self.open_file(link.path, cx),
+        }
     }
 
     fn open_line(&mut self, path: SharedString, line: u32, cx: &mut Context<Self>) {

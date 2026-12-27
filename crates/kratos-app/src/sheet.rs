@@ -526,7 +526,12 @@ fn body(view: &View, style: &CodeStyle, scroll: &Glide, actions: &Actions) -> An
             lines: Ok(lines),
             found,
             ..
-        } => file(lines, (*found, view.picked()), style, actions.pick.clone()),
+        } => file(
+            lines,
+            (*found, view.picked()),
+            &style.reading(crate::language::Language::of_file(&view.path())),
+            actions.pick.clone(),
+        ),
         View::File {
             lines: Err(why), ..
         } => {
@@ -635,6 +640,7 @@ fn file(
     style: &CodeStyle,
     pick: PickLine,
 ) -> Columns {
+    let mut carry = crate::language::Carry::Nothing;
     let height = px(style.line_height());
     lines
         .iter()
@@ -667,7 +673,7 @@ fn file(
                     .pr(px(16.))
                     .text_color(style.plain)
                     .whitespace_nowrap()
-                    .child(style.line(line, None)),
+                    .child(style.next_line(line, None, &mut carry)),
             )
         })
 }

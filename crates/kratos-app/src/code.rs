@@ -5,7 +5,10 @@ use gpui::{
     SharedString, Stateful, StatefulInteractiveElement, Styled, StyledText, div, px, rgb,
 };
 
-use crate::theme::{self, Appearance};
+use crate::{
+    language::{self, Carry, Language, PLAIN},
+    theme::{self, Appearance},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Token {
@@ -48,6 +51,7 @@ pub(crate) struct Paint {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct CodeStyle {
+    pub(crate) language: &'static Language,
     pub(crate) font: SharedString,
     pub(crate) size: f32,
     pub(crate) spacing: f32,
@@ -110,13 +114,6 @@ const LIGHT: Colors = Colors {
 };
 
 impl CodeStyle {
-    pub(crate) fn scaled(self) -> Self {
-        Self {
-            size: crate::text_size::scaled(self.size),
-            ..self
-        }
-    }
-
     pub(crate) fn kratos(appearance: Appearance) -> Self {
         let colors = match appearance {
             Appearance::Dark => &DARK,
@@ -124,6 +121,7 @@ impl CodeStyle {
         };
         let color = |hex: u32| -> Hsla { rgb(hex).into() };
         Self {
+            language: &PLAIN,
             font: theme::MONO_FONT.into(),
             size: 12.5,
             spacing: 1.6,
@@ -139,6 +137,13 @@ impl CodeStyle {
         }
     }
 
+    pub(crate) fn scaled(self) -> Self {
+        Self {
+            size: crate::text_size::scaled(self.size),
+            ..self
+        }
+    }
+
     pub(crate) fn paint(&self, token: Token) -> Paint {
         let index = Token::ALL
             .iter()
@@ -151,19 +156,36 @@ impl CodeStyle {
         (self.size * self.spacing).round()
     }
 
+    pub(crate) fn reading(&self, language: Option<&'static Language>) -> Self {
+        Self {
+            language: language.unwrap_or(&PLAIN),
+            ..self.clone()
+        }
+    }
+
     pub(crate) fn line(&self, text: &str, mark: Option<(Range<usize>, Hsla)>) -> StyledText {
-        let mut highlights: Vec<(Range<usize>, HighlightStyle)> = highlight(text)
-            .into_iter()
-            .map(|(range, token)| {
-                let paint = self.paint(token);
-                let style = HighlightStyle {
-                    color: Some(paint.color),
-                    font_style: paint.italic.then_some(FontStyle::Italic),
-                    ..HighlightStyle::default()
-                };
-                (range, style)
-            })
-            .collect();
+        self.next_line(text, mark, &mut Carry::Nothing)
+    }
+
+    pub(crate) fn next_line(
+        &self,
+        text: &str,
+        mark: Option<(Range<usize>, Hsla)>,
+        carry: &mut Carry,
+    ) -> StyledText {
+        let mut highlights: Vec<(Range<usize>, HighlightStyle)> =
+            language::highlight(text, self.language, carry)
+                .into_iter()
+                .map(|(range, token)| {
+                    let paint = self.paint(token);
+                    let style = HighlightStyle {
+                        color: Some(paint.color),
+                        font_style: paint.italic.then_some(FontStyle::Italic),
+                        ..HighlightStyle::default()
+                    };
+                    (range, style)
+                })
+                .collect();
         if let Some((range, background)) = mark.filter(|(range, _)| !range.is_empty()) {
             highlights = with_background(highlights, range, background);
         }
@@ -199,125 +221,37 @@ impl Columns {
     }
 
     pub(crate) fn scrolling(self, scroll: &ScrollHandle) -> Stateful<Div> {
+        Self::page(scroll, self.sideways("code-columns"))
+    }
+
+    fn sideways(self, id: &'static str) -> Div {
         let mut code = div()
-            .id("code-columns")
+            .id(id)
             .flex_1()
             .min_w_0()
             .flex()
             .overflow_x_scroll()
             .child(self.code.flex_none().min_w_full());
         code.style().restrict_scroll_to_axis = Some(true);
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .child(self.gutter.flex_none())
+            .child(code)
+    }
+
+    fn page(scroll: &ScrollHandle, rows: Div) -> Stateful<Div> {
         let mut page = div()
             .id("code-page")
             .track_scroll(scroll)
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .child(
-                div()
-                    .flex()
-                    .py(px(8.))
-                    .child(self.gutter.flex_none())
-                    .child(code),
-            );
+            .child(div().flex().py(px(8.)).child(rows));
         page.style().restrict_scroll_to_axis = Some(true);
         page
     }
-}
-
-const KEYWORDS: &[&str] = &[
-    "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "fn",
-    "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref",
-    "return", "static", "struct", "super", "trait", "type", "unsafe", "use", "where", "while",
-];
-const OPERATORS: &str = "=+-*/<>!&|%^?";
-const PUNCTUATION: &str = "()[]{},;.:";
-
-pub(crate) fn highlight(line: &str) -> Vec<(Range<usize>, Token)> {
-    let mut tokens = Vec::new();
-    let mut cursor = 0;
-    while let Some(ch) = line[cursor..].chars().next() {
-        if line[cursor..].starts_with("//") {
-            tokens.push((cursor..line.len(), Token::Comment));
-            break;
-        }
-        let (end, token) = next_token(line, cursor, ch);
-        tokens.extend(token.map(|token| (cursor..end, token)));
-        cursor = end;
-    }
-    tokens
-}
-
-fn next_token(line: &str, start: usize, ch: char) -> (usize, Option<Token>) {
-    if ch == '"' {
-        let end = line[start + 1..]
-            .find('"')
-            .map_or(line.len(), |offset| start + 2 + offset);
-        return (end, Some(Token::String));
-    }
-    if ch.is_alphanumeric() || ch == '_' {
-        let end = word_end(line, start, ch.is_ascii_digit());
-        let token = if ch.is_ascii_digit() {
-            Some(Token::Number)
-        } else if ch.is_alphabetic() || ch == '_' {
-            word_token(line, start..end)
-        } else {
-            None
-        };
-        return (end, token);
-    }
-    if OPERATORS.contains(ch) {
-        let end = line[start..]
-            .find(|c: char| !OPERATORS.contains(c))
-            .map_or(line.len(), |offset| start + offset);
-        return (end, Some(Token::Operator));
-    }
-    (
-        start + ch.len_utf8(),
-        PUNCTUATION.contains(ch).then_some(Token::Punctuation),
-    )
-}
-
-fn word_token(line: &str, range: Range<usize>) -> Option<Token> {
-    let word = &line[range.clone()];
-    if let Some((_, token)) = [
-        ("self", Token::SelfValue),
-        ("true", Token::Boolean),
-        ("false", Token::Boolean),
-    ]
-    .into_iter()
-    .find(|&(special, _)| special == word)
-    {
-        return Some(token);
-    }
-    if KEYWORDS.contains(&word) {
-        return Some(Token::Keyword);
-    }
-    if word.len() > 1
-        && word
-            .bytes()
-            .all(|byte| matches!(byte, b'A'..=b'Z' | b'0'..=b'9' | b'_'))
-    {
-        return Some(Token::Constant);
-    }
-    if word.starts_with(char::is_uppercase) {
-        return Some(Token::Type);
-    }
-    if ["(", "::<", "!"]
-        .iter()
-        .any(|prefix| line[range.end..].starts_with(prefix))
-    {
-        return Some(Token::Function);
-    }
-    line[..range.start]
-        .ends_with('.')
-        .then_some(Token::Property)
-}
-
-fn word_end(line: &str, start: usize, dots: bool) -> usize {
-    line[start..]
-        .find(|c: char| !(c.is_alphanumeric() || c == '_' || (dots && c == '.')))
-        .map_or(line.len(), |end| start + end)
 }
 
 pub(crate) fn interval_cuts<T>(
@@ -376,7 +310,8 @@ mod tests {
     #[test]
     fn rust_is_colored_by_kind() {
         let line = r#"    pub fn card(&self) -> Div { self.go(WIDTH, 1.5, "a", true).x } // done"#;
-        let kinds: Vec<(&str, Token)> = highlight(line)
+        let rust = Language::named("rust").expect("Rust");
+        let kinds: Vec<(&str, Token)> = language::highlight(line, rust, &mut Carry::Nothing)
             .into_iter()
             .map(|(range, token)| (&line[range], token))
             .collect();

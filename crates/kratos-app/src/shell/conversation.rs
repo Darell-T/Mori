@@ -123,6 +123,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         match action {
+            Act::OpenLink(link) => self.open_link(link, cx),
             Act::Open(path) => self.open_file(path, cx),
             Act::CopyText { key, text } => self.copy_text(key, text.to_string(), cx),
             Act::Copy => self.copy_entry(entry_index, cx),
@@ -135,6 +136,16 @@ impl Shell {
             }
         }
         cx.notify();
+    }
+
+    pub(super) fn copy_selection(&self, cx: &mut Context<Self>) -> bool {
+        let Some(thread) = self.current().filter(|thread| thread.selection.has_text()) else {
+            return false;
+        };
+        let passages = crate::thread::passages(thread, &self.panes.file_links);
+        let copied = thread.selection.copied_from(&passages);
+        cx.write_to_clipboard(ClipboardItem::new_string(copied));
+        true
     }
 
     fn copy_entry(&mut self, entry_index: usize, cx: &mut Context<Self>) {

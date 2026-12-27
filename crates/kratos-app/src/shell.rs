@@ -547,6 +547,9 @@ impl Shell {
                         .appearance
                         .agent_colors
                         .rgb(current.defaults.model.maker),
+                    folder: &self.project,
+                    files: &self.panes.file_links,
+                    selection: Some(&current.selection),
                     code: InlineCode::Tinted,
                     text_size: scaled(crate::markdown::TEXT_SIZE),
                 };
@@ -687,6 +690,14 @@ impl Render for Shell {
                 if matches!(shell.place(), Place::Home | Place::Thread(_)) {
                     shell.active_input().focus_handle(cx).focus(window, cx);
                 }
+            }))
+            .capture_action(cx.listener(|shell, _: &gpui_base::input::Copy, _, cx| {
+                if shell.copy_selection(cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .on_action(cx.listener(|shell, _: &keys::CopySelection, _, cx| {
+                shell.copy_selection(cx);
             }))
             .on_action(|_: &keys::FocusNext, window, cx| window.focus_next(cx))
             .on_action(|_: &keys::FocusPrevious, window, cx| window.focus_prev(cx))

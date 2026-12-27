@@ -129,7 +129,7 @@ impl Glide {
             .child(self.wheel())
     }
 
-    fn scroll_by(&self, delta_y: f32) {
+    pub(crate) fn scroll_by(&self, delta_y: f32) {
         let current = self
             .target_y
             .get()

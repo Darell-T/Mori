@@ -79,7 +79,7 @@ fn search_file(root: &Path, path: &str, needle: &str, hits: &mut Vec<Hit>) {
         if hits.len() >= MOST_LINES {
             return;
         }
-        if let Some(found) = find(line, needle) {
+        if let Some(found) = crate::text_match::first_match(line, needle) {
             let (text, range) = around(line, found);
             hits.push(Hit {
                 path: path.to_owned().into(),
@@ -89,26 +89,6 @@ fn search_file(root: &Path, path: &str, needle: &str, hits: &mut Vec<Hit>) {
             });
         }
     }
-}
-
-fn find(line: &str, needle: &str) -> Option<Range<usize>> {
-    line.char_indices()
-        .find_map(|(start, _)| match_at(line, start, needle).map(|end| start..end))
-}
-
-fn match_at(line: &str, start: usize, needle: &str) -> Option<usize> {
-    let mut wanted = needle.chars().peekable();
-    for (offset, char) in line[start..].char_indices() {
-        for lower in char.to_lowercase() {
-            if wanted.next() != Some(lower) {
-                return None;
-            }
-        }
-        if wanted.peek().is_none() {
-            return Some(start + offset + char.len_utf8());
-        }
-    }
-    None
 }
 
 fn around(line: &str, found: Range<usize>) -> (String, Range<usize>) {

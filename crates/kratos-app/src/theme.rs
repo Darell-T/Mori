@@ -387,6 +387,18 @@ pub(crate) fn selection() -> Rgba {
     ink(0.2)
 }
 
+pub(crate) fn match_elsewhere() -> Rgba {
+    ink(0.18)
+}
+
+pub(crate) fn match_now() -> Rgba {
+    ink(0.36)
+}
+
+pub(crate) fn match_edge() -> Rgba {
+    ink(0.85)
+}
+
 pub(crate) fn accent() -> Rgba {
     current().accent
 }

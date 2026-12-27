@@ -193,6 +193,7 @@ pub(crate) struct Thread {
     pub(crate) id: ThreadId,
     pub(crate) title: SharedString,
     pub(crate) entries: Vec<Entry>,
+    pub(crate) selection: crate::selection::TextSelection,
     pub(crate) defaults: ThreadDefaults,
     pub(crate) workspace: WorkspaceTarget,
     pub(crate) context: ContextLevel,
@@ -212,7 +213,8 @@ impl Thread {
     pub(crate) fn new(id: ThreadId, title: SharedString, model: Model) -> Self {
         Self {
             id,
-            title,
+            title: crate::markdown::without_backticks(&title),
+            selection: Default::default(),
             entries: Vec::new(),
             defaults: ThreadDefaults::new(model, Effort::default(), Access::default(), false),
             workspace: WorkspaceTarget::NoProject,

@@ -10,8 +10,9 @@ use kratos_protocol::ApprovalDecision;
 
 use crate::{
     assets::Icon,
+    file_link::ProjectFileLinks,
     live::{End, Live, Part},
-    markdown::{self, Scope},
+    markdown::{self, Passage, Scope},
     motion,
     orb::{Look, orb},
     theme,
@@ -197,7 +198,9 @@ impl Turn {
                 command,
                 answer: None,
                 ..
-            } => Some(command),
+            } => Some(crate::as_shown::one_line(&crate::as_shown::command(
+                &command,
+            ))),
             _ => None,
         })
     }
@@ -227,6 +230,18 @@ impl Turn {
             .iter()
             .find(|&&(each, _)| each == run)
             .map_or(live, |&(_, open)| open)
+    }
+
+    pub(crate) fn passages(&self, entry: usize, files: &ProjectFileLinks) -> Vec<Passage> {
+        self.progress()
+            .0
+            .into_iter()
+            .enumerate()
+            .flat_map(|(index, shown)| match shown {
+                Shown::Text(text) => markdown::replied(&text, (entry, index), files),
+                _ => Vec::new(),
+            })
+            .collect()
     }
 
     pub(crate) fn text(&self) -> String {
@@ -278,7 +293,7 @@ fn part_row(step: usize, part: &Part) -> Shown {
         } => Shown::Call {
             step,
             tool: Tool::Run,
-            target: command.clone(),
+            target: crate::as_shown::short_command(command),
             done: *done,
             output: output.clone(),
         },
