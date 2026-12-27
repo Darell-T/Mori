@@ -196,12 +196,9 @@ impl Actor {
             return;
         }
         let (done, thread_id) = (self.done.clone(), thread_id.clone());
-        let timer = tokio::spawn({
-            let thread_id = thread_id.clone();
-            async move {
-                tokio::time::sleep(wait).await;
-                let _ = done.send(Done::RestartDue { thread_id });
-            }
+        let timer = tokio::spawn(async move {
+            tokio::time::sleep(wait).await;
+            let _ = done.send(Done::RestartDue { thread_id });
         });
         thread.restarts.wait_with(timer.abort_handle());
     }

@@ -740,7 +740,7 @@ fn the_next_agent_keeps_the_permission_but_not_the_context_limit_the_model_or_th
             model: RequiredText::new("opus"),
             context_limit_tokens: None,
             effort: None,
-            ..before.clone()
+            ..before
         }
     );
     let back = after.handed_to(None, Some(Effort::Low));

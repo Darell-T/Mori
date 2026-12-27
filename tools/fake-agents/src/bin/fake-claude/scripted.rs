@@ -48,7 +48,7 @@ fn lock(script: &Shared) -> MutexGuard<'_, Script> {
     script.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-pub fn run(log: &Path) {
+pub(crate) fn run(log: &Path) {
     if let Some(code) = failing_start() {
         eprintln!("Not logged in");
         std::process::exit(code);

@@ -30,9 +30,9 @@ use super::common::{
     EventFeed, SchedulerState, TestEnv, another_thread as create_another_thread, fake_rpc,
     poll_until, poll_until_ctx, stored_message, thread_details, wait_store_stopped,
 };
-pub use super::common::{WAIT, message_id, text_input};
+pub(crate) use super::common::{WAIT, message_id, text_input};
 
-pub struct Options {
+pub(crate) struct Options {
     pub stop_timeout: Duration,
     pub settings: ThreadSettings,
     pub fake_args: Vec<OsString>,
@@ -52,7 +52,7 @@ impl Default for Options {
     }
 }
 
-pub struct Harness {
+pub(crate) struct Harness {
     pub root: TempDir,
     pub hub: Hub,
     pub store: StoreThread,
@@ -68,7 +68,7 @@ pub struct Harness {
     next_control_id: u64,
 }
 
-pub struct SwitchClock(Mutex<Arc<dyn Clock>>);
+pub(crate) struct SwitchClock(Mutex<Arc<dyn Clock>>);
 
 impl Default for SwitchClock {
     fn default() -> SwitchClock {
@@ -96,12 +96,12 @@ impl Clock for SwitchClock {
 }
 
 impl Harness {
-    pub fn use_clock(&self, clock: Arc<dyn Clock>) {
+    pub(crate) fn use_clock(&self, clock: Arc<dyn Clock>) {
         *self.clock.0.lock().unwrap_or_else(PoisonError::into_inner) = clock;
     }
 }
 
-pub fn codex_only(codex: CodexProvider) -> Providers {
+pub(crate) fn codex_only(codex: CodexProvider) -> Providers {
     Providers::new(
         Ok(codex),
         Err("Claude is not running in this test".to_owned()),
@@ -115,12 +115,16 @@ struct Control {
 }
 
 impl Harness {
-    pub async fn start(options: Options) -> Harness {
+    pub(crate) async fn start(options: Options) -> Harness {
         let root = tempfile::tempdir().unwrap();
         Self::start_in(root, options, None).await
     }
 
-    pub async fn start_in(root: TempDir, options: Options, thread_id: Option<ThreadId>) -> Harness {
+    pub(crate) async fn start_in(
+        root: TempDir,
+        options: Options,
+        thread_id: Option<ThreadId>,
+    ) -> Harness {
         let env = TestEnv::open(root, thread_id, "codex", options.settings.clone());
         let clock = Arc::new(SwitchClock::default());
         let usage = UsageTracker::with_clock(clock.clone());
@@ -174,7 +178,7 @@ impl Harness {
         }
     }
 
-    pub async fn stop(self) -> (TempDir, ThreadId) {
+    pub(crate) async fn stop(self) -> (TempDir, ThreadId) {
         self.provider.shutdown().await;
         let Harness {
             root,
@@ -192,15 +196,15 @@ impl Harness {
         (root, thread_id)
     }
 
-    pub fn folder(&self) -> PathBuf {
+    pub(crate) fn folder(&self) -> PathBuf {
         self.root.path().join("project")
     }
 
-    pub async fn send(&self, id: &str, text: &str) -> Enqueued {
+    pub(crate) async fn send(&self, id: &str, text: &str) -> Enqueued {
         self.send_as(id, text, MessageOrigin::User).await
     }
 
-    pub async fn send_as(&self, id: &str, text: &str, origin: MessageOrigin) -> Enqueued {
+    pub(crate) async fn send_as(&self, id: &str, text: &str, origin: MessageOrigin) -> Enqueued {
         self.provider
             .send(
                 self.thread_id.clone(),
@@ -212,7 +216,7 @@ impl Harness {
             .unwrap()
     }
 
-    pub async fn start_scheduler(&mut self, clock: Arc<dyn Clock>) -> SchedulerHandle {
+    pub(crate) async fn start_scheduler(&mut self, clock: Arc<dyn Clock>) -> SchedulerHandle {
         self.use_clock(clock);
         self.scheduler
             .start(
@@ -224,11 +228,11 @@ impl Harness {
             .await
     }
 
-    pub async fn another_thread(&self, name: &str) -> ThreadId {
+    pub(crate) async fn another_thread(&self, name: &str) -> ThreadId {
         create_another_thread(&self.store, self.root.path(), "codex", name).await
     }
 
-    pub async fn control(&mut self, method: &str, params: Value) -> Value {
+    pub(crate) async fn control(&mut self, method: &str, params: Value) -> Value {
         let answer = self.try_control(method, params).await;
         match answer.get("error") {
             Some(error) => panic!("{method} failed: {error}"),
@@ -240,7 +244,7 @@ impl Harness {
         self.control(request.method, request.params).await;
     }
 
-    pub async fn try_control(&mut self, method: &str, params: Value) -> Value {
+    pub(crate) async fn try_control(&mut self, method: &str, params: Value) -> Value {
         self.next_control_id += 1;
         let id = self.next_control_id;
         let control = self.connect().await;
@@ -257,7 +261,7 @@ impl Harness {
         serde_json::from_str(&answer).unwrap()
     }
 
-    pub async fn exit_fake(&mut self, code: i32) {
+    pub(crate) async fn exit_fake(&mut self, code: i32) {
         let control = self.connect().await;
         let line = format!(
             "{}\n",
@@ -299,7 +303,7 @@ impl Harness {
         fake_rpc(port, method, params).await
     }
 
-    pub async fn turn_requests(&mut self) -> Vec<Value> {
+    pub(crate) async fn turn_requests(&mut self) -> Vec<Value> {
         let mut requests = Vec::new();
         for port in codex_control::every_port(&self.control_file) {
             if let Some(Value::Array(held)) =
@@ -317,7 +321,7 @@ impl Harness {
         requests
     }
 
-    pub async fn held(&mut self, method: &str, count: usize) -> Vec<Value> {
+    pub(crate) async fn held(&mut self, method: &str, count: usize) -> Vec<Value> {
         poll_until_ctx(self, async |harness| {
             let matching: Vec<Value> = harness
                 .turn_requests()
@@ -337,7 +341,7 @@ impl Harness {
         .await
     }
 
-    pub async fn fake_of(&self, message_id: &str) -> u16 {
+    pub(crate) async fn fake_of(&self, message_id: &str) -> u16 {
         poll_until(|| async {
             for port in codex_control::every_port(&self.control_file) {
                 let held = Self::on_fake(port, "test/turnRequests", json!({})).await;
@@ -356,13 +360,13 @@ impl Harness {
         .await
     }
 
-    pub async fn control_at(&self, port: u16, request: ControlRequest) -> Value {
+    pub(crate) async fn control_at(&self, port: u16, request: ControlRequest) -> Value {
         Self::on_fake(port, request.method, request.params)
             .await
             .expect("the fake answers")
     }
 
-    pub async fn settle_start_everywhere(&mut self, turn_id: &str, status: &str) {
+    pub(crate) async fn settle_start_everywhere(&mut self, turn_id: &str, status: &str) {
         let arrived = |request: &Value| {
             request["receivedAt"]
                 .as_str()
@@ -389,26 +393,26 @@ impl Harness {
         Self::on_fake(port, request.method, request.params).await;
     }
 
-    pub async fn settle_start(&mut self, turn_id: &str, status: &str) {
+    pub(crate) async fn settle_start(&mut self, turn_id: &str, status: &str) {
         let request = codex_control::settle_start(turn_id, status, None);
         self.control_request(request).await;
     }
 
-    pub async fn settle(&mut self, method: &str, result: Value) {
+    pub(crate) async fn settle(&mut self, method: &str, result: Value) {
         let request = codex_control::settle(method, result, None);
         self.control_request(request).await;
     }
 
-    pub async fn refuse(&mut self, method: &str, code: i64, error: &str) {
+    pub(crate) async fn refuse(&mut self, method: &str, code: i64, error: &str) {
         let request = codex_control::refuse(method, code, error);
         self.control_request(request).await;
     }
 
-    pub async fn running_turn(&mut self, id: &str, turn_id: &str) {
+    pub(crate) async fn running_turn(&mut self, id: &str, turn_id: &str) {
         self.running_turn_as(id, turn_id, MessageOrigin::User).await;
     }
 
-    pub async fn running_turn_as(&mut self, id: &str, turn_id: &str, origin: MessageOrigin) {
+    pub(crate) async fn running_turn_as(&mut self, id: &str, turn_id: &str, origin: MessageOrigin) {
         self.send_as(id, "work", origin).await;
         poll_until_ctx(self, async |harness| {
             let started = harness
@@ -428,45 +432,45 @@ impl Harness {
             .await;
     }
 
-    pub async fn ask(&mut self, request_id: &str, method: &str, params: Value) {
+    pub(crate) async fn ask(&mut self, request_id: &str, method: &str, params: Value) {
         let request = codex_control::ask(Some(request_id.into()), method, params);
         self.control_request(request).await;
     }
 
-    pub async fn emit(&mut self, method: &str, params: Value) {
+    pub(crate) async fn emit(&mut self, method: &str, params: Value) {
         self.control_request(codex_control::emit(method, params))
             .await;
     }
 
-    pub async fn complete(&mut self, native_id: &str, turn_id: &str, status: &str) {
+    pub(crate) async fn complete(&mut self, native_id: &str, turn_id: &str, status: &str) {
         let request = codex_control::complete(native_id, turn_id, status);
         self.control_request(request).await;
     }
 
-    pub async fn next_event(&mut self) -> ThreadEvent {
+    pub(crate) async fn next_event(&mut self) -> ThreadEvent {
         self.events.next_event().await
     }
 
-    pub async fn wait_for(
+    pub(crate) async fn wait_for(
         &mut self,
         wanted: impl FnMut(&ThreadEventBody) -> bool,
     ) -> ThreadEventBody {
         self.events.wait_for(wanted).await
     }
 
-    pub async fn next_continuation(&mut self) -> Continuation {
+    pub(crate) async fn next_continuation(&mut self) -> Continuation {
         self.events.next_continuation().await
     }
 
-    pub async fn details(&self) -> ThreadDetails {
+    pub(crate) async fn details(&self) -> ThreadDetails {
         thread_details(&self.store, &self.thread_id).await
     }
 
-    pub async fn message(&self, id: &str) -> Message {
+    pub(crate) async fn message(&self, id: &str) -> Message {
         stored_message(&self.store, &self.thread_id, id).await
     }
 
-    pub async fn answers(&mut self) -> Vec<Value> {
+    pub(crate) async fn answers(&mut self) -> Vec<Value> {
         self.control("test/answers", json!({}))
             .await
             .as_array()
@@ -474,7 +478,7 @@ impl Harness {
             .clone()
     }
 
-    pub async fn answered(&mut self, count: usize) -> Vec<Value> {
+    pub(crate) async fn answered(&mut self, count: usize) -> Vec<Value> {
         poll_until_ctx(self, async |harness| {
             let answers = harness.answers().await;
             if answers.len() >= count {

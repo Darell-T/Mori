@@ -327,7 +327,7 @@ mod tests {
             (AdvisorStatus::Away, WhenTaskEnds, Work::Over, None),
             (watching.clone(), AfterEveryStep, Work::Running, yes),
             (watching.clone(), AfterEveryStep, Work::Over, None),
-            (watching.clone(), WhenTaskEnds, Work::Over, yes),
+            (watching, WhenTaskEnds, Work::Over, yes),
             (cannot_watch(None), AfterEveryStep, Work::Running, no),
             (cannot_watch(None), AfterEveryStep, Work::Over, None),
             (cannot_watch(Some(&later)), WhenTaskEnds, Work::Over, until),

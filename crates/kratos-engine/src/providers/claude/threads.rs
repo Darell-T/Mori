@@ -712,7 +712,7 @@ impl ThreadState {
             .unwrap_or_default()
     }
 
-    pub fn running_id(&self) -> Option<&TurnId> {
+    pub(super) fn running_id(&self) -> Option<&TurnId> {
         self.open()?.work.turn_id()
     }
 

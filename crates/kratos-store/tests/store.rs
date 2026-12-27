@@ -1170,7 +1170,7 @@ fn a_transition_from_the_wrong_state_changes_nothing_and_a_refused_take_names_th
     assert_eq!(
         store.begin_removal(&id).unwrap(),
         Removal::Started {
-            repository: reservation.repository.clone(),
+            repository: reservation.repository,
             claim: WorktreeClaim::ClaimedByThread,
         }
     );

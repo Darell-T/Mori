@@ -680,7 +680,7 @@ mod tests {
         let lines: Vec<String> = (1..=30).map(|n| format!("line {n}")).collect();
         fs::write(path.join("long.txt"), lines.join("\n") + "\n").unwrap();
         commit(path, &["long.txt"], "Add long").unwrap();
-        let mut edited = lines.clone();
+        let mut edited = lines;
         edited[1] = "line two".into();
         edited[27] = "line twenty-eight".into();
         fs::write(path.join("long.txt"), edited.join("\n") + "\n").unwrap();

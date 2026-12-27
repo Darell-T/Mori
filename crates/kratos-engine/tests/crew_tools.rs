@@ -117,7 +117,7 @@ impl TestServer {
                     prompt: "Implement the feature.".to_owned(),
                     crew_branch: "crew-tools-test".to_owned(),
                     base_commit: "0000000000000000000000000000000000000000".to_owned(),
-                    run_dir: workspace_path.clone(),
+                    run_dir: workspace_path,
                     run: CrewRun::start(
                         CrewMembers::OrchestratorBuilderAndReviewer,
                         NonZeroU8::MIN,

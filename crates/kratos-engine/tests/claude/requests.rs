@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::harness::{A, B, Harness, Launch, Options, WAIT};
 
-pub async fn send(harness: &Harness, launch: &Launch, id: &str, tool: &str, input: Value) {
+pub(crate) async fn send(harness: &Harness, launch: &Launch, id: &str, tool: &str, input: Value) {
     harness
         .call(
             launch,
@@ -21,7 +21,7 @@ pub async fn send(harness: &Harness, launch: &Launch, id: &str, tool: &str, inpu
         .await;
 }
 
-pub async fn response(harness: &Harness, launch: &Launch, id: &str) -> Value {
+pub(crate) async fn response(harness: &Harness, launch: &Launch, id: &str) -> Value {
     let deadline = tokio::time::Instant::now() + WAIT;
     loop {
         if let Some(frame) = harness.received(launch).await.into_iter().find(|frame| {
@@ -37,7 +37,7 @@ pub async fn response(harness: &Harness, launch: &Launch, id: &str) -> Value {
     }
 }
 
-pub async fn approval(harness: &mut Harness) -> Approval {
+pub(crate) async fn approval(harness: &mut Harness) -> Approval {
     let ThreadEventBody::ApprovalRequested { approval } = harness
         .wait_for(|event| matches!(event, ThreadEventBody::ApprovalRequested { .. }))
         .await

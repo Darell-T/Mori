@@ -92,7 +92,7 @@ impl Chat {
             .status
     }
 
-    pub fn events_of(&self, thread: &ThreadId) -> Vec<ThreadEventBody> {
+    pub(crate) fn events_of(&self, thread: &ThreadId) -> Vec<ThreadEventBody> {
         self.client
             .get(&format!("/api/threads/{thread}/events"))
             .unwrap()

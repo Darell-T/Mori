@@ -35,7 +35,7 @@ mod owner_only {
 
     pub(super) const OWNER_ONLY_FULL_ACCESS: &str = "D:P(A;;FA;;;OW)";
 
-    pub fn create(path: &Path) -> io::Result<File> {
+    pub(crate) fn create(path: &Path) -> io::Result<File> {
         let descriptor = Descriptor::parse(OWNER_ONLY_FULL_ACCESS)?;
         let attributes = SECURITY_ATTRIBUTES {
             nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).map_err(io::Error::other)?,

@@ -81,7 +81,7 @@ impl Release {
         self.updating.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub fn spawn_update<T: Send + 'static>(
+    pub(super) fn spawn_update<T: Send + 'static>(
         self: &Arc<Self>,
         update: impl Future<Output = T> + Send + 'static,
     ) -> Result<JoinHandle<T>, ProviderError> {
@@ -111,7 +111,7 @@ impl Release {
         Ok(task)
     }
 
-    pub fn begin_install(&self) -> bool {
+    pub(super) fn begin_install(&self) -> bool {
         let mut updating = self.updating();
         let Updating::Preparing { ended, .. } = &*updating else {
             return false;
@@ -128,7 +128,7 @@ impl Release {
         }
     }
 
-    pub async fn settle_for_shutdown(&self) {
+    pub(super) async fn settle_for_shutdown(&self) {
         let taken = std::mem::replace(&mut *self.updating(), Updating::ShuttingDown);
         match taken {
             Updating::Preparing { task, mut ended } => {
@@ -148,7 +148,7 @@ impl Release {
         }
     }
 
-    pub async fn status(&self) -> CliRelease {
+    pub(super) async fn status(&self) -> CliRelease {
         let installed = installed_version(&self.program, &self.env_set).await;
         let update = match &installed {
             Err(error) => CliUpdate::Unknown {
@@ -172,13 +172,13 @@ impl Release {
         }
     }
 
-    pub async fn check_native(&self) -> Result<(), ProviderError> {
+    pub(super) async fn check_native(&self) -> Result<(), ProviderError> {
         check_native(&self.program, &self.env_set)
             .await
             .map_err(update_error)
     }
 
-    pub async fn update(&self) -> Result<(), ProviderError> {
+    pub(super) async fn update(&self) -> Result<(), ProviderError> {
         update(&self.program, &self.env_set)
             .await
             .map(|_| ())

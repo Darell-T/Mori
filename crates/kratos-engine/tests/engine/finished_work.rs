@@ -539,7 +539,7 @@ fn a_commit_that_waited_for_the_repository_checks_for_turns_once_it_has_it() {
     let reviewed = create(&client, &workspace, "reviewed", PlaceRequest::NewWorktree);
     engine.hold(Gate::Gh);
     let pull_request = {
-        let (client, reviewed) = (client.clone(), reviewed.clone());
+        let client = client.clone();
         std::thread::spawn(move || {
             let request = CreatePullRequest {
                 title: RequiredText::new("Review").unwrap(),
@@ -551,7 +551,7 @@ fn a_commit_that_waited_for_the_repository_checks_for_turns_once_it_has_it() {
     };
     engine.wait_until_held(Gate::Gh);
     let committing = {
-        let (client, idle) = (client.clone(), idle.clone());
+        let client = client.clone();
         std::thread::spawn(move || commit(&client, &idle, "After the wait"))
     };
     std::thread::sleep(std::time::Duration::from_secs(1));
@@ -578,10 +578,7 @@ fn concurrent_git_commit_is_refused_while_a_folder_commit_runs() {
     let thread = create(&client, &inner, "chat", PlaceRequest::default());
     std::fs::write(repository.join("component").join("part.txt"), "two\n").unwrap();
     engine.hold(Gate::Git);
-    let committing = {
-        let (client, thread) = (client.clone(), thread.clone());
-        std::thread::spawn(move || commit(&client, &thread, "Two"))
-    };
+    let committing = std::thread::spawn(move || commit(&client, &thread, "Two"));
     engine.wait_until_held(Gate::Git);
     let readme = repository.join("README.md");
     std::fs::write(&readme, "the user's\n").unwrap();
@@ -720,10 +717,7 @@ fn concurrent_git_add_is_refused_while_a_folder_commit_runs() {
     let part = repository.join("component").join("part.txt");
     std::fs::write(&part, "two\n").unwrap();
     engine.hold(Gate::Git);
-    let committing = {
-        let (client, thread) = (client.clone(), thread.clone());
-        std::thread::spawn(move || commit(&client, &thread, "Two"))
-    };
+    let committing = std::thread::spawn(move || commit(&client, &thread, "Two"));
     engine.wait_until_held(Gate::Git);
     let readme = repository.join("README.md");
     std::fs::write(&readme, "user draft\n").unwrap();

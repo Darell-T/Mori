@@ -509,7 +509,7 @@ mod tests {
             .create_thread(
                 &thread,
                 &NewPlace::ProjectFolder {
-                    folder: workspace.path.clone(),
+                    folder: workspace.path,
                 },
             )
             .unwrap();

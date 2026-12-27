@@ -356,7 +356,7 @@ fn a_thread_cannot_start_in_a_worktree_an_archive_is_removing() {
     let reviewed = create(&client, &workspace, "reviewed", PlaceRequest::NewWorktree);
     engine.hold(Gate::Gh);
     let pull_request = {
-        let (client, reviewed) = (client.clone(), reviewed.clone());
+        let client = client.clone();
         std::thread::spawn(move || {
             let request = CreatePullRequest {
                 title: RequiredText::new("Review").unwrap(),
@@ -368,7 +368,7 @@ fn a_thread_cannot_start_in_a_worktree_an_archive_is_removing() {
     };
     engine.wait_until_held(Gate::Gh);
     let archiving = {
-        let (client, owner) = (client.clone(), owner.clone());
+        let client = client.clone();
         std::thread::spawn(move || archive(&client, &owner, LeftFiles::Keep))
     };
     wait_for_worktree_state(&engine, &path, "removing");
@@ -409,7 +409,7 @@ fn concurrent_archives_of_the_same_worktree_serialize_and_record_removed() {
     let reviewed = create(&client, &workspace, "reviewed", PlaceRequest::NewWorktree);
     engine.hold(Gate::Gh);
     let pull_request = {
-        let (client, reviewed) = (client.clone(), reviewed.clone());
+        let client = client.clone();
         std::thread::spawn(move || {
             let request = CreatePullRequest {
                 title: RequiredText::new("Review").unwrap(),
@@ -425,10 +425,7 @@ fn concurrent_archives_of_the_same_worktree_serialize_and_record_removed() {
         std::thread::spawn(move || archive(&client, &owner, LeftFiles::Keep))
     };
     wait_for_worktree_state(&engine, &path, "removing");
-    let discard = {
-        let (client, owner) = (client.clone(), owner.clone());
-        std::thread::spawn(move || archive(&client, &owner, LeftFiles::Discard))
-    };
+    let discard = std::thread::spawn(move || archive(&client, &owner, LeftFiles::Discard));
     std::thread::sleep(std::time::Duration::from_millis(200));
     engine.release(Gate::Gh);
 

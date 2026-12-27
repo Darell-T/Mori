@@ -25,16 +25,16 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 
-pub const WAIT: Duration = Duration::from_secs(20);
-pub const RESET: u64 = 4_102_444_800;
-pub const MINUTE: u64 = 60;
-pub const HOUR: u64 = 3_600;
+pub(crate) const WAIT: Duration = Duration::from_secs(20);
+pub(crate) const RESET: u64 = 4_102_444_800;
+pub(crate) const MINUTE: u64 = 60;
+pub(crate) const HOUR: u64 = 3_600;
 
-pub fn at(seconds: u64) -> SystemTime {
+pub(crate) fn at(seconds: u64) -> SystemTime {
     SystemTime::UNIX_EPOCH + Duration::from_secs(seconds)
 }
 
-pub async fn poll_until<T, Fut>(mut probe: impl FnMut() -> Fut) -> T
+pub(crate) async fn poll_until<T, Fut>(mut probe: impl FnMut() -> Fut) -> T
 where
     Fut: Future<Output = Result<T, String>>,
 {
@@ -50,7 +50,7 @@ where
     }
 }
 
-pub async fn poll_until_ctx<C, T>(
+pub(crate) async fn poll_until_ctx<C, T>(
     ctx: &mut C,
     mut probe: impl AsyncFnMut(&mut C) -> Result<T, String>,
 ) -> T {
@@ -66,7 +66,7 @@ pub async fn poll_until_ctx<C, T>(
     }
 }
 
-pub struct ManualClock {
+pub(crate) struct ManualClock {
     now: watch::Sender<SystemTime>,
     pub asked: Mutex<Vec<SystemTime>>,
     waiting: Arc<Mutex<Vec<SystemTime>>>,
@@ -87,7 +87,7 @@ impl Drop for Waiting {
 }
 
 impl ManualClock {
-    pub fn starting_at(now: SystemTime) -> Arc<ManualClock> {
+    pub(crate) fn starting_at(now: SystemTime) -> Arc<ManualClock> {
         Arc::new(ManualClock {
             now: watch::channel(now).0,
             asked: Mutex::default(),
@@ -95,11 +95,11 @@ impl ManualClock {
         })
     }
 
-    pub fn advance_to(&self, now: SystemTime) {
+    pub(crate) fn advance_to(&self, now: SystemTime) {
         self.now.send_replace(now);
     }
 
-    pub async fn wait_for_wake_up_at(&self, wake: SystemTime) {
+    pub(crate) async fn wait_for_wake_up_at(&self, wake: SystemTime) {
         poll_until(|| async {
             if self
                 .asked
@@ -115,7 +115,7 @@ impl ManualClock {
         .await;
     }
 
-    pub async fn wait_until_nothing_waits_for(&self, wake: SystemTime) {
+    pub(crate) async fn wait_until_nothing_waits_for(&self, wake: SystemTime) {
         poll_until(|| async {
             if !self
                 .waiting
@@ -162,20 +162,20 @@ impl Clock for ManualClock {
     }
 }
 
-pub enum SchedulerState {
+pub(crate) enum SchedulerState {
     Stopped(mpsc::UnboundedReceiver<LimitStop>),
     Running { _handle: SchedulerHandle },
 }
 
 impl SchedulerState {
-    pub fn stops_mut(&mut self) -> Option<&mut mpsc::UnboundedReceiver<LimitStop>> {
+    pub(crate) fn stops_mut(&mut self) -> Option<&mut mpsc::UnboundedReceiver<LimitStop>> {
         match self {
             Self::Stopped(stops) => Some(stops),
             Self::Running { .. } => None,
         }
     }
 
-    pub async fn start(
+    pub(crate) async fn start(
         &mut self,
         hub: Hub,
         store: StoreThread,
@@ -192,7 +192,7 @@ impl SchedulerState {
             .await
     }
 
-    pub async fn start_with_stops(
+    pub(crate) async fn start_with_stops(
         &mut self,
         hub: Hub,
         store: StoreThread,
@@ -212,20 +212,20 @@ impl SchedulerState {
     }
 }
 
-pub struct EventFeed {
+pub(crate) struct EventFeed {
     events: EventPages,
     seen: Vec<ThreadEvent>,
 }
 
 impl EventFeed {
-    pub fn new(events: EventPages) -> Self {
+    pub(crate) fn new(events: EventPages) -> Self {
         Self {
             events,
             seen: Vec::new(),
         }
     }
 
-    pub async fn next_event(&mut self) -> ThreadEvent {
+    pub(crate) async fn next_event(&mut self) -> ThreadEvent {
         if self.seen.is_empty() {
             let page = tokio::time::timeout(WAIT, self.events.next())
                 .await
@@ -237,7 +237,7 @@ impl EventFeed {
         self.seen.remove(0)
     }
 
-    pub async fn wait_for(
+    pub(crate) async fn wait_for(
         &mut self,
         mut wanted: impl FnMut(&ThreadEventBody) -> bool,
     ) -> ThreadEventBody {
@@ -249,7 +249,7 @@ impl EventFeed {
         }
     }
 
-    pub async fn next_continuation(&mut self) -> Continuation {
+    pub(crate) async fn next_continuation(&mut self) -> Continuation {
         let changed = self
             .wait_for(|event| matches!(event, ThreadEventBody::ContinuationChanged { .. }))
             .await;
@@ -260,7 +260,7 @@ impl EventFeed {
     }
 }
 
-pub struct TestEnv {
+pub(crate) struct TestEnv {
     pub root: TempDir,
     pub store: StoreThread,
     pub hub: Hub,
@@ -269,7 +269,7 @@ pub struct TestEnv {
 }
 
 impl TestEnv {
-    pub fn open(
+    pub(crate) fn open(
         root: TempDir,
         thread_id: Option<ThreadId>,
         provider: &str,
@@ -297,7 +297,7 @@ impl TestEnv {
     }
 }
 
-pub async fn another_thread(
+pub(crate) async fn another_thread(
     store: &StoreThread,
     root: &Path,
     provider: &'static str,
@@ -310,7 +310,7 @@ pub async fn another_thread(
         .await
 }
 
-pub async fn thread_details(store: &StoreThread, thread_id: &ThreadId) -> ThreadDetails {
+pub(crate) async fn thread_details(store: &StoreThread, thread_id: &ThreadId) -> ThreadDetails {
     let thread_id = thread_id.clone();
     store
         .call(move |store| store.thread_details(&thread_id))
@@ -318,7 +318,7 @@ pub async fn thread_details(store: &StoreThread, thread_id: &ThreadId) -> Thread
         .unwrap()
 }
 
-pub async fn stored_message(store: &StoreThread, thread_id: &ThreadId, id: &str) -> Message {
+pub(crate) async fn stored_message(store: &StoreThread, thread_id: &ThreadId, id: &str) -> Message {
     let (thread_id, id) = (thread_id.clone(), message_id(id));
     store
         .call(move |store| store.message(&thread_id, &id))
@@ -327,7 +327,7 @@ pub async fn stored_message(store: &StoreThread, thread_id: &ThreadId, id: &str)
         .expect("the message is stored")
 }
 
-pub async fn fake_rpc(port: u16, method: &str, params: Value) -> Option<Value> {
+pub(crate) async fn fake_rpc(port: u16, method: &str, params: Value) -> Option<Value> {
     let stream = TcpStream::connect(("127.0.0.1", port)).await.ok()?;
     let (reader, mut writer) = stream.into_split();
     let line = format!(
@@ -344,17 +344,17 @@ pub async fn fake_rpc(port: u16, method: &str, params: Value) -> Option<Value> {
     Some(answer["result"].clone())
 }
 
-pub fn message_id(id: &str) -> MessageId {
+pub(crate) fn message_id(id: &str) -> MessageId {
     MessageId::new(id.to_owned())
 }
 
-pub fn text_input(text: &str) -> Vec<MessageInput> {
+pub(crate) fn text_input(text: &str) -> Vec<MessageInput> {
     vec![MessageInput::Text {
         text: RequiredText::new(text).unwrap(),
     }]
 }
 
-pub fn create_thread(
+pub(crate) fn create_thread(
     store: &mut Store,
     folder: &Path,
     provider: &str,
@@ -372,14 +372,14 @@ pub fn create_thread(
         .create_thread(
             &request,
             &NewPlace::ProjectFolder {
-                folder: workspace.path.clone(),
+                folder: workspace.path,
             },
         )
         .unwrap()
         .id
 }
 
-pub async fn wait_store_stopped(
+pub(crate) async fn wait_store_stopped(
     hub: Hub,
     store: StoreThread,
     events: EventFeed,

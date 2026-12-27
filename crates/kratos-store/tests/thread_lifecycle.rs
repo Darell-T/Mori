@@ -38,7 +38,7 @@ fn store_with_thread(home: &Path) -> (Store, ThreadId) {
         .create_thread(
             &request,
             &NewPlace::ProjectFolder {
-                folder: workspace.path.clone(),
+                folder: workspace.path,
             },
         )
         .unwrap();

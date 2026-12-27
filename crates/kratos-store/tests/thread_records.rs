@@ -34,7 +34,7 @@ fn store_with_thread(home: &Path) -> (Store, ThreadId) {
         .create_thread(
             &request,
             &NewPlace::ProjectFolder {
-                folder: workspace.path.clone(),
+                folder: workspace.path,
             },
         )
         .unwrap();
@@ -333,7 +333,7 @@ fn an_approval_of_another_thread_is_unknown_to_this_one() {
         .create_thread(
             &other,
             &NewPlace::ProjectFolder {
-                folder: workspace.path.clone(),
+                folder: workspace.path,
             },
         )
         .unwrap()
@@ -936,7 +936,7 @@ fn the_largest_context_limit_is_stored_and_read_back_unchanged() {
         .create_thread(
             &request,
             &NewPlace::ProjectFolder {
-                folder: workspace.path.clone(),
+                folder: workspace.path,
             },
         )
         .unwrap();

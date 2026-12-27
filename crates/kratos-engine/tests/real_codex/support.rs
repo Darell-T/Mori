@@ -18,9 +18,9 @@ use serde_json::json;
 use tempfile::TempDir;
 use tokio::sync::oneshot;
 
-pub const WAIT: Duration = Duration::from_secs(180);
+pub(crate) const WAIT: Duration = Duration::from_secs(180);
 
-pub struct Harness {
+pub(crate) struct Harness {
     pub root: TempDir,
     pub model: Server,
     pub client: Client,
@@ -34,7 +34,7 @@ pub struct Harness {
 }
 
 impl Harness {
-    pub async fn start(settings: ThreadSettings, replies: Vec<Reply>) -> Self {
+    pub(crate) async fn start(settings: ThreadSettings, replies: Vec<Reply>) -> Self {
         #[cfg(windows)]
         kratos_process::contain_current_process().unwrap();
         let program = PathBuf::from(
@@ -183,15 +183,15 @@ impl Harness {
         }
     }
 
-    pub fn folder(&self) -> PathBuf {
+    pub(crate) fn folder(&self) -> PathBuf {
         self.root.path().join("project")
     }
 
-    pub fn home(&self) -> PathBuf {
+    pub(crate) fn home(&self) -> PathBuf {
         self.root.path().join("kratos")
     }
 
-    pub fn send(&self, id: &str) {
+    pub(crate) fn send(&self, id: &str) {
         let sent = self
             .client
             .post(
@@ -202,7 +202,7 @@ impl Harness {
         assert_eq!(sent.status, 201, "{:?}", sent.body);
     }
 
-    pub async fn next_event(&mut self) -> ThreadEventBody {
+    pub(crate) async fn next_event(&mut self) -> ThreadEventBody {
         if self.pending_events.is_empty() {
             let page = tokio::time::timeout(WAIT, self.events.next())
                 .await
@@ -215,7 +215,7 @@ impl Harness {
         self.pending_events.pop_front().unwrap()
     }
 
-    pub async fn completed(&mut self) {
+    pub(crate) async fn completed(&mut self) {
         loop {
             let event = self.next_event().await;
             match event {
@@ -237,7 +237,7 @@ impl Harness {
         }
     }
 
-    pub async fn stop(mut self) {
+    pub(crate) async fn stop(mut self) {
         self.provider.shutdown().await;
         let _ = self.shutdown.take().unwrap().send(());
         self.serving.await.unwrap().unwrap();

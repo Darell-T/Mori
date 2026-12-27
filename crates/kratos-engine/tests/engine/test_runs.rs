@@ -35,7 +35,7 @@ const RESULTS: [(&str, &str); 2] = [
     ),
 ];
 
-pub struct Chat {
+pub(crate) struct Chat {
     pub engine: RunningEngine,
     pub client: Client,
     pub workspace: Workspace,
@@ -45,14 +45,14 @@ pub struct Chat {
     _root: TempDir,
 }
 
-pub fn chat(permission: Permission) -> Chat {
+pub(crate) fn chat(permission: Permission) -> Chat {
     chat_with(ThreadSettings {
         permission,
         ..ThreadSettings::default()
     })
 }
 
-pub fn chat_with(settings: ThreadSettings) -> Chat {
+pub(crate) fn chat_with(settings: ThreadSettings) -> Chat {
     let root = TempDir::new().unwrap();
     let repository = new_repository(&root);
     for (file, result) in RESULTS {
@@ -76,16 +76,16 @@ pub fn chat_with(settings: ThreadSettings) -> Chat {
 }
 
 impl Chat {
-    pub fn start_turn(&self) {
+    pub(crate) fn start_turn(&self) {
         self.ask("do the work");
     }
 
-    pub fn ask(&self, text: &str) {
+    pub(crate) fn ask(&self, text: &str) {
         post(&self.client, &self.thread, text);
         self.begin_waiting_turn();
     }
 
-    pub fn begin_waiting_turn(&self) {
+    pub(crate) fn begin_waiting_turn(&self) {
         self.turns_begun.set(self.turns_begun.get() + 1);
         self.engine.start_turn_named(&self.turn());
         wait_for_turn(&self.client, &self.thread, true);
@@ -96,11 +96,11 @@ impl Chat {
         format!("turn-{}", self.turns_begun.get())
     }
 
-    pub fn write(&self, file: &str, text: &str) {
+    pub(crate) fn write(&self, file: &str, text: &str) {
         std::fs::write(self.repository.join(file), text).unwrap();
     }
 
-    pub fn ran(&self, id: &str, command: &str, exit_code: i32, output: &str) {
+    pub(crate) fn ran(&self, id: &str, command: &str, exit_code: i32, output: &str) {
         self.report(json!({
             "type": "commandExecution", "id": id, "command": command, "commandActions": [],
             "cwd": self.repository, "status": "completed", "exitCode": exit_code,
@@ -116,7 +116,7 @@ impl Chat {
         ));
     }
 
-    pub fn finish_turn(&self) {
+    pub(crate) fn finish_turn(&self) {
         self.engine.fake_codex_request(codex_control::complete(
             "thread-A",
             &self.turn(),
@@ -124,7 +124,7 @@ impl Chat {
         ));
     }
 
-    pub fn proofs(&self, count: usize) -> Vec<WorkProof> {
+    pub(crate) fn proofs(&self, count: usize) -> Vec<WorkProof> {
         let mut socket = subscribed(&self.engine, &self.thread.id, 0);
         let mut proofs = Vec::new();
         while proofs.len() < count {

@@ -74,6 +74,7 @@ tungstenite = { version = "0.29.0", default-features = false, features = ["hands
 uuid = { version = "1.28.0", features = ["v4", "v7"] }
 
 [workspace.lints.rust]
+unreachable_pub = "warn"
 unsafe_code = "deny"
 
 # A struct or fn with two or more bools, or an `unreachable!`, often marks a state the types should
@@ -87,6 +88,7 @@ fn_params_excessive_bools = "warn"
 implicit_clone = "warn"
 inefficient_to_string = "warn"
 large_futures = "warn"
+redundant_clone = "warn"
 redundant_else = "warn"
 struct_excessive_bools = "warn"
 todo = "warn"

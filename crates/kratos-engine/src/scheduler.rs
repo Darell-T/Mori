@@ -717,10 +717,7 @@ mod tests {
 
         assert_eq!(continuation_reset(None, false, pause.clone()), pause);
         assert_eq!(continuation_reset(None, true, pause.clone()), None);
-        assert_eq!(
-            continuation_reset(planned.clone(), true, pause.clone()),
-            planned
-        );
+        assert_eq!(continuation_reset(planned.clone(), true, pause), planned);
         assert_eq!(continuation_reset(None, false, None), None);
     }
 
