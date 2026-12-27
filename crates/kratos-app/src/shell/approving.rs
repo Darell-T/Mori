@@ -2,8 +2,9 @@ use gpui::{AnyElement, Context, Window};
 
 use super::Shell;
 use crate::{
-    approval_box::{ApprovalFold, Waiting, approval_box},
+    approval_box::{Waiting, approval_box},
     threads::{Place, ThreadId},
+    ui::Fold,
 };
 
 pub(super) const DENY_HINT: &str = "Or deny it and say what to do instead";
@@ -17,11 +18,7 @@ impl Shell {
         let thread = self.thread(id)?;
         let (entry, approvals) = thread.waiting_approvals()?;
         let approval = *approvals.first()?;
-        let fold = if self.folded_approvals.contains(&approval.id) {
-            ApprovalFold::Folded
-        } else {
-            ApprovalFold::Open
-        };
+        let fold = Fold::of(!self.folded_approvals.contains(&approval.id));
         let act = Self::callback2(cx, move |shell, entry, act, window, cx| {
             shell.act_in_thread(id, (entry, act), window, cx);
         });

@@ -11,7 +11,7 @@ use crate::{
     ui::{self, WindowAction},
 };
 
-pub(crate) const FEWEST_TURNS: usize = 3;
+const FEWEST_TURNS: usize = 3;
 const MOST_DOTS: usize = 60;
 const REACH: f32 = 28.;
 const SPACING: f32 = 11.;

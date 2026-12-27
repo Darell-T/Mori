@@ -80,6 +80,7 @@ fn word(item: &str, text: &str) -> Followed {
 
 fn shell(window: &mut Window, cx: &mut Context<Shell>) -> Shell {
     Shell::new(
+        super::RunMode::Test,
         Chosen::None,
         PathBuf::new(),
         (Saved::default(), None),
@@ -612,7 +613,8 @@ fn a_file_link_opens_the_side_panel_at_its_line(cx: &mut TestAppContext) {
         };
         shell.sync_panes_folder(window, cx);
         let link = shell.panes.file_links.find("notes.md:30").expect("a link");
-        shell.handle_entry_action(0, Act::OpenLink(link), window, cx);
+        let id = shell.current().expect("the current thread").id;
+        shell.act_in_thread(id, (0, Act::OpenLink(link)), window, cx);
         assert!(shell.panes.dock.is_panel_open());
         assert_eq!(shell.panes.file.as_ref().map(FileView::line), Some(30));
     });

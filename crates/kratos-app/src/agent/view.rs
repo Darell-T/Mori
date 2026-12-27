@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use super::*;
 use crate::{
-    compacted::{LineAt, SummaryFold, compacted_line},
+    compacted::{LineAt, compacted_line},
     file_icon::FileIcon,
     helper_line::talk_line,
     markdown::without_backticks,
@@ -151,7 +151,7 @@ fn can_open(shown: Shown, index: usize, turn: &Turn, entry: usize, scope: &Scope
             trouble_pill(&trouble, fold, (entry, index, step), scope).into_any_element()
         }
         Shown::Compacted { step, end } => {
-            let fold = SummaryFold::of(turn.is_step_open(step));
+            let fold = Fold::of(turn.is_step_open(step));
             let at = LineAt {
                 entry,
                 shown: index,

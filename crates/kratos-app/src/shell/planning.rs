@@ -31,7 +31,11 @@ impl Shell {
 
     pub(super) fn plan_view(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let thread = self.current()?;
-        let on_action = Self::callback2(cx, Self::handle_entry_action);
+        let on_action = Self::callback2(cx, |shell, entry, action, window, cx| {
+            if let Some(thread) = shell.current() {
+                shell.act_in_thread(thread.id, (entry, action), window, cx);
+            }
+        });
         let scope = self.scope_of(thread, &on_action);
         let contents = plan_tab::Contents {
             plan: thread.plan()?,

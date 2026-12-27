@@ -33,7 +33,7 @@ pub(crate) enum BoxAct {
     Type(char),
 }
 
-pub(crate) type OnBoxAct = Rc<dyn Fn(BoxAct, &mut Window, &mut App)>;
+type OnBoxAct = Rc<dyn Fn(BoxAct, &mut Window, &mut App)>;
 
 pub(crate) fn question_box(
     sheet: &AnswerSheet,

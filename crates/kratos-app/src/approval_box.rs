@@ -25,6 +25,7 @@ use crate::{
     motion,
     provider::Provider,
     theme,
+    ui::Fold,
     ui::{self, WindowAction},
 };
 
@@ -248,17 +249,11 @@ fn short_folder(folder: &str) -> SharedString {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ApprovalFold {
-    Open,
-    Folded,
-}
-
 pub(crate) struct Waiting<'a> {
     pub(crate) approval: &'a Approval,
     pub(crate) entry: usize,
     pub(crate) count: usize,
-    pub(crate) fold: ApprovalFold,
+    pub(crate) fold: Fold,
 }
 
 pub(crate) fn approval_box(
@@ -282,7 +277,7 @@ pub(crate) fn approval_box(
         .border_color(composer::border_color(false))
         .bg(theme::composer_surface())
         .shadow(vec![floating_shadow()])
-        .when(waiting.fold == ApprovalFold::Open, |card| {
+        .when(waiting.fold == Fold::Open, |card| {
             card.child(body(&approval.request, entry, thread.folder, style))
                 .children(why_line(approval, thread.access))
                 .child(buttons(
@@ -332,8 +327,8 @@ fn name_row(waiting: &Waiting, thread: &ThreadRules, toggle: WindowAction) -> im
     let request = &waiting.approval.request;
     let asked = asked(request, thread);
     let (fold_icon, explained, folded_away) = match waiting.fold {
-        ApprovalFold::Open => (Icon::CHEVRON_DOWN, "Fold this away to read the chat", None),
-        ApprovalFold::Folded => (
+        Fold::Open => (Icon::CHEVRON_DOWN, "Fold this away to read the chat", None),
+        Fold::Folded => (
             Icon::CHEVRON_RIGHT,
             "Show what the agent asks for",
             Some(summary(request, thread.folder)),
@@ -353,7 +348,7 @@ fn name_row(waiting: &Waiting, thread: &ThreadRules, toggle: WindowAction) -> im
         .hover(|style| style.bg(theme::hover()))
         .tooltip(ui::hint(explained))
         .on_click(move |_, window, cx| toggle(window, cx))
-        .when(waiting.fold == ApprovalFold::Open, |row| {
+        .when(waiting.fold == Fold::Open, |row| {
             row.border_t_1().border_color(theme::divider())
         })
         .child(asked.icon.render(12., theme::text_muted()).flex_none())

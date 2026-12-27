@@ -13,7 +13,7 @@ use crate::{
     menu,
     theme::{self, Backing},
     threads::ThreadId,
-    trouble::Fold,
+    ui::Fold,
 };
 
 const WIDTH: f32 = 300.;

@@ -9,6 +9,26 @@ use gpui_base::input::TextareaState;
 
 use crate::{access, assets::Icon, file_icon::FileIcon, text_box::TextBox, theme};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Fold {
+    #[default]
+    Folded,
+    Open,
+}
+
+impl Fold {
+    pub(crate) fn of(is_open: bool) -> Self {
+        if is_open { Self::Open } else { Self::Folded }
+    }
+
+    pub(crate) fn other(self) -> Self {
+        match self {
+            Self::Folded => Self::Open,
+            Self::Open => Self::Folded,
+        }
+    }
+}
+
 pub(crate) type WindowAction = Rc<dyn Fn(&mut Window, &mut App)>;
 
 const ONE_LINE: (usize, usize) = (1, 1);

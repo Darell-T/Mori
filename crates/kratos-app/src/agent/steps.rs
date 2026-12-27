@@ -34,7 +34,7 @@ impl Line {
     fn is_about_one_thing(&self) -> bool {
         let first = self.first();
         self.calls.len() == 1
-            || (FILE_SLOTS.contains(&tool_slot(first.tool))
+            || (first.tool.counts_targets()
                 && self.calls.iter().all(|call| call.target == first.target))
     }
 
@@ -483,17 +483,17 @@ fn target_name(call: &Call, target: SharedString, entry: usize, act: &OnAct) -> 
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum Body {
+enum Body {
     Nothing,
     Output(SharedString),
     Diff(SharedString),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Work {
+struct Work {
     tool: Tool,
-    pub(super) what: SharedString,
-    pub(super) body: Body,
+    what: SharedString,
+    body: Body,
     ending: Option<Ending>,
 }
 
@@ -532,7 +532,7 @@ impl Work {
     }
 }
 
-pub(super) fn work_of(part: &Part, folder: &Path) -> Option<Work> {
+fn work_of(part: &Part, folder: &Path) -> Option<Work> {
     let Step { tool, target } = step_of(part, folder)?;
     let (what, body) = match part {
         Part::Command {
@@ -558,7 +558,10 @@ pub(super) fn work_on_now(turn: &Turn, entry: usize, scope: &Scope) -> Option<An
     if turn.status() != Status::Working {
         return None;
     }
-    let step = step_on_now(&turn.live).filter(|&step| !turn.is_step_shown_elsewhere(step))?;
+    let step = turn
+        .live
+        .step_on_now()
+        .filter(|&step| !turn.is_step_shown_elsewhere(step))?;
     let mut work = work_of(&turn.live.parts[step], scope.thread.folder)?;
     if let Body::Output(output) = &mut work.body {
         *output = newest_lines(output);

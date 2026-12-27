@@ -193,7 +193,16 @@ fn main() {
             let wallpaper = load_wallpaper(&args, saved.wallpaper.as_deref());
             let project = project_dir(&args);
             cx.open_window(options, |window, cx| {
-                cx.new(|cx| Shell::new(wallpaper, project, (saved, settings_path), window, cx))
+                cx.new(|cx| {
+                    Shell::new(
+                        shell::RunMode::Live,
+                        wallpaper,
+                        project,
+                        (saved, settings_path),
+                        window,
+                        cx,
+                    )
+                })
             })
             .expect("open the Kratos window");
             cx.activate(true);

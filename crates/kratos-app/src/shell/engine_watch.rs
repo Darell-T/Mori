@@ -31,7 +31,7 @@ struct Reached {
 
 impl Shell {
     pub(super) fn find_engine(&mut self, cx: &mut Context<Self>) {
-        if cfg!(test) {
+        if self.mode == super::RunMode::Test {
             return;
         }
         let cache = self
@@ -96,7 +96,7 @@ impl Shell {
         }
     }
 
-    pub(super) fn engine_stopped(&mut self, cx: &mut Context<Self>) {
+    fn engine_stopped(&mut self, cx: &mut Context<Self>) {
         self.engine.restart();
         for thread in self.threads.iter_mut() {
             thread.tests.engine_stopped();
@@ -113,7 +113,7 @@ impl Shell {
         cx.notify();
     }
 
-    pub(super) fn engine_gave_up(&mut self, problem: SharedString, cx: &mut Context<Self>) {
+    fn engine_gave_up(&mut self, problem: SharedString, cx: &mut Context<Self>) {
         for live in self
             .threads
             .iter_mut()

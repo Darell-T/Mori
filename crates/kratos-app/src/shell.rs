@@ -180,7 +180,14 @@ pub(super) enum ProjectFiles {
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunMode {
+    Live,
+    Test,
+}
+
 pub(crate) struct Shell {
+    mode: RunMode,
     wallpaper: WallpaperState,
     threads: ThreadList,
     tabs: Tabs,
@@ -234,6 +241,7 @@ pub(crate) struct Shell {
 
 impl Shell {
     pub(crate) fn new(
+        mode: RunMode,
         wallpaper: Chosen,
         project: PathBuf,
         (saved, settings_path): (Saved, Option<PathBuf>),
@@ -353,6 +361,7 @@ impl Shell {
         cx.subscribe_in(&connect, window, Self::hear_connect)
             .detach();
         let mut shell = Self {
+            mode,
             wallpaper: WallpaperState::new(wallpaper, saved.wallpaper_settings),
             threads: ThreadList::default(),
             tabs: Tabs::new(Place::Home),
@@ -892,7 +901,7 @@ impl Render for Shell {
             .child(theme::drawn_over(backdrop.behind_chat(), || {
                 self.content(layout.left_inset, window, cx)
             }));
-        let content = if cfg!(test) {
+        let content = if self.mode == RunMode::Test {
             content.into_any_element()
         } else {
             content
@@ -1108,6 +1117,7 @@ mod tests {
         let project = dir.path().to_path_buf();
         let (shell, cx) = cx.add_window_view(|window, cx| {
             Shell::new(
+                RunMode::Test,
                 Chosen::None,
                 project.clone(),
                 (Saved::default(), None),
@@ -1148,6 +1158,7 @@ mod tests {
         crate::saved::store(&settings_path, &initial).unwrap();
         let (shell, cx) = cx.add_window_view(|window, cx| {
             Shell::new(
+                RunMode::Test,
                 initial
                     .wallpaper
                     .clone()
@@ -1177,6 +1188,7 @@ mod tests {
         let settings = home.join("app-settings.json");
         cx.add_window_view(|window, cx| {
             Shell::new(
+                RunMode::Test,
                 Chosen::None,
                 PathBuf::new(),
                 (Saved::default(), Some(settings)),
@@ -1258,6 +1270,7 @@ mod tests {
         crate::saved::store(&settings_path, &initial).unwrap();
         let (shell, cx) = cx.add_window_view(|window, cx| {
             Shell::new(
+                RunMode::Test,
                 Chosen::None,
                 PathBuf::new(),
                 (initial.clone(), Some(settings_path.clone())),

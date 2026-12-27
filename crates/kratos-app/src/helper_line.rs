@@ -11,7 +11,7 @@ use crate::{
     markdown::{self, Scope},
     text_size::scaled,
     theme, thread_view,
-    trouble::Fold,
+    ui::Fold,
 };
 
 pub(crate) fn talk_line(

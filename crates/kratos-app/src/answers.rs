@@ -169,7 +169,7 @@ impl AnswerSheet {
         self.choices.get(self.at).unwrap_or(&Choice::Unanswered)
     }
 
-    pub(crate) fn takes_own_answer(&self) -> bool {
+    fn takes_own_answer(&self) -> bool {
         self.item()
             .is_some_and(|item| item.allows_other || item.options.is_empty())
     }

@@ -10,6 +10,7 @@ use crate::{
     selection::TextId,
     takeover::pill_button,
     theme,
+    ui::Fold,
 };
 
 const LONGEST_LINE: usize = 72;
@@ -183,18 +184,6 @@ impl Trouble {
                 Some((id, words?))
             })
             .collect()
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Fold {
-    Folded,
-    Open,
-}
-
-impl Fold {
-    pub(crate) fn of(is_open: bool) -> Self {
-        if is_open { Self::Open } else { Self::Folded }
     }
 }
 

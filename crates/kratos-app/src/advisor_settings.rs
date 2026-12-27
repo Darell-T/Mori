@@ -8,7 +8,8 @@ use crate::{
     helper_models::RunsOn,
     kept::Kept,
     settings_page::{Change, OnChange, on_pick, option_button, row, segmented},
-    unfolding_row::{Fold, UnfoldingRow},
+    ui::Fold,
+    unfolding_row::UnfoldingRow,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

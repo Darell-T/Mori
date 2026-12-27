@@ -101,7 +101,7 @@ pub(crate) enum WorkspaceTarget {
 }
 
 impl WorkspaceTarget {
-    pub(crate) fn project_label(&self) -> SharedString {
+    fn project_label(&self) -> SharedString {
         match self {
             Self::NoProject => "No project".into(),
             Self::Project { name, .. } => name.clone(),
@@ -258,7 +258,7 @@ impl History {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ThreadBackend {
-    pub(crate) remote: Option<kratos_protocol::ThreadId>,
+    remote: Option<kratos_protocol::ThreadId>,
     pub(crate) start: Start,
     pub(crate) history: History,
     pub(crate) unechoed: Unechoed,
@@ -417,6 +417,22 @@ pub(crate) enum Entry {
     TookOver(Takeover),
 }
 
+impl Entry {
+    fn turn(&self) -> Option<&Turn> {
+        match self {
+            Self::Agent(turn) => Some(turn),
+            Self::You { .. } | Self::TookOver(_) => None,
+        }
+    }
+
+    fn turn_mut(&mut self) -> Option<&mut Turn> {
+        match self {
+            Self::Agent(turn) => Some(turn),
+            Self::You { .. } | Self::TookOver(_) => None,
+        }
+    }
+}
+
 pub(crate) struct Thread {
     pub(crate) id: ThreadId,
     pub(crate) title: SharedString,
@@ -490,7 +506,7 @@ impl ThreadKind {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Unechoed {
-    pub(crate) messages: usize,
+    messages: usize,
     pub(crate) turns: usize,
 }
 
@@ -629,10 +645,11 @@ impl Thread {
 
     pub(crate) fn could_not_stop(&mut self) {
         self.backend.start = Start::Over;
-        self.entries.iter_mut().rev().any(|entry| match entry {
-            Entry::Agent(turn) => turn.could_not_stop(),
-            Entry::You { .. } | Entry::TookOver(_) => false,
-        });
+        self.entries
+            .iter_mut()
+            .rev()
+            .filter_map(Entry::turn_mut)
+            .any(Turn::could_not_stop);
     }
 
     pub(crate) fn unsent(&self) -> Option<(usize, &live::Trouble)> {
@@ -650,46 +667,6 @@ impl Thread {
 
     pub(crate) fn is_asking(&self) -> bool {
         self.open_question().is_some() || self.waiting_approvals().is_some()
-    }
-
-    fn follow_plan(&mut self, followed: &Followed) -> bool {
-        let Followed::Event(event) = followed else {
-            return false;
-        };
-        match &event.event {
-            ThreadEventBody::MessageQueued {
-                origin: MessageOrigin::FinishedPlan,
-                ..
-            } => {
-                self.settle_open_plan(PlanStage::Started(StartedBy::ThreadPermission));
-                return true;
-            }
-            ThreadEventBody::SettingsChanged { settings } => {
-                self.defaults.plan = settings.plan_mode;
-                self.backend.own_limit = OwnLimit::of(settings);
-                return true;
-            }
-            ThreadEventBody::ItemCompleted {
-                item: AgentItem::Plan { .. },
-                ..
-            } => self.settle_open_plan(PlanStage::Replaced),
-            _ => {}
-        }
-        false
-    }
-
-    fn follow_answer(&mut self, followed: &Followed) -> bool {
-        let Followed::Event(event) = followed else {
-            return false;
-        };
-        let (ThreadEventBody::QuestionAnswered { question_id }
-        | ThreadEventBody::QuestionClosed { question_id, .. }) = &event.event
-        else {
-            return false;
-        };
-        self.put_answer_last(question_id);
-        self.live_asking(question_id)
-            .is_some_and(|live| live.question_event(event.event.clone()))
     }
 
     pub(crate) fn unopened(&self) -> Unopened {
@@ -746,7 +723,11 @@ impl Thread {
     }
 
     fn how_it_ended(&self) -> Unopened {
-        match self.turns().last().and_then(|turn| turn.live.end.as_ref()) {
+        match self
+            .turns()
+            .next_back()
+            .and_then(|turn| turn.live.end.as_ref())
+        {
             Some(live::End::Done) => Unopened::Finished,
             Some(live::End::Failed | live::End::NotSent) => Unopened::StoppedWithError,
             Some(live::End::Stopped) | None => Unopened::Nothing,
@@ -755,18 +736,11 @@ impl Thread {
 
     fn follow_one(&mut self, followed: Followed) -> bool {
         let followed = self.kind.reads(followed);
-        let follows: [fn(&mut Self, &Followed) -> bool; 9] = [
-            Self::follow_review,
-            Self::follow_advisor,
-            Self::follow_tests,
-            Self::follow_helper,
-            Self::follow_report,
-            Self::follow_main_agent,
-            Self::follow_plan,
-            Self::follow_answer,
-            Self::follow_takeover,
-        ];
-        if follows.iter().any(|follow| follow(self, &followed)) {
+        let handled = match &followed {
+            Followed::Live(update) => self.follow_tests(update),
+            Followed::Event(event) => self.follow_event(event),
+        };
+        if handled {
             return true;
         }
         self.follow_allowance(&followed);
@@ -791,27 +765,80 @@ impl Thread {
         changed
     }
 
-    fn follow_tests(&mut self, followed: &Followed) -> bool {
-        match followed {
-            Followed::Live(LiveUpdate::TestsStarted { run }) => {
+    fn follow_tests(&mut self, update: &LiveUpdate) -> bool {
+        match update {
+            LiveUpdate::TestsStarted { run } => {
                 self.tests.started(run.clone());
                 true
             }
-            Followed::Live(LiveUpdate::TestOutput { run_id, delta }) => {
-                self.tests.output_grew(run_id, delta)
+            LiveUpdate::TestOutput { run_id, delta } => self.tests.output_grew(run_id, delta),
+            LiveUpdate::TestsEnded { run_id, end } => self.tests.ended(run_id, end.clone()),
+            _ => false,
+        }
+    }
+
+    fn follow_event(&mut self, event: &ThreadEvent) -> bool {
+        match &event.event {
+            ThreadEventBody::ReviewChanged { review } => self.review_changed(review.clone()),
+            ThreadEventBody::ReviewChoiceChanged { choice } => self.review_choice = *choice,
+            ThreadEventBody::AdvisorChanged { status } => self.advisor.status.clone_from(status),
+            ThreadEventBody::MessageQueued {
+                message_id,
+                input,
+                origin,
+            } => {
+                return self.follow_queued(event, message_id, input, origin);
             }
-            Followed::Live(LiveUpdate::TestsEnded { run_id, end }) => {
-                self.tests.ended(run_id, end.clone())
+            ThreadEventBody::MessageStatusChanged { message_id, status } => {
+                return self.advice_moved_on(message_id, status);
             }
-            Followed::Live(_) => false,
-            Followed::Event(event) => match &event.event {
-                ThreadEventBody::WorkProven { proof } => self.work_proven(proof),
-                ThreadEventBody::TurnStarted { .. } => {
-                    self.tests.forget_problem();
-                    false
-                }
-                _ => false,
-            },
+            ThreadEventBody::WorkProven { proof } => return self.work_proven(proof),
+            ThreadEventBody::TurnStarted { .. } => {
+                self.tests.forget_problem();
+                return false;
+            }
+            _ => return self.follow_chat_event(event),
+        }
+        true
+    }
+
+    fn follow_chat_event(&mut self, event: &ThreadEvent) -> bool {
+        if self.follow_helper(event) {
+            return true;
+        }
+        match &event.event {
+            ThreadEventBody::SettingsChanged { settings } => {
+                self.defaults.plan = settings.plan_mode;
+                self.backend.own_limit = OwnLimit::of(settings);
+                true
+            }
+            ThreadEventBody::ItemCompleted {
+                item: AgentItem::Plan { .. },
+                ..
+            } => {
+                self.settle_open_plan(PlanStage::Replaced);
+                false
+            }
+            ThreadEventBody::QuestionAnswered { question_id }
+            | ThreadEventBody::QuestionClosed { question_id, .. } => {
+                self.put_answer_last(question_id);
+                self.live_asking(question_id)
+                    .is_some_and(|live| live.question_event(event.event.clone()))
+            }
+            ThreadEventBody::HandedOff {
+                from,
+                to,
+                from_model,
+                to_model,
+            } => {
+                let from = AgentName::of(*from, from_model.as_ref());
+                let to = AgentName::of(*to, to_model.as_ref());
+                self.context = ContextLevel::Unknown;
+                self.backend.allowance = Allowance::Available;
+                self.put_before_what_you_sent(Entry::TookOver(Takeover { from, to }));
+                true
+            }
+            _ => false,
         }
     }
 
@@ -825,39 +852,16 @@ impl Thread {
     }
 
     pub(crate) fn checked_work_at(&mut self, entry: usize) -> Option<&mut CheckedWork> {
-        match self.entries.get_mut(entry)? {
-            Entry::Agent(turn) => turn.checked.as_deref_mut(),
-            Entry::You { .. } | Entry::TookOver(_) => None,
-        }
-    }
-
-    fn follow_review(&mut self, followed: &Followed) -> bool {
-        let Followed::Event(event) = followed else {
-            return false;
-        };
-        match &event.event {
-            ThreadEventBody::ReviewChanged { review } => {
-                self.review_changed(review.clone());
-                true
-            }
-            ThreadEventBody::ReviewChoiceChanged { choice } => {
-                self.review_choice = *choice;
-                true
-            }
-            ThreadEventBody::MessageQueued {
-                origin: MessageOrigin::Review { .. },
-                ..
-            } => true,
-            _ => false,
-        }
+        self.entries
+            .get_mut(entry)?
+            .turn_mut()?
+            .checked
+            .as_deref_mut()
     }
 
     pub(crate) fn review_changed(&mut self, review: Review) {
         let known = self.entry_of_review(&review.id);
-        let newest = || {
-            let is_turn = |entry: &Entry| matches!(entry, Entry::Agent(_));
-            self.entries.iter().rposition(is_turn)
-        };
+        let newest = || self.indexed_turns().next_back().map(|(at, _)| at);
         let Some(at) = known.or_else(newest) else {
             return;
         };
@@ -885,18 +889,16 @@ impl Thread {
     }
 
     pub(crate) fn review_at(&mut self, entry: usize) -> Option<&mut ShownReview> {
-        match self.entries.get_mut(entry)? {
-            Entry::Agent(turn) => turn.review.as_deref_mut(),
-            Entry::You { .. } | Entry::TookOver(_) => None,
-        }
+        self.entries
+            .get_mut(entry)?
+            .turn_mut()?
+            .review
+            .as_deref_mut()
     }
 
     fn reviews(&self) -> impl DoubleEndedIterator<Item = (usize, &ShownReview)> {
-        let entries = self.entries.iter().enumerate();
-        entries.filter_map(|(at, entry)| match entry {
-            Entry::Agent(turn) => Some((at, turn.review.as_deref()?)),
-            Entry::You { .. } | Entry::TookOver(_) => None,
-        })
+        self.indexed_turns()
+            .filter_map(|(at, turn)| Some((at, turn.review.as_deref()?)))
     }
 
     fn entry_of_review(&self, id: &ReviewId) -> Option<usize> {
@@ -928,17 +930,16 @@ impl Thread {
     }
 
     fn turn_with_id(&mut self, id: &TurnId) -> Option<(usize, &mut Turn)> {
-        let entries = self.entries.iter_mut().enumerate().rev();
-        entries
-            .filter_map(|(at, entry)| match entry {
-                Entry::Agent(turn) => Some((at, turn)),
-                Entry::You { .. } | Entry::TookOver(_) => None,
-            })
+        self.entries
+            .iter_mut()
+            .enumerate()
+            .rev()
+            .filter_map(|(at, entry)| Some((at, entry.turn_mut()?)))
             .find(|(_, turn)| turn.live.turn.as_ref() == Some(id))
     }
 
     pub(crate) fn running_tests(&self) -> Vec<RunningTest> {
-        let agents = self.turns().last().filter(|turn| turn.is_working());
+        let agents = self.turns().next_back().filter(|turn| turn.is_working());
         self.tests
             .running()
             .into_iter()
@@ -950,10 +951,7 @@ impl Thread {
             .collect()
     }
 
-    fn follow_helper(&mut self, followed: &Followed) -> bool {
-        let Followed::Event(event) = followed else {
-            return false;
-        };
+    fn follow_helper(&mut self, event: &ThreadEvent) -> bool {
         let in_charge = self.in_charge().model.subscription;
         match self.helpers.follow(event, in_charge) {
             News::NotAboutHelpers => false,
@@ -970,60 +968,27 @@ impl Thread {
 
     pub(crate) fn helper_runs_on(&mut self, id: &HelperId, agent: Provider) {
         self.helpers.runs_on(id, agent);
-        for entry in &mut self.entries {
-            if let Entry::Agent(turn) = entry {
-                turn.live.helper_runs_on(id, agent);
-            }
+        for turn in self.entries.iter_mut().filter_map(Entry::turn_mut) {
+            turn.live.helper_runs_on(id, agent);
         }
     }
 
-    fn follow_report(&mut self, followed: &Followed) -> bool {
-        let Some((input, MessageOrigin::HelperReport { helper })) = queued(followed) else {
-            return false;
-        };
-        let id = HelperId::new(helper.as_str().to_owned());
-        let news = self.helpers.reported(&id, after_note(&words_in(input)));
-        let news = news.filter(|_| !self.is_reviewer(&id));
-        if let (Some(talk), Some(turn)) = (news, self.last_turn()) {
-            turn.live.talk(talk);
+    fn follow_queued(
+        &mut self,
+        event: &ThreadEvent,
+        message_id: &MessageId,
+        input: &[MessageInput],
+        origin: &MessageOrigin,
+    ) -> bool {
+        if !matches!(
+            origin,
+            MessageOrigin::Review { .. } | MessageOrigin::Advisor { .. }
+        ) {
+            self.follow_helper(event);
         }
-        true
-    }
-
-    fn follow_main_agent(&mut self, followed: &Followed) -> bool {
-        let ThreadKind::HelperOf { main_agent, .. } = self.kind else {
-            return false;
-        };
-        let Some((input, MessageOrigin::Thread { .. })) = queued(followed) else {
-            return false;
-        };
-        let words = words_in(input);
-        let heard = Talk::from_main_agent(main_agent, after_note(&words).to_owned().into());
-        self.hear(heard);
-        true
-    }
-
-    fn hear(&mut self, heard: Talk) {
-        match self.running_live() {
-            Some(live) => live.talk(heard),
-            None => self.backend.heard.push(heard),
-        }
-    }
-
-    fn follow_advisor(&mut self, followed: &Followed) -> bool {
-        let Followed::Event(event) = followed else {
-            return false;
-        };
-        match &event.event {
-            ThreadEventBody::AdvisorChanged { status } => {
-                self.advisor.status.clone_from(status);
-                true
-            }
-            ThreadEventBody::MessageQueued {
-                message_id,
-                input,
-                origin: MessageOrigin::Advisor { advisor, weight },
-            } => {
+        match (origin, &self.kind) {
+            (MessageOrigin::Review { .. }, _) => {}
+            (MessageOrigin::Advisor { advisor, weight }, _) => {
                 let helper = HelperId::new(advisor.as_str().to_owned());
                 let agent = self
                     .helpers
@@ -1038,12 +1003,35 @@ impl Thread {
                     text: words_in(input).into(),
                 };
                 self.backend.advice.push((message_id.clone(), advice));
-                true
             }
-            ThreadEventBody::MessageStatusChanged { message_id, status } => {
-                self.advice_moved_on(message_id, status)
+            (MessageOrigin::HelperReport { helper }, _) => {
+                let id = HelperId::new(helper.as_str().to_owned());
+                let news = self.helpers.reported(&id, after_note(&words_in(input)));
+                let news = news.filter(|_| !self.is_reviewer(&id));
+                if let (Some(talk), Some(turn)) = (news, self.last_turn()) {
+                    turn.live.talk(talk);
+                }
             }
-            _ => false,
+            (MessageOrigin::Thread { .. }, ThreadKind::HelperOf { main_agent, .. }) => {
+                let words = words_in(input);
+                self.hear(Talk::from_main_agent(
+                    *main_agent,
+                    after_note(&words).to_owned().into(),
+                ));
+            }
+            (MessageOrigin::FinishedPlan, _) => {
+                self.settle_open_plan(PlanStage::Started(StartedBy::ThreadPermission))
+            }
+            (MessageOrigin::Handoff { .. }, _) => return input.len() <= 1,
+            _ => return false,
+        }
+        true
+    }
+
+    fn hear(&mut self, heard: Talk) {
+        match self.running_live() {
+            Some(live) => live.talk(heard),
+            None => self.backend.heard.push(heard),
         }
     }
 
@@ -1065,33 +1053,6 @@ impl Thread {
             }
         }
         true
-    }
-
-    fn follow_takeover(&mut self, followed: &Followed) -> bool {
-        let Followed::Event(event) = followed else {
-            return false;
-        };
-        match &event.event {
-            ThreadEventBody::HandedOff {
-                from,
-                to,
-                from_model,
-                to_model,
-            } => {
-                let from = AgentName::of(*from, from_model.as_ref());
-                let to = AgentName::of(*to, to_model.as_ref());
-                self.context = ContextLevel::Unknown;
-                self.backend.allowance = Allowance::Available;
-                self.put_before_what_you_sent(Entry::TookOver(Takeover { from, to }));
-                true
-            }
-            ThreadEventBody::MessageQueued {
-                input,
-                origin: MessageOrigin::Handoff { .. },
-                ..
-            } => input.len() <= 1,
-            _ => false,
-        }
     }
 
     fn put_before_what_you_sent(&mut self, entry: Entry) {
@@ -1156,14 +1117,6 @@ impl Thread {
                 self.compact_failed(error.clone().into());
                 Some(true)
             }
-            ThreadEventBody::MessageStatusChanged {
-                status: MessageStatus::Cancelled | MessageStatus::Draft,
-                ..
-            } => {
-                self.backend.compacting = CompactAsk::NotAsked;
-                self.never_ran();
-                None
-            }
             _ => None,
         }
     }
@@ -1198,10 +1151,15 @@ impl Thread {
                 input,
                 origin,
             } => Some(self.echo_message(message_id, written_by_you(input, origin))),
-            ThreadEventBody::MessageStatusChanged {
-                message_id,
-                status: MessageStatus::Accepted { turn_id },
-            } => Some(self.place_note(message_id, turn_id)),
+            ThreadEventBody::MessageStatusChanged { message_id, status } => match status {
+                MessageStatus::Accepted { turn_id } => Some(self.place_note(message_id, turn_id)),
+                MessageStatus::Cancelled | MessageStatus::Draft => {
+                    self.backend.compacting = CompactAsk::NotAsked;
+                    self.never_ran();
+                    None
+                }
+                _ => None,
+            },
             ThreadEventBody::TurnStarted {
                 turn_id, origin, ..
             } => {
@@ -1311,18 +1269,16 @@ impl Thread {
     }
 
     pub(crate) fn running_live(&mut self) -> Option<&mut Live> {
-        self.entries.iter_mut().rev().find_map(|entry| match entry {
-            Entry::Agent(turn) if turn.live.end.is_none() => Some(&mut turn.live),
-            _ => None,
-        })
+        self.entries
+            .iter_mut()
+            .rev()
+            .filter_map(Entry::turn_mut)
+            .map(|turn| &mut turn.live)
+            .find(|live| live.end.is_none())
     }
 
     pub(crate) fn live_step(&self, folder: &Path) -> Option<LiveStep> {
-        let turn = self.entries.iter().rev().find_map(|entry| match entry {
-            Entry::Agent(turn) => Some(turn),
-            Entry::You { .. } | Entry::TookOver(_) => None,
-        })?;
-        turn.live_step(folder)
+        self.turns().next_back()?.live_step(folder)
     }
 
     pub(crate) fn last_prompt(&self) -> Option<String> {
@@ -1333,14 +1289,10 @@ impl Thread {
     }
 
     fn latest_plan(&self) -> Option<(usize, &Proposal, PlanStage)> {
-        self.entries
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(index, entry)| match entry {
-                Entry::Agent(turn) => turn.live.plan().map(|(plan, stage)| (index, plan, stage)),
-                Entry::You { .. } | Entry::TookOver(_) => None,
-            })
+        self.indexed_turns().rev().find_map(|(index, turn)| {
+            let (plan, stage) = turn.live.plan()?;
+            Some((index, plan, stage))
+        })
     }
 
     pub(crate) fn plan(&self) -> Option<&Proposal> {
@@ -1365,10 +1317,7 @@ impl Thread {
             .entries
             .iter()
             .skip(plan_written_in + 1)
-            .filter_map(|entry| match entry {
-                Entry::Agent(turn) => Some(turn),
-                Entry::You { .. } | Entry::TookOver(_) => None,
-            })
+            .filter_map(Entry::turn)
             .peekable();
         builds.peek().is_some()
             && builds
@@ -1376,10 +1325,8 @@ impl Thread {
     }
 
     fn settle_open_plan(&mut self, stage: PlanStage) {
-        for entry in &mut self.entries {
-            if let Entry::Agent(turn) = entry {
-                turn.live.settle_open_plan(stage);
-            }
+        for turn in self.entries.iter_mut().filter_map(Entry::turn_mut) {
+            turn.live.settle_open_plan(stage);
         }
     }
 
@@ -1445,22 +1392,23 @@ impl Thread {
         }
     }
 
-    pub(crate) fn turns(&self) -> impl Iterator<Item = &Turn> {
-        self.entries.iter().filter_map(|entry| match entry {
-            Entry::Agent(turn) => Some(turn),
-            Entry::You { .. } | Entry::TookOver(_) => None,
-        })
+    fn indexed_turns(&self) -> impl DoubleEndedIterator<Item = (usize, &Turn)> {
+        self.entries
+            .iter()
+            .enumerate()
+            .filter_map(|(at, entry)| Some((at, entry.turn()?)))
+    }
+
+    pub(crate) fn turns(&self) -> impl DoubleEndedIterator<Item = &Turn> {
+        self.entries.iter().filter_map(Entry::turn)
     }
 
     pub(crate) fn last_turn(&mut self) -> Option<&mut Turn> {
-        self.entries.iter_mut().rev().find_map(|entry| match entry {
-            Entry::Agent(turn) => Some(turn),
-            Entry::You { .. } | Entry::TookOver(_) => None,
-        })
+        self.entries.iter_mut().rev().find_map(Entry::turn_mut)
     }
 
     pub(crate) fn status(&self) -> Status {
-        self.turns().last().map_or(Status::Done, Turn::status)
+        self.turns().next_back().map_or(Status::Done, Turn::status)
     }
 
     pub(crate) fn is_working(&self) -> bool {
@@ -1478,23 +1426,15 @@ impl Thread {
     }
 
     pub(crate) fn last_reply(&self) -> Option<&str> {
-        self.turns().last()?.live.last_reply()
+        self.turns().next_back()?.live.last_reply()
     }
 
     pub(crate) fn last_trouble(&self) -> Option<SharedString> {
-        self.turns().last()?.live.last_trouble()
+        self.turns().next_back()?.live.last_trouble()
     }
 
     pub(crate) fn waiting_approvals(&self) -> Option<(usize, Vec<&Approval>)> {
-        let (entry, turn) = self
-            .entries
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(index, entry)| match entry {
-                Entry::Agent(turn) => Some((index, turn)),
-                Entry::You { .. } | Entry::TookOver(_) => None,
-            })?;
+        let (entry, turn) = self.indexed_turns().next_back()?;
         let approvals = turn.waiting_approvals();
         (!approvals.is_empty()).then_some((entry, approvals))
     }
@@ -1503,7 +1443,7 @@ impl Thread {
         let folder = self.workspace.working_folder();
         let turn_waits = self
             .turns()
-            .last()
+            .next_back()
             .and_then(|turn| turn.waiting_for(folder));
         let question = || {
             self.open_question()
@@ -1533,10 +1473,7 @@ impl Thread {
     }
 
     pub(crate) fn open_question(&self) -> Option<(&QuestionId, &AnswerSheet)> {
-        self.entries.iter().rev().find_map(|entry| match entry {
-            Entry::Agent(turn) => turn.open_question(),
-            Entry::You { .. } | Entry::TookOver(_) => None,
-        })
+        self.turns().rev().find_map(Turn::open_question)
     }
 
     pub(crate) fn replaced_questions(&self) -> impl Iterator<Item = &QuestionId> {
@@ -1549,29 +1486,28 @@ impl Thread {
     }
 
     fn live_asking(&mut self, id: &QuestionId) -> Option<&mut Live> {
-        self.entries.iter_mut().rev().find_map(|entry| match entry {
-            Entry::Agent(turn) => turn
-                .live
-                .question_stage_mut(id)
-                .is_some()
-                .then_some(&mut turn.live),
-            Entry::You { .. } | Entry::TookOver(_) => None,
-        })
+        self.entries
+            .iter_mut()
+            .rev()
+            .filter_map(Entry::turn_mut)
+            .find_map(|turn| {
+                turn.live.question_stage_mut(id)?;
+                Some(&mut turn.live)
+            })
     }
 
     pub(crate) fn put_answer_last(&mut self, id: &QuestionId) {
-        for entry in &mut self.entries {
-            if let Entry::Agent(turn) = entry {
-                turn.put_answer_last(id);
-            }
+        for turn in self.entries.iter_mut().filter_map(Entry::turn_mut) {
+            turn.put_answer_last(id);
         }
     }
 
     pub(crate) fn question_stage_mut(&mut self, id: &QuestionId) -> Option<&mut QuestionStage> {
-        self.entries.iter_mut().rev().find_map(|entry| match entry {
-            Entry::Agent(turn) => turn.live.question_stage_mut(id),
-            Entry::You { .. } | Entry::TookOver(_) => None,
-        })
+        self.entries
+            .iter_mut()
+            .rev()
+            .filter_map(Entry::turn_mut)
+            .find_map(|turn| turn.live.question_stage_mut(id))
     }
 
     pub(crate) fn is_busy(&self) -> bool {
@@ -1586,16 +1522,6 @@ impl Thread {
         !self.is_busy()
             && self.backend.compacting == CompactAsk::NotAsked
             && !self.backend.start.is_being_stopped()
-    }
-}
-
-fn queued(followed: &Followed) -> Option<(&[MessageInput], &MessageOrigin)> {
-    match followed {
-        Followed::Event(ThreadEvent {
-            event: ThreadEventBody::MessageQueued { input, origin, .. },
-            ..
-        }) => Some((input, origin)),
-        _ => None,
     }
 }
 

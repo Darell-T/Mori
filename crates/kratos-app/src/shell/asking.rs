@@ -19,7 +19,7 @@ use crate::{
     threads::{Asked, Entry, Thread, ThreadId},
 };
 
-pub(super) const UNDO_TIME: Duration = Duration::from_secs(3);
+const UNDO_TIME: Duration = Duration::from_secs(3);
 
 pub(super) struct QuestionBox {
     secret: Entity<InputState>,

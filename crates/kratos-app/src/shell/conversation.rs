@@ -148,16 +148,6 @@ impl Shell {
         self.reply.update(cx, |state, cx| state.focus(window, cx));
     }
 
-    pub(super) fn send_to_thread(
-        &mut self,
-        id: ThreadId,
-        text: SharedString,
-        files: Vec<SharedString>,
-        cx: &mut Context<Self>,
-    ) {
-        self.add_message(id, (text, files), cx);
-    }
-
     fn send_queued_now(&mut self, id: ThreadId, index: usize, cx: &mut Context<Self>) {
         let Some((text, files)) = self
             .thread_mut(id)
@@ -169,18 +159,6 @@ impl Shell {
         self.send_to_thread(id, text, files, cx);
         if let Some(thread) = self.thread(id) {
             thread.transcript.scroll_to_bottom();
-        }
-    }
-
-    pub(super) fn handle_entry_action(
-        &mut self,
-        entry_index: usize,
-        action: Act,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(id) = self.current().map(|thread| thread.id) {
-            self.act_in_thread(id, (entry_index, action), window, cx);
         }
     }
 
@@ -206,7 +184,7 @@ impl Shell {
             | Act::Review(_)
             | Act::Toggle(_)
             | Act::Fold
-            | Act::Answer(_) => self.handle_turn_action(id, entry_index, action, cx),
+            | Act::Answer(_) => self.act_on_turn(id, entry_index, action, cx),
         }
         cx.notify();
     }
@@ -262,40 +240,30 @@ impl Shell {
     }
 
     pub(super) fn answer_waiting(&mut self, id: ThreadId, answer: Answer, cx: &mut Context<Self>) {
-        let Some(entry_index) = self.thread(id).and_then(|thread| {
-            thread
-                .entries
-                .iter()
-                .rposition(|entry| matches!(entry, Entry::Agent(_)))
-        }) else {
-            return;
-        };
-        self.handle_turn_action(id, entry_index, Act::Answer(answer), cx);
+        let request = self
+            .thread(id)
+            .and_then(|thread| thread.turns().next_back())
+            .and_then(Turn::live_request);
+        self.answer_live(request, answer, cx);
     }
 
-    fn handle_turn_action(
+    fn act_on_turn(
         &mut self,
         id: ThreadId,
         entry_index: usize,
         action: Act,
         cx: &mut Context<Self>,
     ) {
-        match action {
-            Act::OpenPlan => return self.show_tab(PanelTab::Plan),
-            Act::Review(act) => return self.act_on_review(id, entry_index, act, cx),
-            Act::OpenHelper(helper) => return self.show_helpers(PanelView::Helper(helper), cx),
-            _ => {}
-        }
-        let Some(thread) = self.thread_mut(id) else {
-            return;
-        };
-        let Some(Entry::Agent(turn)) = thread.entries.get_mut(entry_index) else {
-            return;
-        };
-        match action {
-            Act::Toggle(step) => turn.toggle(step),
-            Act::Fold => turn.fold_or_unfold(),
-            Act::Answer(answer) => {
+        let turn = self
+            .thread_mut(id)
+            .and_then(|thread| thread.entries.get_mut(entry_index));
+        match (action, turn) {
+            (Act::OpenPlan, _) => self.show_tab(PanelTab::Plan),
+            (Act::Review(act), _) => self.act_on_review(id, entry_index, act, cx),
+            (Act::OpenHelper(helper), _) => self.show_helpers(PanelView::Helper(helper), cx),
+            (Act::Toggle(step), Some(Entry::Agent(turn))) => turn.toggle(step),
+            (Act::Fold, Some(Entry::Agent(turn))) => turn.fold_or_unfold(),
+            (Act::Answer(answer), Some(Entry::Agent(turn))) => {
                 let request = turn.live_request();
                 self.answer_live(request, answer, cx);
             }
@@ -651,7 +619,7 @@ fn banner_row() -> Div {
         .text_color(theme::text_muted())
 }
 
-pub(super) fn banner_button(id: impl Into<ElementId>, label: &'static str) -> Stateful<Div> {
+fn banner_button(id: impl Into<ElementId>, label: &'static str) -> Stateful<Div> {
     div()
         .id(id)
         .h(px(26.))

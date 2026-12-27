@@ -10,6 +10,7 @@ use crate::{
     assets::Icon,
     markdown::{self, Scope},
     motion, theme,
+    ui::Fold,
 };
 
 const TEXT: f32 = 13.;
@@ -99,18 +100,6 @@ impl CompactEnd {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SummaryFold {
-    Folded,
-    Open,
-}
-
-impl SummaryFold {
-    pub(crate) fn of(is_open: bool) -> Self {
-        if is_open { Self::Open } else { Self::Folded }
-    }
-}
-
 #[derive(Clone, Copy)]
 pub(crate) struct LineAt {
     pub(crate) entry: usize,
@@ -120,7 +109,7 @@ pub(crate) struct LineAt {
 
 pub(crate) fn compacted_line(
     end: &CompactEnd,
-    fold: SummaryFold,
+    fold: Fold,
     at: LineAt,
     scope: &Scope,
 ) -> AnyElement {
@@ -156,11 +145,11 @@ fn headline(end: &CompactEnd) -> Div {
     div().flex_none().child(end.headline())
 }
 
-fn opens_summary(end: &CompactEnd, fold: SummaryFold, at: LineAt, scope: &Scope) -> AnyElement {
+fn opens_summary(end: &CompactEnd, fold: Fold, at: LineAt, scope: &Scope) -> AnyElement {
     let act = scope.act.clone();
     let to = match fold {
-        SummaryFold::Folded => 0.,
-        SummaryFold::Open => 0.25,
+        Fold::Folded => 0.,
+        Fold::Open => 0.25,
     };
     let LineAt { entry, step, .. } = at;
     div()
@@ -190,7 +179,7 @@ fn opens_summary(end: &CompactEnd, fold: SummaryFold, at: LineAt, scope: &Scope)
         .into_any_element()
 }
 
-fn below(end: &CompactEnd, fold: SummaryFold, at: LineAt, scope: &Scope) -> Option<Div> {
+fn below(end: &CompactEnd, fold: Fold, at: LineAt, scope: &Scope) -> Option<Div> {
     if let CompactEnd::Failed(reason) = end {
         return Some(
             div().flex().justify_center().child(
@@ -203,7 +192,7 @@ fn below(end: &CompactEnd, fold: SummaryFold, at: LineAt, scope: &Scope) -> Opti
             ),
         );
     }
-    let summary = end.summary().filter(|_| fold == SummaryFold::Open)?;
+    let summary = end.summary().filter(|_| fold == Fold::Open)?;
     Some(
         div()
             .debug_selector(|| "compacted-summary".to_owned())

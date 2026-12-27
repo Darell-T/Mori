@@ -14,7 +14,8 @@ use crate::{
     kept::Kept,
     settings_page::{Change, OnChange, label, on_pick, option_button, row, segmented},
     theme, ui,
-    unfolding_row::{Fold, UnfoldingRow},
+    ui::Fold,
+    unfolding_row::UnfoldingRow,
 };
 
 const TOLD_HEIGHT: f32 = 320.;

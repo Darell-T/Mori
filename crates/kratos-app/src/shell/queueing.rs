@@ -1,10 +1,10 @@
-use gpui::Context;
+use gpui::{Context, SharedString};
 
 use super::{Shell, conversation::append_message};
 use crate::{
     agent::Status,
     saved::{Look, WaitingMessage},
-    threads::{History, QueuedMessage, ThreadId},
+    threads::{History, ThreadId},
 };
 
 impl Shell {
@@ -53,8 +53,8 @@ impl Shell {
             .thread_mut(id)
             .filter(|thread| thread.can_start_turn() && thread.backend.history == History::Shown)
             .and_then(|thread| thread.reply_mode.pop_queued(0));
-        if let Some(message) = next {
-            self.add_message(id, message, cx);
+        if let Some((text, files)) = next {
+            self.send_to_thread(id, text, files, cx);
         }
     }
 
@@ -66,10 +66,11 @@ impl Shell {
         cx.notify();
     }
 
-    pub(super) fn add_message(
+    pub(super) fn send_to_thread(
         &mut self,
         id: ThreadId,
-        (text, files): QueuedMessage,
+        text: SharedString,
+        files: Vec<SharedString>,
         cx: &mut Context<Self>,
     ) {
         let Some(runner) = self.thread(id).map(|thread| self.runner(thread)) else {
@@ -108,7 +109,7 @@ mod tests {
         },
         live::sample_event,
         thread_list::ThreadList,
-        threads::Entry,
+        threads::{Entry, QueuedMessage},
     };
 
     const MESSAGES: &str = "/api/threads/t/messages";

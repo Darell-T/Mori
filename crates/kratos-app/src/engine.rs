@@ -20,6 +20,7 @@ use kratos_protocol::{
     SetProjectTests, SetToolRule, StartSideChat, Thread as EngineThread, ThreadDetails, ThreadId,
     ThreadSettings, Timestamp, UsageReport, Workspace, WorkspaceId, engine_home, routes,
 };
+use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{
     access::Access,
@@ -77,6 +78,31 @@ pub(crate) struct Started {
 }
 
 impl Engine {
+    fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, ClientError> {
+        self.client.get(path)?.parse()
+    }
+
+    fn put_json<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &impl Serialize,
+    ) -> Result<T, ClientError> {
+        self.client.put(path, body)?.parse()
+    }
+
+    fn post_json<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &impl Serialize,
+    ) -> Result<T, ClientError> {
+        self.client.post(path, body)?.parse()
+    }
+
+    fn post_empty(&self, path: &str) -> Result<(), ClientError> {
+        self.post_json::<serde_json::Value>(path, &serde_json::json!({}))
+            .map(drop)
+    }
+
     fn local() -> Option<Self> {
         let home = engine_home(env::var_os(HOME_VAR), env::home_dir().as_deref())?;
         let client = Client::new(&format!("http://127.0.0.1:{DEFAULT_PORT}"))
@@ -114,7 +140,7 @@ impl Engine {
     }
 
     fn every_thread(&self) -> Result<Vec<Saved>, ClientError> {
-        let workspaces: Vec<Workspace> = self.client.get(routes::WORKSPACES)?.parse()?;
+        let workspaces: Vec<Workspace> = self.get_json(routes::WORKSPACES)?;
         let mut threads = Vec::new();
         for workspace in workspaces {
             self.workspace_threads(&workspace, &mut threads)?;
@@ -127,12 +153,9 @@ impl Engine {
         workspace: &Workspace,
         saved: &mut Vec<Saved>,
     ) -> Result<(), ClientError> {
-        let threads: Vec<EngineThread> = self
-            .client
-            .get(&routes::threads_in(&workspace.id))?
-            .parse()?;
+        let threads: Vec<EngineThread> = self.get_json(&routes::threads_in(&workspace.id))?;
         for thread in threads {
-            let details = self.client.get(&routes::thread(&thread.id))?.parse()?;
+            let details = self.details(&thread.id)?;
             saved.push(self.saved_in(workspace, details));
         }
         Ok(())
@@ -152,10 +175,9 @@ impl Engine {
     }
 
     pub(crate) fn helper_chat(&self, helper: &ThreadId) -> Option<Saved> {
-        let reply = self.client.get(&routes::thread(helper)).ok()?;
-        let details: ThreadDetails = reply.parse().ok()?;
+        let details = self.details(helper).ok()?;
         details.helper_of.as_ref()?;
-        let workspaces: Vec<Workspace> = self.client.get(routes::WORKSPACES).ok()?.parse().ok()?;
+        let workspaces: Vec<Workspace> = self.get_json(routes::WORKSPACES).ok()?;
         let workspace = workspaces
             .into_iter()
             .find(|workspace| workspace.id == details.thread.workspace_id)?;
@@ -163,25 +185,25 @@ impl Engine {
     }
 
     pub(crate) fn helper_models(&self) -> Result<HelperModels, ClientError> {
-        self.client.get(routes::HELPER_MODELS)?.parse()
+        self.get_json(routes::HELPER_MODELS)
     }
 
     pub(crate) fn set_helper_model(
         &self,
         request: &SetHelperModel,
     ) -> Result<HelperModels, ClientError> {
-        self.client.put(routes::HELPER_MODELS, request)?.parse()
+        self.put_json(routes::HELPER_MODELS, request)
     }
 
     pub(crate) fn reviews(&self) -> Result<ReviewOverview, ClientError> {
-        self.client.get(routes::REVIEW_SETTINGS)?.parse()
+        self.get_json(routes::REVIEW_SETTINGS)
     }
 
     pub(crate) fn set_review_settings(
         &self,
         settings: &ReviewSettings,
     ) -> Result<ReviewOverview, ClientError> {
-        self.client.put(routes::REVIEW_SETTINGS, settings)?.parse()
+        self.put_json(routes::REVIEW_SETTINGS, settings)
     }
 
     pub(crate) fn set_project_review_file(
@@ -189,24 +211,22 @@ impl Engine {
         project: &WorkspaceId,
         request: &SetProjectReviewFile,
     ) -> Result<ReviewOverview, ClientError> {
-        self.client
-            .put(&routes::workspace_review_file(project), request)?
-            .parse()
+        self.put_json(&routes::workspace_review_file(project), request)
     }
 
     pub(crate) fn advisor_settings(&self) -> Result<AdvisorSettings, ClientError> {
-        self.client.get(routes::ADVISOR_SETTINGS)?.parse()
+        self.get_json(routes::ADVISOR_SETTINGS)
     }
 
     pub(crate) fn set_advisor_settings(
         &self,
         settings: &AdvisorSettings,
     ) -> Result<AdvisorSettings, ClientError> {
-        self.client.put(routes::ADVISOR_SETTINGS, settings)?.parse()
+        self.put_json(routes::ADVISOR_SETTINGS, settings)
     }
 
     pub(crate) fn chat_advisor(&self, thread: &ThreadId) -> Result<ChatAdvisor, ClientError> {
-        self.client.get(&routes::thread_advisor(thread))?.parse()
+        self.get_json(&routes::thread_advisor(thread))
     }
 
     pub(crate) fn set_chat_advisor(
@@ -214,13 +234,11 @@ impl Engine {
         thread: &ThreadId,
         is_on: bool,
     ) -> Result<ChatAdvisor, ClientError> {
-        self.client
-            .put(&routes::thread_advisor(thread), &SetChatAdvisor { is_on })?
-            .parse()
+        self.put_json(&routes::thread_advisor(thread), &SetChatAdvisor { is_on })
     }
 
     pub(crate) fn chat_reviews(&self, thread: &ThreadId) -> Result<ChatReviews, ClientError> {
-        self.client.get(&routes::thread_reviews(thread))?.parse()
+        self.get_json(&routes::thread_reviews(thread))
     }
 
     pub(crate) fn set_review_choice(
@@ -228,12 +246,10 @@ impl Engine {
         thread: &ThreadId,
         choice: ChatReviewChoice,
     ) -> Result<ChatReviews, ClientError> {
-        self.client
-            .put(
-                &routes::thread_reviews(thread),
-                &SetChatReviewChoice { choice },
-            )?
-            .parse()
+        self.put_json(
+            &routes::thread_reviews(thread),
+            &SetChatReviewChoice { choice },
+        )
     }
 
     pub(crate) fn decide_review(
@@ -242,9 +258,7 @@ impl Engine {
         review: &ReviewId,
         decision: &ReviewDecision,
     ) -> Result<ChatReviews, ClientError> {
-        self.client
-            .post(&routes::review(thread, review), decision)?
-            .parse()
+        self.post_json(&routes::review(thread, review), decision)
     }
 
     pub(crate) fn start(
@@ -265,7 +279,7 @@ impl Engine {
             settings: Some(order.settings),
             place: Some(order.place),
         })?;
-        let details: ThreadDetails = self.client.get(&routes::thread(&thread.id))?.parse()?;
+        let details: ThreadDetails = self.details(&thread.id)?;
         self.send(&thread.id, text)?;
         Ok(Started {
             title: thread.title.as_str().to_owned(),
@@ -275,9 +289,7 @@ impl Engine {
     }
 
     pub(crate) fn get_ready(&self, ready: &GetReady) -> Result<(), ClientError> {
-        self.client
-            .post(routes::AGENTS_GET_READY, ready)?
-            .parse::<serde_json::Value>()
+        self.post_json::<serde_json::Value>(routes::AGENTS_GET_READY, ready)
             .map(drop)
     }
 
@@ -293,10 +305,8 @@ impl Engine {
                 text: required(text, "Continue"),
             }],
         };
-        let details: ThreadDetails = self
-            .client
-            .post(&routes::thread_side_chats(parent), &request)?
-            .parse()?;
+        let details: ThreadDetails =
+            self.post_json(&routes::thread_side_chats(parent), &request)?;
         Ok(Started {
             title: details.thread.title.as_str().to_owned(),
             place: (&details.place).into(),
@@ -305,10 +315,7 @@ impl Engine {
     }
 
     pub(crate) fn promote(&self, side_chat: &ThreadId) -> Result<(), ClientError> {
-        self.client
-            .post(&routes::thread_promote(side_chat), &serde_json::json!({}))?
-            .parse::<serde_json::Value>()
-            .map(drop)
+        self.post_empty(&routes::thread_promote(side_chat))
     }
 
     pub(crate) fn send(&self, thread: &ThreadId, text: &str) -> Result<(), ClientError> {
@@ -322,9 +329,7 @@ impl Engine {
                 text: required(text, "Continue"),
             }],
         };
-        self.client
-            .post(&routes::thread_messages(thread), &message)?
-            .parse()
+        self.post_json(&routes::thread_messages(thread), &message)
     }
 
     pub(crate) fn steer(&self, thread: &ThreadId, text: &str) -> Result<(), ClientError> {
@@ -342,25 +347,26 @@ impl Engine {
         question: &QuestionId,
         answers: BTreeMap<String, Vec<String>>,
     ) -> Result<(), ClientError> {
-        self.client
-            .post(&routes::question(question), &AnswerQuestion { answers })?
-            .parse::<serde_json::Value>()
-            .map(drop)
+        self.post_json::<serde_json::Value>(
+            &routes::question(question),
+            &AnswerQuestion { answers },
+        )
+        .map(drop)
     }
 
     pub(crate) fn usage(&self) -> Result<UsageReport, ClientError> {
-        self.client.get(routes::USAGE)?.parse()
+        self.get_json(routes::USAGE)
     }
 
     pub(crate) fn tool_rules(&self) -> Result<Vec<SavedToolRule>, ClientError> {
-        self.client.get(routes::TOOL_RULES)?.parse()
+        self.get_json(routes::TOOL_RULES)
     }
 
     pub(crate) fn set_tool_rule(
         &self,
         request: &SetToolRule,
     ) -> Result<Vec<SavedToolRule>, ClientError> {
-        self.client.put(routes::TOOL_RULES, request)?.parse()
+        self.put_json(routes::TOOL_RULES, request)
     }
 
     pub(crate) fn no_project_folder(&self) -> PathBuf {
@@ -382,9 +388,7 @@ impl Engine {
         }
         self.send(thread, text)?;
         if details.paused.is_some() {
-            self.client
-                .post(&routes::thread_resume(thread), &serde_json::json!({}))?
-                .parse::<serde_json::Value>()?;
+            self.post_empty(&routes::thread_resume(thread))?;
         }
         Ok(())
     }
@@ -415,14 +419,12 @@ impl Engine {
                 .into_iter()
                 .collect(),
         };
-        self.client
-            .post(&routes::thread_handoff(thread), &request)?
-            .parse::<ThreadDetails>()
+        self.post_json::<ThreadDetails>(&routes::thread_handoff(thread), &request)
             .map(drop)
     }
 
     fn details(&self, thread: &ThreadId) -> Result<ThreadDetails, ClientError> {
-        self.client.get(&routes::thread(thread))?.parse()
+        self.get_json(&routes::thread(thread))
     }
 
     fn details_between_turns(&self, thread: &ThreadId) -> Result<ThreadDetails, ClientError> {
@@ -441,23 +443,18 @@ impl Engine {
         thread: &ThreadId,
         settings: &ThreadSettings,
     ) -> Result<(), ClientError> {
-        self.client
-            .put(&routes::thread_settings(thread), settings)?
-            .parse::<serde_json::Value>()
+        self.put_json::<serde_json::Value>(&routes::thread_settings(thread), settings)
             .map(drop)
     }
 
     pub(crate) fn stop(&self, thread: &ThreadId) -> Result<(), ClientError> {
-        self.client
-            .post(&routes::thread_stop(thread), &serde_json::json!({}))?
-            .parse::<serde_json::Value>()
-            .map(drop)
+        self.post_empty(&routes::thread_stop(thread))
     }
 
     pub(crate) fn projects(&self) -> Result<Vec<Project>, ClientError> {
-        let workspaces: Vec<Workspace> = self.client.get(routes::WORKSPACES)?.parse()?;
+        let workspaces: Vec<Workspace> = self.get_json(routes::WORKSPACES)?;
         let no_project = self.no_project_folder();
-        let tests: Vec<ProjectTests> = self.client.get(routes::PROJECT_TESTS)?.parse()?;
+        let tests: Vec<ProjectTests> = self.get_json(routes::PROJECT_TESTS)?;
         let projects = tests.into_iter().filter_map(|tests| {
             let workspace = workspaces
                 .iter()
@@ -475,9 +472,7 @@ impl Engine {
         project: &WorkspaceId,
         request: &SetProjectTests,
     ) -> Result<ProjectTests, ClientError> {
-        self.client
-            .put(&routes::workspace_tests(project), request)?
-            .parse()
+        self.put_json(&routes::workspace_tests(project), request)
     }
 
     fn project_tests_of(
@@ -485,7 +480,7 @@ impl Engine {
         thread: &ThreadId,
     ) -> Result<(WorkspaceId, Option<ProjectTests>), ClientError> {
         let workspace = self.details(thread)?.thread.workspace_id;
-        let projects: Vec<ProjectTests> = self.client.get(routes::PROJECT_TESTS)?.parse()?;
+        let projects: Vec<ProjectTests> = self.get_json(routes::PROJECT_TESTS)?;
         let known = projects
             .into_iter()
             .find(|tests| tests.workspace_id == workspace);
@@ -521,9 +516,7 @@ impl Engine {
         let request = RunTests {
             command: RequiredText::new(command),
         };
-        self.client
-            .post(&routes::thread_tests(thread), &request)?
-            .parse()
+        self.post_json(&routes::thread_tests(thread), &request)
     }
 
     pub(crate) fn stop_tests(&self, thread: &ThreadId) -> Result<(), ClientError> {
@@ -537,13 +530,11 @@ impl Engine {
         &self,
         thread: &ThreadId,
     ) -> Result<Option<RunningTests>, ClientError> {
-        self.client.get(&routes::thread_tests(thread))?.parse()
+        self.get_json(&routes::thread_tests(thread))
     }
 
     pub(crate) fn compact(&self, thread: &ThreadId) -> Result<(), ClientError> {
-        self.client
-            .post(&routes::thread_compact(thread), &serde_json::json!({}))?
-            .parse::<ThreadDetails>()
+        self.post_json::<ThreadDetails>(&routes::thread_compact(thread), &serde_json::json!({}))
             .map(drop)
     }
 
@@ -560,21 +551,19 @@ impl Engine {
     }
 
     pub(crate) fn context(&self, thread: &ThreadId) -> Result<ContextReport, ClientError> {
-        self.client.get(&routes::thread_context(thread))?.parse()
+        self.get_json(&routes::thread_context(thread))
     }
 
     pub(crate) fn archive(&self, thread: &ThreadId) -> Result<(), ClientError> {
-        self.client
-            .post(&routes::thread_archive(thread), &ArchiveThread::default())?
-            .parse::<serde_json::Value>()
-            .map(drop)
+        self.post_json::<serde_json::Value>(
+            &routes::thread_archive(thread),
+            &ArchiveThread::default(),
+        )
+        .map(drop)
     }
 
     pub(crate) fn restore(&self, thread: &ThreadId) -> Result<(), ClientError> {
-        self.client
-            .post(&routes::thread_restore(thread), &serde_json::json!({}))?
-            .parse::<serde_json::Value>()
-            .map(drop)
+        self.post_empty(&routes::thread_restore(thread))
     }
 
     pub(crate) fn decide(
@@ -627,7 +616,7 @@ impl Engine {
 
     fn workspace(&self, folder: &Path) -> Result<Workspace, ClientError> {
         let path = folder.to_string_lossy().into_owned();
-        let known: Vec<Workspace> = self.client.get(routes::WORKSPACES)?.parse()?;
+        let known: Vec<Workspace> = self.get_json(routes::WORKSPACES)?;
         if let Some(workspace) = known.into_iter().find(|workspace| workspace.path == path) {
             return Ok(workspace);
         }

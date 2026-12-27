@@ -3,23 +3,8 @@ use gpui::{
     StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 
+use crate::ui::Fold;
 use crate::{assets::Icon, settings_page::row, theme};
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum Fold {
-    #[default]
-    Folded,
-    Open,
-}
-
-impl Fold {
-    pub(crate) fn other(self) -> Self {
-        match self {
-            Self::Folded => Self::Open,
-            Self::Open => Self::Folded,
-        }
-    }
-}
 
 pub(crate) struct UnfoldingRow {
     pub(crate) name: &'static str,

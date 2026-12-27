@@ -444,10 +444,8 @@ impl Live {
     }
 
     fn output_grew(&mut self, step: &str, more: &str) -> bool {
-        let Some(Part::Command { output, .. }) = self
-            .parts
-            .iter_mut()
-            .find(|part| part_id(part) == Some(step))
+        let Some(Part::Command { output, .. }) =
+            self.parts.iter_mut().find(|part| part.id() == Some(step))
         else {
             return false;
         };
@@ -498,16 +496,18 @@ impl Live {
     }
 
     pub(crate) fn step_on_now(&self) -> Option<usize> {
-        let Moment::OnStep { id } = &self.moment else {
-            return None;
-        };
-        self.parts
-            .iter()
-            .position(|part| part_id(part) == Some(id.as_str()))
+        match &self.moment {
+            Moment::OnStep { id } => self
+                .parts
+                .iter()
+                .position(|part| part.id() == Some(id.as_str())),
+            Moment::Starting => self.parts.iter().rposition(Part::is_running),
+            Moment::Thinking { .. } | Moment::Compacting | Moment::Replying => None,
+        }
     }
 
     pub(crate) fn part_with_id(&self, wanted: &str) -> Option<&Part> {
-        self.parts.iter().find(|part| part_id(part) == Some(wanted))
+        self.parts.iter().find(|part| part.id() == Some(wanted))
     }
 
     fn step_began(&mut self, id: String) {
@@ -518,19 +518,13 @@ impl Live {
         if !matches!(&self.moment, Moment::OnStep { id } if id == ended) {
             return;
         }
-        let still_running = self.parts.iter().rev().find_map(|part| match part {
-            Part::Command {
-                id,
-                state: StepState::Running,
-                ..
-            }
-            | Part::Changes {
-                id,
-                state: StepState::Running,
-                ..
-            } => Some(id.clone()),
-            _ => None,
-        });
+        let still_running = self
+            .parts
+            .iter()
+            .rev()
+            .find(|part| part.is_running())
+            .and_then(Part::step_id)
+            .map(str::to_owned);
         self.moment = still_running.map_or(Moment::Thinking { heading: None }, |id| {
             Moment::OnStep { id }
         });
@@ -596,14 +590,22 @@ impl Live {
     }
 
     pub(crate) fn open_question(&self) -> Option<(&QuestionId, &AnswerSheet)> {
-        let ended = self.end.is_some();
-        self.parts.iter().find_map(|part| match part {
-            Part::Questions {
-                id,
-                stage: QuestionStage::Asking(sheet),
-            } if !ended || sheet.is_answered_by_message() => Some((id, sheet)),
-            _ => None,
-        })
+        self.open_question_at().map(|(_, id, sheet)| (id, sheet))
+    }
+
+    fn open_question_at(&self) -> Option<(usize, &QuestionId, &AnswerSheet)> {
+        self.parts
+            .iter()
+            .enumerate()
+            .find_map(|(index, part)| match part {
+                Part::Questions {
+                    id,
+                    stage: QuestionStage::Asking(sheet),
+                } if self.end.is_none() || sheet.is_answered_by_message() => {
+                    Some((index, id, sheet))
+                }
+                _ => None,
+            })
     }
 
     pub(crate) fn last_reply(&self) -> Option<&str> {
@@ -638,14 +640,14 @@ impl Live {
     }
 
     pub(crate) fn open_sheet_mut(&mut self) -> Option<&mut AnswerSheet> {
-        let ended = self.end.is_some();
-        self.parts.iter_mut().find_map(|part| match part {
+        let (index, _, _) = self.open_question_at()?;
+        match &mut self.parts[index] {
             Part::Questions {
                 stage: QuestionStage::Asking(sheet),
                 ..
-            } if !ended || sheet.is_answered_by_message() => Some(sheet),
+            } => Some(sheet),
             _ => None,
-        })
+        }
     }
 
     pub(crate) fn question_stage_mut(&mut self, wanted: &QuestionId) -> Option<&mut QuestionStage> {
@@ -844,11 +846,9 @@ impl Live {
     }
 
     fn put(&mut self, part: Part) {
-        let id = part_id(&part).map(str::to_owned);
-        let same = self
-            .parts
-            .iter_mut()
-            .find(|old| id.is_some() && part_id(old) == id.as_deref());
+        let same = part
+            .id()
+            .and_then(|id| self.parts.iter_mut().find(|old| old.id() == Some(id)));
         match same {
             Some(old) => *old = part,
             None => self.parts.push(part),
@@ -1060,21 +1060,25 @@ impl Part {
             _ => None,
         }
     }
-}
 
-fn part_id(part: &Part) -> Option<&str> {
-    match part {
-        Part::Reply { id, .. }
-        | Part::Command { id, .. }
-        | Part::Changes { id, .. }
-        | Part::Used { id, .. }
-        | Part::Plan { id, .. } => Some(id),
-        Part::Said(_)
-        | Part::Ask { .. }
-        | Part::Questions { .. }
-        | Part::Trouble(_)
-        | Part::Compacted(_)
-        | Part::Talk(_) => None,
+    fn id(&self) -> Option<&str> {
+        match self {
+            Self::Reply { id, .. } | Self::Plan { id, .. } => Some(id),
+            _ => self.step_id(),
+        }
+    }
+
+    fn is_running(&self) -> bool {
+        matches!(
+            self,
+            Self::Command {
+                state: StepState::Running,
+                ..
+            } | Self::Changes {
+                state: StepState::Running,
+                ..
+            }
+        )
     }
 }
 

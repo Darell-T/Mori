@@ -28,8 +28,7 @@ use crate::{
     review::{ReviewAct, ShownReview},
     text_size::scaled,
     theme,
-    trouble::Fold,
-    ui,
+    ui::{self, Fold},
 };
 
 mod steps;
@@ -60,6 +59,10 @@ enum StepEnd {
 }
 
 impl Tool {
+    fn counts_targets(self) -> bool {
+        matches!(self, Self::Read | Self::Changed | Self::Page)
+    }
+
     fn running(self) -> &'static str {
         match self {
             Self::Search => "Searching for",
@@ -182,19 +185,6 @@ impl Shown {
     }
 }
 
-const FILE_SLOTS: [usize; 3] = [1, 2, 5];
-
-fn tool_slot(tool: Tool) -> usize {
-    match tool {
-        Tool::Search => 0,
-        Tool::Read => 1,
-        Tool::Changed => 2,
-        Tool::Run => 3,
-        Tool::Other => 4,
-        Tool::Page => 5,
-    }
-}
-
 fn happened(tool: Tool, end: StepEnd) -> bool {
     match end {
         StepEnd::Done => true,
@@ -204,34 +194,29 @@ fn happened(tool: Tool, end: StepEnd) -> bool {
 }
 
 fn counted<'a>(calls: impl Iterator<Item = &'a Call>) -> String {
-    let calls: Vec<(usize, &str)> = calls
-        .filter(|call| happened(call.tool, call.end))
-        .map(|call| (tool_slot(call.tool), call.target.as_ref()))
-        .collect();
-    let counts: [usize; 6] = std::array::from_fn(|slot| {
-        let mut targets: Vec<&str> = calls
-            .iter()
-            .filter(|&&(each, _)| each == slot)
-            .map(|&(_, target)| target)
-            .collect();
-        if FILE_SLOTS.contains(&slot) {
-            targets.sort_unstable();
-            targets.dedup();
+    let calls: Vec<_> = calls.filter(|call| happened(call.tool, call.end)).collect();
+    let count = |tool: Tool| {
+        let matching = calls.iter().filter(|call| call.tool == tool);
+        if !tool.counts_targets() {
+            return matching.count();
         }
+        let mut targets: Vec<_> = matching.map(|call| &call.target).collect();
+        targets.sort_unstable();
+        targets.dedup();
         targets.len()
-    });
+    };
     let phrase = |count: usize, one: &str, many: &str| match count {
         0 => None,
         1 => Some(one.to_owned()),
         _ => Some(many.replace('#', &count.to_string())),
     };
     let parts: Vec<String> = [
-        phrase(counts[0], "searched once", "searched # times"),
-        phrase(counts[1], "read 1 file", "read # files"),
-        phrase(counts[2], "edited 1 file", "edited # files"),
-        phrase(counts[3], "ran 1 command", "ran # commands"),
-        phrase(counts[4], "used 1 tool", "used # tools"),
-        phrase(counts[5], "read 1 web page", "read # web pages"),
+        phrase(count(Tool::Search), "searched once", "searched # times"),
+        phrase(count(Tool::Read), "read 1 file", "read # files"),
+        phrase(count(Tool::Changed), "edited 1 file", "edited # files"),
+        phrase(count(Tool::Run), "ran 1 command", "ran # commands"),
+        phrase(count(Tool::Other), "used 1 tool", "used # tools"),
+        phrase(count(Tool::Page), "read 1 web page", "read # web pages"),
     ]
     .into_iter()
     .flatten()
@@ -588,7 +573,7 @@ struct Now {
 fn working_line(live: &Live, folder: &Path) -> Option<Now> {
     let (words, target) = match &live.moment {
         Moment::Replying => return None,
-        Moment::Starting if !live.parts.is_empty() && step_on_now(live).is_none() => return None,
+        Moment::Starting if !live.parts.is_empty() && live.step_on_now().is_none() => return None,
         Moment::Thinking {
             heading: Some(heading),
         } => (heading.clone(), SharedString::default()),
@@ -600,7 +585,7 @@ fn working_line(live: &Live, folder: &Path) -> Option<Now> {
             });
         }
         Moment::Starting | Moment::Thinking { heading: None } | Moment::OnStep { .. } => {
-            let step = step_on_now(live);
+            let step = live.step_on_now();
             if let Some(reason) = step.and_then(|step| reason_for(live, step)) {
                 return Some(Now {
                     words: reason,
@@ -687,20 +672,9 @@ fn unanswered(live: &Live) -> Option<SharedString> {
     }
 }
 
-fn step_on_now(live: &Live) -> Option<usize> {
-    match live.moment {
-        Moment::OnStep { .. } => live.step_on_now(),
-        Moment::Starting => live
-            .parts
-            .iter()
-            .rposition(|part| part_end(part) == Some(StepEnd::Running)),
-        Moment::Thinking { .. } | Moment::Compacting | Moment::Replying => None,
-    }
-}
-
 fn shown_parts(live: &Live, status: Status, folder: &Path) -> Vec<Shown> {
     let on_now = (status == Status::Working)
-        .then(|| step_on_now(live))
+        .then(|| live.step_on_now())
         .flatten();
     let shown: Vec<Shown> = live
         .parts
