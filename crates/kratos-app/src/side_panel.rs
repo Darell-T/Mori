@@ -2,8 +2,8 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Anchor, AnyElement, App, Div, InteractiveElement, IntoElement, ParentElement, Stateful,
-    StatefulInteractiveElement, Styled, Window, div, point, px,
+    Anchor, AnyElement, App, ClickEvent, Div, InteractiveElement, IntoElement, ParentElement,
+    Stateful, StatefulInteractiveElement, Styled, Window, div, point, px,
 };
 
 use kratos_protocol::HelperId;
@@ -24,9 +24,10 @@ const SIDE_CHAT_TAB_WIDTH: f32 = 84.;
 const FOLLOW_HINT: &str = "Show each file as the agent edits it";
 const SPLIT_HINT: &str = "Show two tabs next to each other";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum PanelTab {
     Plan,
+    #[default]
     Changes,
     Files,
     SideChat,
@@ -99,23 +100,12 @@ pub(crate) enum ToolsMenu {
     Open,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SidePanel {
     pub(crate) tab: PanelTab,
     pub(crate) views: Views,
     follow: FollowAgent,
     pub(crate) tools: ToolsMenu,
-}
-
-impl Default for SidePanel {
-    fn default() -> Self {
-        Self {
-            tab: PanelTab::Changes,
-            views: Views::default(),
-            follow: FollowAgent::default(),
-            tools: ToolsMenu::default(),
-        }
-    }
 }
 
 impl SidePanel {
@@ -208,6 +198,13 @@ pub(crate) struct Actions {
     pub(crate) close: WindowAction,
 }
 
+impl Actions {
+    fn press(&self, to: PanelAct) -> impl Fn(&ClickEvent, &mut Window, &mut App) + use<> {
+        let act = self.act.clone();
+        move |_, window, cx| act(to, window, cx)
+    }
+}
+
 impl Header {
     fn has_room_for_words(&self) -> bool {
         let plan = match self.plan {
@@ -225,9 +222,7 @@ impl Header {
 pub(crate) fn header(header: &Header, actions: Actions) -> impl IntoElement {
     let panel = header.panel;
     let tab = |tab: PanelTab, count: usize| {
-        let act = actions.act.clone();
-        tab_button(tab, panel.shows(tab), count)
-            .on_click(move |_, window, cx| act(PanelAct::Show(tab), window, cx))
+        tab_button(tab, panel.shows(tab), count).on_click(actions.press(PanelAct::Show(tab)))
     };
     let has_words = header.has_room_for_words();
     let tabs = div()
@@ -280,20 +275,16 @@ fn resizing(size: PanelSize) -> (Icon, &'static str) {
 
 fn tools(header: &Header, actions: &Actions) -> [AnyElement; 3] {
     let panel = header.panel;
-    let press = |to: PanelAct| {
-        let act = actions.act.clone();
-        move |_: &gpui::ClickEvent, window: &mut Window, cx: &mut App| act(to, window, cx)
-    };
     let (resize_icon, resize_hint) = resizing(header.size);
     let toggle_full = actions.toggle_full.clone();
     [
         word_toggle("follow-agent", "Follow", panel.follow == FollowAgent::On)
             .tooltip(hint(FOLLOW_HINT))
-            .on_click(press(PanelAct::ToggleFollow))
+            .on_click(actions.press(PanelAct::ToggleFollow))
             .into_any_element(),
         word_toggle("split-panel", "Split", panel.views == Views::Two)
             .tooltip(hint(SPLIT_HINT))
-            .on_click(press(PanelAct::ToggleSplit))
+            .on_click(actions.press(PanelAct::ToggleSplit))
             .into_any_element(),
         icon_button("resize-panel", resize_icon)
             .tooltip(hint(resize_hint))
@@ -304,10 +295,6 @@ fn tools(header: &Header, actions: &Actions) -> [AnyElement; 3] {
 
 fn tools_menu(header: &Header, actions: &Actions) -> impl IntoElement {
     let panel = header.panel;
-    let press = |to: PanelAct| {
-        let act = actions.act.clone();
-        move |_: &gpui::ClickEvent, window: &mut Window, cx: &mut App| act(to, window, cx)
-    };
     let (resize_icon, resize_words) = resizing(header.size);
     let toggle_full = actions.toggle_full.clone();
     let close = actions.act.clone();
@@ -318,7 +305,7 @@ fn tools_menu(header: &Header, actions: &Actions) -> impl IntoElement {
         panel.follow == FollowAgent::On,
     )
     .debug_selector(|| "follow-agent".to_owned())
-    .on_click(press(PanelAct::ToggleFollow));
+    .on_click(actions.press(PanelAct::ToggleFollow));
     let split = menu::choice(
         "split-panel",
         None,
@@ -326,7 +313,7 @@ fn tools_menu(header: &Header, actions: &Actions) -> impl IntoElement {
         panel.views == Views::Two,
     )
     .debug_selector(|| "split-panel".to_owned())
-    .on_click(press(PanelAct::ToggleSplit));
+    .on_click(actions.press(PanelAct::ToggleSplit));
     let resize = menu::item("resize-panel")
         .debug_selector(|| "resize-panel".to_owned())
         .on_click(move |_, window, cx| toggle_full(window, cx))
@@ -339,7 +326,7 @@ fn tools_menu(header: &Header, actions: &Actions) -> impl IntoElement {
         .child(
             icon_button("panel-tools", Icon::MORE)
                 .tooltip(hint("More for this panel"))
-                .on_click(press(PanelAct::ToggleTools)),
+                .on_click(actions.press(PanelAct::ToggleTools)),
         )
         .when(panel.tools == ToolsMenu::Open, |button| {
             button.child(menu::corner_popover(

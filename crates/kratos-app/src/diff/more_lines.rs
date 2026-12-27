@@ -24,7 +24,7 @@ impl MoreLines {
 }
 
 impl Hunk {
-    pub(crate) fn new_end(&self) -> u32 {
+    fn new_end(&self) -> u32 {
         self.new_start + self.new_length()
     }
 

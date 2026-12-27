@@ -315,7 +315,9 @@ impl TextSelection {
                     .span()
                     .and_then(|span| span.range_in(id, text.len()));
                 if let Some(range) = range {
-                    paint_range(&layout, range, window);
+                    for line in lines_of(&layout, range) {
+                        window.paint_quad(fill(line, theme::selection()));
+                    }
                 }
                 selection.0.borrow_mut().drawn.push(Drawn {
                     id,
@@ -404,12 +406,6 @@ impl TextSelection {
                 selection.0.borrow_mut().release();
             }
         });
-    }
-}
-
-fn paint_range(layout: &TextLayout, range: Range<usize>, window: &mut Window) {
-    for line in lines_of(layout, range) {
-        window.paint_quad(fill(line, theme::selection()));
     }
 }
 

@@ -130,15 +130,32 @@ pub(crate) fn state_mark(pull: &PullRequest) -> (Icon, Rgba) {
     }
 }
 
+pub(crate) fn state_name(pull: &PullRequest) -> &'static str {
+    match pull.state {
+        State::Merged => "Merged",
+        State::Closed => "Closed",
+        State::Open if pull.draft => "Draft",
+        State::Open => "Open",
+    }
+}
+
+pub(crate) fn outcome_mark(outcome: Outcome) -> (Icon, Rgba) {
+    match outcome {
+        Outcome::Passed => (Icon::CHECK_PASSED, theme::green()),
+        Outcome::Failed => (Icon::CHECK_FAILED, theme::coral()),
+        Outcome::Running => (Icon::CHECK_RUNNING, running_color()),
+    }
+}
+
 pub(crate) fn checks_mark(pull: &PullRequest) -> Option<(Icon, Rgba)> {
     if pull.count(Outcome::Failed) > 0 {
-        Some((Icon::CHECK_FAILED, theme::coral()))
+        Some(outcome_mark(Outcome::Failed))
     } else if pull.count(Outcome::Running) > 0 {
-        Some((Icon::CHECK_RUNNING, running_color()))
+        Some(outcome_mark(Outcome::Running))
     } else if pull.checks.is_empty() {
         None
     } else {
-        Some((Icon::CHECK_PASSED, theme::green()))
+        Some(outcome_mark(Outcome::Passed))
     }
 }
 

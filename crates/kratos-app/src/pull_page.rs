@@ -13,8 +13,7 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, AppContext as _, ClipboardItem, Context, Div, Entity, FontWeight, HighlightStyle,
     InteractiveElement, IntoElement, ParentElement, Render, Rgba, ScrollHandle, SharedString,
-    Stateful, StatefulInteractiveElement, Styled, StyledText, Subscription, Window, div, px,
-    transparent_black,
+    Stateful, StatefulInteractiveElement, Styled, StyledText, Window, div, px, transparent_black,
 };
 use gpui_base::input::{InputEvent, TextareaState};
 
@@ -27,10 +26,11 @@ use crate::{
     github, motion, pull_side,
     pulls::{self, Check, Commit, Conflicts, Details, Outcome, PullRequest, Review, State},
     pulls_page::{
-        ago, button, checks_mark, checks_note, notice, now, running_color, size, state_mark,
+        ago, button, checks_mark, checks_note, notice, now, outcome_mark, running_color, size,
+        state_mark, state_name,
     },
     refresh::Refresh,
-    theme,
+    theme, ui,
 };
 
 const BAR: f32 = 46.;
@@ -125,7 +125,6 @@ pub(crate) struct PullPage {
     diff_scroll: motion::Glide,
     copy: OnAct,
     reply: Entity<TextareaState>,
-    _reply_changed: Subscription,
     sending: act::Sending,
     prompt: Prompt,
 }
@@ -138,19 +137,16 @@ impl PullPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let reply = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(1, 8)
-                .placeholder("Leave a comment")
-        });
-        let reply_changed = cx.subscribe(&reply, |_, _, event: &InputEvent, cx| {
+        let reply = cx.new(|cx| ui::textarea((1, 8), "Leave a comment", window, cx));
+        cx.subscribe(&reply, |_, _, event: &InputEvent, cx| {
             if matches!(
                 event,
                 InputEvent::Change | InputEvent::Focus | InputEvent::Blur
             ) {
                 cx.notify();
             }
-        });
+        })
+        .detach();
         let copy: OnAct = Rc::new(|_, act, _, cx| {
             if let Act::CopyText { text, .. } = act {
                 cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
@@ -170,7 +166,6 @@ impl PullPage {
             diff_scroll: motion::Glide::new(),
             copy,
             reply,
-            _reply_changed: reply_changed,
             sending: act::Sending::Idle,
             prompt: Prompt::default(),
         };
@@ -204,11 +199,11 @@ impl PullPage {
         let folder = self.folder.clone();
         let number = self.pull.number;
         let task = cx.spawn(async move |page, cx| {
-            let read = cx
-                .background_executor()
-                .spawn(async move { (pulls::details(&folder, number), pulls::viewer(&folder)) })
+            let (read, viewer) = cx
+                .background_spawn(async move {
+                    (pulls::details(&folder, number), pulls::viewer(&folder))
+                })
                 .await;
-            let (read, viewer) = read;
             page.update(cx, |page, cx| page.show(read, viewer, cx)).ok();
         });
         self.refresh = Refresh::Running { _task: task };
@@ -264,8 +259,7 @@ impl PullPage {
         let task = cx.spawn(async move |page, cx| {
             let asked = loading.clone();
             let read = cx
-                .background_executor()
-                .spawn(async move {
+                .background_spawn(async move {
                     pulls::diff(&folder, number, asked.sha()).map(|text| {
                         let mut diffs = diff::parse(&text);
                         files::in_tree_order(&mut diffs);
@@ -573,12 +567,6 @@ fn title(pull: &PullRequest) -> StyledText {
 
 fn state_chip(pull: &PullRequest) -> Div {
     let (icon, color) = state_mark(pull);
-    let name = match pull.state {
-        State::Merged => "Merged",
-        State::Closed => "Closed",
-        State::Open if pull.draft => "Draft",
-        State::Open => "Open",
-    };
     div()
         .h(px(22.))
         .px(px(8.))
@@ -590,7 +578,7 @@ fn state_chip(pull: &PullRequest) -> Div {
         .text_color(color)
         .font_weight(FontWeight::MEDIUM)
         .child(icon.render(13., color))
-        .child(name)
+        .child(state_name(pull))
 }
 
 fn branch(name: &str) -> Div {
@@ -795,10 +783,11 @@ fn checks(checks: &[Check]) -> Div {
         Outcome::Passed => 2,
     });
     let rows = sorted.into_iter().enumerate().map(|(index, check)| {
-        let (icon, color, word) = match check.outcome {
-            Outcome::Passed => (Icon::CHECK_PASSED, theme::green(), "Passed"),
-            Outcome::Failed => (Icon::CHECK_FAILED, theme::coral(), "Failed"),
-            Outcome::Running => (Icon::CHECK_RUNNING, running_color(), "Running"),
+        let (icon, color) = outcome_mark(check.outcome);
+        let word = match check.outcome {
+            Outcome::Passed => "Passed",
+            Outcome::Failed => "Failed",
+            Outcome::Running => "Running",
         };
         div()
             .px(px(14.))

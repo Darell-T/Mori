@@ -699,15 +699,11 @@ fn thread_menu(thread: &ThreadRow, on_action: &OnSidebarAction) -> impl IntoElem
 }
 
 fn machine_footer(engine: &EngineLink, on_action: OnSidebarAction) -> impl IntoElement {
-    let (status, color) = match engine {
-        EngineLink::Looking => ("finding the engine…", theme::text_muted()),
-        EngineLink::Restarting => ("restarting…", theme::text_muted()),
-        EngineLink::On => ("engine on", theme::text_muted()),
-        EngineLink::Off(_) => ("engine off", theme::coral()),
-    };
-    let problem = match engine {
-        EngineLink::Off(problem) => Some(problem.clone()),
-        EngineLink::Looking | EngineLink::Restarting | EngineLink::On => None,
+    let (status, color, problem) = match engine {
+        EngineLink::Looking => ("finding the engine…", theme::text_muted(), None),
+        EngineLink::Restarting => ("restarting…", theme::text_muted(), None),
+        EngineLink::On => ("engine on", theme::text_muted(), None),
+        EngineLink::Off(problem) => ("engine off", theme::coral(), Some(problem.clone())),
     };
     div()
         .flex()

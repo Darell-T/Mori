@@ -54,8 +54,7 @@ impl Shell {
         let walk_root = expected_root.clone();
         cx.spawn(async move |shell, cx| {
             let (files, folders) = cx
-                .background_executor()
-                .spawn(async move {
+                .background_spawn(async move {
                     let files: Vec<SharedString> = file_search::walk(&walk_root)
                         .into_iter()
                         .map(SharedString::from)

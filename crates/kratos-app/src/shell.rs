@@ -535,10 +535,7 @@ impl Shell {
     }
 
     fn apply_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let appearance = self
-            .appearance
-            .theme_choice
-            .appearance(self.appearance.system_appearance);
+        let appearance = self.appearance.showing();
         let name = self.appearance.theme_choice.name(appearance);
         theme::set(
             theme_catalog::find(&self.appearance.themes, name, appearance).palette,
@@ -679,10 +676,7 @@ impl Shell {
                         themes: ThemeSettings {
                             themes: self.appearance.themes.clone(),
                             choice: self.appearance.theme_choice.clone(),
-                            showing: self
-                                .appearance
-                                .theme_choice
-                                .appearance(self.appearance.system_appearance),
+                            showing: self.appearance.showing(),
                             open: self.appearance.theme_menu_open,
                             scroll: self.appearance.theme_list_scroll.clone(),
                         },

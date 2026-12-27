@@ -710,9 +710,7 @@ fn wallpaper_section(settings: &Settings, on_change: &OnChange) -> Div {
                 slider.range(),
                 move |next_value, window, cx| {
                     on_change(
-                        Change::Wallpaper(WallpaperChange::Settings(
-                            slider.apply(wallpaper_settings, next_value),
-                        )),
+                        switched(slider.apply(wallpaper_settings, next_value)),
                         window,
                         cx,
                     );

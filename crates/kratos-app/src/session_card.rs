@@ -7,8 +7,8 @@ use crate::{
     assets::Icon,
     frost::{drop_shadow, floating_card},
     open_in::OpenIn,
-    pulls::{PullRequest, State},
-    pulls_page::state_mark,
+    pulls::PullRequest,
+    pulls_page::{state_mark, state_name},
     ring::context_ring,
     theme,
     ui::{WindowAction, hint},
@@ -164,12 +164,6 @@ fn works_in_row(place: WorksIn) -> impl IntoElement {
 
 fn pull_row(pull: &PullRequest, open: WindowAction) -> impl IntoElement + use<> {
     let (icon, _) = state_mark(pull);
-    let state = match pull.state {
-        State::Open if pull.draft => "Draft",
-        State::Open => "Open",
-        State::Merged => "Merged",
-        State::Closed => "Closed",
-    };
     pressable("thread-pull", open)
         .tooltip(hint(pull.title.clone()))
         .child(icon.render(13., theme::text_muted()))
@@ -185,7 +179,7 @@ fn pull_row(pull: &PullRequest, open: WindowAction) -> impl IntoElement + use<> 
                 .flex_none()
                 .text_size(px(11.5))
                 .text_color(theme::text_muted())
-                .child(state),
+                .child(state_name(pull)),
         )
 }
 

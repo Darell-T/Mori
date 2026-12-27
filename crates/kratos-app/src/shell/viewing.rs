@@ -1,6 +1,6 @@
 use std::{path::PathBuf, time::Duration};
 
-use gpui::{Context, Window};
+use gpui::{AppContext as _, Context, Window};
 
 use super::{Overlay, Shell};
 use crate::{
@@ -32,9 +32,7 @@ impl Shell {
     fn load_picture(pictures: &Pictures, cx: &Context<Self>) -> Shown {
         let file = pictures.current();
         let path = PathBuf::from(file.as_ref());
-        let read = cx
-            .background_executor()
-            .spawn(async move { picture::whole(&path) });
+        let read = cx.background_spawn(async move { picture::whole(&path) });
         Shown::Loading {
             _reading: cx.spawn(async move |shell, cx| {
                 let read = read.await;
@@ -97,9 +95,7 @@ impl Shell {
         };
         let file = viewer.pictures.current();
         let path = PathBuf::from(file.as_ref());
-        let read = cx
-            .background_executor()
-            .spawn(async move { clipboard_picture(&path) });
+        let read = cx.background_spawn(async move { clipboard_picture(&path) });
         cx.spawn(async move |shell, cx| {
             let copied = read.await;
             shell

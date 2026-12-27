@@ -41,13 +41,11 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !matches!(self.overlay, Overlay::Renaming(..)) {
-            return;
-        }
-        let Overlay::Renaming(id, input) = std::mem::replace(&mut self.overlay, Overlay::None)
-        else {
+        let Overlay::Renaming(id, input) = &self.overlay else {
             return;
         };
+        let (id, input) = (*id, input.clone());
+        self.overlay = Overlay::None;
         let title = input.read(cx).value().trim().to_owned();
         if commit
             && !title.is_empty()

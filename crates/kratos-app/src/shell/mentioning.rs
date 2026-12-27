@@ -2,8 +2,8 @@ use std::{env, path::PathBuf};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Anchor, AnyElement, App, Context, Entity, Focusable as _, FontWeight, HighlightStyle,
-    InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
+    Anchor, AnyElement, App, AppContext as _, Context, Entity, Focusable as _, FontWeight,
+    HighlightStyle, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, StyledText, Window, div, point, px,
 };
 use gpui_base::input::TextareaState;
@@ -144,8 +144,7 @@ impl Shell {
         cx.spawn(async move |shell, cx| {
             let looked_in = folder.clone();
             let found = cx
-                .background_executor()
-                .spawn(async move { skills::on_this_computer(&folder, home.as_deref()) })
+                .background_spawn(async move { skills::on_this_computer(&folder, home.as_deref()) })
                 .await;
             shell
                 .update(cx, |shell, cx| {
@@ -336,63 +335,36 @@ impl Shell {
 }
 
 fn row(choice: &Choice, query: &str) -> Vec<AnyElement> {
-    let about = |text: SharedString| {
-        div()
-            .flex_1()
-            .min_w_0()
-            .truncate()
-            .text_color(theme::text_muted())
-            .child(text)
-            .into_any_element()
+    let about: SharedString = match choice {
+        Choice::Aside => "Ask about this chat without interrupting it".into(),
+        Choice::Advisor(Switch::On) => "Turn the advisor on in this chat".into(),
+        Choice::Advisor(Switch::Off) => "Turn the advisor off in this chat".into(),
+        Choice::Skill(skill) => skill.about.clone(),
+        Choice::Path { path, .. } => mention::split(path).0.to_owned().into(),
     };
-    let named = |name: String| {
-        div()
-            .flex_none()
-            .max_w(px(WIDTH * 0.6))
-            .truncate()
-            .text_color(theme::text())
-            .child(name)
+    let name = div()
+        .flex_none()
+        .max_w(px(WIDTH * 0.6))
+        .truncate()
+        .text_color(theme::text());
+    let name = match choice {
+        Choice::Path { .. } => name.child(matched(choice.name(), query)),
+        Choice::Aside | Choice::Advisor(_) | Choice::Skill(_) => name
+            .min_w(px(NAME_COLUMN))
+            .child(format!("/{}", choice.name())),
     };
-    match choice {
-        Choice::Aside | Choice::Advisor(_) => {
-            let does = match choice {
-                Choice::Advisor(Switch::On) => "Turn the advisor on in this chat",
-                Choice::Advisor(Switch::Off) => "Turn the advisor off in this chat",
-                _ => "Ask about this chat without interrupting it",
-            };
-            vec![
-                named(format!("/{}", choice.name()))
-                    .min_w(px(NAME_COLUMN))
-                    .into_any_element(),
-                about(does.into()),
-            ]
-        }
-        Choice::Skill(skill) => vec![
-            named(format!("/{}", skill.name))
-                .min_w(px(NAME_COLUMN))
-                .into_any_element(),
-            about(skill.about.clone()),
-        ],
-        Choice::Path { path, .. } => {
-            let (folder, name) = mention::split(path);
-            let mut parts: Vec<AnyElement> = choice
-                .icon()
-                .map(|icon| icon.render(15.).into_any_element())
-                .into_iter()
-                .collect();
-            parts.push(
-                div()
-                    .flex_none()
-                    .max_w(px(WIDTH * 0.6))
-                    .truncate()
-                    .text_color(theme::text())
-                    .child(matched(name, query))
-                    .into_any_element(),
-            );
-            parts.push(about(folder.to_owned().into()));
-            parts
-        }
-    }
+    let about = div()
+        .flex_1()
+        .min_w_0()
+        .truncate()
+        .text_color(theme::text_muted())
+        .child(about);
+    let icon = choice
+        .icon()
+        .map(|icon| icon.render(15.).into_any_element());
+    icon.into_iter()
+        .chain([name.into_any_element(), about.into_any_element()])
+        .collect()
 }
 
 fn matched(name: &str, query: &str) -> StyledText {

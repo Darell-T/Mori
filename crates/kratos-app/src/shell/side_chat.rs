@@ -68,7 +68,7 @@ impl Shell {
         self.threads.side_chat_about(self.current()?.id)
     }
 
-    pub(super) fn side_chat_on_screen(&self) -> Option<&Thread> {
+    fn side_chat_on_screen(&self) -> Option<&Thread> {
         let is_on_screen = self.panes.dock.is_panel_open()
             && self.panes.panel.shows(PanelTab::SideChat)
             && !self.is_showing_helpers();

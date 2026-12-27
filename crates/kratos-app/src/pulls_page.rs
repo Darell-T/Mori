@@ -4,8 +4,8 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, AppContext as _, ClickEvent, ClipboardItem, Context, Div, Entity, EventEmitter,
     FontWeight, InteractiveElement, IntoElement, ParentElement, Pixels, Point, Render, Rgba,
-    ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, Subscription, Task,
-    Window, div, px,
+    ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, Task, Window, div,
+    px,
 };
 use gpui_base::input::{InputEvent, TextareaState};
 
@@ -189,7 +189,6 @@ pub(crate) struct PullsPage {
     menu: ContextMenu,
     table_scroll: ScrollHandle,
     search: Entity<TextareaState>,
-    _search_changed: Subscription,
 }
 
 enum Read {
@@ -240,11 +239,12 @@ impl PullsPage {
                 .auto_grow(1, 1)
                 .placeholder("Search pull requests")
         });
-        let search_changed = cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
+        cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 cx.notify();
             }
-        });
+        })
+        .detach();
         Self {
             folder,
             shown: Shown::Unread,
@@ -253,7 +253,6 @@ impl PullsPage {
             menu: ContextMenu::Closed,
             table_scroll: ScrollHandle::new(),
             search,
-            _search_changed: search_changed,
         }
     }
 
@@ -322,10 +321,7 @@ impl PullsPage {
         self.cancel_sign_in();
         let folder = self.folder.clone();
         let work = cx.spawn(async move |page, cx| {
-            let found = cx
-                .background_executor()
-                .spawn(async move { read(&folder) })
-                .await;
+            let found = cx.background_spawn(async move { read(&folder) }).await;
             page.update(cx, |page, cx| {
                 page.shown = match found {
                     Ok(Read::SignedOut(why)) => Shown::SignedOut(why),
@@ -345,10 +341,7 @@ impl PullsPage {
 
     fn sign_in(&mut self, cx: &mut Context<Self>) {
         let work = cx.spawn(async move |page, cx| {
-            let started = cx
-                .background_executor()
-                .spawn(async { SignIn::start() })
-                .await;
+            let started = cx.background_spawn(async { SignIn::start() }).await;
             let sign_in = match started {
                 Ok(sign_in) => sign_in,
                 Err(error) => {
@@ -358,10 +351,7 @@ impl PullsPage {
             };
             page.update(cx, |page, cx| page.show_code(&sign_in, cx))
                 .ok();
-            let finished = cx
-                .background_executor()
-                .spawn(async move { sign_in.finish() })
-                .await;
+            let finished = cx.background_spawn(async move { sign_in.finish() }).await;
             page.update(cx, |page, cx| match finished {
                 Ok(()) => page.load(cx),
                 Err(error) => page.fail(&error, cx),

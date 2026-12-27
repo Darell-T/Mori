@@ -1,13 +1,11 @@
-use gpui::{
-    Div, FontWeight, InteractiveElement, ParentElement, Rgba, SharedString, Styled, div, px,
-};
+use gpui::{Div, FontWeight, InteractiveElement, ParentElement, SharedString, Styled, div, px};
 
 use crate::{
     assets::Icon,
     github,
     pull_page::since,
     pulls::{Details, Outcome, PullRequest, Verdict},
-    pulls_page::running_color,
+    pulls_page::{outcome_mark, running_color},
     theme,
 };
 
@@ -135,8 +133,9 @@ fn checks_part(pull: &PullRequest) -> Div {
     if pull.checks.is_empty() {
         return faint("No checks");
     }
-    let count = |outcome: Outcome, icon: Icon, color: Rgba, word: &'static str| {
+    let count = |outcome: Outcome, word: &'static str| {
         let count = pull.count(outcome);
+        let (icon, color) = outcome_mark(outcome);
         (count > 0).then(|| {
             div()
                 .flex()
@@ -150,24 +149,9 @@ fn checks_part(pull: &PullRequest) -> Div {
         .flex()
         .flex_col()
         .gap(px(6.))
-        .children(count(
-            Outcome::Failed,
-            Icon::CHECK_FAILED,
-            theme::coral(),
-            "failed",
-        ))
-        .children(count(
-            Outcome::Running,
-            Icon::CHECK_RUNNING,
-            running_color(),
-            "running",
-        ))
-        .children(count(
-            Outcome::Passed,
-            Icon::CHECK_PASSED,
-            theme::green(),
-            "passed",
-        ))
+        .children(count(Outcome::Failed, "failed"))
+        .children(count(Outcome::Running, "running"))
+        .children(count(Outcome::Passed, "passed"))
 }
 
 fn commits_part(details: &Details) -> Div {

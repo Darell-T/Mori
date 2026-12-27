@@ -1,7 +1,8 @@
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Anchor, Context, Div, Focusable as _, InteractiveElement as _, IntoElement, ParentElement,
-    SharedString, Stateful, StatefulInteractiveElement, Styled, Task, Window, div, point, px,
+    Anchor, AppContext as _, Context, Div, Focusable as _, InteractiveElement as _, IntoElement,
+    ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled, Task, Window, div,
+    point, px,
 };
 
 use std::rc::Rc;
@@ -48,8 +49,7 @@ impl PullPage {
         let request = send.clone();
         let task = cx.spawn_in(window, async move |page, cx| {
             let sent = cx
-                .background_executor()
-                .spawn(async move {
+                .background_spawn(async move {
                     match request {
                         Send::Reply(reply) => pulls::reply(&folder, number, reply, &body),
                         Send::Merge(method) => pulls::merge(&folder, number, method),

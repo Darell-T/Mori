@@ -102,6 +102,10 @@ impl AppearanceState {
             system_appearance: map_window_appearance(window.appearance()),
         }
     }
+
+    pub(super) fn showing(&self) -> theme::Appearance {
+        self.theme_choice.appearance(self.system_appearance)
+    }
 }
 
 pub(super) struct SettingsState {
@@ -415,10 +419,7 @@ impl Shell {
             ThemeChange::Menu(open) => {
                 self.appearance.theme_menu_open = open;
                 if open {
-                    let showing = self
-                        .appearance
-                        .theme_choice
-                        .appearance(self.appearance.system_appearance);
+                    let showing = self.appearance.showing();
                     self.appearance
                         .theme_list_scroll
                         .scroll_to_item(appearance::chosen_line(
@@ -427,26 +428,19 @@ impl Shell {
                             showing,
                         ));
                 }
+                return;
             }
-            ThemeChange::Mode(mode) => {
-                self.appearance.theme_choice.mode = mode;
-                self.apply_theme(window, cx);
-                self.schedule_save(cx);
-            }
-            ThemeChange::Glass(glass) => {
-                self.appearance.theme_choice.glass = glass;
-                self.apply_theme(window, cx);
-                self.schedule_save(cx);
-            }
+            ThemeChange::Mode(mode) => self.appearance.theme_choice.mode = mode,
+            ThemeChange::Glass(glass) => self.appearance.theme_choice.glass = glass,
             ThemeChange::Theme(index) => {
                 self.appearance.theme_menu_open = false;
                 self.appearance
                     .theme_choice
                     .choose(&self.appearance.themes[index]);
-                self.apply_theme(window, cx);
-                self.schedule_save(cx);
             }
         }
+        self.apply_theme(window, cx);
+        self.schedule_save(cx);
     }
 
     fn sync_slot_hex(&mut self, window: &mut Window, cx: &mut Context<Self>) {

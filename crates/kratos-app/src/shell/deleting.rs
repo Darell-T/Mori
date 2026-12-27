@@ -6,7 +6,7 @@ use kratos_api_client::ClientError;
 use super::{Overlay, Shell};
 use crate::{
     deleted::{DeletedChat, DeletedChats, Note, Return, UndoAction, UndoCard},
-    engine::{Engine, Saved},
+    engine::Saved,
     motion,
     threads::{Place, Thread, ThreadId},
 };
@@ -462,7 +462,7 @@ impl Shell {
         self.spawn_engine(
             cx,
             move |engine| {
-                let restored = restore(engine, &saved);
+                let restored = engine.restore(&saved.details.thread.id);
                 (saved, restored)
             },
             |shell, (saved, restored), cx| shell.brought_back(saved, restored, cx),
@@ -502,10 +502,6 @@ impl Shell {
         }
         cx.notify();
     }
-}
-
-fn restore(engine: &Engine, saved: &Saved) -> Result<(), ClientError> {
-    engine.restore(&saved.details.thread.id)
 }
 
 fn why_not(error: &ClientError) -> Note {

@@ -66,12 +66,6 @@ impl Search {
         }
     }
 
-    fn has_match(&self) -> bool {
-        self.compiled
-            .as_ref()
-            .is_some_and(|compiled| compiled.found.is_some())
-    }
-
     pub(super) fn found_match(&self) -> Option<&Match> {
         self.compiled
             .as_ref()
@@ -263,7 +257,7 @@ impl TerminalPanel {
     }
 
     pub(super) fn search_bar(&self, search: &Search, cx: &mut Context<Self>) -> impl IntoElement {
-        let missing = !search.query.is_empty() && !search.has_match();
+        let missing = !search.query.is_empty() && search.found_match().is_none();
         let query = div().flex_1().min_w_0().truncate();
         let query = if search.query.is_empty() {
             query
