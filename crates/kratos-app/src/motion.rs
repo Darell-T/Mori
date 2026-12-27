@@ -340,6 +340,7 @@ impl Glide {
             },
             move |_, hitbox, window, _| {
                 glide.step(window);
+                let view = window.current_view();
                 let line_height = window.line_height();
                 window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
                     let delta = event.delta.pixel_delta(line_height);
@@ -350,7 +351,7 @@ impl Glide {
                     {
                         glide.scroll_by(f32::from(delta.y));
                         cx.stop_propagation();
-                        window.refresh();
+                        cx.notify(view);
                     }
                 });
             },

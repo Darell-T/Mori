@@ -34,6 +34,14 @@ impl Icon {
         path: "icons/branch.svg",
         bytes: include_bytes!("../assets/icons/branch.svg"),
     };
+    pub(crate) const CARD_EDGE: Self = Self {
+        path: "icons/card-edge.svg",
+        bytes: include_bytes!("../assets/icons/card-edge.svg"),
+    };
+    pub(crate) const CARD_FACE: Self = Self {
+        path: "icons/card-face.svg",
+        bytes: include_bytes!("../assets/icons/card-face.svg"),
+    };
     pub(crate) const CHEVRON_DOWN: Self = Self {
         path: "icons/chevron-down.svg",
         bytes: include_bytes!("../assets/icons/chevron-down.svg"),

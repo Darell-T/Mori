@@ -369,7 +369,7 @@ fn step_line(line: &Line, turn: &Turn, entry: usize, scope: &Scope) -> Div {
     #[cfg(test)]
     crate::perf::count(crate::perf::Counted::TurnPart);
     let step = line.first().step;
-    let boxes: Vec<Work> = line
+    let boxes: Vec<Work<'_>> = line
         .calls
         .iter()
         .filter_map(|call| {
@@ -485,17 +485,17 @@ fn target_name(call: &Call, target: SharedString, entry: usize, act: &OnAct) -> 
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Body {
+enum Body<'a> {
     Nothing,
-    Output(SharedString),
-    Diff(SharedString),
+    Output(&'a str),
+    Diff(&'a str),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Work {
+struct Work<'a> {
     tool: Tool,
     what: SharedString,
-    body: Body,
+    body: Body<'a>,
     ending: Option<Ending>,
 }
 
@@ -524,7 +524,7 @@ impl Ending {
     }
 }
 
-impl Work {
+impl Work<'_> {
     fn ended(mut self, call: &Call) -> Self {
         self.ending = matches!(self.body, Body::Output(_)).then(|| Ending {
             end: call.end,
@@ -534,18 +534,13 @@ impl Work {
     }
 }
 
-fn work_of(part: &Part, folder: &Path) -> Option<Work> {
+fn work_of<'a>(part: &'a Part, folder: &Path) -> Option<Work<'a>> {
     let Step { tool, target } = step_of(part, folder)?;
     let (what, body) = match part {
         Part::Command {
             command, output, ..
-        } => (
-            as_shown::command(command),
-            Body::Output(output.trim_end().to_owned().into()),
-        ),
-        Part::Changes { edits, .. } if !edits.diff.is_empty() => {
-            (target, Body::Diff(edits.diff.clone()))
-        }
+        } => (as_shown::command(command), Body::Output(output.trim_end())),
+        Part::Changes { edits, .. } if !edits.diff.is_empty() => (target, Body::Diff(&edits.diff)),
         _ => (target, Body::Nothing),
     };
     Some(Work {
@@ -565,13 +560,6 @@ pub(super) fn work_on_now(turn: &Turn, entry: usize, scope: &Scope) -> Option<An
         .step_on_now()
         .filter(|&step| !turn.is_step_shown_elsewhere(step))?;
     let mut work = work_of(&turn.live.parts[step], scope.thread.folder)?;
-    if let Body::Output(output) = &mut work.body {
-        *output = newest_lines(output);
-        work.ending = Some(Ending {
-            end: StepEnd::Running,
-            took: SharedString::default(),
-        });
-    }
     let can_open = work.body != Body::Nothing;
     let act = scope.act.clone();
     let toggle = move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
@@ -579,6 +567,15 @@ pub(super) fn work_on_now(turn: &Turn, entry: usize, scope: &Scope) -> Option<An
     };
     let on_now = div().debug_selector(|| "work-on-now".to_owned());
     let on_now = if can_open && turn.is_step_open(step) {
+        let newest;
+        if let Body::Output(output) = work.body {
+            newest = newest_lines(output);
+            work.body = Body::Output(&newest);
+            work.ending = Some(Ending {
+                end: StepEnd::Running,
+                took: SharedString::default(),
+            });
+        }
         let shown = theme::on_card(|| {
             let heading = box_heading(&work)
                 .id(("close-work", entry))
@@ -609,7 +606,7 @@ pub(super) fn work_on_now(turn: &Turn, entry: usize, scope: &Scope) -> Option<An
     Some(on_now.into_any_element())
 }
 
-fn closed_work(work: &Work, entry: usize) -> Stateful<Div> {
+fn closed_work(work: &Work<'_>, entry: usize) -> Stateful<Div> {
     let icon = work.tool.icon();
     view::status_row(icon.render(view::ICON_SIDE, theme::text_muted()))
         .id(("open-work", entry))
@@ -637,7 +634,7 @@ pub(crate) fn newest_lines(output: &str) -> SharedString {
         .into()
 }
 
-fn box_heading(work: &Work) -> Div {
+fn box_heading(work: &Work<'_>) -> Div {
     div()
         .flex()
         .items_start()
@@ -677,11 +674,11 @@ fn box_foot(ending: &Ending) -> Div {
         .child(ending.took.clone())
 }
 
-fn opened_work(work: &Work, id: String) -> Div {
+fn opened_work(work: &Work<'_>, id: String) -> Div {
     theme::on_card(|| work_box(box_heading(work), work, id))
 }
 
-fn work_box(heading: impl IntoElement, work: &Work, id: String) -> Div {
+fn work_box(heading: impl IntoElement, work: &Work<'_>, id: String) -> Div {
     let line = |color: Rgba, text: &str| {
         div()
             .whitespace_nowrap()

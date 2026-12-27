@@ -71,6 +71,10 @@ tungstenite = { version = "0.29.0", default-features = false, features = ["hands
 # v4 for workspace and thread ids (the TypeScript engine's randomUUID), v7 for time-ordered backup ids.
 uuid = { version = "1.28.0", features = ["v4", "v7"] }
 
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
 [workspace.lints.rust]
 unreachable_pub = "warn"
 unsafe_code = "deny"

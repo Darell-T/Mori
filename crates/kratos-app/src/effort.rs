@@ -1,8 +1,8 @@
 use std::time::Instant;
 
 use gpui::{
-    BorderStyle, Bounds, PathBuilder, Pixels, Rgba, Window, fill, linear_color_stop,
-    linear_gradient, point, px, quad, rgb, size,
+    App, BorderStyle, Bounds, Pixels, Point, Rgba, SharedString, TransformationMatrix, Window,
+    fill, linear_color_stop, linear_gradient, point, px, quad, rgb, size,
 };
 
 use crate::{provider::Model, theme};
@@ -349,7 +349,13 @@ pub(crate) struct Meter {
     pub(crate) colors: Colors,
 }
 
-pub(crate) fn paint_meter(bounds: Bounds<Pixels>, meter: &Meter, time: f32, window: &mut Window) {
+pub(crate) fn paint_meter(
+    bounds: Bounds<Pixels>,
+    meter: &Meter,
+    time: f32,
+    window: &mut Window,
+    cx: &App,
+) {
     let at = meter.thumb.at(Instant::now());
     let width = f32::from(bounds.size.width);
     let span = span(meter.levels);
@@ -373,10 +379,16 @@ pub(crate) fn paint_meter(bounds: Bounds<Pixels>, meter: &Meter, time: f32, wind
         }
     }
     let filled = Bounds::new(bounds.origin, size(px(filled), bounds.size.height));
-    paint_glow(filled, &meter.colors, at, time, window);
+    paint_glow(filled, &meter.colors, (at, time), window, cx);
 }
 
-fn paint_glow(bounds: Bounds<Pixels>, colors: &Colors, at: f32, time: f32, window: &mut Window) {
+fn paint_glow(
+    bounds: Bounds<Pixels>,
+    colors: &Colors,
+    (at, time): (f32, f32),
+    window: &mut Window,
+    cx: &App,
+) {
     let gradient = linear_gradient(
         90.,
         linear_color_stop(colors.glow(at - 2.), 0.),
@@ -392,6 +404,7 @@ fn paint_glow(bounds: Bounds<Pixels>, colors: &Colors, at: f32, time: f32, windo
                 bounds,
                 theme::with_alpha(rgb(colors.spark), strand.strength() * shown),
                 window,
+                cx,
             );
         }
     }
@@ -422,24 +435,82 @@ impl Strand {
         STRAND_SWING * wave * swell * inside_the_round_ends
     }
 
-    fn paint(&self, bounds: Bounds<Pixels>, color: Rgba, window: &mut Window) {
+    fn line(&self) -> Line {
+        if self.is_bold() { BOLD_LINE } else { FINE_LINE }
+    }
+
+    fn paint(&self, bounds: Bounds<Pixels>, color: Rgba, window: &mut Window, cx: &App) {
         let width = f32::from(bounds.size.width);
+        let scale = window.scale_factor();
         let middle = point(bounds.origin.x, bounds.center().y);
-        let mut line = PathBuilder::stroke(px(if self.is_bold() { 1.3 } else { 0.8 }));
-        line.move_to(middle);
-        for step in 1..=(width / STRAND_STEP) as usize {
+        let at = |step: usize| {
             let x = step as f32 * STRAND_STEP;
-            line.line_to(middle + point(px(x), px(self.sway(x, width))));
-        }
-        if let Ok(line) = line.build() {
-            #[cfg(test)]
-            crate::perf::count(crate::perf::Counted::PaintedPath);
-            window.paint_path(line, color);
+            (middle + point(px(x), px(self.sway(x, width)))).map(|side| f32::from(side) * scale)
+        };
+        let line = self.line();
+        for step in 0..(width / STRAND_STEP) as usize {
+            let piece = Piece::between(at(step), at(step + 1), scale);
+            window
+                .paint_svg(
+                    piece.tile,
+                    SharedString::new_static(line.name),
+                    Some(line.picture.as_bytes()),
+                    piece.placed,
+                    color.into(),
+                    cx,
+                )
+                .ok();
         }
     }
 }
 
-pub(crate) fn paint_levels(bounds: Bounds<Pixels>, colors: &Colors, window: &mut Window) {
+#[derive(Clone, Copy)]
+struct Line {
+    name: &'static str,
+    picture: &'static str,
+}
+
+const FINE_LINE: Line = Line {
+    name: "effort-line-fine",
+    picture: r#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4" viewBox="0 0 4 4"><rect y="1.6" width="4" height="0.8"/></svg>"#,
+};
+const BOLD_LINE: Line = Line {
+    name: "effort-line-bold",
+    picture: r#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4" viewBox="0 0 4 4"><rect y="1.35" width="4" height="1.3"/></svg>"#,
+};
+
+struct Piece {
+    tile: Bounds<Pixels>,
+    placed: TransformationMatrix,
+}
+
+impl Piece {
+    fn between(from: Point<f32>, to: Point<f32>, scale: f32) -> Self {
+        let side = (STRAND_STEP * scale).round().max(1.);
+        let run = to.x - from.x;
+        let slope = (to.y - from.y) / run;
+        let corner = point(from.x.round(), ((from.y + to.y - side) / 2.).round());
+        let along = run / side;
+        let lean = slope * along;
+        let thicken = slope.hypot(1.);
+        let in_window = |length: f32| px(length / scale);
+        Self {
+            tile: Bounds::new(
+                corner.map(in_window),
+                size(in_window(side), in_window(side)),
+            ),
+            placed: TransformationMatrix {
+                rotation_scale: [[along, 0.], [lean, thicken]],
+                translation: [
+                    from.x - corner.x * along,
+                    from.y - corner.x * lean - (corner.y + side / 2.) * thicken,
+                ],
+            },
+        }
+    }
+}
+
+pub(crate) fn paint_levels(bounds: Bounds<Pixels>, colors: &Colors, window: &mut Window, cx: &App) {
     const GUTTER: f32 = 3.;
     let levels = &Effort::ALL[..5];
     let step = f32::from(bounds.size.width) / levels.len() as f32;
@@ -451,7 +522,7 @@ pub(crate) fn paint_levels(bounds: Bounds<Pixels>, colors: &Colors, window: &mut
             ),
             size(px(step - GUTTER * 2.), px(METER_HEIGHT)),
         );
-        paint_glow(pill, colors, effort.stop(), 0., window);
+        paint_glow(pill, colors, (effort.stop(), 0.), window, cx);
     }
 }
 
@@ -595,6 +666,28 @@ mod tests {
             assert_eq!(strand.sway(0., 200.), 0.);
             assert_eq!(strand.sway(200., 200.), 0.);
             assert!((0..200).all(|x| strand.sway(x as f32, 200.).abs() < METER_HEIGHT / 2.));
+        }
+    }
+
+    #[test]
+    fn the_pieces_of_a_line_meet_where_the_line_bends() {
+        for scale in [1., 1.25, 1.5, 2.] {
+            let bends =
+                [(400., 90.), (404., 93.5), (408., 91.)].map(|(x, y)| point(x * scale, y * scale));
+            for ends in bends.windows(2) {
+                let Piece { tile, placed } = Piece::between(ends[0], ends[1], scale);
+                let middle = f32::from(tile.center().y) * scale;
+                for (x, end) in [(tile.left(), ends[0]), (tile.right(), ends[1])] {
+                    let x = f32::from(x) * scale;
+                    let [[along, across], [lean, thicken]] = placed.rotation_scale;
+                    let shown = point(
+                        x * along + middle * across + placed.translation[0],
+                        x * lean + middle * thicken + placed.translation[1],
+                    );
+                    assert!((shown.x - end.x).abs() < 0.01, "{shown:?} not {end:?}");
+                    assert!((shown.y - end.y).abs() < 0.01, "{shown:?} not {end:?}");
+                }
+            }
         }
     }
 

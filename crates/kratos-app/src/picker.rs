@@ -825,10 +825,10 @@ impl ModelPicker {
         let picker = cx.weak_entity();
         let meter_canvas = canvas(
             |_, _, _| {},
-            move |rect, (), window, _| {
+            move |rect, (), window, cx| {
                 bounds.set(rect);
                 let time = motion::frame(window);
-                effort::paint_meter(rect, &meter, time, window);
+                effort::paint_meter(rect, &meter, time, window, cx);
                 let drag_picker = picker.clone();
                 window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
                     if phase == DispatchPhase::Bubble {
@@ -1225,7 +1225,7 @@ mod tests {
         });
     }
 
-    fn report_usage(cx: &mut gpui::VisualTestContext) {
+    fn report_usage(picker: &Entity<ModelPicker>, cx: &mut gpui::VisualTestContext) {
         let report = serde_json::from_value(serde_json::json!({ "accounts": [
             { "provider": "claude", "account": null, "plan": "Claude Max", "allowance": { "state": "allowed" },
               "buckets": [{ "limitId": "unified", "name": null, "reached": null,
@@ -1234,9 +1234,9 @@ mod tests {
               "readAt": "2026-12-12T20:50:11.831Z" }
         ]}))
         .expect("a usage report");
-        cx.update(|window, cx| {
+        picker.update(cx, |_, cx| {
             cx.set_global(usage::Subscriptions(usage::subscriptions(&report)));
-            window.refresh();
+            cx.notify();
         });
         cx.run_until_parked();
     }
@@ -1244,7 +1244,7 @@ mod tests {
     #[gpui::test]
     fn each_company_shows_its_plan_above_its_models(cx: &mut TestAppContext) {
         let (picker, cx) = open_picker(cx);
-        report_usage(cx);
+        report_usage(&picker, cx);
         let bottom = |name: &'static str, cx: &mut gpui::VisualTestContext| {
             cx.debug_bounds(name).map(|bounds| bounds.bottom())
         };

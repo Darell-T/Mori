@@ -568,7 +568,7 @@ fn effort_colors_section(settings: &Settings, on_change: &OnChange) -> Div {
         .child(
             canvas(
                 |_, _, _| {},
-                move |bounds, (), window, _| effort::paint_levels(bounds, &colors, window),
+                move |bounds, (), window, cx| effort::paint_levels(bounds, &colors, window, cx),
             )
             .w_full()
             .h(px(30.)),

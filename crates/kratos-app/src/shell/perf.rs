@@ -1,6 +1,11 @@
 use std::time::Duration;
 
-use gpui::{Entity, ScrollDelta, ScrollWheelEvent, TestAppContext, VisualTestContext, point, px};
+use gpui::{
+    Entity, ScrollDelta, ScrollWheelEvent, TestAppContext, VisualTestContext, point, px, size,
+};
+
+use kratos_api_client::Followed;
+use kratos_protocol::{ThreadEventBody, TurnChanges, TurnId, TurnOutcome};
 
 use super::{
     Shell,
@@ -10,11 +15,12 @@ use super::{
 use crate::{
     agent::Turn,
     compacted::ContextSize,
-    live::{End, Part, StepState},
+    live::{End, Part, StepState, sample_event},
     motion,
     perf::{Counted, Counts, work_done_by},
     provider::Model,
     side_panel::PanelTab,
+    sidebar::{PointedAt, Pointer},
     threads::{ContextLevel, Entry, ProjectPlace, Thread, ThreadId, WorkspaceTarget},
 };
 
@@ -119,26 +125,93 @@ fn a_scroll_frame_reads_its_markdown_again(cx: &mut TestAppContext) {
     within(&frame, Counted::ShellRender, 1..=1);
 }
 
-#[gpui::test]
-fn news_in_a_chat_off_screen_draws_the_open_one(cx: &mut TestAppContext) {
+fn followed_off_screen<'a>(
+    cx: &'a mut TestAppContext,
+) -> (
+    Entity<Shell>,
+    async_channel::Sender<Followed>,
+    &'a mut VisualTestContext,
+) {
     let (shell, cx) = open_threads(cx, [30, 30]);
     start_turn(&shell, 1, cx);
     let (news, followed) = async_channel::unbounded();
     shell.update(cx, |shell, cx| shell.follow_live(1, followed, cx));
     settle(cx);
-    let batch = work_done_by(|| {
-        for text in ["Reading ", "the ", "panes."] {
-            news.try_send(word("streaming", text))
-                .expect("the chat is followed");
+    (shell, news, cx)
+}
+
+fn hearing(
+    news: &async_channel::Sender<Followed>,
+    batch: impl IntoIterator<Item = Followed>,
+    cx: &mut VisualTestContext,
+) -> Counts {
+    work_done_by(|| {
+        for followed in batch {
+            news.try_send(followed).expect("the chat is followed");
         }
         cx.run_until_parked();
-    });
-    batch.report("one live batch for a chat that is off screen");
-    within(&batch, Counted::ShellRender, 0..=1);
+    })
+}
+
+fn words() -> [Followed; 3] {
+    ["Reading ", "the ", "panes."].map(|text| word("streaming", text))
 }
 
 #[gpui::test]
-fn the_context_ring_paints_paths_in_every_frame(cx: &mut TestAppContext) {
+fn words_in_a_chat_off_screen_draw_nothing_and_wait_there(cx: &mut TestAppContext) {
+    let (shell, news, cx) = followed_off_screen(cx);
+    let batch = hearing(&news, words(), cx);
+    batch.report("one live batch for a chat that is off screen");
+    assert_eq!(batch, Counts::default());
+    let said = shell.read_with(cx, |shell, _| {
+        let thread = shell.thread(1).expect("the chat");
+        thread.last_reply().map(str::to_owned)
+    });
+    assert_eq!(said.as_deref(), Some("Reading the panes."));
+    open(&shell, 1, cx);
+    let batch = hearing(&news, words(), cx);
+    assert!(batch.of(Counted::ShellRender) > 0, "it is on screen now");
+}
+
+#[gpui::test]
+fn a_chat_off_screen_that_ends_or_shows_its_words_beside_the_sidebar_is_drawn(
+    cx: &mut TestAppContext,
+) {
+    let (shell, news, cx) = followed_off_screen(cx);
+    shell.update(cx, |shell, cx| {
+        shell.point_in_sidebar(Pointer::Arrived(PointedAt::Row(1)), cx);
+    });
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    let hovered = hearing(&news, words(), cx);
+    assert!(hovered.of(Counted::ShellRender) > 0, "the card shows them");
+    shell.update(cx, |shell, _| shell.close_hover_card());
+    let ends = sample_event(ThreadEventBody::TurnCompleted {
+        turn_id: TurnId::new("turn".into()),
+        outcome: TurnOutcome::Completed,
+        changes: TurnChanges::default(),
+        context: None,
+    });
+    let ended = hearing(&news, [word("streaming", " Done."), ends], cx);
+    assert!(ended.of(Counted::ShellRender) > 0, "its row changes");
+}
+
+#[gpui::test]
+fn a_wide_chat_keeps_its_heights_when_the_window_narrows(cx: &mut TestAppContext) {
+    let (_shell, cx) = open_threads(cx, [LONG_CHAT]);
+    cx.simulate_resize(size(px(2600.), px(900.)));
+    settle(cx);
+    let narrowed = work_done_by(|| {
+        cx.simulate_resize(size(px(2400.), px(900.)));
+        settle(cx);
+    });
+    narrowed.report("narrowing a wide window over a 200-entry chat");
+    assert!(narrowed.of(Counted::ShellRender) > 0);
+    assert_eq!(narrowed.of(Counted::OffscreenMeasure), 0);
+}
+
+#[gpui::test]
+fn the_context_ring_paints_no_path(cx: &mut TestAppContext) {
     let (shell, cx) = open_threads(cx, [12]);
     drawn_again(&shell, cx).report("one chat frame, context not measured");
     shell.update(cx, |shell, cx| {
@@ -152,7 +225,7 @@ fn the_context_ring_paints_paths_in_every_frame(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("reply-context").is_some());
     let frame = drawn_again(&shell, cx);
     frame.report("one chat frame with the context ring");
-    within(&frame, Counted::PaintedPath, 1..=9);
+    assert_eq!(frame.of(Counted::PaintedPath), 0);
 }
 
 #[gpui::test]

@@ -28,7 +28,18 @@ pub(crate) fn run(
     directory: &Path,
     args: &[&str],
 ) -> Result<String, CommandError> {
-    run_resolved(OsStr::new(program), program, directory, args)
+    run_with(program, directory, args, &[])
+}
+
+pub(crate) fn run_with(
+    program: &'static str,
+    directory: &Path,
+    args: &[&str],
+    settings: &[(&str, &str)],
+) -> Result<String, CommandError> {
+    let mut process = command(program);
+    process.envs(settings.iter().copied());
+    finish(process, program, directory, args)
 }
 
 pub(crate) fn run_first(
@@ -51,7 +62,7 @@ fn run_first_with_path(
         let Some(executable) = resolve_in_path(program, path_env) else {
             continue;
         };
-        match run_resolved(executable.as_os_str(), program, &working_dir, args) {
+        match finish(command(&executable), program, &working_dir, args) {
             Err(CommandError::Missing(_)) => continue,
             outcome => return outcome,
         }
@@ -59,13 +70,12 @@ fn run_first_with_path(
     Err(CommandError::Missing(primary))
 }
 
-fn run_resolved(
-    executable: &OsStr,
+fn finish(
+    mut process: Command,
     display_name: &'static str,
     directory: &Path,
     args: &[&str],
 ) -> Result<String, CommandError> {
-    let mut process = command(executable);
     process.current_dir(directory).args(args);
     let Output {
         status,

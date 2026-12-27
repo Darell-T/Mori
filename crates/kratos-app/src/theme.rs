@@ -246,7 +246,7 @@ pub(crate) fn backdrop() -> WindowBackgroundAppearance {
 }
 
 pub(crate) fn uses_backdrop_blur() -> bool {
-    GLASS.get() != Glass::Clear
+    GLASS.get() == Glass::SeeThrough
 }
 
 pub(crate) fn chrome_glass() -> Rgba {
