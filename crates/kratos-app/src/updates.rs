@@ -96,23 +96,25 @@ impl UpdateBanner {
     }
 
     pub(crate) fn new(cx: &mut Context<Self>) -> Self {
-        cx.spawn(async move |banner, cx| {
-            let found = cx.background_spawn(async { check_all_agents() }).await;
-            banner
-                .update(cx, |banner, cx| {
-                    banner.entries = found
-                        .into_iter()
-                        .map(|(agent, versions)| UpdateEntry {
-                            agent,
-                            versions,
-                            status: InstallStatus::Available,
-                        })
-                        .collect();
-                    cx.notify();
-                })
-                .ok();
-        })
-        .detach();
+        if !cfg!(test) {
+            cx.spawn(async move |banner, cx| {
+                let found = cx.background_spawn(async { check_all_agents() }).await;
+                banner
+                    .update(cx, |banner, cx| {
+                        banner.entries = found
+                            .into_iter()
+                            .map(|(agent, versions)| UpdateEntry {
+                                agent,
+                                versions,
+                                status: InstallStatus::Available,
+                            })
+                            .collect();
+                        cx.notify();
+                    })
+                    .ok();
+            })
+            .detach();
+        }
         Self {
             entries: Vec::new(),
             expand_transition: Presence::new(false),

@@ -491,6 +491,9 @@ impl Shell {
     }
 
     pub(super) fn read_desktop_shade(window: &mut Window, cx: &mut Context<Self>) {
+        if cfg!(test) {
+            return;
+        }
         cx.spawn_in(window, async move |shell, cx| {
             let shade = cx.background_spawn(async { desktop::shade() }).await;
             shell

@@ -133,6 +133,9 @@ impl Shell {
     }
 
     pub(super) fn find_skills(&mut self, cx: &mut Context<Self>) {
+        if cfg!(test) && self.mentions.home.is_none() && self.panes.folder.as_os_str().is_empty() {
+            return;
+        }
         let folder = self.panes.folder.clone();
         let home = self.mentions.home.clone();
         cx.spawn(async move |shell, cx| {
