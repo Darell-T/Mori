@@ -69,6 +69,7 @@ impl TestServer {
             worktrees: ctx.worktrees.clone(),
             crew_tools: crew_tools.clone(),
             crew_runs: Arc::new(CrewRuns::new(ctx)),
+            chat_stops: kratos_engine::server::ChatStops::default(),
         };
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -397,6 +398,8 @@ async fn each_role_lists_only_its_own_tools() {
             "get_thread",
             "read_thread",
             "create_thread",
+            "start_helper",
+            "list_models",
             "send_message",
             "wait_for_turn",
             "stop_thread",

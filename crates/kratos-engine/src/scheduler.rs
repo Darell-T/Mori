@@ -13,10 +13,12 @@ use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
 use crate::clock::Clock;
+use crate::helper_threads::{HelperThreads, WorkGiver};
 use crate::hub::Hub;
 use crate::providers::{Agent, Continued, ProviderError, Providers};
 use crate::store_thread::StoreThread;
 use crate::usage::{LimitStop, UsageTracker};
+use crate::worktrees::Worktrees;
 
 const AUTOMATIC_WINDOW_MINUTES: i64 = 300;
 const RECHECK_AFTER: Duration = Duration::from_secs(5 * 60);
@@ -232,6 +234,7 @@ struct Scheduler {
     store: StoreThread,
     usage: UsageTracker,
     providers: Providers,
+    worktrees: Arc<Worktrees>,
     clock: Arc<dyn Clock>,
     pending: HashMap<ContinuationId, PendingWake>,
 }
@@ -246,6 +249,7 @@ pub async fn start(
     store: StoreThread,
     usage: UsageTracker,
     providers: Providers,
+    worktrees: Arc<Worktrees>,
     mut stops: mpsc::UnboundedReceiver<LimitStop>,
 ) -> Result<SchedulerHandle, StoreError> {
     let mut scheduler = Scheduler {
@@ -254,6 +258,7 @@ pub async fn start(
         clock: usage.clock(),
         usage,
         providers,
+        worktrees,
         pending: HashMap::new(),
     };
     for (_, continuation) in store.call(|store| store.open_continuations()).await? {
@@ -513,6 +518,13 @@ impl Scheduler {
         thread_id: &ThreadId,
         continuation: &Continuation,
     ) -> Result<(), StoreError> {
+        let helpers = HelperThreads {
+            hub: self.hub.clone(),
+            store: self.store.clone(),
+            providers: self.providers.clone(),
+            worktrees: self.worktrees.clone(),
+        };
+        let before = helpers.last_seq(thread_id).await?;
         let sent = match self.agent(continuation.waits_on.provider) {
             Ok(agent) => {
                 agent
@@ -522,7 +534,12 @@ impl Scheduler {
             Err(error) => Err(error),
         };
         match sent {
-            Ok(Continued::Queued | Continued::NotOpen) => Ok(()),
+            Ok(Continued::Queued) => {
+                helpers
+                    .follow_if_helper_works(thread_id, before, WorkGiver::User)
+                    .await
+            }
+            Ok(Continued::NotOpen) => Ok(()),
             Ok(Continued::NeedsUser(why)) => self.hand_to_user(thread_id, continuation, &why).await,
             Ok(Continued::NotYet(why)) => {
                 self.check_again_later(thread_id, continuation, &why);

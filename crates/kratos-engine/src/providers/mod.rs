@@ -5,6 +5,7 @@ pub mod claude;
 pub mod codex;
 mod commands;
 mod danger;
+pub(crate) mod helper_news;
 mod hunks;
 mod paths;
 mod plans;

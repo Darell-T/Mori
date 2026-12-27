@@ -12,10 +12,12 @@ use kratos_protocol::{
 use kratos_store::ProviderThread;
 use uuid::Uuid;
 
+use super::helper_threads::helper_threads;
 use super::json::read_json;
 use super::threads::details;
 use super::{ApiError, ServerState, ThreadPath, path};
 use crate::handoff::{AgentWork, Patch, Reader, Scope, inside, packet};
+use crate::helper_threads::WorkGiver;
 use crate::providers::Agent;
 
 pub(super) async fn hand_off(
@@ -103,6 +105,8 @@ async fn hand_off_with_packet(
     let text = packet_for(state, &checked.stored, &reader).await?;
     let mut input = vec![MessageInput::Text { text }];
     input.extend(asked);
+    let helpers = helper_threads(state);
+    let before = helpers.last_seq(&thread_id).await?;
     let message = state
         .hub
         .write(thread_id.clone(), move |write| {
@@ -115,6 +119,9 @@ async fn hand_off_with_packet(
     checked
         .destination
         .send(thread_id.clone(), message.id, message.input, message.origin)
+        .await?;
+    helpers
+        .follow_if_helper_works(&thread_id, before, WorkGiver::User)
         .await?;
     details(state, thread_id, None).await
 }

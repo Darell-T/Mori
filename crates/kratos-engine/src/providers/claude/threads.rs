@@ -383,6 +383,7 @@ pub(super) struct OpenSession {
     pub background_tasks: usize,
     pub report: Option<DueReport>,
     pub todos: TodoList,
+    pub helpers: super::helpers::Helpers,
     pub work: SessionWork,
 }
 
@@ -416,6 +417,7 @@ impl OpenSession {
             background_tasks: 0,
             report: None,
             todos: TodoList::default(),
+            helpers: super::helpers::Helpers::default(),
             work: SessionWork::default(),
         }
     }
@@ -442,14 +444,18 @@ impl OpenSession {
                 self.background_tasks = running;
                 None
             }
-            kratos_claude_client::Background::Ended { summary } => {
+            kratos_claude_client::Background::HelperStarted(_)
+            | kratos_claude_client::Background::Updated(_) => None,
+            kratos_claude_client::Background::Ended(ended) => {
                 let id = ReportId(uuid::Uuid::new_v4());
                 let mut finished_tasks = self
                     .report
                     .take()
                     .map(|report| report.finished_tasks)
                     .unwrap_or_default();
-                finished_tasks.extend(summary);
+                if !ended.summary.is_empty() {
+                    finished_tasks.push(ended.summary);
+                };
                 self.report = Some(DueReport {
                     id,
                     finished_tasks,

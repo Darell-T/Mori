@@ -1,0 +1,1109 @@
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::process::Command;
+use std::time::{Duration, Instant, SystemTime};
+
+use fake_agents::codex_control;
+use kratos_api_client::Client;
+use kratos_protocol::{
+    ContinuationState, CreateThread, Effort, HelperEnd, HelperKind, HelperMessageDirection,
+    HelperOf, MessageInput, MessageOrigin, Permission, Place, PlaceRequest, Provider,
+    ProviderModels, ProviderOffer, RequiredText, Thread, ThreadDetails, ThreadEvent,
+    ThreadEventBody, ThreadId, ThreadSettings, Workspace, routes,
+};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+use super::running_engine::{RunningEngine, WAIT, post, thread_details, wait_for_turn};
+use super::thread_places::{new_repository, place_of, workspace_at};
+
+const KEEPS_WORKING: &str = "wait";
+const FINISHES: &str = "look at the parser";
+
+struct Chat {
+    root: TempDir,
+    engine: RunningEngine,
+    client: Client,
+    workspace: Workspace,
+    parent: Thread,
+}
+
+fn chat(settings: ThreadSettings, place: PlaceRequest) -> Chat {
+    let root = TempDir::new().unwrap();
+    let repository = new_repository(&root);
+    let engine = RunningEngine::start_with_answering_claude(&root.path().join("kratos"));
+    let workspace = workspace_at(&engine, &repository);
+    let client = engine.client();
+    let parent = client
+        .create_thread(&CreateThread {
+            workspace_id: workspace.id.clone(),
+            title: RequiredText::new("lead").unwrap(),
+            provider: Provider::Claude,
+            settings: Some(settings),
+            place: Some(place),
+        })
+        .unwrap();
+    Chat {
+        root,
+        engine,
+        client,
+        workspace,
+        parent,
+    }
+}
+
+fn yolo() -> ThreadSettings {
+    ThreadSettings {
+        permission: Permission::FullAccess,
+        ..ThreadSettings::default()
+    }
+}
+
+impl Chat {
+    fn use_sonnet_low_for(&self, kind: HelperKind) {
+        let saved = self
+            .client
+            .put(
+                routes::HELPER_MODELS,
+                &json!({ "kind": kind, "model": {
+                    "use": "chosen", "provider": "antigravity",
+                    "model": "claude-sonnet-5-5", "effort": "low",
+                } }),
+            )
+            .unwrap();
+        assert_eq!(saved.status, 200, "{}", saved.body);
+    }
+
+    fn ask_as(&self, thread: &ThreadId, request: &Value) -> kratos_api_client::ApiReply {
+        self.engine
+            .agent(thread)
+            .post(routes::HELPERS, request)
+            .unwrap()
+    }
+
+    fn start(&self, kind: HelperKind, task: &str) -> ThreadDetails {
+        let request = json!({ "kind": kind, "name": "Check the parser", "task": task });
+        let reply = self.ask_as(&self.parent.id, &request);
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        reply.parse().unwrap()
+    }
+
+    fn parent_events(&self) -> Vec<ThreadEventBody> {
+        self.events_of(&self.parent.id)
+    }
+
+    fn events_of(&self, thread: &ThreadId) -> Vec<ThreadEventBody> {
+        self.client
+            .get(&format!("/api/threads/{thread}/events"))
+            .unwrap()
+            .parse::<Vec<ThreadEvent>>()
+            .unwrap()
+            .into_iter()
+            .map(|event| event.event)
+            .collect()
+    }
+
+    fn wait_for_ends(&self, count: usize) -> Vec<HelperEnd> {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let ends: Vec<HelperEnd> = self
+                .parent_events()
+                .into_iter()
+                .filter_map(|event| match event {
+                    ThreadEventBody::HelperEnded { end, .. } => Some(end),
+                    _ => None,
+                })
+                .collect();
+            if ends.len() >= count {
+                return ends;
+            }
+            assert!(Instant::now() < deadline, "{ends:?}, not {count} ends");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn wait_for_reports(&self, count: usize) -> Vec<String> {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let reports = self.reports();
+            if reports.len() >= count {
+                return reports;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{reports:?}, not {count} reports"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn reports(&self) -> Vec<String> {
+        self.parent_events()
+            .into_iter()
+            .filter_map(|event| match event {
+                ThreadEventBody::MessageQueued {
+                    input,
+                    origin: MessageOrigin::HelperReport { .. },
+                    ..
+                } => Some(serde_json::to_string(&input).unwrap()),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn a_reader_runs_on_the_model_the_user_chose_and_reports_back() {
+    let chat = chat(yolo(), PlaceRequest::ProjectFolder);
+    chat.use_sonnet_low_for(HelperKind::Reader);
+    let reader = chat.start(HelperKind::Reader, FINISHES);
+
+    assert_eq!(reader.thread.provider, Provider::Antigravity);
+    assert_eq!(
+        reader.settings.model,
+        RequiredText::new("claude-sonnet-5-5")
+    );
+    assert_eq!(reader.settings.effort, Some(Effort::Low));
+    assert!(reader.settings.plan_mode, "a reader changes nothing");
+    assert_eq!(reader.place, place_of(&chat.client, &chat.parent));
+    assert_eq!(
+        reader.helper_of,
+        Some(HelperOf {
+            parent: chat.parent.id.clone(),
+            kind: HelperKind::Reader,
+        })
+    );
+
+    let reports = chat.wait_for_reports(1);
+    assert!(
+        reports[0].contains(reader.thread.id.as_str()),
+        "{reports:?}"
+    );
+    assert!(reports[0].contains("word"), "{reports:?}");
+    assert_eq!(chat.wait_for_ends(1), [HelperEnd::Done]);
+    let messages: Vec<(HelperMessageDirection, String)> = chat
+        .parent_events()
+        .into_iter()
+        .filter_map(|event| match event {
+            ThreadEventBody::HelperMessaged {
+                direction, text, ..
+            } => Some((direction, text.text)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        messages,
+        [
+            (HelperMessageDirection::ToHelper, FINISHES.to_owned()),
+            (HelperMessageDirection::FromHelper, "word ".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn a_helper_without_a_chosen_model_runs_like_the_chat() {
+    let settings = ThreadSettings {
+        model: RequiredText::new("opus"),
+        effort: Some(Effort::High),
+        ..yolo()
+    };
+    let chat = chat(settings, PlaceRequest::ProjectFolder);
+    let reader = chat.start(HelperKind::Reader, FINISHES);
+    assert_eq!(reader.thread.provider, Provider::Claude);
+    assert_eq!(reader.settings.model, RequiredText::new("opus"));
+    assert_eq!(reader.settings.effort, Some(Effort::High));
+}
+
+#[test]
+fn a_model_the_user_named_in_the_chat_wins_over_the_setting() {
+    let chat = chat(yolo(), PlaceRequest::ProjectFolder);
+    chat.use_sonnet_low_for(HelperKind::Reader);
+    let start = |named: Value| -> ThreadDetails {
+        let mut request = json!({ "kind": "reader", "name": "Look", "task": FINISHES });
+        request
+            .as_object_mut()
+            .unwrap()
+            .extend(named.as_object().unwrap().clone());
+        let reply = chat.ask_as(&chat.parent.id, &request);
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        reply.parse().unwrap()
+    };
+
+    let other_provider = start(json!({ "provider": "claude" }));
+    assert_eq!(other_provider.thread.provider, Provider::Claude);
+    assert_eq!(other_provider.settings.model, None);
+    assert_eq!(other_provider.settings.effort, None);
+
+    let other_effort = start(json!({ "effort": "high" }));
+    assert_eq!(other_effort.thread.provider, Provider::Antigravity);
+    assert_eq!(
+        other_effort.settings.model,
+        RequiredText::new("claude-sonnet-5-5")
+    );
+    assert_eq!(other_effort.settings.effort, Some(Effort::High));
+}
+
+#[test]
+fn a_builder_gets_its_own_copy_that_starts_from_the_parents_commit() {
+    let chat = chat(yolo(), PlaceRequest::NewWorktree);
+    chat.use_sonnet_low_for(HelperKind::Builder);
+    let Place::Worktree(parents) = place_of(&chat.client, &chat.parent) else {
+        panic!("the parent works in a worktree");
+    };
+    std::fs::write(format!("{}/only-here.txt", parents.path), "new").unwrap();
+    for arguments in [
+        &["add", "."][..],
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "-m",
+            "step",
+        ][..],
+    ] {
+        let ran = Command::new("git")
+            .current_dir(&parents.path)
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert!(ran.status.success(), "{ran:?}");
+    }
+
+    let builders = [
+        chat.start(HelperKind::Builder, FINISHES),
+        chat.start(HelperKind::Builder, FINISHES),
+    ];
+    let copies = builders.map(|builder| {
+        assert!(!builder.settings.plan_mode);
+        assert_eq!(builder.settings.permission, Permission::FullAccess);
+        let Place::Worktree(copy) = builder.place else {
+            panic!("a builder works in its own copy");
+        };
+        copy
+    });
+    assert_ne!(copies[0].path, copies[1].path);
+    for copy in &copies {
+        assert_ne!(copy.path, parents.path);
+        assert!(
+            std::path::Path::new(&copy.path)
+                .join("only-here.txt")
+                .exists()
+        );
+    }
+    let reports = chat.wait_for_reports(2).join("\n");
+    for copy in &copies {
+        assert!(
+            reports.contains(copy.branch.as_deref().unwrap()),
+            "{reports}"
+        );
+    }
+    assert!(chat.root.path().exists());
+}
+
+#[test]
+fn a_builders_report_says_how_many_files_it_did_not_commit() {
+    let chat = chat(yolo(), PlaceRequest::NewWorktree);
+    chat.use_sonnet_low_for(HelperKind::Builder);
+    let builder = chat.start(HelperKind::Builder, FINISHES);
+    assert!(!chat.wait_for_reports(1)[0].contains("not committed"));
+    let Place::Worktree(copy) = &builder.place else {
+        panic!("a builder works in its own copy");
+    };
+    std::fs::write(format!("{}/forgotten.txt", copy.path), "new").unwrap();
+    post(
+        &chat.engine.agent(&chat.parent.id),
+        &builder.thread,
+        "one more thing",
+    );
+
+    let reports = chat.wait_for_reports(2);
+
+    assert!(
+        reports[1].contains(" 1 file was not committed."),
+        "{reports:?}"
+    );
+}
+
+#[test]
+fn helpers_never_go_past_what_their_parent_may_do() {
+    let planning = chat(
+        ThreadSettings {
+            plan_mode: true,
+            ..ThreadSettings::default()
+        },
+        PlaceRequest::ProjectFolder,
+    );
+    let build = json!({ "kind": "builder", "name": "Build", "task": FINISHES });
+    let refused = planning.ask_as(&planning.parent.id, &build);
+    assert_eq!(refused.status, 403, "{}", refused.body);
+
+    planning.use_sonnet_low_for(HelperKind::Reader);
+    let reader = planning.start(HelperKind::Reader, KEEPS_WORKING);
+    assert_eq!(reader.settings.permission, Permission::AskMe);
+    let nested = planning.ask_as(
+        &reader.thread.id,
+        &json!({ "kind": "reader", "name": "Look", "task": FINISHES }),
+    );
+    assert_eq!(nested.status, 409, "{}", nested.body);
+
+    let changes = ThreadSettings {
+        plan_mode: false,
+        ..reader.settings
+    };
+    let refused = planning
+        .client
+        .put(&routes::thread_settings(&reader.thread.id), &changes)
+        .unwrap();
+    assert_eq!(refused.status, 409, "{}", refused.body);
+
+    let by_the_user = planning.client.post(routes::HELPERS, &build).unwrap();
+    assert_eq!(by_the_user.status, 400, "{}", by_the_user.body);
+}
+
+#[test]
+fn stopping_the_chat_stops_its_helpers_without_waking_it() {
+    let chat = chat(yolo(), PlaceRequest::ProjectFolder);
+    chat.use_sonnet_low_for(HelperKind::Reader);
+    let reader = chat.start(HelperKind::Reader, KEEPS_WORKING);
+    wait_for_turn(&chat.client, &reader.thread, true);
+    let stopped = chat
+        .client
+        .post(&routes::thread_stop(&chat.parent.id), &json!({}))
+        .unwrap();
+    assert_eq!(stopped.status, 200, "{}", stopped.body);
+    wait_for_turn(&chat.client, &reader.thread, false);
+    assert_eq!(chat.wait_for_ends(1), [HelperEnd::Stopped]);
+    assert!(chat.reports().is_empty());
+}
+
+#[test]
+fn a_follow_up_starts_the_helper_again_and_brings_a_second_report() {
+    let chat = chat(yolo(), PlaceRequest::ProjectFolder);
+    chat.use_sonnet_low_for(HelperKind::Reader);
+    let reader = chat.start(HelperKind::Reader, FINISHES);
+    chat.wait_for_reports(1);
+    post(
+        &chat.engine.agent(&chat.parent.id),
+        &reader.thread,
+        "now the lexer",
+    );
+    chat.wait_for_reports(2);
+    assert_eq!(chat.wait_for_ends(2), [HelperEnd::Done, HelperEnd::Done]);
+    let starts = chat
+        .parent_events()
+        .into_iter()
+        .filter(|event| matches!(event, ThreadEventBody::HelperStarted { .. }))
+        .count();
+    assert_eq!(starts, 2);
+}
+
+#[test]
+fn a_helper_that_was_working_when_kratos_closed_shows_as_stopped() {
+    let chat = chat(yolo(), PlaceRequest::ProjectFolder);
+    chat.use_sonnet_low_for(HelperKind::Reader);
+    let reader = chat.start(HelperKind::Reader, KEEPS_WORKING);
+    wait_for_turn(&chat.client, &reader.thread, true);
+    let Chat {
+        root,
+        engine,
+        workspace,
+        parent,
+        ..
+    } = chat;
+    engine.kill();
+    let engine = RunningEngine::start(&root.path().join("kratos"));
+    let reopened = Chat {
+        client: engine.client(),
+        root,
+        engine,
+        workspace,
+        parent,
+    };
+    assert_eq!(reopened.wait_for_ends(1), [HelperEnd::Stopped]);
+    assert_eq!(
+        thread_details(&reopened.client, &reader.thread).helper_of,
+        reader.helper_of
+    );
+    assert_eq!(reopened.workspace.id, reopened.parent.workspace_id);
+}
+
+#[test]
+fn an_agent_can_look_up_the_models_of_a_provider() {
+    let chat = chat(ThreadSettings::default(), PlaceRequest::ProjectFolder);
+    let offers: Vec<ProviderOffer> = chat
+        .engine
+        .agent(&chat.parent.id)
+        .get(routes::MODELS)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let offered: Vec<Provider> = offers.iter().map(|offer| offer.provider).collect();
+    assert_eq!(offered, Provider::ALL);
+    let ProviderModels::Listed { models } = &offers[2].models else {
+        panic!("Antigravity lists its models: {offers:?}");
+    };
+    assert_eq!(models[0].id, "claude-sonnet-5-5");
+    assert_eq!(models[0].efforts, [Effort::Low, Effort::High]);
+}
+
+#[test]
+fn messaging_an_active_helper_after_its_parent_is_archived_succeeds() {
+    let chat = chat(yolo(), PlaceRequest::ProjectFolder);
+    chat.use_sonnet_low_for(HelperKind::Reader);
+    let reader = chat.start(HelperKind::Reader, FINISHES);
+    chat.wait_for_reports(1);
+    let stopped = chat
+        .client
+        .post(&routes::thread_stop(&chat.parent.id), &json!({}))
+        .unwrap();
+    assert_eq!(stopped.status, 200, "{}", stopped.body);
+    wait_for_turn(&chat.client, &chat.parent, false);
+
+    let archived = chat
+        .client
+        .post(
+            &routes::thread_archive(&chat.parent.id),
+            &json!({ "files": "keep" }),
+        )
+        .unwrap();
+    assert_eq!(archived.status, 200, "{}", archived.body);
+
+    let reply = chat
+        .client
+        .post(
+            &routes::thread_messages(&reader.thread.id),
+            &json!({ "input": [{ "type": "text", "text": "one more check" }] }),
+        )
+        .unwrap();
+    assert_eq!(reply.status, 201, "{}", reply.body);
+}
+
+fn paused_reader(chat: &Chat) -> ThreadDetails {
+    let saved = chat
+        .client
+        .put(
+            routes::HELPER_MODELS,
+            &json!({ "kind": "reader", "model": {
+                "use": "chosen", "provider": "antigravity", "model": "missing",
+            } }),
+        )
+        .unwrap();
+    assert_eq!(saved.status, 200, "{}", saved.body);
+    let reader = chat.start(HelperKind::Reader, FINISHES);
+    assert_eq!(chat.wait_for_ends(1).len(), 1);
+    assert!(
+        thread_details(&chat.client, &reader.thread)
+            .paused
+            .is_some(),
+        "helper should be paused after model refusal"
+    );
+    reader
+}
+
+struct HalfSentMessage {
+    stream: BufReader<TcpStream>,
+    body: String,
+}
+
+impl HalfSentMessage {
+    fn from_parent(chat: &Chat, target: &ThreadId, text: &str) -> HalfSentMessage {
+        let body = json!({ "text": text }).to_string();
+        let mut stream = BufReader::new(chat.engine.connect());
+        write!(
+            stream.get_mut(),
+            "POST /api/threads/{target}/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n",
+            chat.engine.agent_key(&chat.parent.id),
+            body.len()
+        )
+        .unwrap();
+        let mut accepted = String::new();
+        stream.read_line(&mut accepted).unwrap();
+        assert!(accepted.contains(" 100 "), "{accepted}");
+        stream.read_line(&mut String::new()).unwrap();
+        HalfSentMessage { stream, body }
+    }
+
+    fn finish(mut self) -> String {
+        self.stream
+            .get_mut()
+            .write_all(self.body.as_bytes())
+            .unwrap();
+        let mut reply = String::new();
+        self.stream.read_to_string(&mut reply).unwrap();
+        reply
+    }
+}
+
+#[test]
+fn a_message_refused_because_its_chat_stopped_does_not_wait_in_the_helper() {
+    let chat = chat(yolo(), PlaceRequest::ProjectFolder);
+    let reader = paused_reader(&chat);
+    post(&chat.client, &reader.thread, "from the user");
+    let late = HalfSentMessage::from_parent(&chat, &reader.thread.id, "from the stopped chat");
+
+    let stopped = chat
+        .client
+        .post(&routes::thread_stop(&chat.parent.id), &json!({}))
+        .unwrap();
+    assert_eq!(stopped.status, 200, "{}", stopped.body);
+    let refused = late.finish();
+
+    assert!(refused.starts_with("HTTP/1.1 409"), "{refused}");
+    let helper = thread_details(&chat.client, &reader.thread);
+    let waiting: Vec<Vec<MessageInput>> = [helper.queue, helper.drafts]
+        .concat()
+        .into_iter()
+        .map(|message| message.input)
+        .collect();
+    let text = |text: &str| {
+        vec![MessageInput::Text {
+            text: RequiredText::new(text).unwrap(),
+        }]
+    };
+    assert!(waiting.contains(&text("from the user")), "{waiting:?}");
+    assert!(
+        !waiting.contains(&text("from the stopped chat")),
+        "{waiting:?}"
+    );
+}
+
+#[test]
+fn sending_a_follow_up_to_a_paused_helper_does_not_show_it_as_working() {
+    let chat = chat(yolo(), PlaceRequest::ProjectFolder);
+    let reader = paused_reader(&chat);
+
+    post(&chat.client, &reader.thread, "follow up while paused");
+
+    let starts = chat
+        .parent_events()
+        .into_iter()
+        .filter(|event| matches!(event, ThreadEventBody::HelperStarted { .. }))
+        .count();
+    let ends = chat
+        .parent_events()
+        .into_iter()
+        .filter(|event| matches!(event, ThreadEventBody::HelperEnded { .. }))
+        .count();
+    assert_eq!(
+        starts, ends,
+        "a paused helper with a queued follow-up must not be left shown as working forever"
+    );
+}
+
+#[test]
+fn resuming_a_paused_helper_reports_the_result_back_to_the_parent() {
+    let chat = chat(yolo(), PlaceRequest::ProjectFolder);
+    let saved = chat
+        .client
+        .put(
+            routes::HELPER_MODELS,
+            &json!({ "kind": "reader", "model": {
+                "use": "chosen", "provider": "antigravity", "model": "missing",
+            } }),
+        )
+        .unwrap();
+    assert_eq!(saved.status, 200, "{}", saved.body);
+
+    let reader = chat.start(HelperKind::Reader, FINISHES);
+    assert_eq!(chat.wait_for_ends(1).len(), 1);
+    let details = thread_details(&chat.client, &reader.thread);
+    assert!(details.paused.is_some());
+
+    let fixed = ThreadSettings {
+        model: RequiredText::new("claude-sonnet-5-5"),
+        effort: Some(Effort::Low),
+        ..details.settings
+    };
+    let updated = chat
+        .client
+        .put(&routes::thread_settings(&reader.thread.id), &fixed)
+        .unwrap();
+    assert_eq!(updated.status, 200, "{}", updated.body);
+
+    let resumed = chat
+        .client
+        .post(&routes::thread_resume(&reader.thread.id), &json!({}))
+        .unwrap();
+    assert_eq!(resumed.status, 200, "{}", resumed.body);
+
+    let deadline = Instant::now() + WAIT;
+    while !thread_details(&chat.client, &reader.thread)
+        .queue
+        .is_empty()
+        || thread_details(&chat.client, &reader.thread)
+            .running_turn
+            .is_some()
+    {
+        assert!(Instant::now() < deadline, "resumed helper never finished");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let reports = chat.wait_for_reports(2);
+    assert!(reports[1].contains("word"), "{reports:?}");
+    assert_eq!(chat.wait_for_ends(2)[1], HelperEnd::Done);
+}
+
+#[test]
+fn naming_the_same_model_as_the_setting_keeps_the_chosen_effort() {
+    let chat = chat(yolo(), PlaceRequest::ProjectFolder);
+    chat.use_sonnet_low_for(HelperKind::Reader);
+    let reply = chat.ask_as(
+        &chat.parent.id,
+        &json!({
+            "kind": "reader",
+            "name": "Look",
+            "task": FINISHES,
+            "model": "claude-sonnet-5-5",
+        }),
+    );
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let reader: ThreadDetails = reply.parse().unwrap();
+    assert_eq!(reader.thread.provider, Provider::Antigravity);
+    assert_eq!(
+        reader.settings.model,
+        RequiredText::new("claude-sonnet-5-5")
+    );
+    assert_eq!(reader.settings.effort, Some(Effort::Low));
+}
+
+#[test]
+fn retrying_a_draft_on_a_helper_reports_the_result_back_to_the_parent() {
+    let chat = chat(yolo(), PlaceRequest::ProjectFolder);
+    chat.use_sonnet_low_for(HelperKind::Reader);
+    let reader = chat.start(HelperKind::Reader, KEEPS_WORKING);
+    wait_for_turn(&chat.client, &reader.thread, true);
+
+    post(&chat.client, &reader.thread, FINISHES);
+    let stopped = chat
+        .client
+        .post(&routes::thread_stop(&reader.thread.id), &json!({}))
+        .unwrap();
+    assert_eq!(stopped.status, 200, "{}", stopped.body);
+    wait_for_turn(&chat.client, &reader.thread, false);
+    assert_eq!(chat.wait_for_ends(1), [HelperEnd::Stopped]);
+    assert!(chat.reports().is_empty());
+
+    let details = thread_details(&chat.client, &reader.thread);
+    assert_eq!(details.drafts.len(), 1, "stopped follow-up becomes a draft");
+    let draft_id = details.drafts[0].id.clone();
+
+    let retried = chat
+        .client
+        .post(
+            &routes::message_retry(&reader.thread.id, &draft_id),
+            &json!({}),
+        )
+        .unwrap();
+    assert_eq!(retried.status, 200, "{}", retried.body);
+
+    let deadline = Instant::now() + WAIT;
+    while !thread_details(&chat.client, &reader.thread)
+        .queue
+        .is_empty()
+        || thread_details(&chat.client, &reader.thread)
+            .running_turn
+            .is_some()
+    {
+        assert!(Instant::now() < deadline, "retried draft never finished");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let reports = chat.wait_for_reports(1);
+    assert!(reports[0].contains("word"), "{reports:?}");
+    assert_eq!(chat.wait_for_ends(2)[1], HelperEnd::Done);
+}
+
+#[test]
+fn stopping_a_helper_before_its_turn_starts_marks_it_stopped() {
+    let chat = chat(yolo(), PlaceRequest::ProjectFolder);
+    let reply = chat.ask_as(
+        &chat.parent.id,
+        &json!({
+            "kind": "reader",
+            "name": "Check the parser",
+            "task": FINISHES,
+            "provider": "codex",
+        }),
+    );
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let reader: ThreadDetails = reply.parse().unwrap();
+    assert_eq!(reader.thread.provider, Provider::Codex);
+
+    let stopped = chat
+        .client
+        .post(&routes::thread_stop(&reader.thread.id), &json!({}))
+        .unwrap();
+    assert_eq!(stopped.status, 200, "{}", stopped.body);
+
+    let details = thread_details(&chat.client, &reader.thread);
+    assert!(details.running_turn.is_none());
+    assert!(details.queue.is_empty());
+    assert_eq!(details.drafts.len(), 1);
+    assert_eq!(chat.wait_for_ends(1), [HelperEnd::Stopped]);
+}
+
+#[test]
+fn handing_off_a_helper_to_another_provider_reports_its_answer_to_the_parent() {
+    let chat = chat(yolo(), PlaceRequest::ProjectFolder);
+    let reply = chat.ask_as(
+        &chat.parent.id,
+        &json!({
+            "kind": "reader",
+            "name": "Check the parser",
+            "task": FINISHES,
+            "provider": "codex",
+        }),
+    );
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let reader: ThreadDetails = reply.parse().unwrap();
+    assert_eq!(reader.thread.provider, Provider::Codex);
+
+    chat.engine.start_turn();
+    wait_for_turn(&chat.client, &reader.thread, true);
+    chat.engine
+        .fake_codex_request(codex_control::complete("thread-A", "turn-1", "completed"));
+    wait_for_turn(&chat.client, &reader.thread, false);
+    assert_eq!(chat.wait_for_ends(1), [HelperEnd::Done]);
+    let initial_reports = chat.wait_for_reports(1);
+    assert_eq!(initial_reports.len(), 1);
+
+    let handed_off = chat
+        .client
+        .post(
+            &routes::thread_handoff(&reader.thread.id),
+            &json!({
+                "provider": "antigravity",
+                "model": "claude-sonnet-5-5",
+                "effort": "low",
+                "input": [{ "type": "text", "text": FINISHES }],
+            }),
+        )
+        .unwrap();
+    assert_eq!(handed_off.status, 200, "{}", handed_off.body);
+
+    let deadline = Instant::now() + WAIT;
+    while !thread_details(&chat.client, &reader.thread)
+        .queue
+        .is_empty()
+        || thread_details(&chat.client, &reader.thread)
+            .running_turn
+            .is_some()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "handed-off helper never finished"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let reports = chat.wait_for_reports(2);
+    assert!(reports[1].contains("word"), "{reports:?}");
+    assert_eq!(chat.wait_for_ends(2)[1], HelperEnd::Done);
+}
+
+fn start_on_codex(chat: &Chat) -> Thread {
+    let reply = chat.ask_as(
+        &chat.parent.id,
+        &json!({ "kind": "reader", "name": "Check the parser", "task": FINISHES, "provider": "codex" }),
+    );
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    chat.engine.start_turn();
+    reply.parse::<ThreadDetails>().unwrap().thread
+}
+
+fn codex_usage(allowed: bool, used: u8, resets_at: u64) -> Value {
+    json!({
+        "accountId": "account-1",
+        "ordinaryUsageAllowed": allowed,
+        "rateLimits": { "limitId": "codex", "planType": "plus", "primary": {
+            "usedPercent": used, "windowDurationMins": 300, "resetsAt": resets_at,
+        } },
+    })
+}
+
+fn stop_at_the_usage_limit(chat: &Chat, resets_after: Duration) -> u64 {
+    let resets_at = (SystemTime::now() + resets_after)
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    chat.engine
+        .fake_codex("test/rateLimits", codex_usage(false, 100, resets_at));
+    chat.engine.fake_codex_request(codex_control::emit(
+        "turn/completed",
+        json!({ "threadId": "thread-A", "turn": {
+            "id": "turn-1", "items": [], "status": "failed",
+            "error": { "message": "You've hit your usage limit.", "codexErrorInfo": "usageLimitExceeded" },
+        } }),
+    ));
+    let ends = chat.wait_for_ends(1);
+    assert!(matches!(ends[0], HelperEnd::Failed { .. }), "{ends:?}");
+    resets_at
+}
+
+fn finish_second_codex_turn(chat: &Chat) {
+    chat.engine.fake_codex_held("turn/start", 2);
+    chat.engine
+        .fake_codex_request(codex_control::settle_start("turn-2", "inProgress", None));
+    chat.engine
+        .fake_codex_request(codex_control::complete("thread-A", "turn-2", "completed"));
+}
+
+fn last_continuation(chat: &Chat, thread: &Thread) -> Option<ContinuationState> {
+    chat.events_of(&thread.id)
+        .into_iter()
+        .filter_map(|event| match event {
+            ThreadEventBody::ContinuationChanged { continuation } => Some(continuation.state),
+            _ => None,
+        })
+        .next_back()
+}
+
+fn wait_until_scheduled(chat: &Chat, thread: &Thread) {
+    let deadline = Instant::now() + WAIT;
+    while last_continuation(chat, thread) != Some(ContinuationState::Scheduled) {
+        assert!(Instant::now() < deadline, "the helper was never scheduled");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_helper_that_continues_after_a_usage_limit_reports_its_answer() {
+    let chat = chat(yolo(), PlaceRequest::ProjectFolder);
+    start_on_codex(&chat);
+    let resets_at = stop_at_the_usage_limit(&chat, Duration::from_secs(2));
+    chat.engine
+        .fake_codex("test/rateLimits", codex_usage(true, 0, resets_at));
+
+    finish_second_codex_turn(&chat);
+
+    assert_eq!(chat.wait_for_ends(2)[1], HelperEnd::Done);
+    assert_eq!(chat.wait_for_reports(2).len(), 2);
+}
+
+fn stopping_cancels_the_automatic_continue(stopped_thread: impl Fn(&Chat, &Thread) -> ThreadId) {
+    let chat = chat(yolo(), PlaceRequest::ProjectFolder);
+    let helper = start_on_codex(&chat);
+    stop_at_the_usage_limit(&chat, Duration::from_secs(3600));
+    wait_until_scheduled(&chat, &helper);
+
+    let stopped = chat
+        .client
+        .post(
+            &routes::thread_stop(&stopped_thread(&chat, &helper)),
+            &json!({}),
+        )
+        .unwrap();
+
+    assert_eq!(stopped.status, 200, "{}", stopped.body);
+    let continuation = last_continuation(&chat, &helper);
+    assert!(
+        matches!(continuation, Some(ContinuationState::AwaitingUser { .. })),
+        "{continuation:?}"
+    );
+}
+
+#[test]
+fn stopping_a_chat_keeps_a_helper_at_its_usage_limit_from_continuing_by_itself() {
+    stopping_cancels_the_automatic_continue(|chat, _| chat.parent.id.clone());
+}
+
+#[test]
+fn stopping_a_helper_at_its_usage_limit_keeps_it_from_continuing_by_itself() {
+    stopping_cancels_the_automatic_continue(|_, helper| helper.id.clone());
+}
+
+#[test]
+fn a_chat_gives_out_no_work_while_it_is_stopping() {
+    let chat = chat(yolo(), PlaceRequest::ProjectFolder);
+    chat.use_sonnet_low_for(HelperKind::Reader);
+    let finished = chat.start(HelperKind::Reader, FINISHES);
+    chat.wait_for_reports(1);
+    start_on_codex(&chat);
+    let new_helper = json!({ "kind": "reader", "name": "Too late", "task": FINISHES });
+    let agent = chat.engine.agent(&chat.parent.id);
+    let messages = format!("/api/threads/{}/messages", finished.thread.id);
+    let follow_up = || {
+        agent
+            .post(&messages, &json!({ "text": "now the lexer" }))
+            .unwrap()
+    };
+
+    std::thread::scope(|scope| {
+        let stopping = scope.spawn(|| {
+            chat.client
+                .post(&routes::thread_stop(&chat.parent.id), &json!({}))
+                .unwrap()
+        });
+        chat.engine.fake_codex_held("turn/interrupt", 1);
+        let started = chat.ask_as(&chat.parent.id, &new_helper);
+        assert_eq!(started.status, 409, "{}", started.body);
+        let sent = follow_up();
+        assert_eq!(sent.status, 409, "{}", sent.body);
+        chat.engine.fake_codex_request(codex_control::complete(
+            "thread-A",
+            "turn-1",
+            "interrupted",
+        ));
+        assert_eq!(stopping.join().unwrap().status, 200);
+    });
+
+    assert_eq!(chat.wait_for_ends(2), [HelperEnd::Done, HelperEnd::Stopped]);
+    assert_eq!(chat.reports().len(), 1);
+    assert_eq!(follow_up().status, 201);
+    chat.wait_for_reports(2);
+}
+
+#[test]
+fn stopping_a_chat_while_its_builder_starts_leaves_nothing_working() {
+    let chat = chat(yolo(), PlaceRequest::ProjectFolder);
+    chat.use_sonnet_low_for(HelperKind::Builder);
+    let request = json!({ "kind": "builder", "name": "Build it", "task": KEEPS_WORKING });
+    let copy = chat.root.path().join("repo/.kratos-worktrees/build-it");
+
+    let reply = std::thread::scope(|scope| {
+        let starting = scope.spawn(|| chat.ask_as(&chat.parent.id, &request));
+        let deadline = Instant::now() + WAIT;
+        while !copy.exists() {
+            assert!(Instant::now() < deadline, "the builder never got a copy");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let stopped = chat
+            .client
+            .post(&routes::thread_stop(&chat.parent.id), &json!({}))
+            .unwrap();
+        assert_eq!(stopped.status, 200, "{}", stopped.body);
+        starting.join().unwrap()
+    });
+
+    assert_eq!(reply.status, 409, "{}", reply.body);
+    let is_working = chat
+        .parent_events()
+        .iter()
+        .fold(false, |is_working, event| match event {
+            ThreadEventBody::HelperStarted { .. } => true,
+            ThreadEventBody::HelperEnded { .. } => false,
+            _ => is_working,
+        });
+    assert!(!is_working, "the builder kept working");
+}
+
+#[test]
+fn answering_a_question_after_the_helper_finished_brings_a_second_report() {
+    let chat = chat(yolo(), PlaceRequest::ProjectFolder);
+    let helper = start_on_codex(&chat);
+    chat.engine.fake_codex_request(codex_control::emit(
+        "item/completed",
+        json!({ "threadId": "thread-A", "turnId": "turn-1", "completedAtMs": 0,
+                "item": { "type": "agentMessage", "id": "reply-1", "delivery": "async",
+                          "text": "Which database?",
+                          "questions": [{ "title": "Which database?", "options": ["SQLite", "Postgres"] }] } }),
+    ));
+    chat.engine
+        .fake_codex_request(codex_control::complete("thread-A", "turn-1", "completed"));
+    chat.wait_for_reports(1);
+    let question = thread_details(&chat.client, &helper).questions[0]
+        .id
+        .clone();
+
+    let answered = chat
+        .client
+        .post(
+            &routes::question(&question),
+            &json!({ "answers": { "1": ["SQLite"] } }),
+        )
+        .unwrap();
+    assert_eq!(answered.status, 200, "{}", answered.body);
+    finish_second_codex_turn(&chat);
+
+    assert_eq!(chat.wait_for_reports(2).len(), 2);
+}
+
+#[test]
+fn a_report_reaches_a_chat_whose_queue_is_full() {
+    let chat = chat(yolo(), PlaceRequest::ProjectFolder);
+    let helper = start_on_codex(&chat);
+    let mut waiting = Vec::new();
+    let messages = format!("/api/threads/{}/messages", chat.parent.id);
+    let send = || {
+        chat.client
+            .post(&messages, &json!({ "text": "wait your turn" }))
+            .unwrap()
+    };
+    let full = loop {
+        let reply = send();
+        if reply.status != 201 {
+            break reply.status;
+        }
+        waiting.push(reply.parse::<kratos_protocol::Message>().unwrap());
+        assert!(waiting.len() < 50, "the queue never filled");
+    };
+
+    chat.engine
+        .fake_codex_request(codex_control::complete("thread-A", "turn-1", "completed"));
+
+    assert_eq!(chat.wait_for_ends(1), [HelperEnd::Done]);
+    assert!(chat.wait_for_reports(1)[0].contains(helper.id.as_str()));
+    let last = waiting.last().unwrap();
+    let removed = chat
+        .client
+        .delete(&routes::message(&chat.parent.id, &last.id))
+        .unwrap();
+    assert_eq!(removed.status, 200, "{}", removed.body);
+    assert_eq!(send().status, 201, "the report took a message's place");
+    assert_eq!(send().status, full);
+}
+
+#[test]
+fn a_builder_and_a_reviewer_from_different_companies_take_turns_for_two_rounds() {
+    let chat = chat(yolo(), PlaceRequest::ProjectFolder);
+    let start = |kind: &str, name: &str, task: &str, provider: &str| -> Thread {
+        let reply = chat.ask_as(
+            &chat.parent.id,
+            &json!({ "kind": kind, "name": name, "task": task, "provider": provider }),
+        );
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        reply.parse::<ThreadDetails>().unwrap().thread
+    };
+    let lead = chat.engine.agent(&chat.parent.id);
+
+    let builder = start("builder", "Build it", "build the parser", "antigravity");
+    chat.wait_for_reports(1);
+    let reviewer = start("reader", "Review it", "review the parser", "codex");
+    chat.engine.start_turn();
+    chat.engine
+        .fake_codex_request(codex_control::complete("thread-A", "turn-1", "completed"));
+    chat.wait_for_reports(2);
+    post(&lead, &builder, "fix what the review found");
+    chat.wait_for_reports(3);
+    post(&lead, &reviewer, "review it again");
+    chat.engine.fake_codex_held("turn/start", 2);
+    chat.engine
+        .fake_codex_request(codex_control::settle_start("turn-2", "inProgress", None));
+    chat.engine
+        .fake_codex_request(codex_control::complete("thread-A", "turn-2", "completed"));
+    chat.wait_for_reports(4);
+
+    let reported: Vec<ThreadId> = chat
+        .parent_events()
+        .into_iter()
+        .filter_map(|event| match event {
+            ThreadEventBody::MessageQueued {
+                origin: MessageOrigin::HelperReport { helper },
+                ..
+            } => Some(helper),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        reported,
+        [&builder.id, &reviewer.id, &builder.id, &reviewer.id].map(Clone::clone)
+    );
+    assert_eq!(chat.wait_for_ends(4), [const { HelperEnd::Done }; 4]);
+    assert_ne!(
+        place_of(&chat.client, &builder),
+        place_of(&chat.client, &reviewer),
+        "the reviewer looks from the chat's folder"
+    );
+}

@@ -259,7 +259,9 @@ impl Actor {
             let link_idle = match &thread.link {
                 ThreadLink::Detached => true,
                 ThreadLink::Attaching { .. } => false,
-                ThreadLink::Attached(attached) => !attached.is_busy(),
+                ThreadLink::Attached(attached) => {
+                    !attached.is_busy() && !attached.helpers.any_working()
+                }
             };
             link_idle && thread.waiting_requests().all(WaitingRequests::is_empty)
         });

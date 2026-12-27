@@ -7,6 +7,7 @@ use kratos_protocol::{
 use uuid::Uuid;
 
 use super::actor::Actor;
+use super::helpers::talks_with_helper;
 use super::servers::ServerKey;
 use super::threads::{ThreadLink, ThreadState};
 use super::wire;
@@ -50,6 +51,8 @@ impl Actor {
             Notification::TurnStarted(started) => {
                 if let Some(thread_id) = self.thread_of(key, &started.thread_id) {
                     self.on_turn_started(&thread_id, started.turn).await;
+                } else {
+                    self.on_helper_turn_began(key, &started.thread_id).await;
                 }
             }
             Notification::TurnCompleted(completed) => self.on_turn_completed(key, completed).await,
@@ -146,6 +149,8 @@ impl Actor {
         if let Some(thread_id) = self.thread_of(key, &completed.thread_id) {
             self.finish_turn(&thread_id, completed.turn).await;
             self.make_room_if_waited_for();
+        } else {
+            self.on_helper_turn_ended(key, &completed).await;
         }
     }
 
@@ -156,10 +161,13 @@ impl Actor {
     ) {
         if let Some(thread_id) = self.thread_of(key, &closed.thread_id) {
             self.on_thread_closed(&thread_id).await;
+        } else {
+            self.on_helper_thread_closed(key, &closed.thread_id).await;
         }
     }
 
     async fn on_thread_closed(&mut self, thread_id: &ThreadId) {
+        self.stop_working_helpers(thread_id).await;
         let Some(thread) = self.threads.get_mut(thread_id) else {
             return;
         };
@@ -200,6 +208,9 @@ impl Actor {
         {
             return;
         }
+        if talks_with_helper(&started.item) {
+            return;
+        }
         if matches!(started.item, types::ThreadItem::ContextCompaction { .. }) {
             self.compacting_began(&thread_id, started.turn_id);
             return;
@@ -232,8 +243,13 @@ impl Actor {
         completed: types::ItemCompletedNotification,
     ) {
         let Some(thread_id) = self.thread_of(key, &completed.thread_id) else {
+            self.on_helper_item(key, &completed).await;
             return;
         };
+        if talks_with_helper(&completed.item) {
+            self.on_talk_with_helper(&thread_id, &completed).await;
+            return;
+        }
         if let Some(question) = self.asks_in_reply(&thread_id, &completed.item, &completed.turn_id)
         {
             let _ = self

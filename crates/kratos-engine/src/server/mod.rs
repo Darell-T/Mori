@@ -1,8 +1,15 @@
 mod acting;
 mod agents;
 mod auth;
+mod chat_stops;
 mod crews;
+mod giving_work;
 mod handoff;
+#[expect(
+    dead_code,
+    reason = "create_read_only_helper is used by reviews and the advisor"
+)]
+mod helper_threads;
 mod json;
 mod local_only;
 mod private_file;
@@ -29,11 +36,11 @@ use axum::routing::{delete, get, post, put};
 use kratos_protocol::routes::{
     AGENTS_GET_READY, APPROVAL, CLAUDE_CLI, CLAUDE_CLI_UPDATE, CONTINUATION_SCHEDULE,
     CREW_CONTRACT_ANSWER, CREW_DISPUTE_RULING, CREW_MCP_CALL, CREW_MCP_TOOLS, CREW_RESUME, EVENTS,
-    HEALTH, MESSAGE, MESSAGE_DISCARD, MESSAGE_RETRY, MESSAGE_STEER, QUESTION, THREAD,
-    THREAD_ARCHIVE, THREAD_COMMIT, THREAD_COMPACT, THREAD_CONTEXT, THREAD_DIFF, THREAD_EVENTS,
-    THREAD_HANDOFF, THREAD_MESSAGES, THREAD_PROMOTE, THREAD_PULL_REQUEST, THREAD_RESTORE,
-    THREAD_RESUME, THREAD_SETTINGS, THREAD_SIDE_CHATS, THREAD_SKILLS, THREAD_STOP, THREADS,
-    TOOL_RULES, USAGE, WORKSPACE_WORKTREES, WORKSPACES,
+    HEALTH, HELPER_MODELS, HELPERS, MESSAGE, MESSAGE_DISCARD, MESSAGE_RETRY, MESSAGE_STEER, MODELS,
+    QUESTION, THREAD, THREAD_ARCHIVE, THREAD_COMMIT, THREAD_COMPACT, THREAD_CONTEXT, THREAD_DIFF,
+    THREAD_EVENTS, THREAD_HANDOFF, THREAD_MESSAGES, THREAD_PROMOTE, THREAD_PULL_REQUEST,
+    THREAD_RESTORE, THREAD_RESUME, THREAD_SETTINGS, THREAD_SIDE_CHATS, THREAD_SKILLS, THREAD_STOP,
+    THREADS, TOOL_RULES, USAGE, WORKSPACE_WORKTREES, WORKSPACES,
 };
 use kratos_protocol::{ErrorBody, Health, MessageId, Provider, ThreadId};
 use kratos_store::{ProviderThread, Refusal, StoreError};
@@ -51,6 +58,7 @@ use crate::usage::UsageTracker;
 use crate::worktrees::{PlaceError, Worktrees};
 
 pub use auth::ClientToken;
+pub use chat_stops::ChatStops;
 
 pub(crate) const MAX_BODY_BYTES: usize = 1024 * 1024;
 pub(crate) const MAX_SOCKET_MESSAGE_BYTES: usize = 64 * 1024;
@@ -67,6 +75,7 @@ pub struct ServerState {
     pub worktrees: Arc<Worktrees>,
     pub crew_tools: Arc<CrewToolRouter>,
     pub crew_runs: Arc<CrewRuns>,
+    pub chat_stops: ChatStops,
 }
 
 impl ServerState {
@@ -206,6 +215,8 @@ fn agent_routes() -> Router<ServerState> {
         .route(THREAD_STOP, post(agents::stop))
         .route(APPROVAL, post(agents::decide))
         .route(QUESTION, post(agents::answer))
+        .route(HELPERS, post(helper_threads::start))
+        .route(MODELS, get(helper_threads::offered_models))
         .route(EVENTS, get(socket::events))
 }
 
@@ -273,6 +284,10 @@ fn user_routes() -> Router<ServerState> {
         )
         .route(USAGE, get(agents::usage))
         .route(TOOL_RULES, get(tool_rules::list).put(tool_rules::set))
+        .route(
+            HELPER_MODELS,
+            get(helper_threads::models_for_helpers).put(helper_threads::set_model),
+        )
         .route(CLAUDE_CLI, get(agents::claude_cli))
         .route(CLAUDE_CLI_UPDATE, post(agents::update_claude_cli))
 }

@@ -71,7 +71,7 @@ impl Actor {
                 self.start_turn(thread_id, next).await;
                 return;
             }
-            self.retire_session(thread_id);
+            self.retire_session(thread_id).await;
         }
         let _ = self.open_session(thread_id, wanted, Vec::new()).await;
     }
@@ -253,6 +253,7 @@ impl Actor {
         if let Some(usage) = context {
             self.record_turn_context(thread_id, &turn_id, usage);
         }
+        self.stop_helpers_of_ended_turn(thread_id).await;
         let ended_turn = turn_id.clone();
         if matches!(stop, Stop::UsageLimit { .. }) {
             let _ = self.limit_stops.send(LimitStop {

@@ -197,6 +197,7 @@ fn run_server(
             store.clone(),
             usage.clone(),
             providers.clone(),
+            worktrees.clone(),
             stops,
         )
         .await?;
@@ -210,6 +211,7 @@ fn run_server(
             worktrees,
             crew_tools,
             crew_runs,
+            chat_stops: server::ChatStops::default(),
         };
         let (sweep_worktrees, sweep_store) = (state.worktrees.clone(), state.store.clone());
         tokio::spawn(async move { sweep_worktrees.sweep(&sweep_store, unfinished).await });

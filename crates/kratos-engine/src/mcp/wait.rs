@@ -93,6 +93,17 @@ fn apply_event(reply: &mut Option<String>, event: ThreadEventBody) -> Option<Wai
         ThreadEventBody::UserMessage { .. }
         | ThreadEventBody::MessageQueued { .. }
         | ThreadEventBody::HandedOff { .. }
+        | ThreadEventBody::ContextCompacted { .. }
+        | ThreadEventBody::CompactFailed { .. }
+        | ThreadEventBody::HelperStarted { .. }
+        | ThreadEventBody::HelperModelKnown { .. }
+        | ThreadEventBody::HelperMessaged { .. }
+        | ThreadEventBody::HelperStep { .. }
+        | ThreadEventBody::HelperEnded { .. }
+        | ThreadEventBody::WorkProven { .. }
+        | ThreadEventBody::ReviewChanged { .. }
+        | ThreadEventBody::ReviewChoiceChanged { .. }
+        | ThreadEventBody::AdvisorChanged { .. }
         | ThreadEventBody::MessageStatusChanged { .. }
         | ThreadEventBody::TurnStarted { .. }
         | ThreadEventBody::ItemCompleted { .. }
@@ -107,17 +118,6 @@ fn apply_event(reply: &mut Option<String>, event: ThreadEventBody) -> Option<Wai
         | ThreadEventBody::QuestionClosed { .. }
         | ThreadEventBody::ThreadResumed
         | ThreadEventBody::ThreadRestored
-        | ThreadEventBody::WorkProven { .. }
-        | ThreadEventBody::ReviewChanged { .. }
-        | ThreadEventBody::ReviewChoiceChanged { .. }
-        | ThreadEventBody::AdvisorChanged { .. }
-        | ThreadEventBody::ContextCompacted { .. }
-        | ThreadEventBody::CompactFailed { .. }
-        | ThreadEventBody::HelperStarted { .. }
-        | ThreadEventBody::HelperModelKnown { .. }
-        | ThreadEventBody::HelperMessaged { .. }
-        | ThreadEventBody::HelperStep { .. }
-        | ThreadEventBody::HelperEnded { .. }
         | ThreadEventBody::SettingsChanged { .. }
         | ThreadEventBody::ProviderError { .. }
         | ThreadEventBody::ContinuationChanged { .. }

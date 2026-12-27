@@ -604,6 +604,7 @@ impl Actor {
         let reason = EndReason::Exited(error.to_owned());
         let _ = self
             .write(thread_id, move |write| {
+                write.stop_working_helpers()?;
                 recovery::settle(write, unfinished, reason)
             })
             .await;

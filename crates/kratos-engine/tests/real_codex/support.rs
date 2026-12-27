@@ -143,6 +143,7 @@ impl Harness {
             worktrees: ctx.worktrees.clone(),
             crew_tools: ctx.crew_tools.clone(),
             crew_runs: std::sync::Arc::new(kratos_engine::crews::CrewRuns::new(ctx)),
+            chat_stops: kratos_engine::server::ChatStops::default(),
         };
         let (shutdown, stopped) = oneshot::channel();
         let serving = tokio::spawn(server::serve(listener, state, async {

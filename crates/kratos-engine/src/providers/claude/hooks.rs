@@ -17,6 +17,7 @@ use crate::providers::paths::resolve_destination;
 const PRE: &str = "kratos-pre";
 const POST: &str = "kratos-post";
 const FAILED: &str = "kratos-failed";
+const HELPER_STOPPED: &str = "kratos-helper-stopped";
 const COMPACTED: &str = "kratos-compacted";
 
 pub(super) fn initialize(report_format: Option<ReportFormat>) -> Initialize {
@@ -27,6 +28,7 @@ pub(super) fn initialize(report_format: Option<ReportFormat>) -> Initialize {
             ("PostToolUse", POST),
             ("PostToolUseFailure", FAILED),
             ("PostCompact", COMPACTED),
+            ("SubagentStop", HELPER_STOPPED),
         ]
         .map(|(event, id)| {
             (
@@ -250,6 +252,7 @@ impl Actor {
             POST => "PostToolUse",
             FAILED => "PostToolUseFailure",
             COMPACTED => "PostCompact",
+            HELPER_STOPPED => "SubagentStop",
             _ => {
                 let _ = control
                     .answer(json!({ "continue": false, "stopReason": "Unknown Kratos hook" }));
@@ -273,15 +276,19 @@ impl Actor {
         let _ = control.answer(json!({ "continue": true }));
         match hook.callback_id.as_str() {
             COMPACTED => self.keep_compact_summary(thread_id, &hook),
+            HELPER_STOPPED => self.on_helper_stopped_talking(thread_id, &hook).await,
             _ => self.on_tool_ended(thread_id, &hook).await,
         }
     }
 
     async fn on_tool_ended(&mut self, thread_id: &ThreadId, hook: &HookCallback) {
         let item = item(hook);
-        if hook.input["agent_id"].is_string() {
+        if let Some(agent_id) = hook.input["agent_id"].as_str() {
+            self.on_helper_used_tool(thread_id, agent_id, &hook.input, item)
+                .await;
             return;
         }
+        self.on_launching_call_ended(thread_id, hook).await;
         let finished = self
             .threads
             .get_mut(thread_id)

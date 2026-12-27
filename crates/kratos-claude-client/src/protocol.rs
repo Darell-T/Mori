@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::context::CompactProgress;
+use crate::tasks::Background;
 use crate::usage::{ApiRetry, RateLimitStatus, RateLimitType, TurnContext};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -110,9 +111,17 @@ pub struct Assistant {
     pub message: Value,
     pub uuid: String,
     pub session_id: String,
+    pub agent_id: Option<String>,
+    pub parent_tool_use_id: Option<String>,
     pub user_message_uuids: Option<Vec<String>>,
     #[serde(flatten)]
     pub metadata: BTreeMap<String, Value>,
+}
+
+impl Assistant {
+    pub fn is_from_helper(&self) -> bool {
+        self.agent_id.is_some() || self.parent_tool_use_id.is_some()
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -120,6 +129,7 @@ pub struct StreamEvent {
     pub event: Value,
     pub uuid: Option<String>,
     pub session_id: String,
+    pub parent_tool_use_id: Option<String>,
     pub user_message_uuids: Option<Vec<String>>,
     #[serde(flatten)]
     pub metadata: BTreeMap<String, Value>,
@@ -219,24 +229,6 @@ pub struct RateLimitEvent {
     pub rate_limit_info: RateLimitInfo,
     #[serde(flatten)]
     pub metadata: BTreeMap<String, Value>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Background {
-    Running(usize),
-    Ended { summary: Option<String> },
-}
-
-impl Background {
-    fn of(raw: &Value) -> Option<Background> {
-        match raw["subtype"].as_str()? {
-            "background_tasks_changed" => Some(Background::Running(raw["tasks"].as_array()?.len())),
-            "task_notification" => Some(Background::Ended {
-                summary: raw["summary"].as_str().map(str::to_owned),
-            }),
-            _ => None,
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

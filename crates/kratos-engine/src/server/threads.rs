@@ -9,10 +9,11 @@ use kratos_protocol::{
     AccessLimit, ArchiveThread, ArchivedThread, CreateThread, ListEvents, ListThreads,
     PlaceRequest, Seq, ThreadId,
 };
-use kratos_store::NewPlace;
+use kratos_store::{NewPlace, ProviderThread};
 
 use super::acting::RequestActor;
 use super::auth::KeyHolder;
+use super::helper_threads::helper_threads;
 use super::json::read_json;
 use super::{ApiError, ServerState, ThreadPath, json_reply, path};
 use crate::hub::PAGE_BYTES;
@@ -101,11 +102,7 @@ pub(super) async fn archive_thread(
     if let Some(agent) = &agent {
         agent.refuse_while_running(thread_id.clone()).await?;
     }
-    let thread = state
-        .hub
-        .write(thread_id.clone(), |write| write.archive())
-        .await?
-        .value;
+    let thread = archive_without_helpers(&state, &thread_id).await?;
     if let Some(agent) = &agent {
         agent.close_thread(thread_id).await?;
     }
@@ -114,6 +111,19 @@ pub(super) async fn archive_thread(
         .clean_up(&state.store, &thread.place, files)
         .await?;
     Ok(json_reply(StatusCode::OK, &ArchivedThread { cleanup }))
+}
+
+async fn archive_without_helpers(
+    state: &ServerState,
+    thread_id: &ThreadId,
+) -> Result<ProviderThread, ApiError> {
+    let _stopping = state.chat_stops.begin(thread_id);
+    helper_threads(state).stop_helpers_of(thread_id).await?;
+    let archived = state
+        .hub
+        .write(thread_id.clone(), |write| write.archive())
+        .await?;
+    Ok(archived.value)
 }
 
 pub(super) async fn restore_thread(

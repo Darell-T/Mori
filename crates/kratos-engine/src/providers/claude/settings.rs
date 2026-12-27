@@ -24,7 +24,7 @@ impl Actor {
             .open()
             .is_some_and(|open| open.config != SessionConfig::of(&thread.settings));
         if outdated && !thread.is_busy() && !thread.holds_background_work() {
-            self.retire_session(thread_id);
+            self.retire_session(thread_id).await;
         }
         Ok(())
     }

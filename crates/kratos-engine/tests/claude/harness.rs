@@ -43,6 +43,7 @@ pub fn initialize() -> Value {
         "PostToolUse": hook("kratos-post"),
         "PostToolUseFailure": hook("kratos-failed"),
         "PostCompact": hook("kratos-compacted"),
+        "SubagentStop": hook("kratos-helper-stopped"),
     } })
 }
 

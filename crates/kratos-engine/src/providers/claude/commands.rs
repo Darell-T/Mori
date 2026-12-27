@@ -87,7 +87,7 @@ impl CommonActor for Actor {
     }
 
     async fn close_thread(&mut self, thread_id: &ThreadId, reply: Reply<()>) {
-        self.close_archived(thread_id, reply);
+        self.close_archived(thread_id, reply).await;
         self.threads.remove(thread_id);
     }
 

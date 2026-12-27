@@ -306,7 +306,7 @@ impl Actor {
         answer_stops(nothing_to_stop);
     }
 
-    pub(super) fn retire_session(&mut self, thread_id: &ThreadId) {
+    pub(super) async fn retire_session(&mut self, thread_id: &ThreadId) {
         if self
             .threads
             .get(thread_id)
@@ -314,6 +314,7 @@ impl Actor {
         {
             return;
         }
+        self.stop_helpers_of_open_session(thread_id).await;
         if let Some(process) =
             self.take_session(thread_id, "Claude's session closed before it started")
         {
@@ -321,7 +322,8 @@ impl Actor {
         }
     }
 
-    pub(super) fn close_archived(&mut self, thread_id: &ThreadId, reply: Reply<()>) {
+    pub(super) async fn close_archived(&mut self, thread_id: &ThreadId, reply: Reply<()>) {
+        self.stop_helpers_of_open_session(thread_id).await;
         let taken = self.take_session(thread_id, "The thread is archived");
         self.retiring.spawn(async move {
             if let Some(process) = taken {
@@ -384,7 +386,7 @@ impl Actor {
         }
         self.lifecycle = ProviderLifecycle::ClosingForUpdate { waiter: reply };
         for thread_id in self.threads.keys().cloned().collect::<Vec<_>>() {
-            self.retire_session(&thread_id);
+            self.retire_session(&thread_id).await;
         }
         self.release_updater_when_idle().await;
     }
@@ -433,7 +435,7 @@ impl Actor {
         }
     }
 
-    pub(super) fn close_sessions_idle_for(&mut self, idle_for: Duration) {
+    pub(super) async fn close_sessions_idle_for(&mut self, idle_for: Duration) {
         let now = Instant::now();
         let idle: Vec<ThreadId> = self
             .threads
@@ -446,7 +448,7 @@ impl Actor {
             .map(|(thread_id, _)| thread_id.clone())
             .collect();
         for thread_id in idle {
-            self.retire_session(&thread_id);
+            self.retire_session(&thread_id).await;
         }
     }
 

@@ -9,6 +9,7 @@ mod compacting;
 mod context;
 mod guards;
 mod harness;
+mod helpers;
 mod lifecycle;
 mod limit_failures;
 mod own_turns;

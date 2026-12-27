@@ -13,6 +13,7 @@ use kratos_engine::providers::Providers;
 use kratos_engine::scheduler::{self, SchedulerHandle};
 use kratos_engine::store_thread::{self, StoreThread};
 use kratos_engine::usage::{LimitStop, UsageTracker};
+use kratos_engine::worktrees::Worktrees;
 use kratos_protocol::{
     Continuation, CreateThread, CreateWorkspace, Message, MessageId, MessageInput, RequiredText,
     ThreadDetails, ThreadEvent, ThreadEventBody, ThreadId, ThreadSettings,
@@ -199,7 +200,9 @@ impl SchedulerState {
         providers: Providers,
         stops: mpsc::UnboundedReceiver<LimitStop>,
     ) -> SchedulerHandle {
-        let handle = scheduler::start(hub, store, usage, providers, stops)
+        let home = tempfile::tempdir().unwrap();
+        let worktrees = Arc::new(Worktrees::open(home.path(), "gh".into()).unwrap());
+        let handle = scheduler::start(hub, store, usage, providers, worktrees, stops)
             .await
             .unwrap();
         *self = Self::Running {

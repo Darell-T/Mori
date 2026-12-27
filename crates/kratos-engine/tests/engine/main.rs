@@ -14,6 +14,7 @@ mod data_directory;
 mod event_stream;
 mod finished_work;
 mod handoff;
+mod helper_threads;
 mod mcp;
 mod running_engine;
 mod server;

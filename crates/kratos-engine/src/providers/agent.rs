@@ -3,10 +3,10 @@ use std::sync::{Arc, OnceLock};
 
 use kratos_protocol::{
     AccessLimit, ApprovalDecision, ApprovalId, ApprovalOutcome, ContextReport, ContinuationId,
-    Message, MessageId, MessageInput, MessageOrigin, Provider, QuestionId, QuestionOutcome,
-    ThreadId, ThreadSettings, ThreadSkills,
+    HelperEnd, Message, MessageId, MessageInput, MessageOrigin, OfferedModel, Provider, QuestionId,
+    QuestionOutcome, ThreadId, ThreadSettings, ThreadSkills,
 };
-use kratos_store::StoreError;
+use kratos_store::{EndHelperThread, StoreError};
 use tokio::sync::{Mutex, mpsc};
 
 use super::antigravity::{self, AntigravityProvider, AntigravitySettings};
@@ -138,6 +138,7 @@ impl Providers {
         usage: &UsageTracker,
         limit_stops: mpsc::UnboundedSender<LimitStop>,
     ) -> Result<Providers, StoreError> {
+        stop_helpers_left_working(hub, store).await?;
         let codex = match codex_settings {
             Ok(settings) => Ok(codex::start(
                 settings,
@@ -221,6 +222,14 @@ macro_rules! delegate_methods {
 }
 
 impl Agent<'_> {
+    pub(crate) async fn models(&self) -> Result<Vec<OfferedModel>, ProviderError> {
+        match self {
+            Agent::Codex(codex) => codex.models().await,
+            Agent::Claude(claude) => claude.models().await,
+            Agent::Antigravity(antigravity) => antigravity.models().await,
+        }
+    }
+
     pub(crate) async fn refresh_usage(&self, thread_id: &ThreadId) -> Result<(), ProviderError> {
         match self {
             Agent::Codex(codex) => codex.refresh_usage().await,
@@ -305,5 +314,90 @@ impl Agent<'_> {
         pub(crate) async fn resume(thread_id: ThreadId) -> Result<(), ProviderError>;
         pub(crate) async fn set_settings(thread_id: ThreadId, settings: ThreadSettings) -> Result<(), ProviderError>;
         pub(crate) async fn access(thread_id: ThreadId) -> Result<AccessLimit, ProviderError>;
+    }
+}
+
+async fn stop_helpers_left_working(hub: &Hub, store: &StoreThread) -> Result<(), StoreError> {
+    let left_working = store
+        .call(|store| store.threads_with_working_helpers())
+        .await?;
+    for thread_id in left_working {
+        hub.write(thread_id, |write| write.stop_working_helpers())
+            .await?;
+    }
+    let helper_threads = store
+        .call(|store| store.every_working_helper_thread())
+        .await?;
+    for (parent, helper) in helper_threads {
+        hub.write(parent, move |write| {
+            let when = EndHelperThread::RightAway;
+            write.end_helper_thread(&helper, when, HelperEnd::Stopped, None)?;
+            write.stop_review_by(&helper)
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use kratos_protocol::{
+        CreateThread, CreateWorkspace, Helper, HelperEnd, HelperId, RequiredText, Seq,
+        ThreadEventBody,
+    };
+    use kratos_store::{NewPlace, Store};
+    use serde_json::json;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn helpers_left_working_when_kratos_stopped_are_stopped_at_the_next_start() {
+        let home = tempfile::tempdir().unwrap();
+        let mut store = Store::open(home.path()).unwrap();
+        let workspace: CreateWorkspace =
+            serde_json::from_value(json!({ "name": "repo", "path": home.path() })).unwrap();
+        let folder = store.create_workspace(&workspace).unwrap();
+        let request: CreateThread = serde_json::from_value(
+            json!({ "workspaceId": folder.id, "title": "chat", "provider": "claude" }),
+        )
+        .unwrap();
+        let place = NewPlace::ProjectFolder {
+            folder: folder.path,
+        };
+        let thread_id = store.create_thread(&request, &place).unwrap().id;
+        let helper_id = HelperId::new("helper-1".to_owned());
+        let (store_thread, jobs) = crate::store_thread::channel();
+        std::thread::spawn(move || jobs.run(store));
+        let hub = Hub::new(store_thread.clone());
+        let helper = Helper {
+            id: helper_id.clone(),
+            name: RequiredText::new("Find the width").unwrap(),
+            launched_by: None,
+        };
+        hub.write(thread_id.clone(), |write| write.start_helper(helper))
+            .await
+            .unwrap();
+
+        stop_helpers_left_working(&hub, &store_thread)
+            .await
+            .unwrap();
+        stop_helpers_left_working(&hub, &store_thread)
+            .await
+            .unwrap();
+
+        let events = store_thread
+            .call(move |store| store.events_after(&thread_id, Seq::BEFORE_FIRST, usize::MAX))
+            .await
+            .unwrap();
+        let ends: Vec<_> = events
+            .into_iter()
+            .map(|event| event.event)
+            .filter(|event| matches!(event, ThreadEventBody::HelperEnded { .. }))
+            .collect();
+        let stopped = ThreadEventBody::HelperEnded {
+            helper_id,
+            end: HelperEnd::Stopped,
+        };
+        assert_eq!(ends, [stopped]);
     }
 }

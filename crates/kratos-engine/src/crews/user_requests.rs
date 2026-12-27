@@ -40,10 +40,11 @@ pub(super) async fn handle_user_input_event(
         | ThreadEventBody::ThreadResumed
         | ThreadEventBody::ThreadArchived
         | ThreadEventBody::ThreadRestored
-        | ThreadEventBody::WorkProven { .. }
-        | ThreadEventBody::ReviewChanged { .. }
-        | ThreadEventBody::ReviewChoiceChanged { .. }
-        | ThreadEventBody::AdvisorChanged { .. }
+        | ThreadEventBody::SettingsChanged { .. }
+        | ThreadEventBody::ProviderError { .. }
+        | ThreadEventBody::ContinuationChanged { .. }
+        | ThreadEventBody::ProviderSession { .. }
+        | ThreadEventBody::HandedOff { .. }
         | ThreadEventBody::ContextCompacted { .. }
         | ThreadEventBody::CompactFailed { .. }
         | ThreadEventBody::HelperStarted { .. }
@@ -51,11 +52,10 @@ pub(super) async fn handle_user_input_event(
         | ThreadEventBody::HelperMessaged { .. }
         | ThreadEventBody::HelperStep { .. }
         | ThreadEventBody::HelperEnded { .. }
-        | ThreadEventBody::SettingsChanged { .. }
-        | ThreadEventBody::ProviderError { .. }
-        | ThreadEventBody::ContinuationChanged { .. }
-        | ThreadEventBody::ProviderSession { .. }
-        | ThreadEventBody::HandedOff { .. }
+        | ThreadEventBody::WorkProven { .. }
+        | ThreadEventBody::ReviewChanged { .. }
+        | ThreadEventBody::ReviewChoiceChanged { .. }
+        | ThreadEventBody::AdvisorChanged { .. }
         | ThreadEventBody::CrewApprovalRequested { .. }
         | ThreadEventBody::CrewApprovalResolved { .. }
         | ThreadEventBody::CrewQuestionAsked { .. }
@@ -463,9 +463,9 @@ mod tests {
         };
         let approval_id = ApprovalId::new("apr-unclosed".to_owned());
         let approval = Approval {
-            item_id: None,
             id: approval_id.clone(),
             turn_id: kratos_protocol::TurnId::new("turn-1".to_owned()),
+            item_id: None,
             request: kratos_protocol::ApprovalRequest::FileChanges {
                 changes: Vec::new(),
                 reason: None,

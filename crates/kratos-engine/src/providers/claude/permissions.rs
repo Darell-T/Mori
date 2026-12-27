@@ -406,7 +406,10 @@ impl Actor {
             tool.tool_use_id.clone(),
             Ended::Refused,
         );
-        if tool.details.get("agent_id").is_some_and(Value::is_string) {
+        if let Some(agent_id) = tool.details.get("agent_id").and_then(Value::as_str) {
+            let used = json!({ "tool_name": tool.tool_name, "tool_input": tool.input });
+            self.on_helper_used_tool(thread_id, agent_id, &used, refused)
+                .await;
             return;
         }
         let reason = wire::step_reason(&tool.input);

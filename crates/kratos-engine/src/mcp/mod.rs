@@ -32,10 +32,14 @@ const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 
-const INSTRUCTIONS: &str = "Tools for working with the other threads in Kratos: list and read \
-threads, start new ones, send them messages, wait for their turns, and answer what they ask. The \
+const INSTRUCTIONS: &str = "Tools for working with the other threads in Mori, the app the user \
+is talking to you in, which is also called Kratos: list and read threads, start new ones, send them messages, wait for their turns, and answer what they ask. The \
 receiver of a message answers in its own thread, so read the answer with wait_for_turn or \
-read_thread.";
+read_thread. To hand work to a subagent, use start_helper. A reader looks and reports. A builder \
+changes files in its own copy of the project. The user has chosen the model of each kind, so name \
+a provider, model or effort only when the user asked for one. You can start several at once. Each \
+helper's result comes to you as a message when it finishes, so do not wait for it or check on it. \
+End your turn when only their results are left.";
 
 const CREW_INSTRUCTIONS: &str = "Tools for your role in the current Kratos crew run.";
 
@@ -47,6 +51,10 @@ pub struct McpServer {
 }
 
 impl McpServer {
+    pub fn codex_config(&self, thread_id: &ThreadId) -> Value {
+        self.launch(thread_id, &self.token.agent_key(thread_id))
+    }
+
     pub(crate) fn acp_server(&self, thread_id: &ThreadId) -> kratos_acp_client::McpServer {
         let variable = |name: &str, value: String| kratos_acp_client::EnvVariable {
             name: name.to_owned(),
@@ -62,10 +70,6 @@ impl McpServer {
                 variable(AGENT_KEY_VAR, self.token.agent_key(thread_id)),
             ],
         )
-    }
-
-    pub fn codex_config(&self, thread_id: &ThreadId) -> Value {
-        self.launch(thread_id, &self.token.agent_key(thread_id))
     }
 
     pub fn claude_config(&self, thread_id: &ThreadId) -> String {

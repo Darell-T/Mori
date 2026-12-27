@@ -5,6 +5,7 @@ mod commands;
 mod context;
 mod edits;
 mod ends;
+mod helpers;
 mod hooks;
 mod incoming;
 mod limits;

@@ -4,6 +4,7 @@ mod approvals;
 mod commands;
 mod compact;
 mod connection;
+mod helpers;
 mod incoming;
 pub mod policy;
 mod profiles;

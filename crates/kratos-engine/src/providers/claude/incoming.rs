@@ -1,9 +1,10 @@
 use std::time::Instant;
 
 use kratos_claude_client::{Assistant, Incoming, IterationTokens, StreamEvent, StreamMessage};
-use kratos_protocol::{LiveUpdate, ThreadEventBody, ThreadId, TurnId};
+use kratos_protocol::{AgentItem, LiveUpdate, ThreadEventBody, ThreadId, TurnId};
 
 use super::actor::{Actor, SessionEvent};
+use super::helpers::FollowUp;
 use super::threads::{ProcessProgress, ThreadState};
 use super::{ends, wire};
 
@@ -103,6 +104,10 @@ impl Actor {
     }
 
     async fn on_assistant(&mut self, thread_id: &ThreadId, assistant: &Assistant) {
+        if assistant.is_from_helper() {
+            self.on_helper_said(thread_id, assistant).await;
+            return;
+        }
         let ids = assistant.user_message_uuids.as_deref().unwrap_or_default();
         let turn = self.assistant_turn(thread_id, ids).await;
         if let Some(turn) = self
@@ -118,14 +123,27 @@ impl Actor {
         if items.is_empty() {
             return;
         }
+        let mut follow_ups = self
+            .threads
+            .get_mut(thread_id)
+            .and_then(ThreadState::open_mut)
+            .map(|open| open.helpers.follow_ups(assistant))
+            .unwrap_or_default();
         let _ = self
             .write(thread_id, move |write| {
                 for (item, reason) in items {
-                    write.append(ThreadEventBody::ItemCompleted {
-                        reason,
-                        turn_id: turn_id.clone(),
-                        item,
-                    })?;
+                    let follow_up = match &item {
+                        AgentItem::Other { id, .. } => follow_ups.remove(id),
+                        _ => None,
+                    };
+                    write.append(follow_up.map_or_else(
+                        || ThreadEventBody::ItemCompleted {
+                            turn_id: turn_id.clone(),
+                            item,
+                            reason,
+                        },
+                        FollowUp::into_event,
+                    ))?;
                 }
                 Ok(())
             })
@@ -153,6 +171,10 @@ impl Actor {
     }
 
     fn on_stream(&mut self, thread_id: &ThreadId, stream: &StreamEvent) {
+        let is_a_helpers = stream.parent_tool_use_id.is_some();
+        if is_a_helpers {
+            return;
+        }
         let Some((turn_id, window)) = self
             .threads
             .get(thread_id)

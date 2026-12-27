@@ -7,8 +7,8 @@ use axum::http::request::Parts;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use kratos_protocol::{
-    AccessLimit, ApprovalId, AskReason, MessageOrigin, Place, PlaceRequest, Provider, QuestionId,
-    RequiredText, ThreadId, ThreadSettings, WorkspaceId,
+    AccessLimit, ApprovalId, AskReason, HelperKind, MessageOrigin, Place, PlaceRequest, Provider,
+    QuestionId, RequiredText, ThreadId, ThreadSettings, WorkspaceId,
 };
 use kratos_store::{ProviderThread, StoreError};
 
@@ -101,7 +101,50 @@ pub(super) struct ActingThread {
     access: AccessLimit,
 }
 
+pub(super) fn place_request(place: &Place, thread_id: &ThreadId) -> Result<PlaceRequest, ApiError> {
+    match place {
+        Place::ProjectFolder => Ok(PlaceRequest::ProjectFolder),
+        Place::Worktree(worktree) => {
+            let path = RequiredText::new(&worktree.path).ok_or_else(|| {
+                ApiError::internal(&io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("stored worktree path for thread {thread_id} is blank"),
+                ))
+            })?;
+            Ok(PlaceRequest::ExistingWorktree { path })
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct ParentThread {
+    pub(super) thread_id: ThreadId,
+    pub(super) place: PlaceRequest,
+    pub(super) access: AccessLimit,
+}
+
 impl RequestActor {
+    pub(super) fn parent_of_a_helper(self, kind: HelperKind) -> Result<ParentThread, ApiError> {
+        let RequestActor::Thread(acting) = self else {
+            return Err(ApiError::bad_request("Only an agent can start a helper."));
+        };
+        if !HelperKind::STARTED_BY_AGENTS.contains(&kind) {
+            return Err(ApiError::bad_request(
+                "Only readers and builders can be started here.",
+            ));
+        }
+        if kind == HelperKind::Builder && acting.access.plan_mode {
+            return Err(forbidden(
+                "You are in plan mode, which changes nothing, so you can start readers but not builders.",
+            ));
+        }
+        Ok(ParentThread {
+            place: place_request(&acting.place, &acting.thread_id)?,
+            access: acting.access,
+            thread_id: acting.thread_id,
+        })
+    }
+
     pub(super) async fn load(
         state: &ServerState,
         holder: KeyHolder,
@@ -190,7 +233,7 @@ impl RequestActor {
         self,
         state: &ServerState,
         question_id: &QuestionId,
-    ) -> Result<(Provider, Option<AccessLimit>), ApiError> {
+    ) -> Result<QuestionToAnswer, ApiError> {
         let lookup = question_id.clone();
         let stored = state
             .store
@@ -203,11 +246,25 @@ impl RequestActor {
         };
         let target_thread = state.provider_thread(&stored.thread_id).await?;
         self.authorize_target_thread(&target_thread)?;
-        Ok((target_thread.thread.provider, access_limit))
+        Ok(QuestionToAnswer {
+            thread_id: stored.thread_id,
+            provider: target_thread.thread.provider,
+            access_limit,
+        })
     }
 }
 
+pub(super) struct QuestionToAnswer {
+    pub(super) thread_id: ThreadId,
+    pub(super) provider: Provider,
+    pub(super) access_limit: Option<AccessLimit>,
+}
+
 impl ActingThread {
+    pub(super) fn thread_id(&self) -> &ThreadId {
+        &self.thread_id
+    }
+
     fn require_other_thread(&self, target_thread_id: &ThreadId) -> Result<(), ApiError> {
         if self.thread_id == *target_thread_id {
             return Err(forbidden(
@@ -243,7 +300,7 @@ impl ActingThread {
         if self.workspace_id != *workspace_id {
             return Ok(requested_place.unwrap_or_default());
         }
-        let own_place = self.own_place()?;
+        let own_place = place_request(&self.place, &self.thread_id)?;
         match requested_place {
             None => Ok(own_place),
             Some(requested) if requested == own_place || self.access == AccessLimit::FULL => {
@@ -252,24 +309,6 @@ impl ActingThread {
             Some(_) => Err(forbidden(
                 "Below Yolo, a thread Kratos's tools start works where your own thread works. Ask the user to start it elsewhere.",
             )),
-        }
-    }
-
-    fn own_place(&self) -> Result<PlaceRequest, ApiError> {
-        match &self.place {
-            Place::ProjectFolder => Ok(PlaceRequest::ProjectFolder),
-            Place::Worktree(worktree) => {
-                let path = RequiredText::new(&worktree.path).ok_or_else(|| {
-                    ApiError::internal(&io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "stored worktree path for thread {} is blank",
-                            self.thread_id
-                        ),
-                    ))
-                })?;
-                Ok(PlaceRequest::ExistingWorktree { path })
-            }
         }
     }
 

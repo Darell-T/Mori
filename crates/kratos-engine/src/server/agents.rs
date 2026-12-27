@@ -6,18 +6,24 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use kratos_protocol::{
-    AnswerQuestion, ApprovalId, ContinuationId, DecideApproval, GetReady, MessageId, QuestionId,
-    QueueFull, SendMessage, ThreadSettings,
+    AnswerQuestion, ApprovalId, ContinuationId, DecideApproval, GetReady, MessageId, MessageInput,
+    MessageOrigin, QuestionId, QueueFull, SendMessage, ThreadId, ThreadSettings,
 };
 use uuid::Uuid;
 
-use super::acting::RequestActor;
+use super::acting::{QuestionToAnswer, RequestActor};
+use super::giving_work::{ChatGivingWork, take_back_if_stopped};
+use super::helper_threads::{
+    cancel_continue_of_helper, helper_threads, refuse_changes_from_reader,
+};
 use super::json::read_json;
 use super::side_chats::refuse_changes_from_side_chat;
 use super::threads::details;
 use super::{ApiError, MessagePath, ServerState, ThreadPath, json_reply, path};
+use crate::handoff::input_text;
+use crate::helper_threads::WorkGiver;
 use crate::providers::claude::ClaudeProvider;
-use crate::providers::{MAX_PENDING_MESSAGES, Sent};
+use crate::providers::{Agent, MAX_PENDING_MESSAGES, Sent};
 use crate::scheduler::SchedulerHandle;
 
 const USAGE_REFRESH_WAIT: Duration = Duration::from_secs(10);
@@ -44,11 +50,54 @@ pub(super) async fn post_message(
     let target_thread = state.active_provider_thread(&thread_id).await?;
     let agent = state.agent_of(target_thread.thread.provider)?;
     let origin = actor.authorize_target_thread(&target_thread)?;
-    let SendMessage { message_id, input } = read_json(body).await?;
-    let message_id = message_id.unwrap_or_else(|| MessageId::new(Uuid::new_v4().to_string()));
-    Ok(sent_reply(
-        agent.send(thread_id, message_id, input, origin).await?,
-    ))
+    let giving = ChatGivingWork::by_agent(&state, &actor)?;
+    let message = read_json(body).await?;
+    let sent = send_and_follow(&state, &agent, &thread_id, message, origin).await?;
+    let kept = match giving {
+        Some(giving) => {
+            giving
+                .keep_message_unless_stopped_since(&state, &agent, &thread_id, sent)
+                .await?
+        }
+        None => sent,
+    };
+    Ok(sent_reply(kept))
+}
+
+async fn send_and_follow(
+    state: &ServerState,
+    agent: &Agent<'_>,
+    thread_id: &ThreadId,
+    message: SendMessage,
+    origin: MessageOrigin,
+) -> Result<Sent, ApiError> {
+    let SendMessage { message_id, input } = message;
+    let message_id = message_id.unwrap_or_else(new_message_id);
+    let before = helper_threads(state).last_seq(thread_id).await?;
+    let from = giver(&origin, &input);
+    let sent = agent
+        .send(thread_id.clone(), message_id, input, origin)
+        .await?;
+    if matches!(sent, Sent::Queued(_)) {
+        helper_threads(state)
+            .follow_if_helper_works(thread_id, before, from)
+            .await?;
+    }
+    Ok(sent)
+}
+
+fn new_message_id() -> MessageId {
+    MessageId::new(Uuid::new_v4().to_string())
+}
+
+fn giver(origin: &MessageOrigin, input: &[MessageInput]) -> WorkGiver {
+    match origin {
+        MessageOrigin::Thread { thread_id, .. } => WorkGiver::Agent {
+            thread_id: thread_id.clone(),
+            asked: input_text(input),
+        },
+        _ => WorkGiver::User,
+    }
 }
 
 fn sent_reply(sent: Sent) -> Response {
@@ -75,12 +124,17 @@ pub(super) async fn message_action(
 ) -> Result<Response, ApiError> {
     let (thread_id, message_id) = path(ids)?;
     let agent = state.agent(&thread_id).await?;
+    let before = helper_threads(&state).last_seq(&thread_id).await?;
+    let target = thread_id.clone();
     let message = match action {
-        MessageAction::Steer => agent.steer(thread_id, message_id).await,
-        MessageAction::Remove => agent.remove(thread_id, message_id).await,
-        MessageAction::Retry => agent.retry(thread_id, message_id).await,
-        MessageAction::Discard => agent.discard(thread_id, message_id).await,
+        MessageAction::Steer => agent.steer(target, message_id).await,
+        MessageAction::Remove => agent.remove(target, message_id).await,
+        MessageAction::Retry => agent.retry(target, message_id).await,
+        MessageAction::Discard => agent.discard(target, message_id).await,
     }?;
+    helper_threads(&state)
+        .follow_if_helper_works(&thread_id, before, WorkGiver::User)
+        .await?;
     Ok(json_reply(StatusCode::OK, &message))
 }
 
@@ -92,6 +146,9 @@ pub(super) async fn stop(
     let thread_id = path(id)?;
     let target_thread = state.provider_thread(&thread_id).await?;
     actor.authorize_target_thread(&target_thread)?;
+    let _stopping = state.chat_stops.begin(&thread_id);
+    helper_threads(&state).stop_helpers_of(&thread_id).await?;
+    cancel_continue_of_helper(&state, &thread_id).await?;
     state
         .agent_of(target_thread.thread.provider)?
         .stop(thread_id.clone())
@@ -104,10 +161,14 @@ pub(super) async fn resume(
     id: ThreadPath,
 ) -> Result<Response, ApiError> {
     let thread_id = path(id)?;
+    let before = helper_threads(&state).last_seq(&thread_id).await?;
     state
         .agent(&thread_id)
         .await?
         .resume(thread_id.clone())
+        .await?;
+    helper_threads(&state)
+        .follow_if_helper_works(&thread_id, before, WorkGiver::User)
         .await?;
     details(&state, thread_id, None).await
 }
@@ -160,6 +221,7 @@ pub(super) async fn put_settings(
     let settings: ThreadSettings = read_json(body).await?;
     validate_if_crew_thread(&state, &thread_id, &settings).await?;
     refuse_changes_from_side_chat(&state, &thread_id, &settings).await?;
+    refuse_changes_from_reader(&state, &thread_id, &settings).await?;
     let agent = state.agent(&thread_id).await?;
     agent.set_settings(thread_id.clone(), settings).await?;
     details(&state, thread_id, None).await
@@ -235,12 +297,23 @@ pub(super) async fn answer(
     body: Body,
 ) -> Result<Response, ApiError> {
     let question_id = path(id)?;
-    let (provider, access_limit) = actor
+    let giving = ChatGivingWork::by_agent(&state, &actor)?;
+    let QuestionToAnswer {
+        thread_id,
+        provider,
+        access_limit,
+    } = actor
         .authorize_question_answer(&state, &question_id)
         .await?;
     let agent = state.agent_of(provider)?;
     let AnswerQuestion { answers } = read_json(body).await?;
+    let helpers = helper_threads(&state);
+    let before = helpers.last_seq(&thread_id).await?;
     let outcome = agent.answer(question_id, answers, access_limit).await?;
+    helpers
+        .follow_if_helper_works(&thread_id, before, WorkGiver::User)
+        .await?;
+    take_back_if_stopped(&state, giving, &thread_id).await?;
     Ok(json_reply(StatusCode::OK, &outcome))
 }
 

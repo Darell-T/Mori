@@ -209,6 +209,7 @@ impl RealRig {
             store.clone(),
             usage.clone(),
             providers.clone(),
+            worktrees.clone(),
             stops,
         )
         .await
@@ -223,6 +224,7 @@ impl RealRig {
             worktrees: worktrees.clone(),
             crew_tools: crew_tools.clone(),
             crew_runs: crew_runs.clone(),
+            chat_stops: kratos_engine::server::ChatStops::default(),
         };
         let (shutdown, stopped) = oneshot::channel();
         let serving = tokio::spawn(server::serve(listener, state, async {

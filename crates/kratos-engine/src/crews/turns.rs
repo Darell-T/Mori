@@ -211,10 +211,9 @@ async fn handle_lifecycle_event(
         | ThreadEventBody::QuestionAnswered { .. }
         | ThreadEventBody::QuestionClosed { .. }
         | ThreadEventBody::ThreadRestored
-        | ThreadEventBody::WorkProven { .. }
-        | ThreadEventBody::ReviewChanged { .. }
-        | ThreadEventBody::ReviewChoiceChanged { .. }
-        | ThreadEventBody::AdvisorChanged { .. }
+        | ThreadEventBody::SettingsChanged { .. }
+        | ThreadEventBody::ProviderError { .. }
+        | ThreadEventBody::ProviderSession { .. }
         | ThreadEventBody::ContextCompacted { .. }
         | ThreadEventBody::CompactFailed { .. }
         | ThreadEventBody::HelperStarted { .. }
@@ -222,9 +221,10 @@ async fn handle_lifecycle_event(
         | ThreadEventBody::HelperMessaged { .. }
         | ThreadEventBody::HelperStep { .. }
         | ThreadEventBody::HelperEnded { .. }
-        | ThreadEventBody::SettingsChanged { .. }
-        | ThreadEventBody::ProviderError { .. }
-        | ThreadEventBody::ProviderSession { .. }
+        | ThreadEventBody::WorkProven { .. }
+        | ThreadEventBody::ReviewChanged { .. }
+        | ThreadEventBody::ReviewChoiceChanged { .. }
+        | ThreadEventBody::AdvisorChanged { .. }
         | ThreadEventBody::CrewApprovalRequested { .. }
         | ThreadEventBody::CrewApprovalResolved { .. }
         | ThreadEventBody::CrewQuestionAsked { .. }

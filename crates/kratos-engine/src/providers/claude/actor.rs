@@ -237,7 +237,7 @@ impl Actor {
                     self.release_updater_when_idle().await;
                 }
                 Some(event) = self.incoming.recv() => self.on_event(event).await,
-                _ = idle_check.tick() => self.close_sessions_idle_for(self.settings.idle_close),
+                _ = idle_check.tick() => self.close_sessions_idle_for(self.settings.idle_close).await,
             }
         }
     }
@@ -605,7 +605,9 @@ mod tests {
             .unwrap();
 
         let (archive_reply, mut archived) = oneshot::channel();
-        env.actor.close_archived(&env.thread_id, archive_reply);
+        env.actor
+            .close_archived(&env.thread_id, archive_reply)
+            .await;
         let opened = env.actor.completions.recv().await.unwrap();
 
         assert!(
@@ -677,14 +679,14 @@ mod tests {
             .and_then(ThreadState::running_turn_mut)
         {
             turn.changes.record(&kratos_protocol::AgentItem::Command {
-                purpose: Default::default(),
-                tests: None,
                 id: "cmd-1".into(),
                 command: "echo hi".into(),
+                purpose: kratos_protocol::CommandPurpose::Run,
                 cwd: None,
                 status: kratos_protocol::ItemStatus::Completed,
                 output: kratos_protocol::CappedText::new("", 0),
                 exit_code: Some(0),
+                tests: None,
             });
         }
 

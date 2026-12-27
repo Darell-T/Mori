@@ -1,6 +1,7 @@
 #[cfg(windows)]
 use std::io::Write;
 use std::io::{BufRead, BufReader, Read};
+use std::net::TcpStream;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -367,6 +368,12 @@ impl RunningEngine {
         Client::new(&format!("http://127.0.0.1:{}", self.port))
             .unwrap()
             .with_token_from(&self.home)
+    }
+
+    pub fn connect(&self) -> TcpStream {
+        let stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        stream
     }
 
     pub fn agent_key(&self, thread_id: &ThreadId) -> String {

@@ -138,6 +138,7 @@ pub(super) struct AttachedThread {
     pub context: ContextWatch,
     pub steering: HashSet<MessageId>,
     pub file_items: HashMap<String, Vec<FileChange>>,
+    pub helpers: super::helpers::Helpers,
 }
 
 impl AttachedThread {
@@ -159,6 +160,7 @@ impl AttachedThread {
             context,
             steering: HashSet::new(),
             file_items: HashMap::new(),
+            helpers: super::helpers::Helpers::default(),
         }
     }
 

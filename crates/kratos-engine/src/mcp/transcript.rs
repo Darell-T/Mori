@@ -1,10 +1,12 @@
 use kratos_protocol::{
-    AgentItem, CappedText, MessageInput, MessageOrigin, PauseReason, ThreadEventBody, TurnOutcome,
+    AgentItem, CappedText, MessageOrigin, PauseReason, ThreadEventBody, TurnOutcome,
 };
+
+use crate::handoff::input_text;
 
 pub(crate) const MAX_TRANSCRIPT_BYTES: usize = 16 * 1024;
 
-pub(super) fn line(event: &ThreadEventBody) -> Option<String> {
+pub(crate) fn line(event: &ThreadEventBody) -> Option<String> {
     match event {
         ThreadEventBody::UserMessage { text } => Some(format!("user: {text}")),
         ThreadEventBody::MessageQueued { input, origin, .. } => {
@@ -16,6 +18,7 @@ pub(super) fn line(event: &ThreadEventBody) -> Option<String> {
         }
         ThreadEventBody::ThreadPaused { reason } => Some(format!("paused: {}", pause_text(reason))),
         ThreadEventBody::ThreadArchived => Some("archived".to_owned()),
+        ThreadEventBody::ThreadRestored => Some("restored".to_owned()),
         ThreadEventBody::HandedOff { from, to, .. } => {
             Some(format!("moved from {} to {}", from.as_str(), to.as_str()))
         }
@@ -69,10 +72,11 @@ fn waiting_line(event: &ThreadEventBody) -> Option<String> {
         | ThreadEventBody::ThreadResumed
         | ThreadEventBody::ThreadArchived
         | ThreadEventBody::ThreadRestored
-        | ThreadEventBody::WorkProven { .. }
-        | ThreadEventBody::ReviewChanged { .. }
-        | ThreadEventBody::ReviewChoiceChanged { .. }
-        | ThreadEventBody::AdvisorChanged { .. }
+        | ThreadEventBody::SettingsChanged { .. }
+        | ThreadEventBody::ProviderError { .. }
+        | ThreadEventBody::ContinuationChanged { .. }
+        | ThreadEventBody::ProviderSession { .. }
+        | ThreadEventBody::HandedOff { .. }
         | ThreadEventBody::ContextCompacted { .. }
         | ThreadEventBody::CompactFailed { .. }
         | ThreadEventBody::HelperStarted { .. }
@@ -80,11 +84,10 @@ fn waiting_line(event: &ThreadEventBody) -> Option<String> {
         | ThreadEventBody::HelperMessaged { .. }
         | ThreadEventBody::HelperStep { .. }
         | ThreadEventBody::HelperEnded { .. }
-        | ThreadEventBody::SettingsChanged { .. }
-        | ThreadEventBody::ProviderError { .. }
-        | ThreadEventBody::ContinuationChanged { .. }
-        | ThreadEventBody::ProviderSession { .. }
-        | ThreadEventBody::HandedOff { .. }
+        | ThreadEventBody::WorkProven { .. }
+        | ThreadEventBody::ReviewChanged { .. }
+        | ThreadEventBody::ReviewChoiceChanged { .. }
+        | ThreadEventBody::AdvisorChanged { .. }
         | ThreadEventBody::CrewApprovalResolved { .. }
         | ThreadEventBody::CrewQuestionResolved { .. } => None,
     }
@@ -116,8 +119,14 @@ fn writer(origin: &MessageOrigin) -> String {
     match origin {
         MessageOrigin::Thread { thread_id, .. } => format!("thread {}", thread_id.as_str()),
         MessageOrigin::Handoff { from } => format!("Kratos handoff from {}", from.as_str()),
+        MessageOrigin::SideChat { parent } => {
+            format!("the user, in a side chat about thread {parent}")
+        }
+        MessageOrigin::HelperReport { helper } => format!("Kratos, with news of helper {helper}"),
+        MessageOrigin::FinishedPlan => "Kratos, starting the finished plan".to_owned(),
+        MessageOrigin::Compact => "the user, asking to compact the chat".to_owned(),
+        MessageOrigin::Review { .. } | MessageOrigin::Advisor { .. } => "Kratos".to_owned(),
         MessageOrigin::User | MessageOrigin::Continuation { .. } => "user".to_owned(),
-        _ => "Kratos".to_owned(),
     }
 }
 
@@ -138,18 +147,6 @@ fn item_line(item: &AgentItem) -> Option<String> {
         }
         AgentItem::Other { .. } => None,
     }
-}
-
-fn input_text(input: &[MessageInput]) -> String {
-    let parts: Vec<String> = input
-        .iter()
-        .map(|part| match part {
-            MessageInput::Text { text } => text.as_str().to_owned(),
-            MessageInput::Image { path } => format!("[image {}]", path.as_str()),
-            MessageInput::File { path } => format!("[file {}]", path.as_str()),
-        })
-        .collect();
-    parts.join(" ")
 }
 
 fn outcome_text(outcome: &TurnOutcome) -> String {
@@ -227,9 +224,9 @@ mod tests {
             slot_id: slot_id.clone(),
             thread_id: thread_id.clone(),
             approval: Box::new(kratos_protocol::Approval {
-                item_id: None,
                 id: kratos_protocol::ApprovalId::new("a-1".to_owned()),
                 turn_id: TurnId::new("turn".to_owned()),
+                item_id: None,
                 request: kratos_protocol::ApprovalRequest::Permissions {
                     reason: None,
                     access: kratos_protocol::ExtraAccess::default(),
@@ -247,11 +244,11 @@ mod tests {
             slot_id,
             thread_id,
             question: Box::new(kratos_protocol::Question {
-                asked_in: Default::default(),
                 id: kratos_protocol::QuestionId::new("q-1".to_owned()),
                 turn_id: TurnId::new("turn".to_owned()),
                 items: Vec::new(),
                 blocking: true,
+                asked_in: kratos_protocol::AskedIn::Request,
             }),
         };
         assert_eq!(

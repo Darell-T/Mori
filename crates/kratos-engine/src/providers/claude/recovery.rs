@@ -138,7 +138,12 @@ impl Actor {
             return;
         };
         let closed_by_kratos = close_reason.is_some();
-        let OpenSession { progress, work, .. } = *open;
+        let OpenSession {
+            progress,
+            work,
+            helpers,
+            ..
+        } = *open;
         let EndedWork {
             in_flight,
             turn,
@@ -151,6 +156,8 @@ impl Actor {
                 .restarts
                 .failed(Instant::now(), self.settings.restart_wait, reason.clone());
         }
+        self.stop_helpers_of_closed_session(thread_id, &helpers)
+            .await;
         self.settle_exit(
             thread_id,
             in_flight,
@@ -370,9 +377,9 @@ mod tests {
         hub.write(thread_id.clone(), move |write| {
             write.start_turn(turn_id.clone(), TurnOrigin::Messages)?;
             write.request_approval(Approval {
-                item_id: None,
                 id: expected_id,
                 turn_id: turn_id.clone(),
+                item_id: None,
                 request: ApprovalRequest::Permissions {
                     reason: Some("test".into()),
                     access: ExtraAccess::default(),

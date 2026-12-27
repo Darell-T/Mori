@@ -242,6 +242,7 @@ impl TestRig {
             store.clone(),
             usage.clone(),
             providers.clone(),
+            worktrees.clone(),
             stops,
         )
         .await
@@ -257,6 +258,7 @@ impl TestRig {
             worktrees,
             crew_tools,
             crew_runs: crew_runs.clone(),
+            chat_stops: kratos_engine::server::ChatStops::default(),
         };
         let (shutdown, stopped) = oneshot::channel();
         let serving = tokio::spawn(server::serve(listener, state, async {
