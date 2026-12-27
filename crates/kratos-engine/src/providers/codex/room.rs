@@ -3,17 +3,17 @@ use std::time::{Duration, Instant};
 
 use kratos_codex_client::{Codex, methods, types};
 use kratos_protocol::ThreadId;
-use serde_json::json;
 
 use super::ProviderError;
 use super::actor::{Actor, DeferrableCommand, Reply, ServerDone};
 use super::approvals::WaitingRequests;
-use super::connection::{connect_ready, launch};
+use super::connection::launch;
 use super::profiles::CrewSandboxAccess;
 use super::servers::{
     CloseReason, MAX_SERVERS, OutstandingRequest, RunningServer, ServerKey, ServerState,
     TerminalCheck,
 };
+use super::spare::{self, SpareServer};
 use super::threads::ThreadLink;
 
 pub(super) fn backoff_error(wait: Duration) -> ProviderError {
@@ -74,14 +74,32 @@ impl Actor {
             ServerKey::Account => None,
         };
         let launch = launch(&self.settings, crew_access.as_ref());
+        let spare = match key {
+            ServerKey::Thread(_) if crew_access.is_none() => self.spare.take(),
+            ServerKey::Thread(_) | ServerKey::Account => None,
+        };
         self.spawn(key, async move {
-            let capabilities = serde_json::from_value(json!({ "experimentalApi": true }))
-                .expect("the capabilities match the generated type");
-            ServerDone::Connected {
-                result: connect_ready(launch, capabilities).await,
-            }
-            .into()
+            let result = match spare {
+                Some(spare) => spare.started_or(launch).await,
+                None => spare::start(launch).await,
+            };
+            ServerDone::Connected { result }.into()
         });
+    }
+
+    pub(super) async fn get_ready(&mut self, chat: Option<ThreadId>) {
+        let has_room = self.servers.live() < MAX_SERVERS;
+        match (chat, &mut self.spare) {
+            (None, Some(spare)) => spare.keep(),
+            (None, None) if has_room => {
+                self.spare = Some(SpareServer::start(launch(&self.settings, None)));
+            }
+            (Some(thread_id), _) if has_room => {
+                self.reconcile.push(thread_id);
+                self.reconcile_waiting().await;
+            }
+            (None, None) | (Some(_), _) => {}
+        }
     }
 
     fn wait_for_room(&mut self, key: &ServerKey) {
@@ -211,6 +229,9 @@ impl Actor {
     }
 
     pub(super) fn retire_idle(&mut self, now: Instant) {
+        if let Some(spare) = self.spare.take_if(|spare| spare.is_unused(now)) {
+            tokio::spawn(spare.close());
+        }
         self.make_room_if_waited_for();
         self.servers.recheck_busy_unused(now);
         for key in self.servers.up_by_age() {

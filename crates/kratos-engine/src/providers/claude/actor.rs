@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use kratos_claude_client::{
@@ -10,6 +11,7 @@ use kratos_store::{StoreError, ThreadWrite};
 use tokio::sync::{mpsc, oneshot};
 
 use super::recovery::Settling;
+use super::release::SupportCheck;
 use super::session::fail_all;
 use super::threads::{SessionConfig, StopId, ThreadState, Waiter};
 use super::{ClaudeSettings, ProviderError};
@@ -171,6 +173,7 @@ pub(crate) struct Actor {
     pub(super) store: StoreThread,
     pub(super) usage: UsageTracker,
     pub(super) signed_in: Option<String>,
+    pub(super) support: Arc<SupportCheck>,
     pub(super) usage_probe: Vec<Reply<()>>,
     pub(super) limit_stops: mpsc::UnboundedSender<LimitStop>,
     pub(super) threads: HashMap<ThreadId, ThreadState>,
@@ -198,6 +201,7 @@ impl Actor {
             store,
             usage,
             signed_in: None,
+            support: Arc::default(),
             usage_probe: Vec::new(),
             limit_stops,
             threads: HashMap::new(),

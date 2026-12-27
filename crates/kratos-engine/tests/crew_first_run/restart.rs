@@ -726,7 +726,7 @@ async fn resume_waits_for_a_missing_provider_instead_of_ending_the_crew() {
         crew_with_builder(&rig, pass_command(), Permission::FullAccess).await;
     let rig = rig.crash_and_reopen(&run_task).await;
     let mut without_claude = rig.ctx.clone();
-    without_claude.providers.claude = Err("Claude is not installed".to_owned());
+    without_claude.providers.claude = Err("Claude is not installed".to_owned()).into();
     let refused = CrewRuns::new(without_claude).resume(run_id.clone()).await;
     assert!(
         matches!(refused, Err(CrewRunnerError::Unavailable(_))),

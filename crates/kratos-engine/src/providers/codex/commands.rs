@@ -105,6 +105,10 @@ impl Actor {
         match command {
             Command::Common(common) => handle_common(self, common).await,
             Command::Deferrable(command) => self.on_deferrable(command).await,
+            Command::GetReady { chat, reply } => {
+                self.get_ready(chat).await;
+                let _ = reply.send(Ok(()));
+            }
             Command::Shutdown { .. } => {}
         }
     }
@@ -124,6 +128,7 @@ impl Actor {
                 reply,
             } => self.run_command(thread_id, command, timeout, reply).await,
             DeferrableCommand::RefreshUsage { reply } => self.refresh_usage(reply),
+            DeferrableCommand::Models { reply } => self.models(reply),
         }
     }
 

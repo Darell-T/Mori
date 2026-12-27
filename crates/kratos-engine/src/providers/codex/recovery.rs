@@ -81,6 +81,7 @@ impl Actor {
             store,
             usage,
             servers: Default::default(),
+            spare: None,
             frames,
             frame_sender,
             windows: HashMap::new(),

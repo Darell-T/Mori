@@ -1,4 +1,5 @@
 mod connection;
+mod context;
 mod launch;
 mod locate;
 mod protocol;
@@ -9,6 +10,10 @@ mod usage;
 pub use connection::{
     Claude, ConnectError, Control, Exit, ExitCause, Incoming, IncomingControl, MAX_LINE_BYTES,
     RequestError, connect,
+};
+pub use context::{
+    CompactBoundary, CompactProgress, CompactTrigger, ContextAgent, ContextCategory, ContextRead,
+    ContextSkills, ContextTool, MemoryFile,
 };
 pub use launch::{BuiltInTools, Launch, McpConfig, PermissionMode, SettingSource};
 pub use locate::{LocateError, locate_claude};

@@ -412,8 +412,7 @@ async fn a_line_kratos_cannot_read_ends_the_turn_instead_of_leaving_claude_waiti
         .await;
         let launch = harness.begin(A, 1).await;
 
-        harness.emit(&launch, line).await;
-        harness.wait_ended(&launch).await;
+        harness.emit_until_claude_is_closed(&launch, line).await;
 
         let ended = harness
             .wait_for(|event| matches!(event, ThreadEventBody::TurnCompleted { .. }))

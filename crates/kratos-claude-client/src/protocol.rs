@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::context::CompactProgress;
 use crate::usage::{ApiRetry, RateLimitStatus, RateLimitType, TurnContext};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -36,6 +37,8 @@ pub struct Model {
     pub display_name: String,
     pub description: String,
     pub resolved_model: Option<String>,
+    #[serde(default)]
+    pub supported_effort_levels: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -246,6 +249,7 @@ pub enum StreamMessage {
     RateLimit(RateLimitEvent),
     ApiRetry(ApiRetry),
     Background(Background),
+    Compact(CompactProgress),
     Unrecognized { kind: String, raw: Value },
 }
 
@@ -285,6 +289,9 @@ impl StreamMessage {
         }
         if let Some(background) = Background::of(&raw) {
             return Ok(Self::Background(background));
+        }
+        if let Some(progress) = CompactProgress::of(&raw) {
+            return Ok(Self::Compact(progress));
         }
         if raw["subtype"] != "init" {
             return Ok(Self::Unrecognized {

@@ -1,10 +1,12 @@
 use kratos_claude_client::{Control, TurnResult};
 use kratos_protocol::{
-    Message, MessageId, MessageStatus, Provider, ThreadId, ThreadSettings, TurnId, TurnOrigin,
+    Message, MessageId, MessageOrigin, MessageStatus, Provider, ThreadId, ThreadSettings, TurnId,
+    TurnOrigin,
 };
 use kratos_store::{StoreError, ThreadWrite};
 
 use super::actor::{Actor, Reply, TurnDone};
+use super::context::Compacting;
 use super::ends::{Stop, TurnEnd, end_turn};
 use super::threads::{
     InFlight, JoinedTurn, ProcessProgress, SessionConfig, StopAtTurnEnd, StopId, ThreadState,
@@ -100,6 +102,9 @@ impl Actor {
         };
         let claude = open.claude.clone();
         let native = wire::native_id(&message.id).to_string();
+        if message.origin == MessageOrigin::Compact {
+            open.work.compacting = Compacting::asked();
+        }
         open.work.send(InFlight {
             message_id: message.id.clone(),
             native: native.clone(),
@@ -202,6 +207,9 @@ impl Actor {
         if !ids.is_empty() {
             let delivered = thread.messages_named(ids);
             return (!delivered.is_empty()).then_some(delivered);
+        }
+        if let Some(asked) = thread.compact_message().filter(|_| !thread.runs_own_turn()) {
+            return Some(vec![asked]);
         }
         if thread.awaits_background_turn() {
             self.start_background_turn(thread_id).await;

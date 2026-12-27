@@ -2,6 +2,7 @@ mod account;
 mod actor;
 mod background;
 mod commands;
+mod context;
 mod ends;
 mod hooks;
 mod incoming;
@@ -25,7 +26,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use kratos_protocol::{CliRelease, Message, MessageId, SlashCommand, ThreadId};
+use kratos_protocol::{
+    CliRelease, ContextReport, Message, MessageId, OfferedModel, SlashCommand, ThreadId,
+};
 use kratos_store::StoreError;
 use tokio::sync::mpsc;
 
@@ -61,6 +64,7 @@ const QUEUED_COMMANDS: usize = 64;
 pub struct ClaudeProvider {
     commands: CommandClient<actor::Command>,
     release: Arc<release::Release>,
+    settings: ClaudeSettings,
 }
 
 pub async fn start(
@@ -77,11 +81,12 @@ pub async fn start(
         feed: settings.release_feed.clone(),
         updating: std::sync::Mutex::default(),
     });
-    let actor = actor::Actor::recover(settings, hub, store, usage, limit_stops).await?;
+    let actor = actor::Actor::recover(settings.clone(), hub, store, usage, limit_stops).await?;
     tokio::spawn(actor.run(inbox));
     Ok(ClaudeProvider {
         commands: CommandClient::new(commands),
         release,
+        settings,
     })
 }
 
@@ -109,6 +114,12 @@ impl ClaudeProvider {
                 waiter: Waiter::Usage(reply),
             })
             .await
+    }
+
+    pub async fn models(&self) -> Result<Vec<OfferedModel>, ProviderError> {
+        account::read_models(self.settings.clone())
+            .await
+            .map_err(ProviderError::Unavailable)
     }
 
     pub async fn refresh_account_usage(&self) -> Result<(), ProviderError> {
@@ -152,6 +163,15 @@ impl ClaudeProvider {
             .ask(|reply| actor::Command::WhenOpen {
                 thread_id,
                 waiter: Waiter::Commands(reply),
+            })
+            .await
+    }
+
+    pub async fn context(&self, thread_id: ThreadId) -> Result<ContextReport, ProviderError> {
+        self.commands
+            .ask(|reply| actor::Command::WhenOpen {
+                thread_id,
+                waiter: Waiter::Context(reply),
             })
             .await
     }

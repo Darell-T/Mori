@@ -123,11 +123,11 @@ impl Harness {
             kratos_home: home.clone(),
             store: store.clone(),
             hub: hub.clone(),
-            providers: kratos_engine::providers::Providers {
-                codex: Ok(provider.clone()),
-                claude: Err("this suite runs no Claude".to_owned()),
-                antigravity: Err("Antigravity is not running in this test".to_owned()),
-            },
+            providers: kratos_engine::providers::Providers::new(
+                Ok(provider.clone()),
+                Err("this suite runs no Claude".to_owned()),
+                Err("Antigravity is not running in this test".to_owned()),
+            ),
             worktrees: std::sync::Arc::new(
                 kratos_engine::worktrees::Worktrees::open(&home, "gh".into()).unwrap(),
             ),

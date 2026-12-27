@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -13,7 +14,7 @@ use super::threads::{
     NativeSession, OpenSession, OpeningSession, Session, SessionConfig, Start, TakenProcess,
     TakenSession, ThreadState, Waiter,
 };
-use super::{ClaudeSettings, ProviderError, hooks, permissions, release, wire};
+use super::{ClaudeSettings, ProviderError, hooks, permissions, wire};
 
 use crate::crews::{ThreadKind, builder_build_dir, thread_kind};
 
@@ -102,8 +103,9 @@ impl Actor {
         let program = self.settings.program.clone();
         let env_set = self.settings.env_set.clone();
         let done = self.done.clone();
+        let support = self.support.clone();
         tokio::spawn(async move {
-            let result = match release::supported(&program, &env_set).await {
+            let result = match support.supported(&program, &env_set).await {
                 Err(why) => Err(why),
                 Ok(()) => connect(
                     launch,
@@ -177,6 +179,7 @@ impl Actor {
     fn serve(&self, thread_id: &ThreadId, waiter: Waiter) {
         match waiter {
             Waiter::Usage(reply) => self.read_usage(thread_id, Some(reply)),
+            Waiter::Context(reply) => self.read_context(thread_id, reply),
             Waiter::Commands(reply) => {
                 let open = self.threads.get(thread_id).and_then(|thread| thread.open());
                 let _ = reply.send(match open {
@@ -466,6 +469,35 @@ pub(super) fn fail_all(waiters: Vec<Waiter>, why: &str) {
     }
 }
 
+const COMPACT_WINDOW_VAR: &str = "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
+
+fn chat_environment(
+    settings: &ClaudeSettings,
+    kind: &ThreadKind,
+    config: &SessionConfig,
+) -> impl Iterator<Item = (OsString, OsString)> {
+    let build_folder = match kind {
+        ThreadKind::Crew(member) if member.role == CrewRole::Builder => Some(builder_build_dir(
+            settings.protected.kratos_home(),
+            &member.run_id,
+            &member.slot_id,
+        )),
+        ThreadKind::Crew(_) | ThreadKind::Normal => None,
+    };
+    let compact_window = config
+        .compacts_within
+        .map(|limit| limit.get().to_string().into());
+    [
+        (
+            "CARGO_TARGET_DIR",
+            build_folder.map(PathBuf::into_os_string),
+        ),
+        (COMPACT_WINDOW_VAR, compact_window),
+    ]
+    .into_iter()
+    .filter_map(|(name, value)| Some((name.into(), value?)))
+}
+
 fn launch(
     settings: &ClaudeSettings,
     thread_id: &ThreadId,
@@ -502,19 +534,9 @@ fn launch(
         ThreadKind::Crew(_) => BuiltInTools::Only(CREW_TOOLS.map(str::to_owned).to_vec()),
     };
     launch.disallowed_tools = DISALLOWED_TOOLS.map(str::to_owned).to_vec();
-    if let ThreadKind::Crew(member) = &thread.kind
-        && member.role == CrewRole::Builder
-    {
-        let target = builder_build_dir(
-            settings.protected.kratos_home(),
-            &member.run_id,
-            &member.slot_id,
-        );
-        launch.env_set.push((
-            std::ffi::OsString::from("CARGO_TARGET_DIR"),
-            target.into_os_string(),
-        ));
-    }
+    launch
+        .env_set
+        .extend(chat_environment(settings, &thread.kind, config));
     launch.control_timeout = settings.control_timeout;
     launch.max_line_bytes = settings.max_line_bytes;
     Ok(launch)
@@ -556,6 +578,38 @@ mod tests {
             thread_id: ThreadId::new("t-1".to_owned()),
             created_at: Timestamp::try_from("2026-12-20T00:00:00.000Z".to_owned()).unwrap(),
         })
+    }
+
+    #[test]
+    fn a_chat_with_its_own_compact_mark_starts_claude_with_it() {
+        let root = tempfile::tempdir().unwrap();
+        let settings = test_settings(root.path().join("kratos"), root.path().join("claude"));
+        let thread_id = ThreadId::new("t-1".to_owned());
+        let window_of = |context_limit_tokens| {
+            let thread_settings = ThreadSettings {
+                context_limit_tokens,
+                ..ThreadSettings::default()
+            };
+            let config = SessionConfig::of(&thread_settings);
+            let mut state = ThreadState::new(
+                root.path().to_string_lossy().into_owned(),
+                thread_settings,
+                ThreadKind::Normal,
+                NativeSession::Unrecorded(wire::new_session(&thread_id, 0)),
+            );
+            launch(&settings, &thread_id, &mut state, &config)
+                .unwrap()
+                .env_set
+                .into_iter()
+                .find(|(name, _)| name == COMPACT_WINDOW_VAR)
+                .map(|(_, tokens)| tokens.into_string().unwrap())
+        };
+
+        assert_eq!(window_of(None), None);
+        assert_eq!(
+            window_of(kratos_protocol::ContextLimit::new(400_000)).as_deref(),
+            Some("400000")
+        );
     }
 
     #[test]

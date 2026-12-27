@@ -1,6 +1,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::SystemTime;
 
 use kratos_claude_client::{
     Latest, ReleaseError, UPDATE_LIMIT, Version, check_native, installed_version, latest_version,
@@ -13,6 +14,35 @@ use tokio::task::{AbortHandle, JoinHandle};
 use crate::providers::ProviderError;
 
 pub(super) const OLDEST: Version = Version::new(2, 1, 303);
+
+#[derive(Default)]
+pub(super) struct SupportCheck {
+    passed_for: Mutex<Option<SystemTime>>,
+}
+
+impl SupportCheck {
+    pub(super) async fn supported(
+        &self,
+        program: &Path,
+        env_set: &[(OsString, OsString)],
+    ) -> Result<(), String> {
+        let changed_at = std::fs::metadata(program)
+            .and_then(|file| file.modified())
+            .ok();
+        if changed_at.is_some() && *self.passed_for() == changed_at {
+            return Ok(());
+        }
+        supported(program, env_set).await?;
+        *self.passed_for() = changed_at;
+        Ok(())
+    }
+
+    fn passed_for(&self) -> MutexGuard<'_, Option<SystemTime>> {
+        self.passed_for
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+}
 
 pub(super) struct Release {
     pub program: PathBuf,
@@ -165,10 +195,7 @@ fn update_error(error: ReleaseError) -> ProviderError {
     }
 }
 
-pub(super) async fn supported(
-    program: &Path,
-    env_set: &[(OsString, OsString)],
-) -> Result<(), String> {
+async fn supported(program: &Path, env_set: &[(OsString, OsString)]) -> Result<(), String> {
     match installed_version(program, env_set).await {
         Ok(installed) if installed < OLDEST => Err(format!(
             "Claude Code {installed} is older than {OLDEST}, the oldest release Kratos runs. \

@@ -67,6 +67,18 @@ impl Profile {
             Profile::FullAccess => ":danger-full-access",
         }
     }
+
+    pub(super) fn can_switch_to(self, next: Profile) -> bool {
+        NpmCache::for_profile(self) == NpmCache::for_profile(next)
+            && self.is_sandboxed() == next.is_sandboxed()
+    }
+
+    fn is_sandboxed(self) -> bool {
+        match self {
+            Profile::Plan | Profile::AskMe | Profile::ApproveForMe => true,
+            Profile::FullAccess => false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

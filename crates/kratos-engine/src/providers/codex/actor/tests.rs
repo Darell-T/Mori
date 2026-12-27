@@ -1594,3 +1594,99 @@ async fn concurrent_stop_on_running_turn_sends_one_interrupt_and_wakes_both_wait
         "{stopped_two:?}"
     );
 }
+
+#[tokio::test]
+async fn stopping_while_attaching_cancels_a_queued_compact() {
+    let mut harness = Harness::start().await;
+    let attached = harness.attached_reply().await;
+    attached.apply(&mut harness.actor).await;
+
+    harness.actor.detach(&harness.thread_id, "idle").await;
+    queue::compact(&mut harness.actor, &harness.thread_id)
+        .await
+        .unwrap();
+    harness.actor.dispatch(&harness.thread_id).await;
+
+    let (reply, stopped) = oneshot::channel();
+    harness.actor.stop(&harness.thread_id, reply).await;
+    stopped.await.unwrap().unwrap();
+
+    let details = harness.details().await;
+    harness.close().await;
+    assert!(
+        details.queue.is_empty(),
+        "stopping while attaching left compact queued: {:?}",
+        details.queue
+    );
+}
+
+#[tokio::test]
+async fn compacting_after_detach_still_reports_size_before_compacting() {
+    let mut harness = Harness::start().await;
+    let attached = harness.attached_reply().await;
+    attached.apply(&mut harness.actor).await;
+
+    let turn_id = TurnId::new("t1".into());
+    let context = kratos_protocol::ContextUsage {
+        input_tokens: 200_000,
+        cached_input_tokens: 0,
+        output_tokens: 12_000,
+        reasoning_output_tokens: 0,
+        total_tokens: 212_000,
+        context_window: Some(258_000),
+    };
+    harness
+        .actor
+        .write(&harness.thread_id, move |write| {
+            write.start_turn(turn_id.clone(), kratos_protocol::TurnOrigin::Messages)?;
+            write.complete_turn(
+                turn_id,
+                kratos_protocol::TurnOutcome::Completed,
+                kratos_protocol::TurnChanges::default(),
+                Some(context),
+            )
+        })
+        .await
+        .unwrap();
+
+    harness.actor.detach(&harness.thread_id, "idle").await;
+    let attached = harness.attached_reply().await;
+    attached.apply(&mut harness.actor).await;
+
+    harness
+        .actor
+        .compacting_began(&harness.thread_id, "turn-compact".into());
+    harness
+        .actor
+        .threads
+        .get_mut(&harness.thread_id)
+        .unwrap()
+        .attached_mut()
+        .unwrap()
+        .context
+        .reported(54_000);
+    harness.actor.compacting_finished(&harness.thread_id).await;
+
+    let thread_id = harness.thread_id.clone();
+    let events = harness
+        .actor
+        .store
+        .call(move |store| {
+            store.events_after(&thread_id, kratos_protocol::Seq::BEFORE_FIRST, 65_536)
+        })
+        .await
+        .unwrap();
+    harness.close().await;
+    let size = events.iter().rev().find_map(|event| match &event.event {
+        kratos_protocol::ThreadEventBody::ContextCompacted { compaction } => Some(compaction.size),
+        _ => None,
+    });
+    assert_eq!(
+        size,
+        Some(kratos_protocol::CompactedSize::BeforeAndAfter {
+            before_tokens: 212_000,
+            after_tokens: 54_000,
+        }),
+        "compacting after detach lost before_tokens (and after_tokens)"
+    );
+}

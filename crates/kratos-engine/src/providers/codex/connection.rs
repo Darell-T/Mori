@@ -11,6 +11,7 @@ use tokio::sync::mpsc;
 
 use super::actor::{Actor, DeferrableCommand, Done, Frame, Opened, Reply, ServerDone};
 use super::approvals::WaitingRequests;
+use super::compact::ContextWatch;
 use super::profiles::{CrewSandboxAccess, NpmCache, Profile, launch_arguments};
 use super::recovery::{self, EndReason, Unfinished};
 use super::servers::{CloseReason, RunningServer, ServerKey, ServerState, Slot};
@@ -82,7 +83,10 @@ fn thread_config(
 ) -> serde_json::Map<String, serde_json::Value> {
     let mut config = serde_json::Map::new();
     if let Some(tokens) = context_limit {
-        config.insert("model_context_window".to_owned(), json!(tokens.get()));
+        config.insert(
+            "model_auto_compact_token_limit".to_owned(),
+            json!(tokens.get()),
+        );
     }
     let mut servers = serde_json::Map::new();
     if kind.is_crew() {
@@ -262,9 +266,9 @@ impl Actor {
         let key = ServerKey::Thread(thread_id.clone());
         let thread = self.threads.get(thread_id).expect("loaded above");
         let effective = thread.settings.limited_by(limit);
-        let desired_npm_cache = NpmCache::for_profile(Profile::for_settings(&effective));
+        let profile = Profile::for_settings(&effective);
         let (codex, reload, access) =
-            match self.begin_attach(&key, thread_id, &effective, desired_npm_cache)? {
+            match self.begin_attach(&key, thread_id, &effective, profile)? {
                 AttachTarget::Ready(native_id) => return Ok(Some(native_id)),
                 AttachTarget::Wait => return Ok(None),
                 AttachTarget::Open {
@@ -283,14 +287,13 @@ impl Actor {
             .native_id;
         let thread = self.threads.get_mut(thread_id).expect("loaded above");
         thread.link = ThreadLink::attaching();
-        let profile = Profile::for_settings(&effective).id().to_owned();
         let context_limit = effective.context_limit_tokens;
         let codex_home = self.settings.codex_home_dir();
         let config = thread_config(
             context_limit,
             self.settings.mcp.as_ref(),
             thread_id,
-            desired_npm_cache,
+            NpmCache::for_profile(profile),
             &thread.kind,
             codex_home.as_deref(),
             self.settings.protected.kratos_home(),
@@ -309,14 +312,22 @@ impl Actor {
                     };
                     codex.request::<methods::ThreadUnsubscribe>(&params).await?;
                 }
-                open_thread(&codex, native_id, folder, model, profile, config).await
+                open_thread(
+                    &codex,
+                    native_id,
+                    folder,
+                    model,
+                    profile.id().to_owned(),
+                    config,
+                )
+                .await
             }
             .await;
             Done::Attached {
                 thread_id,
                 context_limit,
                 access,
-                npm_cache: desired_npm_cache,
+                profile,
                 result,
             }
         });
@@ -328,7 +339,7 @@ impl Actor {
         key: &ServerKey,
         thread_id: &ThreadId,
         effective: &kratos_protocol::ThreadSettings,
-        desired_npm_cache: NpmCache,
+        profile: Profile,
     ) -> Result<AttachTarget, ProviderError> {
         if self.servers.get(key).is_some_and(|slot| {
             matches!(
@@ -341,7 +352,7 @@ impl Actor {
             return Ok(AttachTarget::Wait);
         }
         let thread = self.threads.get(thread_id).expect("loaded above");
-        let (reload, access) = match attach_action(thread, effective, desired_npm_cache) {
+        let (reload, access) = match attach_action(thread, effective, profile) {
             AttachAction::Ready(native_id) => return Ok(AttachTarget::Ready(native_id)),
             AttachAction::Wait => return Ok(AttachTarget::Wait),
             AttachAction::Open { reload, access } => (reload, access),
@@ -361,9 +372,15 @@ impl Actor {
         thread_id: ThreadId,
         context_limit: Option<ContextLimit>,
         access: kratos_protocol::AccessLimit,
-        npm_cache: NpmCache,
+        profile: Profile,
         result: Result<Opened, RequestError>,
     ) {
+        let lookup = thread_id.clone();
+        let last_tokens = self
+            .store
+            .call(move |store| store.last_context_tokens(&lookup))
+            .await
+            .unwrap_or_default();
         let Some(thread) = self.threads.get_mut(&thread_id) else {
             return;
         };
@@ -380,7 +397,8 @@ impl Actor {
             opened.model.clone(),
             context_limit,
             access,
-            npm_cache,
+            profile,
+            ContextWatch::last_known(last_tokens),
         )));
         let recorded = if opened.is_new {
             let plan = self.plan.clone();
@@ -442,7 +460,6 @@ impl Actor {
         let context_limit = settings.context_limit_tokens;
         let access = settings.access();
         let profile = Profile::for_settings(&settings);
-        let npm_cache = NpmCache::for_profile(profile);
         let mut params: types::ThreadForkParams = wire::required(json!({
             "threadId": attached.native_id, "ephemeral": false, "excludeTurns": true,
             "deferGoalContinuation": true,
@@ -458,7 +475,7 @@ impl Actor {
             context_limit,
             self.settings.mcp.as_ref(),
             thread_id,
-            npm_cache,
+            NpmCache::for_profile(profile),
             &thread.kind,
             codex_home.as_deref(),
             self.settings.protected.kratos_home(),
@@ -489,7 +506,7 @@ impl Actor {
                 thread_id,
                 context_limit,
                 access,
-                npm_cache,
+                profile,
                 result,
             }
         });
@@ -600,6 +617,9 @@ impl Actor {
 
     pub(super) async fn close_all(&mut self) {
         let (closes, pending_starts) = self.take_servers_for_shutdown();
+        if let Some(spare) = self.spare.take() {
+            spare.close().await;
+        }
         futures_util::future::join_all(closes.into_iter().map(|codex| async move {
             codex.close().await;
         }))
@@ -792,12 +812,12 @@ fn needs_access_fork(
 fn attach_action(
     thread: &ThreadState,
     effective: &kratos_protocol::ThreadSettings,
-    desired_npm_cache: NpmCache,
+    profile: Profile,
 ) -> AttachAction {
     match &thread.link {
         ThreadLink::Attached(attached) => {
             let matches = attached.context_limit == effective.context_limit_tokens
-                && attached.npm_cache == desired_npm_cache;
+                && attached.opened_with.can_switch_to(profile);
             if attached.is_busy()
                 || needs_access_fork(thread, effective, attached.access)
                 || matches

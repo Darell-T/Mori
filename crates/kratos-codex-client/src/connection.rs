@@ -384,6 +384,10 @@ impl Codex {
         RequestError::Exited(exit)
     }
 
+    pub fn is_running(&self) -> bool {
+        self.shared.state().ended.is_none()
+    }
+
     pub async fn close(&self) {
         self.close_within(self.shared.close_timeout).await;
     }

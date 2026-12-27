@@ -93,6 +93,14 @@ pub(super) fn account_from_read(
     }
 }
 
+fn model_of(limit_id: &str) -> Option<&'static str> {
+    match limit_id {
+        "seven_day_opus" => Some("Opus"),
+        "seven_day_sonnet" => Some("Sonnet"),
+        _ => None,
+    }
+}
+
 fn bucket(
     limit_id: &str,
     primary: Option<UsageWindow>,
@@ -100,7 +108,7 @@ fn bucket(
 ) -> UsageBucket {
     UsageBucket {
         limit_id: limit_id.to_owned(),
-        name: None,
+        name: model_of(limit_id).map(str::to_owned),
         primary,
         secondary,
         reached: None,

@@ -1,11 +1,15 @@
 use std::time::{Duration, Instant};
 
 use kratos_claude_client::{Claude, PermissionMode, SessionId};
-use kratos_protocol::{MessageId, ReportFormat, SlashCommand, ThreadSettings, Timestamp, TurnId};
+use kratos_protocol::{
+    ContextLimit, ContextReport, MessageId, ReportFormat, SlashCommand, ThreadSettings, Timestamp,
+    TurnId,
+};
 use tokio::sync::oneshot;
 use tokio::task::AbortHandle;
 
 use super::actor::Reply;
+use super::context::Compacting;
 use super::requests::WaitingRequests;
 use crate::crews::ThreadKind;
 use crate::providers::changes::ChangesRecorder;
@@ -20,6 +24,7 @@ pub(super) struct SessionConfig {
     pub effort: Option<String>,
     pub mode: PermissionMode,
     pub report_format: Option<ReportFormat>,
+    pub compacts_within: Option<ContextLimit>,
 }
 
 impl SessionConfig {
@@ -36,6 +41,7 @@ impl SessionConfig {
                 PermissionMode::Default
             },
             report_format: settings.turn_report_format().cloned(),
+            compacts_within: settings.context_limit_tokens,
         }
     }
 }
@@ -75,6 +81,7 @@ impl NativeSession {
 pub(super) enum Waiter {
     Usage(Reply<()>),
     Commands(Reply<Vec<SlashCommand>>),
+    Context(Reply<ContextReport>),
 }
 
 impl Waiter {
@@ -86,6 +93,7 @@ impl Waiter {
         match self {
             Waiter::Usage(reply) => drop(reply.send(Err(error))),
             Waiter::Commands(reply) => drop(reply.send(Err(error))),
+            Waiter::Context(reply) => drop(reply.send(Err(error))),
         }
     }
 }
@@ -120,6 +128,7 @@ pub(super) struct SessionWork {
     in_flight: Vec<InFlight>,
     turn: Option<RunningTurn>,
     stop: StopState,
+    pub compacting: Compacting,
 }
 
 pub(super) enum StopAtTurnEnd {
@@ -162,6 +171,13 @@ impl SessionWork {
 
     pub(super) fn send(&mut self, flight: InFlight) {
         self.in_flight.push(flight);
+    }
+
+    pub(super) fn compact_message(&self) -> Option<MessageId> {
+        let first = self.in_flight.first()?;
+        self.compacting
+            .was_asked()
+            .then(|| first.message_id.clone())
     }
 
     pub(super) fn unsent(&mut self, message_id: &MessageId) -> Vec<Reply<()>> {
@@ -241,6 +257,7 @@ impl SessionWork {
     pub(super) fn end_turn(&mut self, reported: &[MessageId]) -> StopAtTurnEnd {
         let was_stopping = self.is_stopping();
         self.turn = None;
+        self.compacting = Compacting::default();
         self.in_flight
             .retain(|flight| !reported.contains(&flight.message_id));
         let waiters = self.finish_stop();
@@ -651,6 +668,7 @@ impl ThreadState {
         self.open().is_some_and(|open| open.work.has_in_flight())
             && !self.is_stopping()
             && !self.is_closing()
+            && self.compact_message().is_none()
     }
 
     pub(super) fn begin_closing(&mut self, reason: &str) -> Option<Claude> {

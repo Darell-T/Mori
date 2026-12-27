@@ -23,7 +23,10 @@ impl Actor {
                 self.withdraw(key, &RequestId::from(&resolved.request_id))
                     .await;
             }
-            Notification::AccountUpdated(_) => self.usage.account_changed(Provider::Codex),
+            Notification::AccountUpdated(_) => {
+                self.usage.account_changed(Provider::Codex);
+                self.read_account(key);
+            }
             Notification::AccountRateLimitsUpdated(updated) => {
                 self.usage
                     .merge_bucket(Provider::Codex, wire::usage_bucket(&updated.rate_limits));
@@ -40,6 +43,11 @@ impl Actor {
             Notification::AgentMessageDelta(delta) => self.on_agent_delta(key, delta),
             Notification::ItemStarted(started) => self.on_item_started(key, started),
             Notification::ItemCompleted(completed) => self.on_item_completed(key, completed).await,
+            Notification::TurnStarted(started) => {
+                if let Some(thread_id) = self.thread_of(key, &started.thread_id) {
+                    self.on_turn_started(&thread_id, started.turn).await;
+                }
+            }
             Notification::TurnCompleted(completed) => self.on_turn_completed(key, completed).await,
             Notification::Error(error) => self.on_error(key, error).await,
             Notification::ThreadClosed(closed) => self.on_thread_closed_event(key, closed).await,
@@ -107,6 +115,10 @@ impl Actor {
         let Some(thread_id) = self.thread_of(key, &started.thread_id) else {
             return;
         };
+        if matches!(started.item, types::ThreadItem::ContextCompaction { .. }) {
+            self.compacting_began(&thread_id, started.turn_id);
+            return;
+        }
         if let types::ThreadItem::FileChange { id, changes, .. } = &started.item
             && let Some(attached) = self
                 .threads
@@ -137,6 +149,10 @@ impl Actor {
         let Some(thread_id) = self.thread_of(key, &completed.thread_id) else {
             return;
         };
+        if matches!(completed.item, types::ThreadItem::ContextCompaction { .. }) {
+            self.compacting_finished(&thread_id).await;
+            return;
+        }
         let Some(item) = wire::agent_item(&completed.item) else {
             return;
         };
@@ -183,6 +199,13 @@ impl Actor {
         };
         let context = wire::context_usage(&usage.token_usage);
         self.learn_window(&thread_id, context.context_window);
+        if let Some(attached) = self
+            .threads
+            .get_mut(&thread_id)
+            .and_then(ThreadState::attached_mut)
+        {
+            attached.context.reported(context.total_tokens);
+        }
         if let Some(work) = self.turn_work_mut(&thread_id) {
             work.context = Some(context.clone());
         }

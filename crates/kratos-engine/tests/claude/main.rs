@@ -5,6 +5,7 @@
 
 #[path = "../common/mod.rs"]
 mod common;
+mod compacting;
 mod context;
 mod guards;
 mod harness;

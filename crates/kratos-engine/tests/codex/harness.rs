@@ -102,11 +102,11 @@ impl Harness {
 }
 
 pub fn codex_only(codex: CodexProvider) -> Providers {
-    Providers {
-        codex: Ok(codex),
-        claude: Err("Claude is not running in this test".to_owned()),
-        antigravity: Err("Antigravity is not running in this test".to_owned()),
-    }
+    Providers::new(
+        Ok(codex),
+        Err("Claude is not running in this test".to_owned()),
+        Err("Antigravity is not running in this test".to_owned()),
+    )
 }
 
 struct Control {

@@ -51,11 +51,11 @@ impl TestServer {
             kratos_home: home_path.clone(),
             store: store.clone(),
             hub: Hub::new(store.clone()),
-            providers: Providers {
-                codex: Err("codex not started in crew_tools test".to_owned()),
-                claude: Err("claude not started in crew_tools test".to_owned()),
-                antigravity: Err("Antigravity is not running in this test".to_owned()),
-            },
+            providers: Providers::new(
+                Err("codex not started in crew_tools test".to_owned()),
+                Err("claude not started in crew_tools test".to_owned()),
+                Err("Antigravity is not running in this test".to_owned()),
+            ),
             worktrees,
             crew_tools: crew_tools.clone(),
         };

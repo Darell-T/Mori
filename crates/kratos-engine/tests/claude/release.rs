@@ -35,6 +35,32 @@ async fn a_cli_older_than_kratos_runs_starts_no_session_and_the_thread_names_the
 }
 
 #[tokio::test]
+async fn a_release_that_passed_is_not_checked_again_before_every_session() {
+    let mut harness = Harness::start(Options::default()).await;
+    let first = harness.begin(A, 1).await;
+    harness.finish(&first, &[A], json!({})).await;
+    harness
+        .wait_for(|event| matches!(event, ThreadEventBody::TurnCompleted { .. }))
+        .await;
+    std::fs::write(harness.root.path().join("release"), "2.1.200").unwrap();
+    harness
+        .provider
+        .set_settings(
+            harness.thread_id.clone(),
+            kratos_protocol::ThreadSettings {
+                model: Some(kratos_protocol::RequiredText::new("changed").unwrap()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    harness.send(B, B).await;
+
+    harness.launch(2).await;
+}
+
+#[tokio::test]
 async fn an_update_installs_the_newest_release_and_the_next_message_resumes_on_it() {
     let mut harness = Harness::start(Options {
         exit_delay: Duration::from_millis(500),

@@ -7,7 +7,8 @@ use kratos_protocol::{
 
 use super::actor::Reply;
 use super::approvals::WaitingRequests;
-use super::profiles::NpmCache;
+use super::compact::{ContextWatch, TurnPurpose};
+use super::profiles::Profile;
 use super::recovery::{EndingTurn, RecordedTurnEnd, SettlingTurn};
 use crate::crews::ThreadKind;
 use crate::providers::changes::ChangesRecorder;
@@ -130,8 +131,9 @@ pub(super) struct AttachedThread {
     pub model: String,
     pub context_limit: Option<ContextLimit>,
     pub access: AccessLimit,
-    pub npm_cache: NpmCache,
+    pub opened_with: Profile,
     pub turn: TurnState,
+    pub context: ContextWatch,
     pub steering: HashSet<MessageId>,
     pub file_items: HashMap<String, Vec<FileChange>>,
 }
@@ -142,15 +144,17 @@ impl AttachedThread {
         model: String,
         context_limit: Option<ContextLimit>,
         access: AccessLimit,
-        npm_cache: NpmCache,
+        opened_with: Profile,
+        context: ContextWatch,
     ) -> AttachedThread {
         AttachedThread {
             native_id,
             model,
             context_limit,
             access,
-            npm_cache,
+            opened_with,
             turn: TurnState::Idle,
+            context,
             steering: HashSet::new(),
             file_items: HashMap::new(),
         }
@@ -162,7 +166,11 @@ impl AttachedThread {
 
     pub(super) fn steerable_turn(&self) -> Option<&TurnId> {
         match &self.turn {
-            TurnState::Running { turn_id, work } if !work.is_stop_requested() => Some(turn_id),
+            TurnState::Running { turn_id, work }
+                if !work.is_stop_requested() && !work.purpose.is_compacting() =>
+            {
+                Some(turn_id)
+            }
             TurnState::Idle
             | TurnState::Starting { .. }
             | TurnState::Running { .. }
@@ -198,6 +206,7 @@ impl AttachedThread {
 
 #[derive(Default)]
 pub(super) struct TurnWork {
+    pub purpose: TurnPurpose,
     pub stop: StopRequest,
     pub changes: ChangesRecorder,
     pub context: Option<ContextUsage>,
@@ -239,11 +248,14 @@ pub(super) enum TurnState {
 }
 
 impl TurnState {
-    pub(super) fn starting(message_id: MessageId) -> TurnState {
+    pub(super) fn starting(message_id: MessageId, purpose: TurnPurpose) -> TurnState {
         TurnState::Starting {
             message_id,
             completed_before_answer: HashMap::new(),
-            work: TurnWork::default(),
+            work: TurnWork {
+                purpose,
+                ..TurnWork::default()
+            },
         }
     }
 

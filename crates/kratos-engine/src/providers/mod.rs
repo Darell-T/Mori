@@ -17,7 +17,7 @@ mod tool_rules;
 pub(crate) mod writes;
 
 pub(crate) use agent::Agent;
-pub use agent::Providers;
+pub use agent::{AgentSearch, FindSettings, Providers};
 pub use paths::ProtectedFolders;
 
 use kratos_protocol::{

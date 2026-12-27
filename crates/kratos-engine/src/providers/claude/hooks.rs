@@ -12,6 +12,7 @@ use super::permissions::edit_path;
 use super::shell::{Shell, command_text};
 use crate::providers::paths::resolve_destination;
 
+const COMPACTED: &str = "kratos-compacted";
 const PRE: &str = "kratos-pre";
 const POST: &str = "kratos-post";
 const FAILED: &str = "kratos-failed";
@@ -23,6 +24,7 @@ pub(super) fn initialize(report_format: Option<ReportFormat>) -> Initialize {
             ("PreToolUse", PRE),
             ("PostToolUse", POST),
             ("PostToolUseFailure", FAILED),
+            ("PostCompact", COMPACTED),
         ]
         .map(|(event, id)| {
             (
@@ -133,6 +135,16 @@ fn exit_code(hook: &HookCallback) -> Option<i32> {
 }
 
 impl Actor {
+    fn keep_compact_summary(&mut self, thread_id: &ThreadId, hook: &HookCallback) {
+        let open = self
+            .threads
+            .get_mut(thread_id)
+            .and_then(super::threads::ThreadState::open_mut);
+        if let (Some(open), Some(summary)) = (open, hook.input["compact_summary"].as_str()) {
+            open.work.compacting.keep_summary(summary);
+        }
+    }
+
     pub(super) async fn on_hook(
         &mut self,
         thread_id: &ThreadId,
@@ -143,6 +155,7 @@ impl Actor {
             PRE => "PreToolUse",
             POST => "PostToolUse",
             FAILED => "PostToolUseFailure",
+            COMPACTED => "PostCompact",
             _ => {
                 let _ = control
                     .answer(json!({ "continue": false, "stopReason": "Unknown Kratos hook" }));
@@ -161,6 +174,11 @@ impl Actor {
                 .filter(|thread| thread.turn_settings().plan_mode)
                 .and(self.settings.protected.home());
             let _ = control.answer(pre_tool(&hook, home));
+            return;
+        }
+        if hook.callback_id == COMPACTED {
+            let _ = control.answer(json!({ "continue": true }));
+            self.keep_compact_summary(thread_id, &hook);
             return;
         }
         let finished = self

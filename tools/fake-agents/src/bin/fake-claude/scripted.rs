@@ -39,6 +39,7 @@ struct Script {
     received_at: Vec<u128>,
     interrupts: Interrupts,
     usage: UsageMode,
+    context: Value,
 }
 
 type Shared = Arc<Mutex<Script>>;
@@ -58,6 +59,7 @@ pub fn run(log: &Path) {
         received_at: Vec::new(),
         interrupts: Interrupts::Acknowledge,
         usage: UsageMode::Immediate(Usage::Answer(json!({}))),
+        context: Value::Null,
     }));
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("a localhost port is free");
     let port = listener.local_addr().expect("a bound port").port();
@@ -146,7 +148,18 @@ fn answer(script: &Shared, message: Value) {
         Some("initialize") => reply(&message, initialize_response()),
         Some("interrupt") => interrupt(script, &message),
         Some("get_usage") => handle_usage(script, &message),
+        Some("get_context_usage") => answer_context(script, &message),
         _ => fail(&message, "unsupported fake control"),
+    }
+}
+
+fn answer_context(script: &Shared, message: &Value) {
+    match lock(script).context.clone() {
+        Value::Null => fail(
+            message,
+            "Unsupported control request subtype: get_context_usage",
+        ),
+        context => reply(message, context),
     }
 }
 
@@ -206,6 +219,10 @@ fn control(script: &Shared, method: &Value, params: &Value) -> Value {
                 &json!({"type": "control_request", "request_id": params["requestId"],
                 "request": params["request"]}),
             );
+            json!({})
+        }
+        Some("test/context") => {
+            lock(script).context = params.clone();
             json!({})
         }
         Some("test/interrupts") => set_interrupts(script, params),

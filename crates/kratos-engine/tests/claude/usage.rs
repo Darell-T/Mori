@@ -705,11 +705,11 @@ async fn a_provider_that_is_not_running_keeps_the_box_checked_and_checking() {
     let (root, thread_id) = stopped.stop().await;
 
     let mut restarted = Harness::start_in(root, options(&clock), Some(thread_id)).await;
-    let providers = kratos_engine::providers::Providers {
-        codex: Err("Codex is not installed".to_owned()),
-        claude: Err("Claude Code is not installed".to_owned()),
-        antigravity: Err("Antigravity is not running in this test".to_owned()),
-    };
+    let providers = kratos_engine::providers::Providers::new(
+        Err("Codex is not installed".to_owned()),
+        Err("Claude Code is not installed".to_owned()),
+        Err("Antigravity is not running in this test".to_owned()),
+    );
     restarted.start_scheduler_with(providers).await;
     clock.advance_to(at(RESET));
     for check in 1..=3 {

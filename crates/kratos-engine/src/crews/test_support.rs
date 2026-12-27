@@ -76,11 +76,11 @@ pub(super) fn test_context(dir: &Path) -> (CrewRunContext, std::thread::JoinHand
     let (store_thread, jobs) = crate::store_thread::channel();
     let worker = std::thread::spawn(move || jobs.run(store));
     let hub = Hub::new(store_thread.clone());
-    let providers = Providers {
-        codex: Err("disabled".to_owned()),
-        claude: Err("disabled".to_owned()),
-        antigravity: Err("Antigravity is not running in this test".to_owned()),
-    };
+    let providers = Providers::new(
+        Err("disabled".to_owned()),
+        Err("disabled".to_owned()),
+        Err("disabled".to_owned()),
+    );
     let worktrees = Arc::new(Worktrees::open(dir, "gh".into()).unwrap());
     let crew_tools = Arc::new(CrewToolRouter::new());
     let ctx = CrewRunContext {

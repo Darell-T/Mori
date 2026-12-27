@@ -2,15 +2,17 @@ use std::time::Duration;
 
 use kratos_codex_client::{Codex, RequestError, methods, rejected_before_execution, types};
 use kratos_protocol::{
-    Message, MessageId, MessageStatus, PauseReason, ThreadId, ThreadSettings, TurnId, TurnOutcome,
+    Message, MessageId, MessageOrigin, MessageStatus, PauseReason, ThreadId, ThreadSettings,
+    TurnId, TurnOutcome,
 };
 use serde_json::json;
 
 use super::actor::{Actor, Reply, TurnDone};
+use super::compact::TurnPurpose;
 use super::profiles::Profile;
 use super::recovery::{RecordedTurnEnd, settle_recorded_turn};
-use super::servers::{CloseReason, ServerKey};
-use super::threads::{ThreadState, TurnState, TurnWork};
+use super::servers::{CloseReason, ServerKey, ServerState};
+use super::threads::{ThreadLink, ThreadState, TurnState, TurnWork};
 use super::{ProviderError, policy, wire};
 use crate::providers::queue::{
     self, QueueHost, begin_submission, check_steerable, lowered_settings, next_ready_message,
@@ -30,8 +32,33 @@ pub(super) enum Delivery {
 pub(super) struct StartRequest {
     pub(super) thread_id: ThreadId,
     pub(super) message_id: MessageId,
-    pub(super) params: Box<types::TurnStartParams>,
+    pub(super) params: StartParams,
     pub(super) attempt: StartTry,
+}
+
+pub(super) enum StartParams {
+    Messages(Box<types::TurnStartParams>),
+    Compact(types::ThreadCompactStartParams),
+}
+
+impl StartParams {
+    async fn request(&self, codex: &Codex) -> Result<StartAnswer, RequestError> {
+        match self {
+            StartParams::Messages(params) => codex
+                .request::<methods::TurnStart>(params)
+                .await
+                .map(|started| StartAnswer::Turn(Box::new(started.turn))),
+            StartParams::Compact(params) => codex
+                .request::<methods::ThreadCompactStart>(params)
+                .await
+                .map(|_| StartAnswer::TurnFollows),
+        }
+    }
+}
+
+pub(super) enum StartAnswer {
+    Turn(Box<types::Turn>),
+    TurnFollows,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -95,19 +122,18 @@ impl Actor {
             thread.settings = lowered;
         }
         thread.turn_settings = Some(thread.settings.clone());
-        let mut params = turn_start_params(native_id, &message, thread.model(), &thread.settings);
-        params.runtime_workspace_roots = Some(vec![types::AbsolutePathBuf(thread.folder.clone())]);
+        let (purpose, params) = start_params(native_id, &message, thread);
         let access = thread.settings.access();
         let Some(attached) = thread.attached_mut() else {
             return;
         };
         attached.access = access;
         attached.file_items.clear();
-        attached.turn = TurnState::starting(message_id.clone());
+        attached.turn = TurnState::starting(message_id.clone(), purpose);
         let request = StartRequest {
             thread_id: thread_id.clone(),
             message_id,
-            params: Box::new(params),
+            params,
             attempt: StartTry::First,
         };
         self.request_start(codex, request);
@@ -115,10 +141,7 @@ impl Actor {
 
     fn request_start(&self, codex: Codex, request: StartRequest) {
         self.spawn(&ServerKey::Thread(request.thread_id.clone()), async move {
-            let result = codex
-                .request::<methods::TurnStart>(&request.params)
-                .await
-                .map(|started| Box::new(started.turn));
+            let result = request.params.request(&codex).await;
             TurnDone::StartAnswered { request, result }.into()
         });
     }
@@ -126,7 +149,7 @@ impl Actor {
     pub(super) async fn on_start_answered(
         &mut self,
         request: StartRequest,
-        result: Result<Box<types::Turn>, RequestError>,
+        result: Result<StartAnswer, RequestError>,
     ) {
         let (thread_id, message_id) = (request.thread_id.clone(), request.message_id.clone());
         if !self.is_starting(&thread_id, &message_id) {
@@ -143,7 +166,8 @@ impl Actor {
             return;
         }
         match result {
-            Ok(turn) => self.accept_start(&thread_id, &message_id, *turn).await,
+            Ok(StartAnswer::TurnFollows) => {}
+            Ok(StartAnswer::Turn(turn)) => self.accept_start(&thread_id, &message_id, *turn).await,
             Err(RequestError::Rpc { code, message }) if rejected_before_execution(code) => {
                 self.refuse_start(&thread_id, &message_id, message).await;
             }
@@ -156,7 +180,7 @@ impl Actor {
     fn may_retry_start(
         &self,
         request: &StartRequest,
-        result: &Result<Box<types::Turn>, RequestError>,
+        result: &Result<StartAnswer, RequestError>,
     ) -> bool {
         let never_ran = matches!(
             result,
@@ -403,7 +427,7 @@ impl Actor {
             .await;
     }
 
-    async fn accept_start(
+    pub(super) async fn accept_start(
         &mut self,
         thread_id: &ThreadId,
         message_id: &MessageId,
@@ -477,8 +501,10 @@ impl Actor {
         let Some((turn_id, work)) = attached.turn.end_running(&turn.id) else {
             return;
         };
+        attached.context.turn_ended();
         let (outcome, after, at_limit) =
             classify_turn_end(&turn, work.is_stop_requested(), &turn_id);
+        let after = work.purpose.after(&outcome, after);
         if self
             .record_turn_end(thread_id, turn_id.clone(), outcome, work, after)
             .await
@@ -570,7 +596,7 @@ impl Actor {
             let _ = reply.send(Err(error));
             return;
         }
-        if self.turn_work_mut(thread_id).is_some()
+        if (self.is_opening(thread_id) || self.turn_work_mut(thread_id).is_some())
             && let Err(error) = draft_queued(self, thread_id).await
         {
             let _ = reply.send(Err(error));
@@ -598,6 +624,21 @@ impl Actor {
         if let Some(stop_id) = new_stop {
             self.start_stop_deadline(thread_id, stop_id);
         }
+    }
+
+    fn is_opening(&self, thread_id: &ThreadId) -> bool {
+        let is_attaching = self
+            .threads
+            .get(thread_id)
+            .is_some_and(|thread| matches!(thread.link, ThreadLink::Attaching { .. }));
+        let server = self.servers.get(&ServerKey::Thread(thread_id.clone()));
+        is_attaching
+            || server.is_some_and(|slot| {
+                matches!(
+                    slot.server,
+                    ServerState::Starting { .. } | ServerState::WaitingForRoom { .. }
+                )
+            })
     }
 
     fn start_stop_deadline(&mut self, thread_id: &ThreadId, stop_id: StopId) {
@@ -720,6 +761,25 @@ fn classify_turn_end(
         TurnOutcome::Completed | TurnOutcome::Interrupted => TurnPause::Continue,
     };
     (outcome, after, at_limit)
+}
+
+fn start_params(
+    native_id: String,
+    message: &Message,
+    thread: &ThreadState,
+) -> (TurnPurpose, StartParams) {
+    if message.origin == MessageOrigin::Compact {
+        let params = types::ThreadCompactStartParams {
+            thread_id: native_id,
+        };
+        return (TurnPurpose::Compact, StartParams::Compact(params));
+    }
+    let mut params = turn_start_params(native_id, message, thread.model(), &thread.settings);
+    params.runtime_workspace_roots = Some(vec![types::AbsolutePathBuf(thread.folder.clone())]);
+    (
+        TurnPurpose::Messages,
+        StartParams::Messages(Box::new(params)),
+    )
 }
 
 fn turn_start_params(

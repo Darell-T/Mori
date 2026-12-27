@@ -13,7 +13,8 @@ use tokio::time::Instant;
 
 use crate::launch::spawn;
 use crate::{
-    ControlRequest, Initialize, Initialized, Launch, ParseError, StreamMessage, UsageRead,
+    ContextRead, ControlRequest, Initialize, Initialized, Launch, ParseError, StreamMessage,
+    UsageRead,
 };
 
 const LINE_CLAUDE_SENT_FOR_AN_EDIT_OF_A_3_MB_FILE: usize = 3_082_014;
@@ -27,6 +28,7 @@ pub enum Control {
     Initialize(Initialize),
     Interrupt,
     GetUsage,
+    GetContextUsage,
     #[cfg(feature = "test-util")]
     Raw(Value),
 }
@@ -37,6 +39,7 @@ impl Control {
             Self::Initialize(_) => "initialize",
             Self::Interrupt => "interrupt",
             Self::GetUsage => "get_usage",
+            Self::GetContextUsage => "get_context_usage",
             #[cfg(feature = "test-util")]
             Self::Raw(body) => body["subtype"].as_str().unwrap_or("unknown"),
         }
@@ -50,6 +53,7 @@ impl Control {
             }
             Self::Interrupt => json!({}),
             Self::GetUsage => json!({ "skip_behaviors": true }),
+            Self::GetContextUsage => json!({ "detail": "summary" }),
             #[cfg(feature = "test-util")]
             Self::Raw(body) => body,
         };
@@ -466,6 +470,12 @@ impl Claude {
 
     pub async fn usage(&self) -> Result<UsageRead, RequestError> {
         let answer = self.control(Control::GetUsage).await?;
+        serde_json::from_value(answer)
+            .map_err(|error| RequestError::Unreadable(ParseError::Json(error)))
+    }
+
+    pub async fn context(&self) -> Result<ContextRead, RequestError> {
+        let answer = self.control(Control::GetContextUsage).await?;
         serde_json::from_value(answer)
             .map_err(|error| RequestError::Unreadable(ParseError::Json(error)))
     }

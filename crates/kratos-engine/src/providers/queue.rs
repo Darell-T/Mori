@@ -378,6 +378,21 @@ fn is_compact_request(write: &ThreadWrite<'_>, message_id: &MessageId) -> Result
         .any(|message| message.id == *message_id && message.origin == MessageOrigin::Compact))
 }
 
+pub(crate) fn pause_unless_only_compacting(
+    write: &mut ThreadWrite<'_>,
+    reason: PauseReason,
+) -> Result<(), StoreError> {
+    let pending = write.pending_messages()?;
+    let only_compacting = !pending.is_empty()
+        && pending
+            .iter()
+            .all(|message| message.origin == MessageOrigin::Compact);
+    if !only_compacting {
+        write.pause(reason)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn mark_uncertain(
     write: &mut ThreadWrite<'_>,
     message_id: MessageId,

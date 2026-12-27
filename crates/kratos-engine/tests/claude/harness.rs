@@ -42,6 +42,7 @@ pub fn initialize() -> Value {
         "PreToolUse": hook("kratos-pre"),
         "PostToolUse": hook("kratos-post"),
         "PostToolUseFailure": hook("kratos-failed"),
+        "PostCompact": hook("kratos-compacted"),
     } })
 }
 
@@ -245,11 +246,11 @@ impl Harness {
     }
 
     pub async fn start_scheduler(&mut self) -> SchedulerHandle {
-        let providers = Providers {
-            codex: Err("Codex is not running in this test".to_owned()),
-            claude: Ok(self.provider.clone()),
-            antigravity: Err("Antigravity is not running in this test".to_owned()),
-        };
+        let providers = Providers::new(
+            Err("Codex is not running in this test".to_owned()),
+            Ok(self.provider.clone()),
+            Err("Antigravity is not running in this test".to_owned()),
+        );
         self.start_scheduler_with(providers).await
     }
 
@@ -396,6 +397,12 @@ impl Harness {
     pub async fn emit(&self, launch: &Launch, message: Value) {
         self.call(launch, "test/emit", json!({ "message": message }))
             .await;
+    }
+
+    pub async fn emit_until_claude_is_closed(&self, launch: &Launch, message: Value) {
+        let _closed_before_or_after_it_answered =
+            fake_rpc(launch.port, "test/emit", json!({ "message": message })).await;
+        self.wait_ended(launch).await;
     }
 
     pub async fn init(&self, launch: &Launch) {

@@ -19,6 +19,7 @@ crates/kratos-engine/src/providers/antigravity/threads.rs::Turn: the reply being
 crates/kratos-engine/src/providers/claude/actor.rs::UsageDone::Read: the account's plan name and an optional manual refresh reply waiter arrive independently
 crates/kratos-engine/src/providers/claude/threads.rs::OpenSession: the account's plan and a due report are unrelated
 crates/kratos-engine/src/providers/claude/threads.rs::SessionConfig: the model and the report format are separate launch options
+crates/kratos-engine/src/providers/codex/actor.rs::Actor: a spare Codex may wait before or after the account's plan is known
 crates/kratos-engine/src/providers/codex/recovery.rs::EndingTurn: whether the user stopped the turn and its last context report are unrelated
 crates/kratos-engine/src/providers/codex/threads.rs::TurnWork: the context report and the last reply arrive separately, and either may be missing
 crates/kratos-store/src/reviews.rs::TaskToReview: git may fail to copy the tree, whether or not a review has started

@@ -6,8 +6,8 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use kratos_protocol::{
-    AnswerQuestion, ApprovalId, ContinuationId, DecideApproval, MessageId, QuestionId, QueueFull,
-    SendMessage, ThreadSettings,
+    AnswerQuestion, ApprovalId, ContinuationId, DecideApproval, GetReady, MessageId, QuestionId,
+    QueueFull, SendMessage, ThreadSettings,
 };
 use uuid::Uuid;
 
@@ -109,6 +109,45 @@ pub(super) async fn resume(
         .resume(thread_id.clone())
         .await?;
     details(&state, thread_id, None).await
+}
+
+pub(super) async fn compact(
+    State(state): State<ServerState>,
+    id: ThreadPath,
+) -> Result<Response, ApiError> {
+    let thread_id = path(id)?;
+    state
+        .agent(&thread_id)
+        .await?
+        .compact(thread_id.clone())
+        .await?;
+    details(&state, thread_id, None).await
+}
+
+pub(super) async fn context(
+    State(state): State<ServerState>,
+    id: ThreadPath,
+) -> Result<Response, ApiError> {
+    let thread_id = path(id)?;
+    let report = state.agent(&thread_id).await?.context(thread_id).await?;
+    Ok(json_reply(StatusCode::OK, &report))
+}
+
+pub(super) async fn get_ready(
+    State(state): State<ServerState>,
+    body: Body,
+) -> Result<Response, ApiError> {
+    match read_json(body).await? {
+        GetReady::NewChat { provider } => {
+            state.providers.start_if_installed_since(provider).await?;
+            state.agent_of(provider)?.get_ready(None).await?;
+        }
+        GetReady::Chat { thread_id } => {
+            let agent = state.agent(&thread_id).await?;
+            agent.get_ready(Some(thread_id)).await?;
+        }
+    }
+    Ok(json_reply(StatusCode::OK, &serde_json::json!({})))
 }
 
 pub(super) async fn put_settings(
@@ -230,7 +269,7 @@ pub(super) async fn usage(State(state): State<ServerState>) -> Response {
         }
     };
     let claude = async {
-        if let Ok(claude) = &state.providers.claude {
+        if let Ok(claude) = state.providers.claude.as_ref() {
             let _ = tokio::time::timeout(USAGE_REFRESH_WAIT, claude.refresh_account_usage()).await;
         }
     };

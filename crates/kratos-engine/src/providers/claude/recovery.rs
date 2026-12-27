@@ -17,7 +17,9 @@ use super::threads::{EndedTurn, EndedWork, OpenSession, ProcessProgress};
 use super::{ClaudeSettings, wire};
 use crate::hub::Hub;
 use crate::providers::changes::ChangesRecorder;
-use crate::providers::queue::{mark_refused, mark_uncertain, pause_if_waiting};
+use crate::providers::queue::{
+    mark_refused, mark_uncertain, pause_if_waiting, pause_unless_only_compacting,
+};
 use crate::providers::recovery::{ThreadRecovery, settle_closed, unfinished_threads};
 use crate::providers::stops::answer_stops;
 use crate::store_thread::StoreThread;
@@ -208,9 +210,9 @@ impl Actor {
                 };
                 end_turn(write, id, end, changes)
             }
-            EndedTurn::None => write
-                .pause(PauseReason::Unavailable { error: reason })
-                .map(|_| ()),
+            EndedTurn::None => {
+                pause_unless_only_compacting(write, PauseReason::Unavailable { error: reason })
+            }
         })
         .await
     }

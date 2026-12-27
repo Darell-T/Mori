@@ -399,6 +399,31 @@ fn without_claude_a_claude_thread_answers_503_with_the_reason_and_stores_nothing
 }
 
 #[test]
+fn a_cli_installed_after_the_start_works_without_a_restart() {
+    let home = tempfile::tempdir().unwrap();
+    let installed = home
+        .path()
+        .join(format!("claude-later{}", std::env::consts::EXE_SUFFIX));
+    let engine = RunningEngine::start_with_claude(home.path(), &installed);
+    let client = engine.client();
+    let claude = engine.create_thread_of(Provider::Claude);
+    let get_ready = || {
+        let new_chat = json!({ "for": "newChat", "provider": "claude" });
+        client.post("/api/agents/get-ready", &new_chat).unwrap()
+    };
+    assert_eq!(get_ready().status, 503);
+
+    std::fs::copy(fake_agents::executable("fake-claude"), &installed).unwrap();
+    let ready = get_ready();
+    let sent = client
+        .post(&messages_path(&claude), &json!({ "text": "hello" }))
+        .unwrap();
+
+    assert_eq!(ready.status, 200, "{}", ready.body);
+    assert_eq!(sent.status, 201, "{}", sent.body);
+}
+
+#[test]
 fn without_claude_every_route_that_reaches_the_agent_answers_503_not_a_success() {
     let home = tempfile::tempdir().unwrap();
     let missing = home.path().join("no-claude-here");
@@ -669,4 +694,28 @@ fn a_usage_watcher_gets_the_report_at_once_and_again_when_an_account_changes() {
             "the Claude account never reached the watcher"
         );
     }
+}
+
+#[test]
+fn compacting_and_its_breakdown_are_refused_or_left_out_when_there_is_nothing_to_tell() {
+    let home = tempfile::tempdir().unwrap();
+    let engine = RunningEngine::start(home.path());
+    let client = engine.client();
+    let thread = engine.create_thread_of(Provider::Codex);
+
+    let refused = client
+        .post(
+            &kratos_protocol::routes::thread_compact(&thread.id),
+            &json!({}),
+        )
+        .unwrap();
+    let context = client
+        .get(&kratos_protocol::routes::thread_context(&thread.id))
+        .unwrap();
+
+    assert_eq!(refused.status, 409, "{:?}", refused.body);
+    assert_eq!(
+        (context.status, context.body),
+        (200, json!({ "kind": "notReported" }))
+    );
 }

@@ -76,6 +76,7 @@ impl Actor {
             StreamMessage::Background(background) => {
                 self.on_background(thread_id, background).await;
             }
+            StreamMessage::Compact(progress) => self.on_compact(thread_id, progress).await,
             StreamMessage::Unrecognized { .. } => {}
         }
     }
