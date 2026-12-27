@@ -16,6 +16,7 @@ mod finished_work;
 mod handoff;
 mod helper_threads;
 mod mcp;
+mod reviews;
 mod running_engine;
 mod server;
 mod side_chats;

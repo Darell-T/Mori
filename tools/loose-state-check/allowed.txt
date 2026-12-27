@@ -22,6 +22,8 @@ crates/kratos-engine/src/providers/claude/threads.rs::SessionConfig: the model a
 crates/kratos-engine/src/providers/codex/actor.rs::Actor: a spare Codex may wait before or after the account's plan is known
 crates/kratos-engine/src/providers/codex/recovery.rs::EndingTurn: whether the user stopped the turn and its last context report are unrelated
 crates/kratos-engine/src/providers/codex/threads.rs::TurnWork: the context report and the last reply arrive separately, and either may be missing
+crates/kratos-engine/src/server/reviews/asking.rs::Asked: the review file is a setting and the note is for one review, so either may be missing
+crates/kratos-engine/src/server/reviews/running.rs::FinishedTask: git may fail to copy the tree while the test result is known, and the other way round
 crates/kratos-store/src/reviews.rs::TaskToReview: git may fail to copy the tree, whether or not a review has started
 crates/kratos-store/src/threads.rs::ActiveThreadState: a turn may run while the queue is paused, and the queue may pause with no turn
 tools/fake-agents/src/bin/fake-codex.rs::Fake: test double stubs combining independent protocol endpoint responses

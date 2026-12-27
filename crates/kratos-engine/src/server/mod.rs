@@ -5,14 +5,11 @@ mod chat_stops;
 mod crews;
 mod giving_work;
 mod handoff;
-#[expect(
-    dead_code,
-    reason = "create_read_only_helper is used by reviews and the advisor"
-)]
 mod helper_threads;
 mod json;
 mod local_only;
 mod private_file;
+mod reviews;
 mod side_chats;
 mod socket;
 mod test_runs;
@@ -38,11 +35,12 @@ use kratos_protocol::routes::{
     AGENTS_GET_READY, APPROVAL, CLAUDE_CLI, CLAUDE_CLI_UPDATE, CONTINUATION_SCHEDULE,
     CREW_CONTRACT_ANSWER, CREW_DISPUTE_RULING, CREW_MCP_CALL, CREW_MCP_TOOLS, CREW_RESUME, EVENTS,
     HEALTH, HELPER_MODELS, HELPERS, MESSAGE, MESSAGE_DISCARD, MESSAGE_RETRY, MESSAGE_STEER, MODELS,
-    PROJECT_TESTS, QUESTION, THREAD, THREAD_ARCHIVE, THREAD_COMMIT, THREAD_COMPACT, THREAD_CONTEXT,
-    THREAD_DIFF, THREAD_EVENTS, THREAD_HANDOFF, THREAD_MESSAGES, THREAD_PROMOTE,
-    THREAD_PULL_REQUEST, THREAD_RESTORE, THREAD_RESUME, THREAD_SETTINGS, THREAD_SIDE_CHATS,
-    THREAD_SKILLS, THREAD_STOP, THREAD_TESTS, THREADS, TOOL_RULES, USAGE, WORKSPACE_TESTS,
-    WORKSPACE_WORKTREES, WORKSPACES,
+    PROJECT_TESTS, QUESTION, REVIEW, REVIEW_SETTINGS, REVIEWS, THREAD, THREAD_ARCHIVE,
+    THREAD_COMMIT, THREAD_COMPACT, THREAD_CONTEXT, THREAD_DIFF, THREAD_EVENTS, THREAD_HANDOFF,
+    THREAD_MESSAGES, THREAD_PROMOTE, THREAD_PULL_REQUEST, THREAD_RESTORE, THREAD_RESUME,
+    THREAD_REVIEWS, THREAD_SETTINGS, THREAD_SIDE_CHATS, THREAD_SKILLS, THREAD_STOP, THREAD_TESTS,
+    THREADS, TOOL_RULES, USAGE, WORKSPACE_REVIEW_FILE, WORKSPACE_TESTS, WORKSPACE_WORKTREES,
+    WORKSPACES,
 };
 use kratos_protocol::{ErrorBody, Health, MessageId, Provider, ThreadId};
 use kratos_store::{ProviderThread, Refusal, StoreError};
@@ -143,7 +141,8 @@ pub async fn serve(
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> io::Result<()> {
     let test_runs = state.test_runs.clone();
-    let (finished, _) = mpsc::unbounded_channel();
+    let (finished, finished_work) = mpsc::unbounded_channel();
+    let _reviewing = reviews::watch(state.clone(), finished_work);
     let _watching = WorkProofs {
         hub: state.hub.clone(),
         store: state.store.clone(),
@@ -233,6 +232,7 @@ fn agent_routes() -> Router<ServerState> {
         .route(APPROVAL, post(agents::decide))
         .route(QUESTION, post(agents::answer))
         .route(HELPERS, post(helper_threads::start))
+        .route(REVIEWS, post(reviews::ask))
         .route(MODELS, get(helper_threads::offered_models))
         .route(EVENTS, get(socket::events))
 }
@@ -295,6 +295,16 @@ fn user_routes() -> Router<ServerState> {
         )
         .route(PROJECT_TESTS, get(test_runs::of_every_project))
         .route(WORKSPACE_TESTS, put(test_runs::set_for_project))
+        .route(
+            REVIEW_SETTINGS,
+            get(reviews::overview).put(reviews::set_settings),
+        )
+        .route(WORKSPACE_REVIEW_FILE, put(reviews::set_project_file))
+        .route(
+            THREAD_REVIEWS,
+            get(reviews::of_chat).put(reviews::set_choice),
+        )
+        .route(REVIEW, post(reviews::decide))
         .route(THREAD_CONTEXT, get(agents::context))
         .route(THREAD_COMPACT, post(agents::compact))
         .route(THREAD_SKILLS, get(agents::skills))

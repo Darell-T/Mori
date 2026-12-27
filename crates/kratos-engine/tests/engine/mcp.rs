@@ -149,6 +149,7 @@ fn the_server_lists_kratos_tools_and_speaks_for_its_thread() {
             "read_thread",
             "create_thread",
             "start_helper",
+            "request_review",
             "list_models",
             "send_message",
             "wait_for_turn",

@@ -404,6 +404,7 @@ async fn each_role_lists_only_its_own_tools() {
             "read_thread",
             "create_thread",
             "start_helper",
+            "request_review",
             "list_models",
             "send_message",
             "wait_for_turn",

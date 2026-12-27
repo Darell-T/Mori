@@ -4,9 +4,10 @@ use std::time::Duration;
 use kratos_api_client::{ApiReply, ClientError};
 use kratos_protocol::crews::{CrewToolOutcome, CrewToolRequest, McpToolCatalog};
 use kratos_protocol::{
-    AnswerQuestion, ApprovalDecision, ApprovalId, CreateThread, DecideApproval, Effort, ErrorBody,
-    HelperKind, MessageInput, Permission, Provider, QuestionId, RequiredText, SendMessage, Seq,
-    StartHelper, ThreadDetails, ThreadEvent, ThreadId, ThreadSettings, WorkspaceId, routes,
+    AnswerQuestion, ApprovalDecision, ApprovalId, AskForReview, CreateThread, DecideApproval,
+    Effort, ErrorBody, HelperKind, MessageInput, Permission, Provider, QuestionId, RequiredText,
+    SendMessage, Seq, StartHelper, ThreadDetails, ThreadEvent, ThreadId, ThreadSettings,
+    WorkspaceId, routes,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -26,7 +27,7 @@ struct Tool {
 const DEFAULT_WAIT_SECONDS: u64 = 300;
 
 #[rustfmt::skip]
-const TOOLS: [Tool; 13] = [
+const TOOLS: [Tool; 14] = [
     Tool { name: "whoami", input: no_input, run: whoami,
         description: "Your own thread: its id, title, workspace, and settings." },
     Tool { name: "list_workspaces", input: no_input, run: list_workspaces,
@@ -41,6 +42,8 @@ const TOOLS: [Tool; 13] = [
         description: "Start a new thread, on your own provider and in your own workspace unless you name others. A model has to belong to the provider you pick. Only a Yolo (fullAccess) thread may name another workspace. It gets your permission unless you ask for less." },
     Tool { name: "start_helper", input: helper_input, run: start_helper,
         description: "Start one of Mori's helpers, a reader or a builder. Mori is this app, also called Kratos. A reader reads files and reports, and changes nothing. A builder changes files in its own copy of the project, on its own branch, which starts from your last commit, so commit what it needs first. Its report names the folder and branch, and you check the work and bring it in. Put everything the helper needs in task, because it does not see your conversation. Leave out provider, model and effort unless the user named them, because the user chose them in settings. If the user's words do not match a model exactly, look it up with list_models. If what they named is unavailable, say so instead of picking another. The result comes to you as a message. Send a follow-up with send_message and stop it with stop_thread." },
+    Tool { name: "request_review", input: review_input, run: request_review,
+        description: "Have the user's reviewer check your work. Use it only when the user asks for a review. It starts when your turn ends, so finish your answer after calling it. The user sees what it finds and decides what gets fixed, or you get the problems as a message. To review one helper's work in its own copy, pass its thread id as helper. Put anything the user wants checked in particular in note." },
     Tool { name: "list_models", input: no_input, run: list_models,
         description: "Every provider's models and the effort levels each one takes." },
     Tool { name: "send_message", input: send_input, run: send_message,
@@ -260,6 +263,11 @@ fn start_helper(call: &Call, arguments: Value) -> Answer {
     call.post(routes::HELPERS, &request)
 }
 
+fn request_review(call: &Call, arguments: Value) -> Answer {
+    let request: AskForReview = parse_arguments(arguments)?;
+    call.post(routes::REVIEWS, &request)
+}
+
 fn list_models(call: &Call, arguments: Value) -> Answer {
     let NoArguments {} = parse_arguments(arguments)?;
     call.get(routes::MODELS)
@@ -413,6 +421,11 @@ fn helper_input() -> Value {
                 "effort": { "enum": Effort::ALL } } })
 }
 
+fn review_input() -> Value {
+    json!({ "type": "object", "additionalProperties": false,
+            "properties": { "note": { "type": "string" }, "helper": { "type": "string" } } })
+}
+
 fn send_input() -> Value {
     json!({ "type": "object", "required": ["threadId", "text"], "additionalProperties": false,
             "properties": { "threadId": { "type": "string" }, "text": { "type": "string" } } })
@@ -446,7 +459,7 @@ mod tests {
 
     type Parse = fn(Value) -> Result<(), String>;
 
-    const PARSES: [(&str, Parse); 13] = [
+    const PARSES: [(&str, Parse); 14] = [
         ("whoami", parses::<NoArguments>),
         ("list_workspaces", parses::<NoArguments>),
         ("list_models", parses::<NoArguments>),
@@ -456,6 +469,7 @@ mod tests {
         ("read_thread", parses::<ReadArguments>),
         ("create_thread", parses::<CreateArguments>),
         ("start_helper", parses::<StartHelper>),
+        ("request_review", parses::<AskForReview>),
         ("send_message", parses::<SendArguments>),
         ("wait_for_turn", parses::<WaitArguments>),
         ("answer_question", parses::<AnswerArguments>),

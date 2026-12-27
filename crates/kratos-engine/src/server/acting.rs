@@ -130,7 +130,7 @@ impl RequestActor {
         };
         if !HelperKind::STARTED_BY_AGENTS.contains(&kind) {
             return Err(ApiError::bad_request(
-                "Only readers and builders can be started here.",
+                "Ask for a review with request_review instead of starting a reviewer.",
             ));
         }
         if kind == HelperKind::Builder && acting.access.plan_mode {
@@ -143,6 +143,15 @@ impl RequestActor {
             access: acting.access,
             thread_id: acting.thread_id,
         })
+    }
+
+    pub(super) fn chat_asking_for_review(self) -> Result<ThreadId, ApiError> {
+        match self {
+            RequestActor::Thread(acting) => Ok(acting.thread_id),
+            RequestActor::User => Err(ApiError::bad_request(
+                "Only an agent can ask for a review here.",
+            )),
+        }
     }
 
     pub(super) async fn load(
