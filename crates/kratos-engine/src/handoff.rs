@@ -3,12 +3,14 @@ use std::time::{Duration, SystemTime};
 
 use kratos_protocol::{
     AgentItem, ItemStatus, MessageInput, MessageOrigin, Provider, ThreadEvent, ThreadEventBody,
+    ThreadId,
 };
 
 pub const BUDGET_CHARS: usize = 8_000;
 const RECENT_COMMANDS: usize = 5;
 const RECENT_REPLIES: usize = 2;
 const REPLY_CHARS: usize = 1_200;
+const PLAN_CHARS: usize = 4_000;
 const LISTED_TESTS: usize = 20;
 
 pub struct Patch<'a> {
@@ -94,19 +96,64 @@ fn slashed(path: &str) -> String {
         .replace('\\', "/")
 }
 
-pub fn packet(events: &[ThreadEventBody], patch: &Patch<'_>, from: Provider) -> String {
+pub enum Reader<'a> {
+    NextAgent { from: Provider },
+    SideChat(&'a ThreadId),
+}
+
+impl Reader<'_> {
+    fn opening(&self) -> String {
+        match self {
+            Reader::NextAgent { from } => format!(
+                "[Kratos handoff. This thread moves to you from {}. Its folder, id, and history \
+                 in Kratos stay the same.]\n\nThe user's task, word for word:",
+                from.as_str()
+            ),
+            Reader::SideChat(parent) => format!(
+                "[Kratos side chat. The user has a question about another thread, {parent}, whose \
+                 agent keeps working in this folder. You may read anything here, but change \
+                 nothing.]\n\nWhat the user asked that thread for, word for word:"
+            ),
+        }
+    }
+
+    fn closing(&self) -> &'static str {
+        match self {
+            Reader::NextAgent { .. } => {
+                "\nIf a new message from the user follows, do what it asks. Before you change \
+                 anything, reply in two lines: the goal, and your next step."
+            }
+            Reader::SideChat(_) => {
+                "\nAnswer the user's question, which comes next, in plain text. Do not write a \
+                 plan, and do not ask questions with a tool."
+            }
+        }
+    }
+
+    fn where_the_history_is(&self) -> String {
+        match self {
+            Reader::NextAgent { .. } => "the thread id that whoami gives you".to_owned(),
+            Reader::SideChat(parent) => format!("the thread id {parent}"),
+        }
+    }
+
+    fn replies_title(&self) -> &'static str {
+        match self {
+            Reader::NextAgent { .. } => "The previous agent's last replies, oldest first",
+            Reader::SideChat(_) => "That thread's last replies, oldest first",
+        }
+    }
+}
+
+pub fn packet(events: &[ThreadEventBody], patch: &Patch<'_>, reader: &Reader<'_>) -> String {
     let record = Record::from_events(events);
     let facts = PatchFacts::read(patch.text);
     let (task, later) = match record.requests.split_first() {
         Some((task, later)) => (task.as_str(), later),
         None => ("(The thread has no message from the user.)", &[][..]),
     };
-    let head = format!(
-        "[Kratos handoff. This thread moves to you from {}. Its folder, id, and history in Kratos \
-         stay the same.]\n\nThe user's task, word for word:\n{task}\n",
-        from.as_str()
-    );
-    let tail = "\nBefore you change anything, reply in two lines: the goal, and your next step.";
+    let head = format!("{}\n{task}\n", reader.opening());
+    let tail = reader.closing();
     let (files_title, scope_note) = match patch.scope {
         Scope::WholeFolder => ("Files changed, lines added and removed", ""),
         Scope::AgentEdits => (
@@ -122,6 +169,11 @@ pub fn packet(events: &[ThreadEventBody], patch: &Patch<'_>, from: Provider) -> 
             later.to_vec(),
             Keep::Newest,
         ),
+        Section::new(
+            "The latest plan",
+            record.latest_plan.iter().cloned().collect(),
+            Keep::Newest,
+        ),
         Section::new("Tests removed", facts.removed_tests(), Keep::First),
         Section::new("Tests newly skipped", facts.skipped_tests(), Keep::First),
         Section::new(files_title, facts.file_lines(), Keep::First),
@@ -131,7 +183,7 @@ pub fn packet(events: &[ThreadEventBody], patch: &Patch<'_>, from: Provider) -> 
             Keep::Newest,
         ),
         Section::new(
-            "The previous agent's last replies, oldest first",
+            reader.replies_title(),
             record.recent_replies(),
             Keep::Newest,
         ),
@@ -144,20 +196,23 @@ pub fn packet(events: &[ThreadEventBody], patch: &Patch<'_>, from: Provider) -> 
     if patch.truncated {
         omitted.push("the end of the diff, which was too long to read".to_owned());
     }
-    format!("{head}{body}{scope_note}{}{tail}", omitted_note(&omitted))
+    format!(
+        "{head}{body}{scope_note}{}{tail}",
+        omitted_note(&omitted, reader)
+    )
 }
 
 const OMITTED_ROOM: usize = 400;
 
-fn omitted_note(omitted: &[String]) -> String {
+fn omitted_note(omitted: &[String], reader: &Reader<'_>) -> String {
     let what = if omitted.is_empty() {
         String::new()
     } else {
         format!("Left out to keep this short: {}. ", omitted.join("; "))
     };
     format!(
-        "\n{what}Read the full history with the read_thread tool, using the thread id that whoami \
-         gives you.\n"
+        "\n{what}Read the full history with the read_thread tool, using {}.\n",
+        reader.where_the_history_is()
     )
 }
 
@@ -224,6 +279,7 @@ impl Section {
 #[derive(Default)]
 struct Record {
     requests: Vec<String>,
+    latest_plan: Option<String>,
     commands: Vec<String>,
     replies: Vec<String>,
 }
@@ -252,7 +308,19 @@ impl Record {
                 thread_id.as_str(),
                 input_text(input)
             )),
-            _ => {}
+            MessageOrigin::Continuation { .. }
+            | MessageOrigin::FinishedPlan
+            | MessageOrigin::HelperReport { .. }
+            | MessageOrigin::Review { .. }
+            | MessageOrigin::Advisor { .. }
+            | MessageOrigin::Compact => {}
+            MessageOrigin::Handoff { .. } | MessageOrigin::SideChat { .. } => {
+                if let Some((_packet, asked)) = input.split_first()
+                    && !asked.is_empty()
+                {
+                    self.requests.push(input_text(asked));
+                }
+            }
         }
     }
 
@@ -267,6 +335,7 @@ impl Record {
                 .commands
                 .push(command_line(command, *status, *exit_code)),
             AgentItem::Message { text, .. } => self.replies.push(cut(text, REPLY_CHARS)),
+            AgentItem::Plan { text, .. } => self.latest_plan = Some(cut(text, PLAN_CHARS)),
             _ => {}
         }
     }
@@ -297,7 +366,7 @@ fn command_line(command: &str, status: ItemStatus, exit_code: Option<i32>) -> St
     }
 }
 
-fn input_text(input: &[MessageInput]) -> String {
+pub(crate) fn input_text(input: &[MessageInput]) -> String {
     let parts: Vec<String> = input
         .iter()
         .map(|part| match part {
@@ -561,9 +630,9 @@ mod tests {
 
     fn agent(item: AgentItem) -> ThreadEventBody {
         ThreadEventBody::ItemCompleted {
-            reason: None,
             turn_id: TurnId::new("t".to_owned()),
             item,
+            reason: None,
         }
     }
 
@@ -576,15 +645,19 @@ mod tests {
 
     fn command(text: &str, exit_code: Option<i32>) -> ThreadEventBody {
         agent(AgentItem::Command {
-            purpose: Default::default(),
-            tests: None,
             id: "c".into(),
             command: text.into(),
+            purpose: kratos_protocol::CommandPurpose::Run,
             cwd: None,
             status: ItemStatus::Completed,
             exit_code,
             output: CappedText::new("long output that must not reach the packet", 1_000),
+            tests: None,
         })
+    }
+
+    fn from(provider: Provider) -> Reader<'static> {
+        Reader::NextAgent { from: provider }
     }
 
     fn no_patch() -> Patch<'static> {
@@ -602,7 +675,7 @@ mod tests {
             reply("Working on it."),
             from_user("Also keep the old output as the default."),
         ];
-        let packet = packet(&events, &no_patch(), Provider::Claude);
+        let packet = packet(&events, &no_patch(), &from(Provider::Claude));
 
         assert!(packet.contains("from claude"));
         assert!(packet.contains(
@@ -614,6 +687,56 @@ mod tests {
     }
 
     #[test]
+    fn what_the_user_sent_with_a_handoff_is_in_the_next_packet_without_the_old_summary() {
+        let text = |text: &str| MessageInput::Text {
+            text: RequiredText::new(text).unwrap(),
+        };
+        let handed_off = |id: &str, input| ThreadEventBody::MessageQueued {
+            message_id: MessageId::new(id.into()),
+            input,
+            origin: MessageOrigin::Handoff {
+                from: Provider::Claude,
+            },
+        };
+        let events = [
+            from_user("Task."),
+            handed_off("m1", vec![text("old summary"), text("Check the sidebar.")]),
+            handed_off("m2", vec![text("old summary")]),
+        ];
+
+        let packet = packet(&events, &no_patch(), &from(Provider::Codex));
+
+        assert!(
+            packet.contains("oldest first:\n- Check the sidebar.\n\n"),
+            "{packet}"
+        );
+        assert!(!packet.contains("old summary"), "{packet}");
+    }
+
+    #[test]
+    fn an_agent_that_builds_another_agents_plan_is_given_the_latest_one() {
+        let plan = |text: &str| {
+            agent(AgentItem::Plan {
+                id: "plan".into(),
+                text: text.into(),
+            })
+        };
+        let events = [
+            from_user("Task."),
+            plan("1. The first idea"),
+            plan("1. Split the state\n2. Keep widths"),
+        ];
+
+        let packet = packet(&events, &no_patch(), &from(Provider::Claude));
+
+        assert!(
+            packet.contains("The latest plan:\n- 1. Split the state\n  2. Keep widths\n"),
+            "{packet}"
+        );
+        assert!(!packet.contains("The first idea"), "{packet}");
+    }
+
+    #[test]
     fn commands_show_their_result_and_never_their_output() {
         let events = [
             from_user("Fix the build."),
@@ -621,7 +744,7 @@ mod tests {
             command("cargo test\n--nocapture", Some(101)),
             command("cargo fmt", None),
         ];
-        let packet = packet(&events, &no_patch(), Provider::Codex);
+        let packet = packet(&events, &no_patch(), &from(Provider::Codex));
 
         assert!(packet.contains("- cargo build (passed, exit 0)\n"));
         assert!(packet.contains("- cargo test (failed, exit 101)\n"));
@@ -636,7 +759,7 @@ mod tests {
             events.push(command(&format!("step {index}"), Some(0)));
             events.push(reply(&format!("reply {index}")));
         }
-        let packet = packet(&events, &no_patch(), Provider::Codex);
+        let packet = packet(&events, &no_patch(), &from(Provider::Codex));
 
         assert!(!packet.contains("step 2 "));
         assert!(packet.contains("step 3 "));
@@ -659,7 +782,7 @@ mod tests {
             },
             from_user("The real task."),
         ];
-        let packet = packet(&events, &no_patch(), Provider::Claude);
+        let packet = packet(&events, &no_patch(), &from(Provider::Claude));
 
         assert!(packet.contains("word for word:\nThe real task.\n"));
         assert!(!packet.contains("continue\n"));
@@ -707,7 +830,7 @@ diff --git a/web/app.test.ts b/web/app.test.ts
             truncated: false,
             scope: Scope::WholeFolder,
         };
-        let packet = packet(&[from_user("Task.")], &patch, Provider::Codex);
+        let packet = packet(&[from_user("Task.")], &patch, &from(Provider::Codex));
 
         assert!(packet.contains("Tests removed:\n- adds_two_numbers\n- old_name\n- test_logout\n"));
         assert!(
@@ -725,7 +848,7 @@ diff --git a/web/app.test.ts b/web/app.test.ts
             truncated: false,
             scope: Scope::WholeFolder,
         };
-        let packet = packet(&[from_user("Task.")], &patch, Provider::Codex);
+        let packet = packet(&[from_user("Task.")], &patch, &from(Provider::Codex));
 
         assert!(!packet.contains("- new_name\n"));
         assert!(!packet.contains("- test_login\n- test_logout"));
@@ -745,7 +868,7 @@ diff --git a/web/app.test.ts b/web/app.test.ts
             truncated: true,
             scope: Scope::WholeFolder,
         };
-        let packet = packet(&events, &patch, Provider::Claude);
+        let packet = packet(&events, &patch, &from(Provider::Claude));
 
         assert!(packet.len() <= BUDGET_CHARS, "{} chars", packet.len());
         assert!(packet.contains("word for word:\nKeep the public API stable.\n"));
@@ -758,7 +881,7 @@ diff --git a/web/app.test.ts b/web/app.test.ts
 
     #[test]
     fn a_thread_with_no_user_message_still_builds_a_packet() {
-        let packet = packet(&[], &no_patch(), Provider::Codex);
+        let packet = packet(&[], &no_patch(), &from(Provider::Codex));
         assert!(packet.contains("The thread has no message from the user."));
         let _ = ThreadId::new("unused".to_owned());
     }
@@ -868,7 +991,7 @@ diff --git a/web/app.test.ts b/web/app.test.ts
             truncated: false,
             scope: Scope::AgentEdits,
         };
-        let limited = packet(&[from_user("Task.")], &patch, Provider::Codex);
+        let limited = packet(&[from_user("Task.")], &patch, &from(Provider::Codex));
 
         assert!(limited.contains("Files the agents changed, lines added"));
         assert!(limited.contains("can include an edit you made during a turn"));
@@ -877,7 +1000,9 @@ diff --git a/web/app.test.ts b/web/app.test.ts
             scope: Scope::WholeFolder,
             ..patch
         };
-        assert!(!packet(&[from_user("Task.")], &whole, Provider::Codex).contains("git status"));
+        assert!(
+            !packet(&[from_user("Task.")], &whole, &from(Provider::Codex)).contains("git status")
+        );
     }
 
     #[test]
@@ -890,7 +1015,7 @@ diff --git a/web/app.test.ts b/web/app.test.ts
             }),
         ];
 
-        let text = packet(&events, &no_patch(), Provider::Claude);
+        let text = packet(&events, &no_patch(), &from(Provider::Claude));
 
         assert!(
             text.contains("- Done.\n  \n  1. Ran the tests.\n"),

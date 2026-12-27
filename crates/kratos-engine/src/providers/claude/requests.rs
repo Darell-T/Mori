@@ -70,9 +70,9 @@ impl Actor {
         };
         let request = super::permissions::shown(&pending.control, &thread.folder);
         let approval = Approval {
-            item_id: None,
             id: ApprovalId::new(Uuid::new_v4().to_string()),
             turn_id,
+            item_id: super::permissions::asked_item(&pending.control),
             request,
             why,
         };

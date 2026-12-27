@@ -35,6 +35,8 @@ async fn launches_in_native_plan_mode_denies_exit_plan_mode_asks_before_tools_an
     .await;
     let first = harness.begin(A, 1).await;
     assert_eq!(first.value("--permission-mode"), Some("plan"));
+    let added = first.value("--append-system-prompt").unwrap();
+    assert!(added.contains("introduce"), "{added}");
     assert!(!first.has("--allow-dangerously-skip-permissions"));
     send(&harness, &first, "exit-plan", "ExitPlanMode", json!({})).await;
     assert_eq!(

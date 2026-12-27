@@ -17,5 +17,6 @@ mod handoff;
 mod mcp;
 mod running_engine;
 mod server;
+mod side_chats;
 mod startup;
 mod thread_places;

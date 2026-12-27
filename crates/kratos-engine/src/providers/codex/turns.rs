@@ -512,6 +512,7 @@ impl Actor {
         {
             return;
         }
+        let ended_turn = turn_id.clone();
         if at_limit {
             let _ = self.limit_stops.send(crate::usage::LimitStop {
                 thread_id: thread_id.clone(),
@@ -519,6 +520,7 @@ impl Actor {
                 provider: kratos_protocol::Provider::Codex,
             });
         }
+        crate::providers::plans::build_finished_plan(self, thread_id, &ended_turn).await;
         self.dispatch(thread_id).await;
     }
 
@@ -801,6 +803,7 @@ fn turn_start_params(
         .effort
         .and_then(|effort| types::ReasoningEffort::try_from(effort.as_str()).ok());
     params.effort = effort.clone();
+    params.summary = Some(types::ReasoningSummary::Auto);
     params.approval_policy = Some(policy::APPROVAL_POLICY);
     params.approvals_reviewer = Some(policy::APPROVALS_REVIEWER);
     params.permissions = Some(Profile::for_settings(settings).id().to_owned());

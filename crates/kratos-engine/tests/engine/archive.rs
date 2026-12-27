@@ -156,6 +156,85 @@ fn an_unused_clean_worktree_is_removed_and_its_branch_kept() {
     );
 }
 
+fn restore(client: &Client, thread: &Thread) {
+    let reply = client
+        .post(&routes::thread_restore(&thread.id), &json!({}))
+        .unwrap();
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert!(thread_details(client, thread).archived_at.is_none());
+}
+
+#[test]
+fn a_restored_chat_gets_its_folder_back_on_the_branch_it_was_on_and_answers_again() {
+    let root = TempDir::new().unwrap();
+    let repository = new_repository(&root);
+    let engine = RunningEngine::start(&root.path().join("kratos"));
+    let workspace = workspace_at(&engine, &repository);
+    let client = engine.client();
+    let thread = create(&client, &workspace, "Fix it", PlaceRequest::NewWorktree);
+    post(&client, &thread, "hello");
+    engine.start_turn();
+    engine.fake_codex_request(codex_control::complete("thread-A", "turn-1", "completed"));
+    wait_for_turn(&client, &thread, false);
+    let path = worktree_of(&client, &thread).path;
+    let folder = Path::new(&path);
+    git(folder, &["switch", "--quiet", "-c", "second-try"]);
+    std::fs::write(folder.join("fix.txt"), "fixed\n").unwrap();
+    git(folder, &["add", "fix.txt"]);
+    git(folder, &["commit", "--quiet", "--message", "fix"]);
+    for _ in 0..2 {
+        assert_eq!(archive(&client, &thread, LeftFiles::Keep), Cleanup::Removed);
+        assert!(!folder.exists());
+
+        restore(&client, &thread);
+
+        assert_eq!(worktree_of(&client, &thread).path, path);
+        assert_eq!(git(folder, &["branch", "--show-current"]), "second-try");
+        assert!(folder.join("fix.txt").exists());
+    }
+    restore(&client, &thread);
+    post(&client, &thread, "again");
+    engine.start_turn();
+    wait_for_turn(&client, &thread, true);
+}
+
+#[test]
+fn a_chat_whose_branch_is_gone_still_comes_back_to_be_read() {
+    let root = TempDir::new().unwrap();
+    let repository = new_repository(&root);
+    let engine = RunningEngine::start(&root.path().join("kratos"));
+    let workspace = workspace_at(&engine, &repository);
+    let client = engine.client();
+    let thread = create(&client, &workspace, "Fix it", PlaceRequest::NewWorktree);
+    let path = worktree_of(&client, &thread).path;
+    assert_eq!(archive(&client, &thread, LeftFiles::Keep), Cleanup::Removed);
+    git(&repository, &["branch", "-D", "fix-it"]);
+
+    restore(&client, &thread);
+
+    assert!(!Path::new(&path).exists());
+    assert_eq!(commit_status(&client, &thread), 409);
+}
+
+#[test]
+fn a_kept_worktree_is_still_there_when_its_chat_comes_back() {
+    let root = TempDir::new().unwrap();
+    let repository = new_repository(&root);
+    let engine = RunningEngine::start(&root.path().join("kratos"));
+    let workspace = workspace_at(&engine, &repository);
+    let client = engine.client();
+    let thread = create(&client, &workspace, "Fix it", PlaceRequest::NewWorktree);
+    let notes = Path::new(&worktree_of(&client, &thread).path).join("notes.txt");
+    std::fs::write(&notes, "mine\n").unwrap();
+    let kept = archive(&client, &thread, LeftFiles::Keep);
+    assert!(matches!(kept, Cleanup::Kept { .. }), "{kept:?}");
+
+    restore(&client, &thread);
+
+    assert_eq!(std::fs::read_to_string(notes).unwrap(), "mine\n");
+    assert_eq!(worktree_count(&repository), 2);
+}
+
 #[test]
 fn a_worktree_holding_files_a_removal_would_delete_stays_until_the_user_discards_them() {
     let root = TempDir::new().unwrap();

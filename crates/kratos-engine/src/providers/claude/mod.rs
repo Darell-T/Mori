@@ -3,6 +3,7 @@ mod actor;
 mod background;
 mod commands;
 mod context;
+mod edits;
 mod ends;
 mod hooks;
 mod incoming;
@@ -18,6 +19,7 @@ mod session;
 mod settings;
 mod shell;
 mod threads;
+mod todos;
 mod turns;
 mod wire;
 

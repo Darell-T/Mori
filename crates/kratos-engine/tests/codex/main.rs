@@ -11,9 +11,11 @@ mod compacting;
 mod events;
 mod guards;
 mod harness;
+mod plans;
 mod queue;
 mod ready;
 mod recovery;
+mod reply_questions;
 #[cfg(windows)]
 mod sandbox;
 mod settings;

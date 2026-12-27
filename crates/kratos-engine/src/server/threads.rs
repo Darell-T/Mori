@@ -116,6 +116,37 @@ pub(super) async fn archive_thread(
     Ok(json_reply(StatusCode::OK, &ArchivedThread { cleanup }))
 }
 
+pub(super) async fn restore_thread(
+    State(state): State<ServerState>,
+    id: ThreadPath,
+) -> Result<Response, ApiError> {
+    let thread_id = path(id)?;
+    let archived = state.provider_thread(&thread_id).await?;
+    state.worktrees.wait_for_removal(&archived.place).await;
+    let thread = state
+        .hub
+        .write(thread_id.clone(), |write| write.restore())
+        .await?
+        .value
+        .thread;
+    let workspace = state
+        .store
+        .call(move |store| store.workspace(&thread.workspace_id))
+        .await?;
+    if let Err(error) = state
+        .worktrees
+        .bring_back(
+            &state.store,
+            FilePath::new(&workspace.path),
+            &archived.place,
+        )
+        .await
+    {
+        eprintln!("Restored the thread {thread_id} without its worktree: {error}");
+    }
+    details(&state, thread_id, None).await
+}
+
 pub(super) async fn thread_details(
     State(state): State<ServerState>,
     holder: KeyHolder,

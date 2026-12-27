@@ -41,9 +41,9 @@ pub(crate) fn write_completed_turn(
 ) -> Result<(), StoreError> {
     if let Some(report) = report {
         write.append(ThreadEventBody::ItemCompleted {
-            reason: None,
             item: report_item(&turn_id, report),
             turn_id: turn_id.clone(),
+            reason: None,
         })?;
     }
     write.complete_turn(turn_id, outcome, changes, context)?;
@@ -122,6 +122,7 @@ fn add_waiting_requests(
             store
                 .waiting_questions(&thread_id)?
                 .into_iter()
+                .filter(|question| question.asked_in.is_request())
                 .map(|question| question.id),
         );
     }

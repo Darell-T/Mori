@@ -1,6 +1,6 @@
 use kratos_protocol::{
-    ApprovalDecision, ApprovalRequest, AskReason, ExtraAccess, Permission, RequiredText,
-    SetToolRule, ThreadSettings, ToolRule,
+    AgentItem, ApprovalDecision, ApprovalRequest, AskReason, ExtraAccess, ItemStatus, Permission,
+    RequiredText, SetToolRule, ThreadEventBody, ThreadSettings, ToolRule,
 };
 use serde_json::json;
 
@@ -711,19 +711,16 @@ async fn an_approval_shows_a_large_tool_input_cut_and_says_so() {
     )
     .await;
     let asked = approval(&mut harness).await;
-    let ApprovalRequest::Permissions {
-        reason: Some(reason),
-        ..
-    } = &asked.request
-    else {
-        panic!("a write asks with its input: {:?}", asked.request);
+    let ApprovalRequest::FileChanges { changes, .. } = &asked.request else {
+        panic!("a write asks with its changes: {:?}", asked.request);
     };
-    assert!(
-        reason.starts_with("Write \"big.txt\"\n"),
-        "missing edit target"
-    );
-    assert!(reason.len() < 17 * 1024, "{} bytes", reason.len());
-    assert!(reason.contains("more bytes not shown"), "{reason}");
+    let [change] = changes.as_slice() else {
+        panic!("one write is one change: {changes:?}");
+    };
+    assert_eq!(change.path, "big.txt", "missing edit target");
+    let shown = change.diff.text.len();
+    assert!(shown > 0 && shown < 17 * 1024, "{shown} bytes");
+    assert_eq!(change.diff.omitted_bytes, (100 * 1024 - shown) as u64);
     harness
         .provider
         .decide(asked.id, ApprovalDecision::Decline)
@@ -810,4 +807,147 @@ async fn plan_mode_reads_a_file_without_asking_and_a_write_still_does_not_run() 
             "{permission:?}: a plan-mode write was answered before the user decided"
         );
     }
+}
+
+#[tokio::test]
+async fn a_step_the_users_rule_refused_is_recorded_as_refused() {
+    let mut harness = Harness::start(Options::default()).await;
+    save_rule(&harness, "Edit", ToolRule::Block).await;
+    let launch = harness.begin(A, 1).await;
+    send(
+        &harness,
+        &launch,
+        "edit-1",
+        "Edit",
+        json!({ "file_path": "a.rs", "old_string": "a", "new_string": "b" }),
+    )
+    .await;
+    assert_eq!(
+        response(&harness, &launch, "edit-1").await["behavior"],
+        "deny"
+    );
+    let event = harness
+        .wait_for(|event| matches!(event, ThreadEventBody::ItemCompleted { .. }))
+        .await;
+    assert!(
+        matches!(
+            &event,
+            ThreadEventBody::ItemCompleted {
+                item: AgentItem::FileChanges { id, status: ItemStatus::Declined, .. },
+                ..
+            } if id == "edit-1"
+        ),
+        "{event:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_approval_names_the_step_it_is_for() {
+    let mut harness = Harness::start(Options {
+        settings: ThreadSettings {
+            permission: Permission::AskMe,
+            ..ThreadSettings::default()
+        },
+        ..Options::default()
+    })
+    .await;
+    let launch = harness.begin(A, 1).await;
+    send(
+        &harness,
+        &launch,
+        "run-1",
+        "Bash",
+        json!({ "command": "npm test" }),
+    )
+    .await;
+    assert_eq!(
+        approval(&mut harness).await.item_id.as_deref(),
+        Some("run-1")
+    );
+}
+
+async fn finished(harness: &Harness, launch: &Launch, id: &str, input: serde_json::Value) {
+    let request = json!({
+        "subtype": "hook_callback", "callback_id": "kratos-post", "tool_use_id": id, "input": input,
+    });
+    harness
+        .call(
+            launch,
+            "test/ask",
+            json!({ "requestId": id, "request": request }),
+        )
+        .await;
+    response(harness, launch, id).await;
+}
+
+#[tokio::test]
+async fn a_finished_step_keeps_its_reason_its_output_and_the_lines_it_changed() {
+    let mut harness = Harness::start(Options::default()).await;
+    let launch = harness.begin(A, 1).await;
+    finished(
+        &harness,
+        &launch,
+        "run-1",
+        json!({
+            "hook_event_name": "PostToolUse", "tool_name": "Bash",
+            "tool_input": { "command": "npm test", "description": "Test the change" },
+            "tool_response": { "stdout": "2 passed", "stderr": "", "interrupted": false },
+        }),
+    )
+    .await;
+    finished(
+        &harness,
+        &launch,
+        "edit-1",
+        json!({
+            "hook_event_name": "PostToolUse", "tool_name": "Edit",
+            "tool_input": { "file_path": "a.rs", "old_string": "a", "new_string": "b" },
+            "tool_response": { "structuredPatch": [
+                { "oldStart": 3, "oldLines": 1, "newStart": 3, "newLines": 1, "lines": ["-a", "+b"] },
+            ] },
+        }),
+    )
+    .await;
+    let mut kept = Vec::new();
+    while kept.len() < 2 {
+        if let ThreadEventBody::ItemCompleted { item, reason, .. } =
+            harness.next_event().await.event
+        {
+            kept.push((item, reason));
+        }
+    }
+    let (AgentItem::Command { output, .. }, reason) = &kept[0] else {
+        panic!("{:?}", kept[0]);
+    };
+    assert_eq!(output.text, "2 passed");
+    assert_eq!(reason.as_deref(), Some("Test the change"));
+    let (AgentItem::FileChanges { changes, .. }, None) = &kept[1] else {
+        panic!("{:?}", kept[1]);
+    };
+    assert_eq!(changes[0].diff.text, "@@ -3,1 +3,1 @@\n-a\n+b\n");
+}
+
+#[tokio::test]
+async fn the_to_do_list_follows_the_agent_and_not_its_helpers() {
+    let harness = Harness::start(Options::default()).await;
+    let launch = harness.begin(A, 1).await;
+    let (_, mut live) = harness.hub.watch_live(&harness.thread_id);
+    let list = |text: &str| {
+        json!({
+            "hook_event_name": "PostToolUse", "tool_name": "TodoWrite",
+            "tool_input": { "todos": [{ "content": text, "status": "in_progress" }] },
+            "tool_response": {},
+        })
+    };
+    let mut by_a_helper = list("Helper's own");
+    by_a_helper["agent_id"] = json!("agent-1");
+    finished(&harness, &launch, "todo-1", by_a_helper).await;
+    finished(&harness, &launch, "todo-2", list("Fix it")).await;
+    let todos = loop {
+        if let kratos_protocol::LiveUpdate::Todos { todos, .. } = live.recv().await.unwrap() {
+            break todos;
+        }
+    };
+    assert_eq!(todos.len(), 1);
+    assert_eq!(todos[0].text, "Fix it");
 }

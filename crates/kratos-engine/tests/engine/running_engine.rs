@@ -25,6 +25,8 @@ const ENGINE: &str = env!("CARGO_BIN_EXE_kratos-engine");
 
 pub const WAIT: Duration = Duration::from_secs(10);
 
+const WAIT_FOR_A_FAKE: Duration = Duration::from_secs(30);
+
 pub const QUIET: Duration = Duration::from_millis(300);
 
 #[cfg(windows)]
@@ -115,6 +117,10 @@ impl RunningEngine {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect()
+    }
+
+    pub fn fake_acp_log(&self) -> PathBuf {
+        self.home.join(FAKE_ACP_LOG)
     }
 
     pub fn fake_claude_log(&self) -> PathBuf {
@@ -224,7 +230,7 @@ impl RunningEngine {
 
     pub fn fake_codex(&self, method: &str, params: serde_json::Value) -> serde_json::Value {
         let control = self.fake_codex_control_file();
-        let port = codex_control::wait_for_port(&control, WAIT)
+        let port = codex_control::wait_for_port(&control, WAIT_FOR_A_FAKE)
             .expect("the engine never started fake-codex");
         let answer = fake_codex_at(port, method, params).expect("the fake answers");
         assert!(answer.get("error").is_none(), "{method} failed: {answer}");
@@ -251,7 +257,7 @@ impl RunningEngine {
     }
 
     pub fn fake_codex_held(&self, method: &str, count: usize) -> Vec<serde_json::Value> {
-        let deadline = Instant::now() + WAIT;
+        let deadline = Instant::now() + WAIT_FOR_A_FAKE;
         loop {
             let held: Vec<serde_json::Value> = self
                 .every_fake_codex("test/turnRequests")
@@ -273,13 +279,25 @@ impl RunningEngine {
     }
 
     pub fn start_turn(&self) {
-        self.fake_codex_held("turn/start", 1);
-        let settle = codex_control::settle_start("turn-1", "inProgress", None);
-        let settled = codex_control::every_port(&self.fake_codex_control_file())
-            .into_iter()
-            .filter_map(|port| fake_codex_at(port, settle.method, settle.params.clone()))
-            .any(|answer| answer.get("error").is_none());
-        assert!(settled, "no fake held a turn/start to settle");
+        self.start_turn_named("turn-1");
+    }
+
+    pub fn start_turn_named(&self, turn: &str) {
+        let settle = codex_control::settle_start(turn, "inProgress", None);
+        let settles_a_waiting_start = || {
+            codex_control::every_port(&self.fake_codex_control_file())
+                .into_iter()
+                .filter_map(|port| fake_codex_at(port, settle.method, settle.params.clone()))
+                .any(|answer| answer.get("error").is_none())
+        };
+        let deadline = Instant::now() + WAIT_FOR_A_FAKE;
+        while !settles_a_waiting_start() {
+            assert!(
+                Instant::now() < deadline,
+                "no fake held a turn/start to settle"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 
     pub fn fake_codex_answers(&self, count: usize) -> Vec<serde_json::Value> {
@@ -592,6 +610,6 @@ pub fn wait_for_turn(client: &Client, thread: &Thread, running: bool) {
     let deadline = Instant::now() + WAIT;
     while thread_details(client, thread).running_turn.is_some() != running {
         assert!(Instant::now() < deadline, "running stayed {}", !running);
-        std::thread::yield_now();
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
 }

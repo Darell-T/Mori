@@ -14,6 +14,7 @@ mod limit_failures;
 mod own_turns;
 mod perf;
 mod permissions;
+mod plans;
 mod protected_reads;
 mod release;
 mod reliability;

@@ -11,6 +11,7 @@ use tokio::task::AbortHandle;
 use super::actor::Reply;
 use super::context::Compacting;
 use super::requests::WaitingRequests;
+use super::todos::TodoList;
 use crate::crews::ThreadKind;
 use crate::providers::changes::ChangesRecorder;
 use crate::providers::restarts::backoff_wait;
@@ -381,6 +382,7 @@ pub(super) struct OpenSession {
     pub last_active: Instant,
     pub background_tasks: usize,
     pub report: Option<DueReport>,
+    pub todos: TodoList,
     pub work: SessionWork,
 }
 
@@ -413,6 +415,7 @@ impl OpenSession {
             last_active: Instant::now(),
             background_tasks: 0,
             report: None,
+            todos: TodoList::default(),
             work: SessionWork::default(),
         }
     }

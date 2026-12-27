@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 use super::acting::RequestActor;
 use super::json::read_json;
+use super::side_chats::refuse_changes_from_side_chat;
 use super::threads::details;
 use super::{ApiError, MessagePath, ServerState, ThreadPath, json_reply, path};
 use crate::providers::claude::ClaudeProvider;
@@ -158,6 +159,7 @@ pub(super) async fn put_settings(
     let thread_id = path(id)?;
     let settings: ThreadSettings = read_json(body).await?;
     validate_if_crew_thread(&state, &thread_id, &settings).await?;
+    refuse_changes_from_side_chat(&state, &thread_id, &settings).await?;
     let agent = state.agent(&thread_id).await?;
     agent.set_settings(thread_id.clone(), settings).await?;
     details(&state, thread_id, None).await

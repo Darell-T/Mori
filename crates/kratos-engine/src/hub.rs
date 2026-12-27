@@ -6,7 +6,8 @@ use std::task::{Context, Poll};
 
 use futures_util::stream::{self, Stream};
 use kratos_protocol::{
-    ContinuationId, LiveUpdate, ReplySoFar, Seq, ThreadEvent, ThreadEventBody, ThreadId, TurnId,
+    AskedIn, ContinuationId, LiveUpdate, ReplySoFar, Seq, ThreadEvent, ThreadEventBody, ThreadId,
+    TurnId,
 };
 use kratos_store::{Store, StoreError, ThreadWrite};
 use tokio::sync::{broadcast, watch};
@@ -283,8 +284,12 @@ impl Channels {
         };
         if let Some(live) = &mut channel.live {
             for event in events {
-                if let ThreadEventBody::TurnCompleted { turn_id, .. } = &event.event {
-                    live.end_turn(turn_id);
+                match &event.event {
+                    ThreadEventBody::TurnCompleted { turn_id, .. } => live.end_turn(turn_id),
+                    ThreadEventBody::QuestionAsked { question } => {
+                        live.drop_question_copy(&question.asked_in);
+                    }
+                    _ => {}
                 }
             }
             if !live.is_active() {
@@ -380,6 +385,12 @@ impl LiveState {
             .is_some_and(|running| &running.turn_id == turn_id)
         {
             self.running = None;
+        }
+    }
+
+    fn drop_question_copy(&mut self, asked_in: &AskedIn) {
+        if let (Some(running), AskedIn::Reply { item_id }) = (&mut self.running, asked_in) {
+            running.replies.retain(|reply| reply.item_id != *item_id);
         }
     }
 

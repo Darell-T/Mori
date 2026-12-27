@@ -3,7 +3,8 @@ use std::time::Instant;
 use fake_agents::codex_control;
 use kratos_api_client::{ApiReply, Client};
 use kratos_protocol::{
-    PlaceRequest, Provider, Thread, ThreadDetails, ThreadEvent, ThreadEventBody, routes,
+    ContextLimit, Effort, PlaceRequest, Provider, RequiredText, Thread, ThreadDetails, ThreadEvent,
+    ThreadEventBody, routes,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -138,10 +139,10 @@ fn a_codex_thread_moves_to_claude_which_gets_the_task_and_the_changes_from_krato
     );
     assert!(
         events(&client, &thread).contains(&ThreadEventBody::HandedOff {
-            from_model: None,
-            to_model: None,
             from: Provider::Codex,
             to: Provider::Claude,
+            from_model: None,
+            to_model: None,
         })
     );
     assert!(
@@ -157,6 +158,53 @@ fn a_codex_thread_moves_to_claude_which_gets_the_task_and_the_changes_from_krato
             .contains("already runs"),
         "{}",
         again.body
+    );
+}
+
+#[test]
+fn a_message_sent_with_a_handoff_reaches_the_new_agent_behind_the_summary() {
+    let home = tempfile::tempdir().unwrap();
+    let engine = RunningEngine::start_with_answering_claude(home.path());
+    let client = engine.client();
+    let thread = engine.create_thread_of(Provider::Codex);
+    let chosen = client
+        .put(
+            &routes::thread_settings(&thread.id),
+            &json!({ "model": "gpt-6-luna", "permission": "askMe", "planMode": false,
+                     "contextLimitTokens": null, "effort": "low" }),
+        )
+        .unwrap();
+    assert_eq!(chosen.status, 200, "{}", chosen.body);
+    post(&client, &thread, "Fix the parser.");
+    engine.start_turn();
+    engine.fake_codex_request(codex_control::complete("thread-A", "turn-1", "completed"));
+    wait_until("ended the turn", || turns_completed(&client, &thread) == 1);
+
+    let asked = "Look for a case it missed.";
+    let moved = client
+        .post(
+            &routes::thread_handoff(&thread.id),
+            &json!({ "provider": "claude", "model": "opus", "effort": "high",
+                     "input": [{ "type": "text", "text": asked }] }),
+        )
+        .unwrap();
+
+    assert_eq!(moved.status, 200, "{}", moved.body);
+    let moved: ThreadDetails = moved.parse().unwrap();
+    assert_eq!(moved.settings.effort, Some(Effort::High));
+    let frames = first_process_received(&engine.fake_claude_log());
+    let user = frames.iter().find(|frame| frame["type"] == "user").unwrap();
+    let content = user["message"]["content"].as_array().unwrap();
+    assert_eq!(content.len(), 2, "{content:?}");
+    assert!(sent_text(&frames).contains("Fix the parser."));
+    assert_eq!(content[1]["text"], asked);
+    assert!(
+        events(&client, &thread).contains(&ThreadEventBody::HandedOff {
+            from: Provider::Codex,
+            to: Provider::Claude,
+            from_model: RequiredText::new("gpt-6-luna"),
+            to_model: RequiredText::new("opus"),
+        })
     );
 }
 
@@ -231,9 +279,9 @@ fn a_thread_handed_back_to_claude_starts_a_new_session_instead_of_resuming_the_o
 }
 
 #[test]
-fn a_setting_the_new_provider_cannot_use_refuses_the_move_and_leaves_the_thread_alone() {
+fn a_context_limit_stays_behind_when_another_agent_takes_the_thread() {
     let home = tempfile::tempdir().unwrap();
-    let engine = RunningEngine::start(home.path());
+    let engine = RunningEngine::start_with_answering_claude(home.path());
     let client = engine.client();
     let thread = engine.create_thread_of(Provider::Codex);
     post(&client, &thread, "Look around.");
@@ -256,6 +304,65 @@ fn a_setting_the_new_provider_cannot_use_refuses_the_move_and_leaves_the_thread_
         .unwrap();
     assert_eq!(limited.status, 200, "{}", limited.body);
 
+    let moved = hand_off(&client, &thread, "claude");
+
+    assert_eq!(moved.status, 200, "{}", moved.body);
+    let moved = details(&client, &thread);
+    assert_eq!(moved.thread.provider, Provider::Claude);
+    assert_eq!(moved.settings.context_limit_tokens, None);
+    let moved_with: Vec<_> = events(&client, &thread)
+        .into_iter()
+        .filter_map(|event| match event {
+            ThreadEventBody::SettingsChanged { settings } => Some(settings.context_limit_tokens),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(moved_with, [ContextLimit::new(100_000), None]);
+}
+
+fn restart_with_saved(home: &std::path::Path, thread: &Thread, column: &str) -> RunningEngine {
+    let db = rusqlite::Connection::open(home.join("kratos.db")).unwrap();
+    let changed = db
+        .execute(
+            &format!("UPDATE threads SET {column} WHERE id = ?1"),
+            [thread.id.as_str()],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    drop(db);
+    RunningEngine::start_with_answering_claude(home)
+}
+
+#[test]
+fn a_context_limit_saved_for_claude_does_not_stop_a_move_to_codex() {
+    let home = tempfile::tempdir().unwrap();
+    let engine = RunningEngine::start_with_answering_claude(home.path());
+    let thread = engine.create_thread_of(Provider::Claude);
+    drop(engine);
+    let engine = restart_with_saved(home.path(), &thread, "context_limit_tokens = 150000");
+    let client = engine.client();
+    assert_eq!(
+        details(&client, &thread).settings.context_limit_tokens,
+        ContextLimit::new(150_000)
+    );
+
+    let moved = hand_off(&client, &thread, "codex");
+
+    assert_eq!(moved.status, 200, "{}", moved.body);
+    let moved = details(&client, &thread);
+    assert_eq!(moved.thread.provider, Provider::Codex);
+    assert_eq!(moved.settings.context_limit_tokens, None);
+}
+
+#[test]
+fn a_setting_the_new_provider_cannot_use_refuses_the_move_and_leaves_the_thread_alone() {
+    let home = tempfile::tempdir().unwrap();
+    let engine = RunningEngine::start_with_answering_claude(home.path());
+    let thread = engine.create_thread_of(Provider::Codex);
+    drop(engine);
+    let engine = restart_with_saved(home.path(), &thread, "report_format = '{}'");
+    let client = engine.client();
+
     let refused = hand_off(&client, &thread, "claude");
 
     assert_eq!(refused.status, 400, "{}", refused.body);
@@ -263,7 +370,7 @@ fn a_setting_the_new_provider_cannot_use_refuses_the_move_and_leaves_the_thread_
         refused.body["error"]
             .as_str()
             .unwrap()
-            .contains("contextLimitTokens"),
+            .contains("reportFormat"),
         "{}",
         refused.body
     );
@@ -305,4 +412,140 @@ fn a_handoff_lists_hundreds_of_files_a_turn_made_without_its_edit_tools() {
     let text = sent_text(&first_process_received(&engine.fake_claude_log()));
     assert!(text.contains(&format!("{long_name}_0.rs +1 -0")), "{text}");
     assert!(text.contains("of 400 files the agents changed"), "{text}");
+}
+
+#[test]
+fn a_chat_moves_to_antigravity_with_its_summary_and_kratos_tools_and_back_to_claude() {
+    let home = tempfile::tempdir().unwrap();
+    let engine = RunningEngine::start_with_answering_claude(home.path());
+    let client = engine.client();
+    let thread = engine.create_thread_of(Provider::Codex);
+    post(&client, &thread, "Fix the parser.");
+    engine.start_turn();
+    engine.fake_codex_request(codex_control::complete("thread-A", "turn-1", "completed"));
+    wait_until("ended Codex's turn", || {
+        turns_completed(&client, &thread) == 1
+    });
+
+    let moved = client
+        .post(
+            &routes::thread_handoff(&thread.id),
+            &json!({ "provider": "antigravity", "model": "gemini-4-neon", "effort": "high",
+                     "input": [{ "type": "text", "text": "Look again." }] }),
+        )
+        .unwrap();
+    assert_eq!(moved.status, 200, "{}", moved.body);
+    wait_until("ended Antigravity's turn", || {
+        turns_completed(&client, &thread) == 2
+    });
+
+    let log = std::fs::read_to_string(engine.fake_acp_log()).unwrap();
+    let sent = |method: &str| {
+        log.lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|request| request["method"] == method)
+            .unwrap()
+    };
+    let server = &sent("session/new")["params"]["mcpServers"][0];
+    assert_eq!(server["name"], "kratos");
+    assert!(
+        server["env"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|variable| { variable["value"].as_str() == Some(thread.id.as_str()) })
+    );
+    let prompt = sent("session/prompt")["params"]["prompt"].to_string();
+    assert!(prompt.contains("Fix the parser."), "{prompt}");
+    assert!(prompt.contains("Look again."), "{prompt}");
+
+    let back = hand_off(&client, &thread, "claude");
+    assert_eq!(back.status, 200, "{}", back.body);
+    assert_eq!(details(&client, &thread).thread.provider, Provider::Claude);
+}
+
+#[test]
+fn a_crew_role_cannot_be_handed_off_to_antigravity() {
+    let home = TempDir::new().unwrap();
+    let (workspace_id, thread_id) = {
+        let mut store = kratos_store::Store::open(home.path()).unwrap();
+        let workspace = store
+            .create_workspace(&kratos_protocol::CreateWorkspace {
+                name: RequiredText::new("kratos").unwrap(),
+                path: RequiredText::new(&home.path().to_string_lossy()).unwrap(),
+            })
+            .unwrap();
+        let thread = store
+            .create_thread(
+                &kratos_protocol::CreateThread {
+                    workspace_id: workspace.id.clone(),
+                    title: RequiredText::new("Crew handoff (builder)").unwrap(),
+                    provider: Provider::Claude,
+                    settings: None,
+                    place: None,
+                },
+                &kratos_store::NewPlace::ProjectFolder {
+                    folder: home.path().to_string_lossy().into_owned(),
+                },
+            )
+            .unwrap();
+        let run_id = kratos_protocol::crews::CrewRunId::new("run-1".into());
+        store
+            .create_crew_run(&kratos_store::NewCrewRun {
+                id: run_id.clone(),
+                workspace_id: workspace.id.clone(),
+                title: "Crew handoff".into(),
+                prompt: "Do work".into(),
+                crew_branch: "crew/run-1".into(),
+                base_commit: "0000000000000000000000000000000000000000".into(),
+                run_dir: home.path().to_string_lossy().into_owned(),
+                run: kratos_protocol::crews::CrewRun::start(
+                    kratos_protocol::crews::CrewMembers::OrchestratorBuilderAndReviewer,
+                    std::num::NonZeroU8::MIN,
+                ),
+            })
+            .unwrap();
+        store
+            .add_crew_member(
+                &run_id,
+                &kratos_store::NewCrewMember {
+                    slot_id: kratos_protocol::crews::RosterSlotId::new("builder-1".into()),
+                    role: kratos_protocol::crews::CrewRole::Builder,
+                    thread_id: thread.id.clone(),
+                },
+            )
+            .unwrap();
+        (workspace.id, thread.id)
+    };
+    let _ = workspace_id;
+    let engine = RunningEngine::start_with_answering_claude(home.path());
+    let client = engine.client();
+    let thread: Thread = client
+        .get(&routes::thread(&thread_id))
+        .unwrap()
+        .parse::<ThreadDetails>()
+        .unwrap()
+        .thread;
+
+    let moved = client
+        .post(
+            &routes::thread_handoff(&thread.id),
+            &json!({ "provider": "antigravity", "model": "gemini-4-neon" }),
+        )
+        .unwrap();
+    let next_turn = client
+        .post(
+            &routes::thread_messages(&thread.id),
+            &json!({ "input": [{ "type": "text", "text": "Continue" }] }),
+        )
+        .unwrap();
+    assert_ne!(
+        moved.status,
+        200,
+        "crew handoff to antigravity succeeded with {} (provider now {:?}), then next turn failed with {} {}",
+        moved.status,
+        details(&client, &thread).thread.provider,
+        next_turn.status,
+        next_turn.body,
+    );
 }

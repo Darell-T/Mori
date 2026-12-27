@@ -6,6 +6,7 @@ mod handoff;
 mod json;
 mod local_only;
 mod private_file;
+mod side_chats;
 mod socket;
 mod threads;
 mod tool_rules;
@@ -30,8 +31,9 @@ use kratos_protocol::routes::{
     CREW_CONTRACT_ANSWER, CREW_DISPUTE_RULING, CREW_MCP_CALL, CREW_MCP_TOOLS, CREW_RESUME, EVENTS,
     HEALTH, MESSAGE, MESSAGE_DISCARD, MESSAGE_RETRY, MESSAGE_STEER, QUESTION, THREAD,
     THREAD_ARCHIVE, THREAD_COMMIT, THREAD_COMPACT, THREAD_CONTEXT, THREAD_DIFF, THREAD_EVENTS,
-    THREAD_HANDOFF, THREAD_MESSAGES, THREAD_PULL_REQUEST, THREAD_RESUME, THREAD_SETTINGS,
-    THREAD_SKILLS, THREAD_STOP, THREADS, TOOL_RULES, USAGE, WORKSPACE_WORKTREES, WORKSPACES,
+    THREAD_HANDOFF, THREAD_MESSAGES, THREAD_PROMOTE, THREAD_PULL_REQUEST, THREAD_RESTORE,
+    THREAD_RESUME, THREAD_SETTINGS, THREAD_SIDE_CHATS, THREAD_SKILLS, THREAD_STOP, THREADS,
+    TOOL_RULES, USAGE, WORKSPACE_WORKTREES, WORKSPACES,
 };
 use kratos_protocol::{ErrorBody, Health, MessageId, Provider, ThreadId};
 use kratos_store::{ProviderThread, Refusal, StoreError};
@@ -251,7 +253,10 @@ fn user_routes() -> Router<ServerState> {
         .route(CREW_CONTRACT_ANSWER, post(crews::answer_contract))
         .route(CREW_DISPUTE_RULING, post(crews::rule_on_dispute))
         .route(THREAD_ARCHIVE, post(threads::archive_thread))
+        .route(THREAD_RESTORE, post(threads::restore_thread))
         .route(THREAD_HANDOFF, post(handoff::hand_off))
+        .route(THREAD_SIDE_CHATS, post(side_chats::start))
+        .route(THREAD_PROMOTE, post(side_chats::promote))
         .route(THREAD_DIFF, get(work::diff))
         .route(THREAD_COMMIT, post(work::commit))
         .route(THREAD_PULL_REQUEST, post(work::pull_request))

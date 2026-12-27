@@ -2,16 +2,16 @@ use std::collections::{BTreeMap, HashMap};
 
 use kratos_codex_client::{RequestError, ServerRequest, ServerResponse, types};
 use kratos_protocol::{
-    AccountUsage, AgentItem, Allowance, ApprovalDecision, CappedText, CommandResult, ContextUsage,
-    ExtraAccess, FileChange, FileChangeKind, ItemStatus, Message, MessageInput, NetworkAccess,
-    PathAccess, PathAccessMode, Provider, Question, QuestionId, QuestionItem, QuestionOption,
-    Timestamp, TimestampError, TurnId, TurnOutcome, UsageBucket, UsageWindow,
+    AccountUsage, AgentItem, Allowance, ApprovalDecision, AskedIn, CappedText, CommandPurpose,
+    CommandResult, ContextUsage, ExtraAccess, FileChange, FileChangeKind, ItemStatus, Message,
+    MessageInput, NetworkAccess, PathAccess, PathAccessMode, Provider, Question, QuestionId,
+    QuestionItem, QuestionOption, Timestamp, TimestampError, Todo, TodoStatus, TurnId, TurnOutcome,
+    UsageBucket, UsageWindow,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-pub(crate) const OUTPUT_BYTES: usize = 16 * 1024;
-pub(super) const DIFF_BYTES: usize = 32 * 1024;
+use crate::providers::changes::{DIFF_BYTES, kept_output, tests_in};
 
 pub(super) fn required<T: DeserializeOwned>(fields: Value) -> T {
     serde_json::from_value(fields).expect("the required fields match the generated type")
@@ -54,23 +54,21 @@ pub(super) fn agent_item(item: &types::ThreadItem) -> Option<AgentItem> {
         Item::CommandExecution {
             id,
             command,
+            command_actions,
             cwd,
             status,
             exit_code,
             aggregated_output,
             ..
         } => AgentItem::Command {
-            purpose: Default::default(),
-            tests: None,
             id: id.clone(),
             command: command.clone(),
+            purpose: command_purpose(command_actions),
             cwd: Some(cwd.0.clone()),
             status: command_status(status),
             exit_code: *exit_code,
-            output: CappedText::new(
-                aggregated_output.as_deref().unwrap_or_default(),
-                OUTPUT_BYTES,
-            ),
+            output: kept_output(aggregated_output.as_deref().unwrap_or_default()),
+            tests: tests_in(command, aggregated_output.as_deref().unwrap_or_default()),
         },
         Item::FileChange {
             id,
@@ -84,12 +82,49 @@ pub(super) fn agent_item(item: &types::ThreadItem) -> Option<AgentItem> {
         other => {
             let value = serde_json::to_value(other).expect("Codex items serialize");
             AgentItem::Other {
-                target: None,
                 id: value["id"].as_str().unwrap_or_default().to_owned(),
                 provider_type: value["type"].as_str().unwrap_or_default().to_owned(),
+                target: ["query", "tool", "path"]
+                    .iter()
+                    .find_map(|name| value[*name].as_str())
+                    .filter(|target| !target.is_empty())
+                    .map(str::to_owned),
             }
         }
     })
+}
+
+fn command_purpose(actions: &[types::CommandAction]) -> CommandPurpose {
+    match actions {
+        [types::CommandAction::Read { path, .. }] => CommandPurpose::Read {
+            path: path.0.clone(),
+        },
+        [
+            types::CommandAction::Search {
+                query: Some(query), ..
+            },
+        ] => CommandPurpose::Search {
+            query: query.clone(),
+        },
+        _ => CommandPurpose::Run,
+    }
+}
+
+pub(super) fn todo(step: types::TurnPlanStep) -> Todo {
+    Todo {
+        text: step.step,
+        status: match step.status {
+            types::TurnPlanStepStatus::Pending => TodoStatus::Pending,
+            types::TurnPlanStepStatus::InProgress => TodoStatus::InProgress,
+            types::TurnPlanStepStatus::Completed => TodoStatus::Completed,
+        },
+    }
+}
+
+pub(super) fn thinking_heading(summary: &str) -> Option<String> {
+    let (heading, _) = summary.trim_start().strip_prefix("**")?.split_once("**")?;
+    let heading = heading.trim();
+    (!heading.is_empty() && !heading.contains('\n')).then(|| heading.to_owned())
 }
 
 pub(super) fn file_changes(changes: &[types::FileUpdateChange]) -> Vec<FileChange> {
@@ -155,7 +190,6 @@ pub(super) fn context_usage(usage: &types::ThreadTokenUsage) -> ContextUsage {
 
 pub(super) fn question(id: QuestionId, params: &types::ToolRequestUserInputParams) -> Question {
     Question {
-        asked_in: Default::default(),
         id,
         turn_id: TurnId::new(params.turn_id.clone()),
         items: params
@@ -179,7 +213,50 @@ pub(super) fn question(id: QuestionId, params: &types::ToolRequestUserInputParam
             })
             .collect(),
         blocking: params.is_blocking,
+        asked_in: AskedIn::Request,
     }
+}
+
+pub(super) fn questions_in_reply(
+    id: QuestionId,
+    turn_id: TurnId,
+    item: &types::ThreadItem,
+) -> Option<Question> {
+    let types::ThreadItem::AgentMessage {
+        id: item_id,
+        questions: Some(questions),
+        ..
+    } = item
+    else {
+        return None;
+    };
+    (!questions.is_empty()).then(|| Question {
+        id,
+        turn_id,
+        items: (1..)
+            .zip(questions)
+            .map(|(number, asked)| QuestionItem {
+                id: number.to_string(),
+                header: String::new(),
+                question: asked.title.clone(),
+                options: asked
+                    .options
+                    .iter()
+                    .flatten()
+                    .map(|label| QuestionOption {
+                        label: label.clone(),
+                        description: String::new(),
+                    })
+                    .collect(),
+                allows_other: true,
+                secret: false,
+            })
+            .collect(),
+        blocking: false,
+        asked_in: AskedIn::Reply {
+            item_id: item_id.clone(),
+        },
+    })
 }
 
 pub(super) fn answers(
@@ -462,6 +539,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::providers::changes::OUTPUT_BYTES;
 
     #[test]
     fn out_of_range_usage_reset_times_are_unknown() {
@@ -577,15 +655,16 @@ mod tests {
         assert_eq!(
             agent_item(&search),
             Some(AgentItem::Other {
-                target: None,
                 id: "w-1".into(),
-                provider_type: "webSearch".into()
+                provider_type: "webSearch".into(),
+                target: Some("rust".into()),
             })
         );
         let Some(AgentItem::Command { output, .. }) = agent_item(&noisy) else {
             panic!("a command item");
         };
-        assert_eq!(output.text.len(), OUTPUT_BYTES);
+        let note = format!("\n[{OUTPUT_BYTES} bytes left out]\n");
+        assert_eq!(output.text.replace(&note, "").len(), OUTPUT_BYTES);
         assert_eq!(output.omitted_bytes, OUTPUT_BYTES as u64);
     }
 }

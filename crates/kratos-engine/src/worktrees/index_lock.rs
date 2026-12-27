@@ -10,9 +10,6 @@ use super::PlaceError;
 const WAIT: Duration = Duration::from_secs(2);
 const RETRY: Duration = Duration::from_millis(20);
 
-#[cfg(windows)]
-const ERROR_SHARING_VIOLATION: i32 = 32;
-
 pub(super) struct IndexLock {
     index: PathBuf,
     lock: PathBuf,
@@ -140,8 +137,18 @@ fn copy_mtime_sync(from: &Path, to: &Path, missing: MissingSource) -> Result<(),
 
 #[cfg(windows)]
 fn is_index_busy(error: &io::Error) -> bool {
-    error.kind() == io::ErrorKind::PermissionDenied
-        || error.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
+    error.kind() == io::ErrorKind::PermissionDenied || is_held_open(error)
+}
+
+#[cfg(windows)]
+pub(super) fn is_held_open(error: &io::Error) -> bool {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    error.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
+}
+
+#[cfg(not(windows))]
+pub(super) fn is_held_open(_error: &io::Error) -> bool {
+    false
 }
 
 #[cfg(not(windows))]

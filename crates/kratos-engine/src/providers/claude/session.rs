@@ -533,6 +533,8 @@ fn launch(
         ThreadKind::Normal => BuiltInTools::All,
         ThreadKind::Crew(_) => BuiltInTools::Only(CREW_TOOLS.map(str::to_owned).to_vec()),
     };
+    launch.added_instructions =
+        (!thread.kind.is_crew()).then(|| crate::providers::plans::INTRODUCE_PLANS.to_owned());
     launch.disallowed_tools = DISALLOWED_TOOLS.map(str::to_owned).to_vec();
     launch
         .env_set

@@ -77,7 +77,7 @@ fn decide_mode(settings: &ThreadSettings, action: Action) -> Decision {
         (Action::ProtectedRead, _, _) => Decision::Deny,
         (Action::ExitPlan, true, _) => Decision::Deny,
         (Action::Command { flagged: true }, _, _) => Decision::Ask(AskReason::Dangerous),
-        (Action::Read, true, _) => Decision::Allow,
+        (Action::Read, true, _) | (_, true, Permission::FullAccess) => Decision::Allow,
         (_, true, _) | (_, _, Permission::AskMe) => Decision::Ask(AskReason::AskEveryAction),
         _ => Decision::Allow,
     }
@@ -105,12 +105,17 @@ mod tests {
         let (ordinary, read, protected_read, exit_plan) = expected_row(permission, plan_mode);
         assert_eq!(decide(&settings, Action::Read), read);
         assert_eq!(decide(&settings, Action::Free), Decision::Allow);
-        for action in [
-            Action::Fetch,
-            Action::File(Destination::Inside),
-            Action::Command { flagged: false },
-        ] {
-            assert_eq!(decide(&settings, action), ordinary);
+        assert_eq!(
+            decide(&settings, Action::File(Destination::Inside)),
+            ordinary
+        );
+        let looks_around = if permission == Permission::FullAccess {
+            Decision::Allow
+        } else {
+            ordinary
+        };
+        for action in [Action::Fetch, Action::Command { flagged: false }] {
+            assert_eq!(decide(&settings, action), looks_around);
         }
         assert_eq!(decide(&settings, Action::Question), Decision::Question);
         assert_eq!(decide(&settings, Action::Invalid), Decision::Deny);

@@ -1,5 +1,10 @@
+use std::time::Instant;
+
 use kratos_codex_client::{Incoming, Notification, RequestId, types};
-use kratos_protocol::{AgentItem, LiveUpdate, Provider, ThreadEventBody, ThreadId, TurnId};
+use kratos_protocol::{
+    AgentItem, LiveUpdate, Provider, Question, QuestionId, ThreadEventBody, ThreadId, TurnId,
+};
+use uuid::Uuid;
 
 use super::actor::Actor;
 use super::servers::ServerKey;
@@ -40,7 +45,6 @@ impl Actor {
 
     async fn on_thread_notification(&mut self, key: &ServerKey, notification: Notification) {
         match notification {
-            Notification::AgentMessageDelta(delta) => self.on_agent_delta(key, delta),
             Notification::ItemStarted(started) => self.on_item_started(key, started),
             Notification::ItemCompleted(completed) => self.on_item_completed(key, completed).await,
             Notification::TurnStarted(started) => {
@@ -51,6 +55,16 @@ impl Actor {
             Notification::TurnCompleted(completed) => self.on_turn_completed(key, completed).await,
             Notification::Error(error) => self.on_error(key, error).await,
             Notification::ThreadClosed(closed) => self.on_thread_closed_event(key, closed).await,
+            other => self.on_live_notification(key, other),
+        }
+    }
+
+    fn on_live_notification(&mut self, key: &ServerKey, notification: Notification) {
+        match notification {
+            Notification::AgentMessageDelta(delta) => self.on_agent_delta(key, delta),
+            Notification::ReasoningSummaryTextDelta(delta) => self.on_thinking_delta(key, delta),
+            Notification::CommandOutputDelta(delta) => self.on_output_delta(key, delta),
+            Notification::TurnPlanUpdated(updated) => self.on_todos(key, updated),
             Notification::ThreadTokenUsageUpdated(usage) => self.on_token_usage(key, usage),
             _ => {}
         }
@@ -66,6 +80,61 @@ impl Actor {
                     delta: delta.delta,
                 },
             );
+        }
+    }
+
+    fn on_output_delta(
+        &mut self,
+        key: &ServerKey,
+        delta: types::CommandExecutionOutputDeltaNotification,
+    ) {
+        let Some(thread_id) = self.thread_of(key, &delta.thread_id) else {
+            return;
+        };
+        let grown = self.turn_work_mut(&thread_id).and_then(|work| {
+            work.output
+                .grew(&delta.item_id, &delta.delta, Instant::now())
+        });
+        if let Some(grown) = grown {
+            self.hub.publish(
+                &thread_id,
+                LiveUpdate::OutputDelta {
+                    turn_id: TurnId::new(delta.turn_id),
+                    item_id: delta.item_id,
+                    delta: grown,
+                },
+            );
+        }
+    }
+
+    fn on_todos(&self, key: &ServerKey, updated: types::TurnPlanUpdatedNotification) {
+        if let Some(thread_id) = self.thread_of(key, &updated.thread_id) {
+            self.hub.publish(
+                &thread_id,
+                LiveUpdate::Todos {
+                    turn_id: TurnId::new(updated.turn_id),
+                    todos: updated.plan.into_iter().map(wire::todo).collect(),
+                },
+            );
+        }
+    }
+
+    fn on_thinking_delta(
+        &mut self,
+        key: &ServerKey,
+        delta: types::ReasoningSummaryTextDeltaNotification,
+    ) {
+        let Some(thread_id) = self.thread_of(key, &delta.thread_id) else {
+            return;
+        };
+        let part = (delta.item_id, delta.summary_index);
+        let heading = self
+            .turn_work_mut(&thread_id)
+            .and_then(|work| work.thinking.new_heading(part, &delta.delta));
+        if heading.is_some() {
+            let turn_id = TurnId::new(delta.turn_id);
+            self.hub
+                .publish(&thread_id, LiveUpdate::Thinking { turn_id, heading });
         }
     }
 
@@ -115,10 +184,6 @@ impl Actor {
         let Some(thread_id) = self.thread_of(key, &started.thread_id) else {
             return;
         };
-        if matches!(started.item, types::ThreadItem::ContextCompaction { .. }) {
-            self.compacting_began(&thread_id, started.turn_id);
-            return;
-        }
         if let types::ThreadItem::FileChange { id, changes, .. } = &started.item
             && let Some(attached) = self
                 .threads
@@ -129,13 +194,33 @@ impl Actor {
                 .file_items
                 .insert(id.clone(), wire::file_changes(changes));
         }
+        if self
+            .asks_in_reply(&thread_id, &started.item, &started.turn_id)
+            .is_some()
+        {
+            return;
+        }
+        if matches!(started.item, types::ThreadItem::ContextCompaction { .. }) {
+            self.compacting_began(&thread_id, started.turn_id);
+            return;
+        }
+        if matches!(started.item, types::ThreadItem::Reasoning { .. }) {
+            let turn_id = TurnId::new(started.turn_id);
+            let heading = None;
+            self.hub
+                .publish(&thread_id, LiveUpdate::Thinking { turn_id, heading });
+            return;
+        }
         if let Some(item) = wire::agent_item(&started.item) {
+            let reason = self
+                .turn_work_mut(&thread_id)
+                .and_then(|work| work.thinking.step_began(&item));
             self.hub.publish(
                 &thread_id,
                 LiveUpdate::ItemStarted {
-                    reason: None,
                     turn_id: TurnId::new(started.turn_id),
                     item,
+                    reason,
                 },
             );
         }
@@ -149,6 +234,13 @@ impl Actor {
         let Some(thread_id) = self.thread_of(key, &completed.thread_id) else {
             return;
         };
+        if let Some(question) = self.asks_in_reply(&thread_id, &completed.item, &completed.turn_id)
+        {
+            let _ = self
+                .write(&thread_id, move |write| write.ask_question(question))
+                .await;
+            return;
+        }
         if matches!(completed.item, types::ThreadItem::ContextCompaction { .. }) {
             self.compacting_finished(&thread_id).await;
             return;
@@ -156,7 +248,9 @@ impl Actor {
         let Some(item) = wire::agent_item(&completed.item) else {
             return;
         };
+        let mut reason = None;
         if let Some(work) = self.turn_work_mut(&thread_id) {
+            reason = work.thinking.step_ended(&item);
             work.changes.record(&item);
             if let AgentItem::Message { text, .. } = &item {
                 work.last_reply = Some(text.clone());
@@ -166,13 +260,30 @@ impl Actor {
         let _ = self
             .write(&thread_id, move |write| {
                 write.append(ThreadEventBody::ItemCompleted {
-                    reason: None,
                     turn_id,
                     item,
+                    reason,
                 })?;
                 Ok(())
             })
             .await;
+    }
+
+    fn asks_in_reply(
+        &self,
+        thread_id: &ThreadId,
+        item: &types::ThreadItem,
+        turn_id: &str,
+    ) -> Option<Question> {
+        let thread = self.threads.get(thread_id)?;
+        if thread.kind.is_crew() {
+            return None;
+        }
+        wire::questions_in_reply(
+            QuestionId::new(Uuid::new_v4().to_string()),
+            TurnId::new(turn_id.to_owned()),
+            item,
+        )
     }
 
     async fn on_error(&mut self, key: &ServerKey, error: types::ErrorNotification) {

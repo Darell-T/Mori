@@ -148,15 +148,21 @@ pub(crate) async fn send<H: QueueHost>(
     origin: MessageOrigin,
 ) -> Result<Sent, ProviderError> {
     host.prepare_thread(thread_id).await?;
+    let written_by_user = matches!(origin, MessageOrigin::User | MessageOrigin::SideChat { .. });
     let enqueued = host
         .write(thread_id, move |write| {
-            write.enqueue_message(
+            let enqueued = write.enqueue_message(
                 &message_id,
                 input,
                 origin,
                 QueuePlace::Back,
                 MAX_PENDING_MESSAGES,
-            )
+            )?;
+            if written_by_user && matches!(enqueued, Enqueued::Added(_)) {
+                write
+                    .close_questions_asked_in_replies("A message was sent instead of an answer")?;
+            }
+            Ok(enqueued)
         })
         .await?;
     Ok(match enqueued {

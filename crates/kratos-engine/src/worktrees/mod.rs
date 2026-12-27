@@ -2,6 +2,8 @@ mod cleanup;
 mod git;
 mod index_lock;
 mod list;
+mod restore;
+mod snapshots;
 mod work;
 
 use std::collections::HashMap;
@@ -17,6 +19,7 @@ use crate::store_thread::StoreThread;
 use git::{CHECKOUT, Git};
 
 pub(crate) use git::GitError;
+pub(crate) use snapshots::Snapshot;
 
 pub const WORKTREES_FOLDER: &str = ".kratos-worktrees";
 
@@ -216,8 +219,18 @@ impl Worktrees {
                 .borrow(store, project, Path::new(path.as_str()))
                 .await
                 .map(NewPlace::Borrowed),
-            PlaceRequest::NewWorktree => self.create(store, project, title).await,
+            PlaceRequest::NewWorktree => self.create(store, project, project, title).await,
         }
+    }
+
+    pub(crate) async fn prepare_copy_of(
+        &self,
+        store: &StoreThread,
+        project: &Path,
+        copied_folder: &Path,
+        title: &str,
+    ) -> Result<NewPlace, PlaceError> {
+        self.create(store, project, copied_folder, title).await
     }
 
     pub(crate) async fn branch_name(&self, worktree: &Path) -> Result<Option<String>, PlaceError> {
@@ -455,11 +468,12 @@ impl Worktrees {
         &self,
         store: &StoreThread,
         project: &Path,
+        copied_folder: &Path,
         title: &str,
     ) -> Result<NewPlace, PlaceError> {
         let repository = self.repository_of(project).await?;
         let _one_at_a_time = self.lock_repo(&repository.shared).await;
-        let base = self.head_commit(&repository.top).await?;
+        let base = self.head_commit(copied_folder).await?;
         let folder = repository.top.join(WORKTREES_FOLDER);
         ignore_everything_in(&folder).await?;
         let stem = branch_stem(title);

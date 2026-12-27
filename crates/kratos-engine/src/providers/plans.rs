@@ -1,13 +1,28 @@
 use kratos_protocol::{
-    MessageId, MessageInput, MessageOrigin, Permission, RequiredText, ThreadId, ThreadSettings,
-    TurnId,
+    AgentItem, MessageId, MessageInput, MessageOrigin, Permission, RequiredText, ThreadId,
+    ThreadSettings, TurnId,
 };
 use kratos_store::{Store, StoreError};
+use serde_json::Value;
 
 use super::commands::CommonActor;
 use super::queue;
 
 const BUILD_THE_PLAN: &str = "Build the plan you just finished. You may change files now.";
+
+pub(crate) const INTRODUCE_PLANS: &str = "When you present a plan, first introduce it in one or two short sentences of your own, as normal text right before the plan.";
+
+pub(crate) const INTRODUCE_PLANS_TO_CODEX: &str = "When you present a plan in a <proposed_plan> block, first introduce it: write one or two short sentences of your own in the same reply, before the opening <proposed_plan> tag. Never send a reply that holds only the block.";
+
+pub(crate) const PLAN_RECEIVED: &str = "Kratos has your plan and is showing it to the user. End your turn now without changing anything. The next message will ask you to build the plan or to change it.";
+
+pub(crate) fn proposed_plan(tool_use_id: &str, input: &Value) -> Option<AgentItem> {
+    let text = input["plan"].as_str()?;
+    (!text.trim().is_empty()).then(|| AgentItem::Plan {
+        id: tool_use_id.to_owned(),
+        text: text.to_owned(),
+    })
+}
 
 pub(crate) async fn build_finished_plan<A: CommonActor>(
     actor: &mut A,

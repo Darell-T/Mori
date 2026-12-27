@@ -1,19 +1,22 @@
 use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use kratos_protocol::{Cleanup, LeftFiles, Ownership, Place, Timestamp, WorktreeId};
 use kratos_store::{KratosWorktree, Removal, RemovalEnd, StoreError, WorktreeClaim};
 use serde::{Deserialize, Serialize};
 
 use super::git;
+use super::index_lock::is_held_open;
 use super::{
     PlaceError, TRASH_FOLDER, WORKTREES_FOLDER, Worktrees, ignore_everything_in,
     is_same_checkout_at, is_same_checkout_dir, resolved,
 };
 use crate::store_thread::StoreThread;
 
+const LONGEST_WAIT_FOR_OWN_GIT: Duration = Duration::from_secs(2);
+const LOOK_AGAIN: Duration = Duration::from_millis(50);
 const TRASH_RETENTION: Duration = Duration::from_hours(7 * 24);
 const TRASH_SLOT_LEN: usize = WORKTREES_FOLDER.len() - TRASH_FOLDER.len() + 1;
 const TRASH_GIT_SENTINEL: &str = "gitdir: .kratos-archived-worktree\n";
@@ -118,6 +121,7 @@ impl Worktrees {
             Removal::Done => return Ok(Cleanup::Removed),
             Removal::Started { repository, claim } => (repository, claim),
         };
+        self.remember_branch(store, recorded).await?;
         let cleanup = if holds_a_thread(store, Path::new(&recorded.path)).await? {
             Cleanup::InUse
         } else {
@@ -133,6 +137,24 @@ impl Worktrees {
         let id = recorded.id.clone();
         store.call(move |store| store.end_removal(&id, end)).await?;
         Ok(cleanup)
+    }
+
+    async fn remember_branch(
+        &self,
+        store: &StoreThread,
+        recorded: &KratosWorktree,
+    ) -> Result<(), StoreError> {
+        let folder = Path::new(&recorded.path);
+        if !is_same_checkout_at(folder, recorded).await {
+            return Ok(());
+        }
+        let Ok(Some(branch)) = self.branch_of(folder).await else {
+            return Ok(());
+        };
+        let id = recorded.id.clone();
+        store
+            .call(move |store| store.update_worktree_branch(&id, &branch))
+            .await
     }
 
     async fn remove(
@@ -399,13 +421,25 @@ async fn rename_into_trash(
     dest: &Path,
     recorded: &KratosWorktree,
 ) -> Result<bool, PlaceError> {
-    match tokio::fs::rename(folder, dest).await {
+    match rename_once_free(folder, dest).await {
         Ok(()) => Ok(true),
         Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(source) => Err(PlaceError::CannotRemove {
             path: recorded.path.clone(),
             source,
         }),
+    }
+}
+
+async fn rename_once_free(folder: &Path, dest: &Path) -> io::Result<()> {
+    let give_up = Instant::now() + LONGEST_WAIT_FOR_OWN_GIT;
+    loop {
+        match tokio::fs::rename(folder, dest).await {
+            Err(error) if is_held_open(&error) && Instant::now() < give_up => {
+                tokio::time::sleep(LOOK_AGAIN).await;
+            }
+            settled => return settled,
+        }
     }
 }
 

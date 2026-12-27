@@ -15,7 +15,7 @@ use uuid::Uuid;
 use super::json::read_json;
 use super::threads::details;
 use super::{ApiError, ServerState, ThreadPath, path};
-use crate::handoff::{AgentWork, Patch, Scope, inside, packet};
+use crate::handoff::{AgentWork, Patch, Reader, Scope, inside, packet};
 use crate::providers::Agent;
 
 pub(super) async fn hand_off(
@@ -97,7 +97,10 @@ async fn hand_off_with_packet(
         effort,
         input: asked,
     } = request;
-    let text = handoff_text(state, &checked.stored).await?;
+    let reader = Reader::NextAgent {
+        from: checked.stored.thread.provider,
+    };
+    let text = packet_for(state, &checked.stored, &reader).await?;
     let mut input = vec![MessageInput::Text { text }];
     input.extend(asked);
     let message = state
@@ -165,9 +168,10 @@ async fn close(source: Option<&Agent<'_>>, thread_id: &ThreadId) -> Result<(), A
     }
 }
 
-async fn handoff_text(
+pub(super) async fn packet_for(
     state: &ServerState,
     stored: &ProviderThread,
+    reader: &Reader<'_>,
 ) -> Result<RequiredText, ApiError> {
     let thread_id = stored.thread.id.clone();
     let events = state
@@ -206,7 +210,7 @@ async fn handoff_text(
         },
     );
     let bodies: Vec<ThreadEventBody> = events.into_iter().map(|event| event.event).collect();
-    let text = packet(&bodies, &patch, stored.thread.provider);
+    let text = packet(&bodies, &patch, reader);
     RequiredText::new(&text).ok_or_else(|| {
         ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,

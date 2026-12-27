@@ -73,7 +73,7 @@ impl ChangesRecorder {
 
 #[cfg(test)]
 mod tests {
-    use kratos_protocol::{CappedText, FileChange};
+    use kratos_protocol::FileChange;
 
     use super::*;
 
@@ -97,14 +97,14 @@ mod tests {
         changes.record(&patch("a.rs", Some("b.rs")));
         changes.record(&patch("a.rs", None));
         changes.record(&AgentItem::Command {
-            purpose: Default::default(),
-            tests: None,
             id: "c".into(),
             command: "cargo test".into(),
+            purpose: kratos_protocol::CommandPurpose::Run,
             cwd: Some("/w".into()),
             status: ItemStatus::Failed,
             exit_code: None,
             output: CappedText::new("", 0),
+            tests: None,
         });
 
         let finished = changes.finish();

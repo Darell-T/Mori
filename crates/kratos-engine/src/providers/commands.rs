@@ -7,7 +7,7 @@ use kratos_protocol::{
 use tokio::sync::{mpsc, oneshot};
 
 use super::queue::{self, QueueHost};
-use super::{Continued, ProviderError, Sent};
+use super::{Continued, ProviderError, Sent, reply_questions};
 
 pub(crate) type Reply<T> = oneshot::Sender<Result<T, ProviderError>>;
 
@@ -588,7 +588,8 @@ async fn handle_thread<A: CommonActor>(actor: &mut A, command: ThreadCommand) {
             limit,
             reply,
         } => {
-            let _ = reply.send(actor.answer(question_id, answers, limit).await);
+            let answered = reply_questions::answer(actor, question_id, answers, limit).await;
+            let _ = reply.send(answered);
         }
     }
 }

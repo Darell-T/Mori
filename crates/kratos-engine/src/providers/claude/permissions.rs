@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use kratos_claude_client::{CanUseTool, ControlRequest, IncomingControl};
 use kratos_protocol::{
     ApprovalRequest, CappedText, ExtraAccess, Question, QuestionId, QuestionItem, QuestionOption,
-    ThreadId, ToolKind,
+    ThreadEventBody, ThreadId, ToolKind, TurnId,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -11,14 +11,21 @@ use uuid::Uuid;
 
 use super::super::paths::{ProtectedFolders, is_within, resolve_destination};
 use super::actor::Actor;
+use super::edits;
+use super::hooks::{Ended, tool_item};
 use super::paths;
 use super::policy::{self, Action, Decision};
 use super::requests::{PendingApproval, PendingQuestion, QuestionAsker};
 use super::shell::{self, Shell};
+use super::wire;
 use crate::crews::{ThreadKind, builder_build_dir, role_copy_dir, run_dir};
+use crate::providers::plans::{PLAN_RECEIVED, proposed_plan};
 use crate::providers::tool_rules::rule_for;
 use crate::providers::writes;
 use kratos_protocol::crews::CrewRole;
+
+const REFUSED: &str =
+    "Kratos denied a protected read or an unknown, unreadable, disabled, or plan-exit tool request";
 
 pub(super) fn startup(control: IncomingControl) {
     let queued = match &control.request {
@@ -260,10 +267,10 @@ fn question(input: &Value, turn_id: kratos_protocol::TurnId) -> Option<Question>
         return None;
     }
     Some(Question {
-        asked_in: Default::default(),
         id: QuestionId::new(Uuid::new_v4().to_string()),
         turn_id,
         blocking: true,
+        asked_in: kratos_protocol::AskedIn::Request,
         items: parsed
             .questions
             .into_iter()
@@ -314,10 +321,10 @@ impl Actor {
             return;
         };
         let question = Question {
-            asked_in: Default::default(),
             id: QuestionId::new(Uuid::new_v4().to_string()),
             turn_id,
             blocking: true,
+            asked_in: kratos_protocol::AskedIn::Request,
             items: vec![QuestionItem {
                 id: "response".into(),
                 header: request.mcp_server_name,
@@ -378,13 +385,80 @@ impl Actor {
                 };
                 self.request_question(thread_id, pending, question).await;
             }
-            Decision::Block { tool } => {
-                let _ = control.answer(json!({ "behavior": "deny", "message": format!("The user's rule for {tool} blocks this tool. Do not look for another way to do the same thing.") }));
+            Decision::Block { tool: blocked } => {
+                self.record_refused(thread_id, &tool, turn_id).await;
+                let _ = control.answer(json!({ "behavior": "deny", "message": format!("The user's rule for {blocked} blocks this tool. Do not look for another way to do the same thing.") }));
+            }
+            Decision::Deny if tool.tool_name == "ExitPlanMode" => {
+                self.receive_plan(thread_id, control, &tool, turn_id).await;
             }
             Decision::Deny => {
-                let _ = control.answer(json!({ "behavior": "deny", "message": "Kratos denied a protected read or an unknown, unreadable, disabled, or plan-exit tool request" }));
+                self.record_refused(thread_id, &tool, turn_id).await;
+                let _ = control.answer(json!({ "behavior": "deny", "message": REFUSED }));
             }
         }
+    }
+
+    async fn record_refused(&mut self, thread_id: &ThreadId, tool: &CanUseTool, turn_id: TurnId) {
+        let refused = tool_item(
+            &tool.tool_name,
+            &tool.input,
+            tool.tool_use_id.clone(),
+            Ended::Refused,
+        );
+        if tool.details.get("agent_id").is_some_and(Value::is_string) {
+            return;
+        }
+        let reason = wire::step_reason(&tool.input);
+        if let Some(item) = refused {
+            let _ = self
+                .write(thread_id, move |write| {
+                    write
+                        .append(ThreadEventBody::ItemCompleted {
+                            turn_id,
+                            item,
+                            reason,
+                        })
+                        .map(drop)
+                })
+                .await;
+        }
+    }
+
+    async fn receive_plan(
+        &mut self,
+        thread_id: &ThreadId,
+        control: IncomingControl,
+        tool: &CanUseTool,
+        turn_id: TurnId,
+    ) {
+        let Some(item) = proposed_plan(&tool.tool_use_id, &tool.input) else {
+            let _ = control.answer(json!({ "behavior": "deny", "message": REFUSED }));
+            return;
+        };
+        let recorded = self
+            .write(thread_id, move |write| {
+                write
+                    .append(ThreadEventBody::ItemCompleted {
+                        turn_id,
+                        item,
+                        reason: None,
+                    })
+                    .map(drop)
+            })
+            .await;
+        let message = match recorded {
+            Ok(()) => PLAN_RECEIVED,
+            Err(_) => "Kratos could not save the plan",
+        };
+        let _ = control.answer(json!({ "behavior": "deny", "message": message }));
+    }
+}
+
+pub(super) fn asked_item(control: &IncomingControl) -> Option<String> {
+    match &control.request {
+        ControlRequest::CanUseTool(tool) => Some(tool.tool_use_id.clone()),
+        _ => None,
     }
 }
 
@@ -395,22 +469,23 @@ pub(super) fn shown(control: &IncomingControl, folder: &str) -> ApprovalRequest 
             access: ExtraAccess::default(),
         };
     };
-    shell::approval(tool, folder).unwrap_or_else(|| {
-        let reason = match edit_path(&tool.tool_name, &tool.input) {
-            Some(path) => {
-                let excerpt = match (tool.tool_name.as_str(), tool.input["content"].as_str()) {
-                    ("Write", Some(content)) => approval_text(content),
-                    _ => approval_text(&tool.input.to_string()),
-                };
-                format!("{} {}\n{excerpt}", tool.tool_name, json!(path))
+    shell::approval(tool, folder)
+        .or_else(|| edits::approval(tool, folder))
+        .unwrap_or_else(|| {
+            let reason = match edit_path(&tool.tool_name, &tool.input) {
+                Some(path) => format!(
+                    "{} {}\n{}",
+                    tool.tool_name,
+                    json!(path),
+                    approval_text(&tool.input.to_string())
+                ),
+                None => approval_text(&format!("{} {}", tool.tool_name, tool.input)),
+            };
+            ApprovalRequest::Permissions {
+                reason: Some(reason),
+                access: ExtraAccess::default(),
             }
-            None => approval_text(&format!("{} {}", tool.tool_name, tool.input)),
-        };
-        ApprovalRequest::Permissions {
-            reason: Some(reason),
-            access: ExtraAccess::default(),
-        }
-    })
+        })
 }
 
 const APPROVAL_TEXT_BYTES: usize = 16 * 1024;

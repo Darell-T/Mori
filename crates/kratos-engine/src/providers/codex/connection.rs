@@ -133,6 +133,23 @@ fn disabled_user_mcp_servers(codex_home: Option<&std::path::Path>) -> Vec<String
     codex_config_mcp_servers(&text)
 }
 
+fn added_instructions(
+    kind: &ThreadKind,
+    codex_home: Option<&std::path::Path>,
+    folder: &std::path::Path,
+) -> Option<String> {
+    let project = folder.join(".codex");
+    let has_own = codex_home
+        .into_iter()
+        .chain([project.as_path()])
+        .any(|home| {
+            std::fs::read_to_string(home.join("config.toml"))
+                .is_ok_and(|text| text.contains("developer_instructions"))
+        });
+    (!kind.is_crew() && !has_own)
+        .then(|| crate::providers::plans::INTRODUCE_PLANS_TO_CODEX.to_owned())
+}
+
 fn codex_config_mcp_servers(text: &str) -> Vec<String> {
     let Ok(value) = toml::from_str::<toml::Value>(text) else {
         return Vec::new();
@@ -299,6 +316,11 @@ impl Actor {
             self.settings.protected.kratos_home(),
         );
         let folder = thread.folder.clone();
+        let instructions = added_instructions(
+            &thread.kind,
+            codex_home.as_deref(),
+            std::path::Path::new(&folder),
+        );
         let model = effective
             .model
             .as_ref()
@@ -319,6 +341,7 @@ impl Actor {
                     model,
                     profile.id().to_owned(),
                     config,
+                    instructions,
                 )
                 .await
             }
@@ -854,6 +877,7 @@ async fn open_thread(
     model: Option<String>,
     profile: String,
     config: serde_json::Map<String, serde_json::Value>,
+    instructions: Option<String>,
 ) -> Result<Opened, RequestError> {
     let config = Some(config);
     match native_id {
@@ -866,6 +890,7 @@ async fn open_thread(
             params.approvals_reviewer = Some(policy::APPROVALS_REVIEWER);
             params.permissions = Some(profile);
             params.config = config;
+            params.developer_instructions = instructions;
             let resumed = codex.request::<methods::ThreadResume>(&params).await?;
             Ok(Opened {
                 native_id: resumed.thread.id,
@@ -882,6 +907,7 @@ async fn open_thread(
                 approvals_reviewer: Some(policy::APPROVALS_REVIEWER),
                 permissions: Some(profile),
                 config,
+                developer_instructions: instructions,
                 ephemeral: Some(false),
                 ..types::ThreadStartParams::default()
             };
@@ -937,6 +963,27 @@ mod tests {
             "launch must not set npm_config_cache: {:?}",
             launched.env_set
         );
+    }
+
+    #[test]
+    fn codex_is_asked_to_introduce_plans_unless_the_user_has_their_own_instructions() {
+        let home = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let added = || added_instructions(&ThreadKind::Normal, Some(home.path()), folder.path());
+        let wording = added().expect("a new user has none");
+        assert!(
+            wording.contains("before the opening <proposed_plan> tag"),
+            "{wording}"
+        );
+
+        let project = folder.path().join(".codex");
+        std::fs::create_dir(&project).unwrap();
+        for owner in [home.path(), project.as_path()] {
+            let config = owner.join("config.toml");
+            std::fs::write(&config, "developer_instructions = \"Be brief.\"").unwrap();
+            assert_eq!(added(), None, "{config:?}");
+            std::fs::remove_file(config).unwrap();
+        }
     }
 
     #[test]

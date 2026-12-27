@@ -164,6 +164,13 @@ async fn the_thread_opens_untrusted_and_the_launch_defines_every_profile() {
     assert_eq!(started["approvalPolicy"], "untrusted");
     assert_eq!(started["permissions"], "kratos-ask");
     assert_eq!(started["cwd"], json!(harness.folder()));
+    let added = started["developerInstructions"].as_str().unwrap();
+    assert!(added.contains("introduce"), "{added}");
+    let turn = &harness.held("turn/start", 1).await[0]["params"];
+    assert!(
+        turn["collaborationMode"]["settings"]["developer_instructions"].is_null(),
+        "Codex keeps its own plan instructions"
+    );
 
     let environment = harness.control("test/environment", json!({})).await;
     let arguments: Vec<String> = serde_json::from_value(environment["arguments"].clone()).unwrap();

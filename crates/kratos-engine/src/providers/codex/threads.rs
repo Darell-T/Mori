@@ -1,8 +1,10 @@
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use kratos_codex_client::types;
 use kratos_protocol::{
-    AccessLimit, ContextLimit, ContextUsage, FileChange, Message, MessageId, ThreadSettings, TurnId,
+    AccessLimit, AgentItem, ContextLimit, ContextUsage, FileChange, Message, MessageId,
+    ThreadSettings, TurnId,
 };
 
 use super::actor::Reply;
@@ -205,12 +207,85 @@ impl AttachedThread {
 }
 
 #[derive(Default)]
+pub(super) struct ThinkingSummary {
+    part: (String, i64),
+    text: String,
+    just_thought: Option<String>,
+    reasons: HashMap<String, String>,
+}
+
+impl ThinkingSummary {
+    pub(super) fn step_began(&mut self, item: &AgentItem) -> Option<String> {
+        let heading = self.just_thought.take();
+        let (AgentItem::Command { id, .. } | AgentItem::FileChanges { id, .. }) = item else {
+            return None;
+        };
+        if let Some(heading) = &heading {
+            self.reasons.insert(id.clone(), heading.clone());
+        }
+        heading
+    }
+
+    pub(super) fn step_ended(&mut self, item: &AgentItem) -> Option<String> {
+        let (AgentItem::Command { id, .. } | AgentItem::FileChanges { id, .. }) = item else {
+            return None;
+        };
+        self.reasons.remove(id)
+    }
+
+    pub(super) fn new_heading(&mut self, part: (String, i64), delta: &str) -> Option<String> {
+        if self.part != part {
+            self.part = part;
+            self.text.clear();
+        }
+        let before = super::wire::thinking_heading(&self.text);
+        self.text.push_str(delta);
+        let heading =
+            super::wire::thinking_heading(&self.text).filter(|now| before.as_ref() != Some(now));
+        if heading.is_some() {
+            self.just_thought.clone_from(&heading);
+        }
+        heading
+    }
+}
+
+const OUTPUT_EVERY: Duration = Duration::from_millis(100);
+
+#[derive(Default)]
+pub(super) struct CommandOutput {
+    item_id: String,
+    unsent: String,
+    last_sent: Option<Instant>,
+}
+
+impl CommandOutput {
+    pub(super) fn grew(&mut self, item_id: &str, delta: &str, now: Instant) -> Option<String> {
+        if self.item_id != item_id {
+            *self = Self {
+                item_id: item_id.to_owned(),
+                ..Self::default()
+            };
+        }
+        self.unsent.push_str(delta);
+        let is_due = self
+            .last_sent
+            .is_none_or(|sent| now.duration_since(sent) >= OUTPUT_EVERY);
+        is_due.then(|| {
+            self.last_sent = Some(now);
+            std::mem::take(&mut self.unsent)
+        })
+    }
+}
+
+#[derive(Default)]
 pub(super) struct TurnWork {
     pub purpose: TurnPurpose,
     pub stop: StopRequest,
     pub changes: ChangesRecorder,
     pub context: Option<ContextUsage>,
     pub last_reply: Option<String>,
+    pub thinking: ThinkingSummary,
+    pub output: CommandOutput,
     pub requests: WaitingRequests,
 }
 
@@ -329,5 +404,21 @@ impl TurnState {
                 None
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+
+    #[test]
+    fn a_noisy_command_is_sent_in_pieces_and_loses_nothing() {
+        let mut output = CommandOutput::default();
+        let start = Instant::now();
+        let at = |millis| start + Duration::from_millis(millis);
+        assert_eq!(output.grew("a", "1", at(0)).as_deref(), Some("1"));
+        assert_eq!(output.grew("a", "2", at(20)), None);
+        assert_eq!(output.grew("a", "3", at(120)).as_deref(), Some("23"));
+        assert_eq!(output.grew("b", "4", at(130)).as_deref(), Some("4"));
     }
 }

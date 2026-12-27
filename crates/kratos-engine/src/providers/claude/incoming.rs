@@ -120,9 +120,9 @@ impl Actor {
         }
         let _ = self
             .write(thread_id, move |write| {
-                for item in items {
+                for (item, reason) in items {
                     write.append(ThreadEventBody::ItemCompleted {
-                        reason: None,
+                        reason,
                         turn_id: turn_id.clone(),
                         item,
                     })?;
