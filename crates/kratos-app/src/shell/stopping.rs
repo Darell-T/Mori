@@ -114,14 +114,14 @@ mod tests {
         (shell, engine, cx)
     }
 
-    fn has_started(shell: &Entity<Shell>, engine: &FakeEngine, cx: &mut VisualTestContext) {
+    fn has_started(shell: &Entity<Shell>, cx: &mut VisualTestContext) {
         shell.update(cx, |shell, cx| {
             let started = Started {
                 title: "Fix it".into(),
                 thread: Remote::new("t".into()),
                 place: ProjectPlace::LocalCheckout,
             };
-            shell.sent_live(0, &engine.engine(), Ok(Some(started)), cx);
+            shell.sent_live(0, Ok(Some(started)), cx);
         });
         settle(cx);
     }
@@ -186,7 +186,7 @@ mod tests {
             assert_eq!(status(&shell, cx), Status::Stopped);
             assert_eq!(engine.heard("POST", STOP), 0, "nothing to stop yet");
 
-            has_started(&shell, &engine, cx);
+            has_started(&shell, cx);
             assert_eq!(engine.heard("POST", STOP), 1);
             assert!(engine.sent_to(MESSAGES).is_empty(), "it waits for the stop");
 
@@ -212,7 +212,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) -> (Entity<Shell>, FakeEngine, &mut VisualTestContext) {
         let (shell, engine, cx) = just_sent(cx);
-        has_started(&shell, &engine, cx);
+        has_started(&shell, cx);
         let [queued, started, _] = was_interrupted().try_into().expect("three events");
         hear(&shell, vec![queued, started], cx);
         let label = "Running your stop hook…".into();
@@ -270,8 +270,8 @@ mod tests {
 
     #[gpui::test]
     fn stopping_is_over_when_there_was_nothing_to_stop(cx: &mut TestAppContext) {
-        let (shell, engine, cx) = just_sent(cx);
-        has_started(&shell, &engine, cx);
+        let (shell, _engine, cx) = just_sent(cx);
+        has_started(&shell, cx);
         shell.update(cx, |shell, cx| shell.stop_turn(0, cx));
         assert_eq!(doing(&shell, cx).as_deref(), Some("Stopping…"));
         settle(cx);
@@ -325,7 +325,7 @@ mod tests {
     #[gpui::test]
     fn a_chat_nobody_stopped_starts_as_usual(cx: &mut TestAppContext) {
         let (shell, engine, cx) = just_sent(cx);
-        has_started(&shell, &engine, cx);
+        has_started(&shell, cx);
         assert_eq!(engine.heard("POST", STOP), 0);
         assert_eq!(status(&shell, cx), Status::Working);
     }
@@ -333,7 +333,7 @@ mod tests {
     #[gpui::test]
     fn a_stop_the_engine_refuses_says_the_agent_still_works(cx: &mut TestAppContext) {
         let (shell, engine, cx) = just_sent(cx);
-        has_started(&shell, &engine, cx);
+        has_started(&shell, cx);
         engine.answer(STOP, 500, &serde_json::json!({ "error": "no" }));
         shell.update(cx, |shell, cx| shell.stop_turn(0, cx));
         assert_eq!(status(&shell, cx), Status::Stopped);
@@ -350,7 +350,7 @@ mod tests {
     #[gpui::test]
     fn a_refused_stop_is_told_on_the_turn_that_was_stopped(cx: &mut TestAppContext) {
         let (shell, engine, cx) = just_sent(cx);
-        has_started(&shell, &engine, cx);
+        has_started(&shell, cx);
         engine.answer(STOP, 500, &serde_json::json!({ "error": "no" }));
         shell.update(cx, |shell, cx| {
             shell.stop_turn(0, cx);

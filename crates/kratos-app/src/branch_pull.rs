@@ -5,7 +5,10 @@ use std::{
 
 use gpui::{AppContext as _, Context, Task};
 
-use crate::pulls::{self, PullRequest};
+use crate::{
+    motion,
+    pulls::{self, PullRequest},
+};
 
 const LOOK_EVERY: Duration = Duration::from_secs(60);
 
@@ -55,6 +58,10 @@ impl BranchPull {
     fn look(folder: PathBuf, branch: String, cx: &Context<Self>) -> Task<()> {
         cx.spawn(async move |watched, cx| {
             loop {
+                if cx.update(|cx| motion::is_out_of_sight(cx)) {
+                    cx.background_executor().timer(LOOK_EVERY).await;
+                    continue;
+                }
                 let (folder, branch) = (folder.clone(), branch.clone());
                 let answer = cx
                     .background_spawn(async move { pulls::for_branch(&folder, &branch) })

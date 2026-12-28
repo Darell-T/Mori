@@ -154,11 +154,14 @@ mod tests {
 
     fn after_a_restart(
         shell: &Entity<Shell>,
+        engine: &FakeEngine,
         path: &Path,
         details: serde_json::Value,
         cx: &mut VisualTestContext,
     ) {
+        engine.answer("/api/threads/t", 200, &details);
         shell.update(cx, |shell, cx| {
+            shell.engine.connect(engine.engine());
             shell.looks = crate::saved::load(path).looks;
             shell.threads = ThreadList::default();
             let saved = engine::Saved {
@@ -166,7 +169,7 @@ mod tests {
                 folder: "/kratos".into(),
                 details: serde_json::from_value(details).expect("a chat"),
             };
-            shell.show_saved_threads(vec![saved], cx);
+            shell.show_saved_threads(vec![saved.into()], cx);
         });
         settle(cx);
     }
@@ -189,7 +192,7 @@ mod tests {
             shell.send_to_thread(0, "second".into(), Vec::new(), cx);
         });
 
-        after_a_restart(&shell, &path, history_up_to(3), cx);
+        after_a_restart(&shell, &engine, &path, history_up_to(3), cx);
         let both = vec![("first".into(), files), ("second".into(), Vec::new())];
         hear(&shell, 1, started(), cx);
         hear(&shell, 2, ended(), cx);
@@ -200,12 +203,12 @@ mod tests {
 
         hear(&shell, 4, ended(), cx);
         assert_eq!(waiting(&shell, cx), both[1..]);
-        after_a_restart(&shell, &path, history_up_to(2), cx);
+        after_a_restart(&shell, &engine, &path, history_up_to(2), cx);
         hear(&shell, 1, started(), cx);
         assert_eq!(waiting(&shell, cx), both[1..], "the first went out already");
         hear(&shell, 2, ended(), cx);
         assert!(waiting(&shell, cx).is_empty(), "the chat is free");
-        after_a_restart(&shell, &path, history_up_to(0), cx);
+        after_a_restart(&shell, &engine, &path, history_up_to(0), cx);
         let sent = engine.sent_to(MESSAGES);
         assert_eq!(sent.len(), 2, "{sent:?}");
         assert!(sent[0].contains("first") && sent[0].contains("stats.py"));

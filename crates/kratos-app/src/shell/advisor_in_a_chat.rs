@@ -201,7 +201,7 @@ fn the_command_turns_it_off_in_a_chat_that_just_began(cx: &mut TestAppContext) {
         place: ProjectPlace::LocalCheckout,
     };
     shell.update(cx, |shell, cx| {
-        shell.sent_live(CHAT, &engine.engine(), Ok(Some(started)), cx);
+        shell.sent_live(CHAT, Ok(Some(started)), cx);
     });
     wait_until(&shell, cx, |shell| {
         shell.thread(CHAT).expect("the chat").advisor.switch == Switch::On

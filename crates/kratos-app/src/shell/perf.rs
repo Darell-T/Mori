@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use gpui::{
     Entity, Modifiers, MouseButton, Pixels, Point, ScrollDelta, ScrollWheelEvent, TestAppContext,
-    VisualTestContext, point, px, size,
+    VisualTestContext, WindowVisibility, point, px, size,
 };
 
 use kratos_api_client::Followed;
@@ -264,6 +264,22 @@ fn opening_a_long_chat_measures_what_is_off_screen(cx: &mut TestAppContext) {
     assert_eq!(back.of(Counted::HighlightedLine), 0);
 }
 
+#[gpui::test]
+fn a_chat_left_long_ago_gives_back_its_drawings(cx: &mut TestAppContext) {
+    let (shell, cx) = open_threads(cx, [4; 12]);
+    let parses_to_return = |chats: std::ops::Range<ThreadId>, cx: &mut VisualTestContext| {
+        for id in chats {
+            open(&shell, id, cx);
+        }
+        work_done_by(|| open(&shell, 0, cx)).of(Counted::MarkdownParse)
+    };
+    assert_eq!(parses_to_return(0..5, cx), 0, "a chat you just left");
+    assert!(
+        parses_to_return(1..12, cx) > 0,
+        "after eleven others it is drawn from scratch"
+    );
+}
+
 fn settle_until_measured(cx: &mut VisualTestContext) {
     let is_measured =
         |cx: &mut VisualTestContext| work_done_by(|| settle(cx)).of(Counted::OffscreenMeasure) == 0;
@@ -457,10 +473,11 @@ fn a_minute_later(cx: &mut VisualTestContext) -> Counts {
 }
 
 #[gpui::test]
-fn git_is_read_all_the_time_a_chat_is_open(cx: &mut TestAppContext) {
+fn git_rests_while_a_chat_is_idle_and_never_runs_while_hidden(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let folder = repo_on("side-work");
-    std::fs::write(folder.path().join("new.txt"), "one\ntwo\n").expect("a new file");
+    let changed = folder.path().join("new.txt");
+    std::fs::write(&changed, "one\ntwo\n").expect("a new file");
     let (shell, cx) = open_threads(cx, [2]);
     shell.update_in(cx, |shell, window, cx| {
         shell.thread_mut(0).expect("the chat").workspace = WorkspaceTarget::Project {
@@ -472,9 +489,18 @@ fn git_is_read_all_the_time_a_chat_is_open(cx: &mut TestAppContext) {
         cx.notify();
     });
     settle(cx);
+    let lines = |cx: &mut VisualTestContext| {
+        shell.read_with(cx, |shell, cx| {
+            let diff = shell.panes.git.read(cx).counts_of("new.txt");
+            diff.map(|diff| diff.counts().0)
+        })
+    };
+    assert_eq!(lines(cx), Some(2));
+
     let idle = a_minute_later(cx);
     idle.report("a minute with an idle chat open");
-    within(&idle, Counted::GitSnapshot, 1..=99);
+    within(&idle, Counted::GitProcess, 0..=0);
+
     shell.update(cx, |shell, cx| {
         shell.show_tab(PanelTab::Changes);
         cx.notify();
@@ -482,5 +508,33 @@ fn git_is_read_all_the_time_a_chat_is_open(cx: &mut TestAppContext) {
     settle(cx);
     let watching = a_minute_later(cx);
     watching.report("a minute with the Changes tab open");
-    within(&watching, Counted::GitSnapshot, 1..=99);
+    within(&watching, Counted::GitSnapshot, 0..=0);
+    within(&watching, Counted::GitProcess, 1..=6);
+
+    let hidden = work_done_by(|| {
+        cx.simulate_visibility(WindowVisibility::Hidden);
+        cx.run_until_parked();
+        std::fs::write(&changed, "one\ntwo\nthree\n").expect("an edit");
+        shell.update(cx, |shell, cx| {
+            let ends = sample_event(ThreadEventBody::TurnCompleted {
+                turn_id: TurnId::new("turn".into()),
+                outcome: TurnOutcome::Completed,
+                changes: TurnChanges::default(),
+                context: None,
+            });
+            shell.follow_edits(0, &[ends], cx);
+            cx.notify();
+        });
+    });
+    within(&hidden, Counted::GitProcess, 0..=0);
+    let hidden = a_minute_later(cx);
+    hidden.report("a minute with the window hidden");
+    within(&hidden, Counted::GitProcess, 0..=0);
+
+    let back = work_done_by(|| {
+        cx.simulate_visibility(WindowVisibility::Visible);
+        settle(cx);
+    });
+    within(&back, Counted::GitSnapshot, 1..=1);
+    assert_eq!(lines(cx), Some(3), "what changed meanwhile shows at once");
 }

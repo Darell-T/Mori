@@ -484,7 +484,7 @@ impl Shell {
         let id = saved.details.thread.id.clone();
         if restored.is_ok() {
             let before = self.threads.len();
-            self.show_saved_threads(vec![saved], cx);
+            self.show_saved_threads(vec![saved.into()], cx);
             let added = self.threads.len() - before;
             self.threads.move_last_to_front(added);
         }
@@ -515,11 +515,12 @@ fn why_not(error: &ClientError) -> Note {
 #[cfg(test)]
 mod tests {
     use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, point, px};
+    use kratos_protocol::ThreadStatus;
     use serde_json::json;
 
     use super::*;
     use crate::{
-        engine::fake::{FakeEngine, thread_details},
+        engine::fake::{FakeEngine, SUMMARIES, thread_details, thread_summary, workspace},
         shell::long_thread::{open_threads, settle},
     };
 
@@ -652,19 +653,13 @@ mod tests {
     fn settings_lists_deleted_chats_and_brings_one_back(cx: &mut TestAppContext) {
         let (shell, engine, cx) = with_engine(cx);
         let at = "2026-12-20T10:00:00.000Z";
-        engine.answer(
-            "/api/workspaces",
-            200,
-            &json!([{ "id": "w", "name": "kratos", "path": "/kratos", "createdAt": at }]),
-        );
+        engine.answer("/api/workspaces", 200, &json!([workspace()]));
         let mut old = thread_details("old");
         old["title"] = "Try a lighter theme".into();
         old["archivedAt"] = at.into();
-        engine.answer(
-            "/api/threads?workspaceId=w",
-            200,
-            &json!([thread_details("t"), old]),
-        );
+        let listed = [("t", ThreadStatus::Idle), ("old", ThreadStatus::Archived)];
+        let listed = listed.map(|(id, status)| thread_summary(id, status));
+        engine.answer(SUMMARIES, 200, &json!(listed));
         engine.answer("/api/threads/old", 200, &old);
         let is_listed = |shell: &Shell| match &shell.settings.deleted_chats {
             DeletedChats::Loaded(chats) => {
@@ -698,14 +693,11 @@ mod tests {
     fn a_renamed_chat_keeps_its_name_when_it_is_deleted_and_brought_back(cx: &mut TestAppContext) {
         let (shell, engine, cx) = with_engine(cx);
         let at = "2026-12-20T10:00:00.000Z";
-        engine.answer(
-            "/api/workspaces",
-            200,
-            &json!([{ "id": "w", "name": "kratos", "path": "/kratos", "createdAt": at }]),
-        );
+        engine.answer("/api/workspaces", 200, &json!([workspace()]));
         let mut gone = thread_details("u");
         gone["archivedAt"] = at.into();
-        engine.answer("/api/threads?workspaceId=w", 200, &json!([gone]));
+        let listed = thread_summary("u", ThreadStatus::Archived);
+        engine.answer(SUMMARIES, 200, &json!([listed]));
         engine.answer("/api/threads/u", 200, &gone);
         engine.answer("/api/threads/u/restore", 200, &gone);
         shell.update(cx, |shell, cx| {

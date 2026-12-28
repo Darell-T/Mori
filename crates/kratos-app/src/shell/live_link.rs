@@ -1,21 +1,25 @@
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use gpui::{AppContext as _, Context, SharedString};
 use kratos_api_client::{ClientError, Followed};
 use kratos_protocol::{
     ApprovalDecision, ApprovalId, GetReady, HelperId, LiveUpdate, Provider as EngineProvider,
-    SetToolRule, ThreadEventBody,
+    SetToolRule, ThreadDetails, ThreadEventBody, ThreadRelation, ThreadSummary,
 };
 
 use super::{Shell, engine_connection::EngineState, navigation::row_activity};
 use crate::{
     agent::{Answer, Status},
-    engine::{self, Engine, Started},
+    engine::{self, Engine, Listed, Started},
     live::Trouble,
     provider::Provider,
-    threads::{CompactAsk, Start, Thread, ThreadId, ThreadKind},
+    threads::{CompactAsk, History, Start, Thread, ThreadId, ThreadKind},
 };
 
+const READ_AGAIN_AFTER: Duration = Duration::from_secs(3);
 const SENT_WHILE_RESTARTING: &str = "The engine is restarting. Send it again in a moment.";
 
 impl Shell {
@@ -30,23 +34,20 @@ impl Shell {
         );
     }
 
-    pub(super) fn show_saved_threads(&mut self, saved: Vec<engine::Saved>, cx: &mut Context<Self>) {
-        let Some(engine) = self.engine.connected().cloned() else {
+    pub(super) fn show_saved_threads(&mut self, saved: Vec<Listed>, cx: &mut Context<Self>) {
+        if self.engine.connected().is_none() {
             return;
-        };
+        }
         let (helpers, saved): (Vec<_>, Vec<_>) = saved
             .into_iter()
-            .partition(|saved| saved.details.helper_of.is_some());
-        for saved in saved {
-            if self
-                .threads
-                .iter()
-                .any(|existing| existing.remote() == Some(&saved.details.thread.id))
-            {
+            .partition(|listed| helped_by(&listed.summary).is_some());
+        for listed in saved {
+            if self.chat_with(&listed.summary.thread.id).is_some() {
                 continue;
             }
             let id = self.threads.new_id();
-            let mut thread = engine::saved_thread(id, saved);
+            let is_at_work = listed.is_at_work();
+            let mut thread = engine::listed_thread(id, listed);
             if let Some(look) = thread
                 .remote()
                 .and_then(|remote| self.looks.get(remote.as_str()))
@@ -58,17 +59,16 @@ impl Shell {
                 }
             }
             for helper in &helpers {
-                if is_helper_of(helper, &thread) {
-                    let (helper, agent) = helper_and_agent(helper);
+                if helped_by(&helper.summary) == thread.remote() {
+                    let (helper, agent) = helper_and_agent(&helper.summary.thread);
                     thread.helper_runs_on(&helper, agent);
                 }
             }
-            let followed = thread.remote().cloned().map(|remote| engine.follow(remote));
             self.threads.add_last(thread);
-            if let Some(followed) = followed {
-                self.follow_live(id, followed, cx);
-            }
             self.bring_back_queue(id, cx);
+            if is_at_work {
+                self.engine.warm_up(id);
+            }
         }
         let folders: Vec<_> = self
             .threads
@@ -77,6 +77,102 @@ impl Shell {
             .collect();
         self.environment
             .update(cx, |environment, _| environment.remember_projects(folders));
+        cx.notify();
+    }
+
+    fn chat_with(&self, remote: &kratos_protocol::ThreadId) -> Option<ThreadId> {
+        let mut threads = self.threads.iter();
+        let thread = threads.find(|thread| thread.remote() == Some(remote))?;
+        Some(thread.id)
+    }
+
+    pub(super) fn look_for_work_elsewhere(&self, cx: &mut Context<Self>) {
+        self.spawn_engine(
+            cx,
+            |engine| engine.saved_threads().unwrap_or_default(),
+            |shell, listed, _| {
+                for listed in listed.iter().filter(|listed| listed.is_at_work()) {
+                    if let Some(id) = shell.chat_with(&listed.summary.thread.id) {
+                        shell.engine.warm_up(id);
+                    }
+                }
+            },
+        );
+    }
+
+    pub(super) fn follow_active_chats(&mut self, cx: &mut Context<Self>) {
+        let active = self.threads.iter().filter(|thread| self.is_active(thread));
+        let active = active.map(|thread| thread.id).collect();
+        let cold = self
+            .engine
+            .keep_warm(active, |id| self.threads.get(id).is_some());
+        for thread in cold.into_iter().filter_map(|id| self.thread(id)) {
+            thread.drop_drawings();
+        }
+        if self.engine.connected().is_none() {
+            return;
+        }
+        for id in self.engine.unfollow_cold_chats() {
+            match self.thread(id).map(|thread| thread.backend.history) {
+                Some(History::Unread) => self.read_details(id, cx),
+                Some(History::Shown | History::LoadingUpTo(_)) => self.follow_chat(id, cx),
+                None => {}
+            }
+        }
+    }
+
+    fn is_active(&self, thread: &Thread) -> bool {
+        let is_being_read =
+            thread.backend.history != History::Shown && self.engine.is_warm(thread.id);
+        is_being_read || self.shows_words_of(thread.id) || thread.expects_news()
+    }
+
+    fn follow_chat(&mut self, id: ThreadId, cx: &mut Context<Self>) {
+        let engine = self.engine.connected().cloned();
+        let Some((engine, remote)) = engine.zip(self.remote_of(id)) else {
+            return;
+        };
+        let (listener, followed) = async_channel::unbounded();
+        let heard = self.engine.heard(id);
+        cx.background_spawn(async move { engine.follow(remote, heard, listener) })
+            .detach();
+        self.follow_live(id, followed, cx);
+    }
+
+    fn read_details(&mut self, id: ThreadId, cx: &mut Context<Self>) {
+        if !self.engine.start_reading(id) {
+            return;
+        }
+        self.spawn_for_chat(
+            id,
+            cx,
+            |engine, remote| engine.details(remote),
+            move |shell, details, cx| match details {
+                Ok(details) => shell.show_details(id, &details, cx),
+                Err(_) => shell.read_details_later(id, cx),
+            },
+        );
+    }
+
+    fn show_details(&mut self, id: ThreadId, details: &ThreadDetails, cx: &mut Context<Self>) {
+        self.engine.stop_reading(id);
+        if let Some(thread) = self.thread_mut(id) {
+            engine::learn_details(thread, details);
+        }
+        self.drain_queued(id, cx);
+    }
+
+    fn read_details_later(&self, id: ThreadId, cx: &mut Context<Self>) {
+        cx.spawn(async move |shell, cx| {
+            cx.background_executor().timer(READ_AGAIN_AFTER).await;
+            shell
+                .update(cx, |shell, cx| {
+                    shell.engine.stop_reading(id);
+                    cx.notify();
+                })
+                .ok();
+        })
+        .detach();
     }
 
     pub(super) fn load_helper_chat(&mut self, helper: &HelperId, cx: &mut Context<Self>) {
@@ -96,23 +192,20 @@ impl Shell {
     }
 
     fn show_helper_chat(&mut self, saved: engine::Saved, cx: &mut Context<Self>) {
-        let (helper, agent) = helper_and_agent(&saved);
-        let Some(engine) = self.engine.connected().cloned() else {
-            return;
-        };
+        let (helper, agent) = helper_and_agent(&saved.details.thread);
         if self.helper_chat(&helper).is_some() {
             return;
         }
         let Some(parent) = self
             .threads
             .iter_mut()
-            .find(|thread| is_helper_of(&saved, thread))
+            .find(|thread| is_helper_of(&saved.details, thread))
         else {
             return;
         };
         parent.helper_runs_on(&helper, agent);
         let main_agent = parent.in_charge().model.subscription;
-        let (id, remote) = (self.threads.new_id(), saved.details.thread.id.clone());
+        let id = self.threads.new_id();
         let mut thread = engine::saved_thread(id, saved);
         if let ThreadKind::HelperOf {
             main_agent: from, ..
@@ -122,7 +215,7 @@ impl Shell {
         }
         self.threads.add_last(thread);
         self.ask_about_advisor(id, cx);
-        self.follow_live(id, engine.follow(remote), cx);
+        self.engine.warm_up(id);
         self.bring_back_queue(id, cx);
         cx.notify();
     }
@@ -232,7 +325,7 @@ impl Shell {
                     if sent.is_err() {
                         shell.keep_agent(id, sent_before);
                     }
-                    shell.sent_live(id, &engine, sent, cx);
+                    shell.sent_live(id, sent, cx);
                 })
                 .ok();
         })
@@ -242,7 +335,6 @@ impl Shell {
     pub(super) fn sent_live(
         &mut self,
         id: ThreadId,
-        engine: &Engine,
         sent: Result<Option<Started>, ClientError>,
         cx: &mut Context<Self>,
     ) {
@@ -252,8 +344,7 @@ impl Shell {
                     thread.set_remote(started.thread.clone());
                     thread.workspace.settle_in(started.place);
                 }
-                let followed = engine.follow(started.thread.clone());
-                self.follow_live(id, followed, cx);
+                self.engine.warm_up(id);
                 self.ask_about_advisor(id, cx);
                 self.keep_early_look(id, &started.title, cx);
                 self.keep_queue(id, cx);
@@ -302,6 +393,7 @@ impl Shell {
             Some(row_activity(thread, Self::agent_color(thread)))
         };
         let before = row(self);
+        self.engine.has_heard(id, &batch);
         self.apply_live_events(id, batch, cx);
         if is_only_text && !self.shows_words_of(id) && row(self) == before {
             Heard::WordsOffScreen
@@ -409,13 +501,19 @@ pub(super) enum Runner {
     Missing(Trouble),
 }
 
-fn is_helper_of(saved: &engine::Saved, parent: &Thread) -> bool {
-    let role = saved.details.helper_of.as_ref();
+fn helped_by(summary: &ThreadSummary) -> Option<&kratos_protocol::ThreadId> {
+    match &summary.relation {
+        ThreadRelation::HelperOf(parent) => Some(parent),
+        ThreadRelation::Standalone | ThreadRelation::SideChatOf(_) => None,
+    }
+}
+
+fn is_helper_of(details: &ThreadDetails, parent: &Thread) -> bool {
+    let role = details.helper_of.as_ref();
     role.is_some_and(|role| parent.remote() == Some(&role.parent))
 }
 
-fn helper_and_agent(saved: &engine::Saved) -> (HelperId, Provider) {
-    let thread = &saved.details.thread;
+fn helper_and_agent(thread: &kratos_protocol::Thread) -> (HelperId, Provider) {
     (
         HelperId::new(thread.id.as_str().to_owned()),
         engine::subscription_of(thread.provider),
@@ -467,9 +565,17 @@ pub(super) fn why_not_sent(error: &ClientError) -> Trouble {
 
 #[cfg(test)]
 mod tests {
-    use super::super::long_thread::{open_threads, settle};
+    use gpui::{Entity, VisualTestContext};
+    use kratos_protocol::{
+        ClientMessage, Seq, ThreadEvent, ThreadStatus, TurnChanges, TurnId, TurnOrigin, TurnOutcome,
+    };
+
+    use super::super::long_thread::{open, open_threads, settle};
     use super::{super::conversation::append_message, *};
-    use crate::provider::{Model, Provider};
+    use crate::{
+        engine::fake::{FakeEngine, SUMMARIES, thread_details, thread_summary, workspace},
+        provider::{Model, Provider},
+    };
 
     fn missing(engine: &EngineState, model: Model) -> Option<String> {
         let thread = Thread::new(0, "t".into(), model);
@@ -511,6 +617,177 @@ mod tests {
         });
         let new_chat = serde_json::to_string(&GetReady::NewChat { provider }).expect("JSON");
         assert_eq!(fake.sent_to(GET_READY)[1..], [new_chat]);
+    }
+
+    fn wait_until(
+        shell: &Entity<Shell>,
+        cx: &mut VisualTestContext,
+        is_there: impl Fn(&Shell) -> bool,
+    ) {
+        for _ in 0..1000 {
+            settle(cx);
+            if shell.read_with(cx, |shell, _| is_there(shell)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the shell never got there");
+    }
+
+    fn row_of(shell: &Shell, remote: &str) -> ThreadId {
+        let remote = kratos_protocol::ThreadId::new(remote.into());
+        shell.chat_with(&remote).expect("a listed chat")
+    }
+
+    fn with_saved_chats<'a>(
+        saved: &[(&str, ThreadStatus)],
+        cx: &'a mut gpui::TestAppContext,
+    ) -> (Entity<Shell>, FakeEngine, &'a mut VisualTestContext) {
+        cx.executor().allow_parking();
+        let fake = FakeEngine::with_sockets();
+        let listed: Vec<_> = saved
+            .iter()
+            .map(|(id, status)| thread_summary(id, *status))
+            .collect();
+        fake.answer("/api/workspaces", 200, &serde_json::json!([workspace()]));
+        fake.answer(SUMMARIES, 200, &serde_json::json!(listed));
+        for (id, _) in saved {
+            let mut details = thread_details(id);
+            details["settings"]["effort"] = "high".into();
+            details["lastSeq"] = 2.into();
+            fake.answer(&format!("/api/threads/{id}"), 200, &details);
+            let said = [
+                ThreadEventBody::TurnStarted {
+                    turn_id: TurnId::new("turn".into()),
+                    origin: TurnOrigin::Messages,
+                },
+                ThreadEventBody::TurnCompleted {
+                    turn_id: TurnId::new("turn".into()),
+                    outcome: TurnOutcome::Completed,
+                    changes: TurnChanges::default(),
+                    context: None,
+                },
+            ];
+            let events = said.into_iter().zip(1..).map(|(event, seq)| ThreadEvent {
+                thread_id: kratos_protocol::ThreadId::new((*id).into()),
+                seq: Seq::new(seq),
+                at: serde_json::from_value("2026-12-23T00:00:00.000Z".into()).expect("a time"),
+                event,
+            });
+            let events: Vec<_> = events.collect();
+            let path = format!("/api/threads/{id}/events?after=0");
+            fake.answer(&path, 200, &serde_json::to_value(events).expect("JSON"));
+            let path = format!("/api/threads/{id}/events?after=2");
+            fake.answer(&path, 200, &serde_json::json!([]));
+        }
+        let (shell, cx) = open_threads(cx, [2]);
+        shell.update(cx, |shell, cx| {
+            shell.engine.connect(fake.engine());
+            let saved = fake.engine().saved_threads().expect("the list");
+            shell.show_saved_threads(saved, cx);
+        });
+        settle(cx);
+        (shell, fake, cx)
+    }
+
+    fn open_saved(shell: &Entity<Shell>, remote: &str, cx: &mut VisualTestContext) {
+        let id = shell.read_with(cx, |shell, _| row_of(shell, remote));
+        open(shell, id, cx);
+        wait_until(shell, cx, |shell| {
+            let thread = shell.thread(id).expect("the chat");
+            thread.backend.history == History::Shown
+        });
+    }
+
+    #[gpui::test]
+    fn saved_chats_are_listed_without_being_read_until_you_open_one(cx: &mut gpui::TestAppContext) {
+        let saved = [("a", ThreadStatus::Idle), ("b", ThreadStatus::Idle)];
+        let (shell, fake, cx) = with_saved_chats(&saved, cx);
+        shell.read_with(cx, |shell, _| assert_eq!(shell.threads.len(), 3));
+        for id in ["a", "b"] {
+            assert_eq!(fake.heard("GET", &format!("/api/threads/{id}")), 0);
+        }
+        assert_eq!(fake.sockets().opened(), 0, "nothing needs a connection yet");
+
+        open_saved(&shell, "a", cx);
+        shell.read_with(cx, |shell, _| {
+            let chat = shell.current().expect("the chat");
+            assert_eq!(chat.entries.len(), 1);
+            assert_eq!(chat.defaults.effort(), crate::effort::Effort::High);
+            assert!(!shell.engine.is_warm(row_of(shell, "b")));
+        });
+        fake.sockets().wait_to_hear(1);
+        assert_eq!(fake.heard("GET", "/api/threads/b"), 0);
+        assert_eq!(fake.heard("GET", "/api/threads/b/events?after=0"), 0);
+    }
+
+    #[gpui::test]
+    fn a_chat_at_work_is_followed_from_the_start(cx: &mut gpui::TestAppContext) {
+        let saved = [("a", ThreadStatus::Running), ("b", ThreadStatus::Idle)];
+        let (shell, fake, cx) = with_saved_chats(&saved, cx);
+        wait_until(&shell, cx, |shell| {
+            let chat = shell.thread(row_of(shell, "a")).expect("the chat");
+            chat.backend.history == History::Shown
+        });
+        assert_eq!(fake.heard("GET", "/api/threads/b"), 0);
+    }
+
+    #[gpui::test]
+    fn work_started_elsewhere_is_noticed_when_you_come_back(cx: &mut gpui::TestAppContext) {
+        let (shell, fake, cx) = with_saved_chats(&[("a", ThreadStatus::Idle)], cx);
+        let now = serde_json::json!([thread_summary("a", ThreadStatus::Running)]);
+        fake.answer(SUMMARIES, 200, &now);
+        cx.deactivate_window();
+        settle(cx);
+        cx.update(|window, _| window.activate_window());
+        wait_until(&shell, cx, |shell| {
+            let chat = shell.thread(row_of(shell, "a")).expect("the chat");
+            chat.backend.history == History::Shown
+        });
+        fake.sockets().wait_to_hear(1);
+    }
+
+    #[gpui::test]
+    fn chats_left_long_ago_are_let_go_and_carry_on_when_you_return(cx: &mut gpui::TestAppContext) {
+        let names = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"];
+        let (shell, fake, cx) = with_saved_chats(&names.map(|id| (id, ThreadStatus::Idle)), cx);
+        for name in names {
+            open_saved(&shell, name, cx);
+        }
+        let first = shell.read_with(cx, |shell, _| row_of(shell, "a"));
+        wait_until(&shell, cx, |shell| !shell.engine.is_warm(first));
+        let let_go = ClientMessage::Unsubscribe {
+            thread_id: kratos_protocol::ThreadId::new("a".into()),
+        };
+        fake.sockets().wait_to_hear(names.len() + 1);
+        assert!(fake.sockets().heard().contains(&let_go));
+
+        open(&shell, first, cx);
+        wait_until(&shell, cx, |_| {
+            fake.heard("GET", "/api/threads/a/events?after=2") == 2
+        });
+        assert_eq!(fake.heard("GET", "/api/threads/a/events?after=0"), 1);
+        shell.read_with(cx, |shell, _| {
+            assert_eq!(shell.current().expect("the chat").entries.len(), 1);
+        });
+        assert_eq!(fake.sockets().opened(), 1, "one connection for them all");
+    }
+
+    #[gpui::test]
+    fn a_message_sent_before_the_chat_is_read_goes_out_once_it_is(cx: &mut gpui::TestAppContext) {
+        let (shell, fake, cx) = with_saved_chats(&[("a", ThreadStatus::Idle)], cx);
+        shell.update(cx, |shell, cx| {
+            let id = row_of(shell, "a");
+            shell.send_to_thread(id, "carry on".into(), Vec::new(), cx);
+            let chat = shell.thread(id).expect("the chat");
+            assert_eq!(chat.reply_mode.queued().len(), 1);
+            cx.notify();
+        });
+        let messages = "/api/threads/a/messages";
+        wait_until(&shell, cx, |_| !fake.sent_to(messages).is_empty());
+        let sent = fake.sent_to(messages);
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].contains("carry on"));
     }
 
     #[test]
