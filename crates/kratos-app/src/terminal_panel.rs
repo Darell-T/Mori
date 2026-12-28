@@ -6,11 +6,11 @@ use std::{
 
 use alacritty_terminal::{
     event::{Event, EventListener},
-    grid::{Dimensions as _, Scroll},
+    grid::{Dimensions as _, Indexed, Scroll},
     index::{Column, Line, Point as GridPoint, Side},
     selection::SelectionRange,
     selection::{Selection, SelectionType},
-    term::{Term, TermMode, cell::Flags, search::Match},
+    term::{self, Term, TermMode, cell::Flags, color::Colors, search::Match},
     vte::ansi::{Color, CursorShape, NamedColor},
 };
 use gpui::prelude::FluentBuilder as _;
@@ -156,6 +156,13 @@ impl TerminalPanel {
         cx.notify();
     }
 
+    #[cfg(test)]
+    pub(crate) fn stop_listening(&mut self) {
+        for tab in &mut self.tabs {
+            tab._events = Task::ready(());
+        }
+    }
+
     fn nearest_tab(&self, index: usize) -> Option<usize> {
         let index = index.min(self.tabs.len());
         (index..self.tabs.len())
@@ -230,7 +237,9 @@ impl TerminalPanel {
             }
         }
         self.follow_set_up(index, cx);
-        cx.notify();
+        if index == self.active {
+            cx.notify();
+        }
     }
 
     fn close(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -385,8 +394,11 @@ impl TerminalPanel {
         let session = session.borrow();
         let mut term = session.term.lock();
         let (cell, side) = self.cell_at(event.position, term.grid().display_offset());
+        let before = selected(&term);
         if let Some(selection) = term.selection.as_mut() {
             selection.update(cell, side);
+        }
+        if selected(&term) != before {
             cx.notify();
         }
     }
@@ -440,6 +452,8 @@ impl TerminalPanel {
 
 impl Render for TerminalPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        crate::perf::count(crate::perf::Counted::TerminalRender);
         let focused = self.focus.is_focused(window);
         div()
             .size_full()
@@ -722,6 +736,10 @@ impl TerminalPanel {
     }
 }
 
+fn selected<T: EventListener>(term: &Term<T>) -> Option<SelectionRange> {
+    term.selection.as_ref()?.to_range(term)
+}
+
 fn text_to_send<T: EventListener>(term: &Term<T>) -> String {
     if let Some(selected) = term.selection_to_string()
         && !selected.trim().is_empty()
@@ -761,9 +779,26 @@ struct Stretch {
     column: usize,
     text: String,
     cells: usize,
+    look: Look,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Look {
     fg: Hsla,
     bg: Option<Hsla>,
     flags: Flags,
+}
+
+struct CursorCell {
+    row: usize,
+    column: usize,
+    shape: CursorShape,
+    under: char,
+}
+
+struct Screen {
+    rows: Vec<Vec<Stretch>>,
+    cursor: Option<CursorCell>,
 }
 
 impl Painter {
@@ -787,112 +822,131 @@ impl Painter {
         width
     }
 
-    fn paint(&self, bounds: Bounds<Pixels>, width: Pixels, window: &mut Window, cx: &mut App) {
+    fn read(&self) -> Screen {
+        #[cfg(test)]
+        crate::perf::count(crate::perf::Counted::TerminalRead);
         let session = self.session.borrow();
         let term = session.term.lock();
         let content = term.renderable_content();
-        let offset = content.display_offset;
-        let colors = *content.colors;
-        let selection = content.selection;
+        let row_of = |line: Line| usize::try_from(line.0 + content.display_offset as i32).ok();
         let mut rows: Vec<Vec<Stretch>> = (0..term.screen_lines()).map(|_| Vec::new()).collect();
-        for indexed in content.display_iter {
-            let cell = indexed.cell;
-            if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
-                continue;
-            }
-            let Ok(row) = usize::try_from(indexed.point.line.0 + offset as i32) else {
+        for Indexed { point, cell } in content.display_iter {
+            let row = row_of(point.line).and_then(|row| rows.get_mut(row));
+            let Some(row) = row.filter(|_| !cell.flags.contains(Flags::WIDE_CHAR_SPACER)) else {
                 continue;
             };
-            let Some(row) = rows.get_mut(row) else {
-                continue;
+            let look = self.look(point, cell, content.colors, content.selection);
+            let is_wide = cell.flags.contains(Flags::WIDE_CHAR);
+            let is_hidden = cell.flags.contains(Flags::HIDDEN);
+            let shown = if is_hidden { ' ' } else { cell.c };
+            let column = point.column.0;
+            let goes_on = |last: &&mut Stretch| {
+                !is_wide && last.cells == 1 && last.column + 1 == column && last.look == look
             };
-            let mut fg = terminal::color(cell.fg, &colors, &self.ansi);
-            let mut bg = (cell.bg != Color::Named(NamedColor::Background))
-                .then(|| terminal::color(cell.bg, &colors, &self.ansi));
-            if cell.flags.contains(Flags::INVERSE) {
-                let back = bg.unwrap_or(theme::well(1.).into());
-                bg = Some(fg);
-                fg = back;
-            }
-            if cell.flags.contains(Flags::DIM) {
-                fg = fg.opacity(0.7);
-            }
-            bg = self.lit(indexed.point, selection).or(bg);
-            let wide = cell.flags.contains(Flags::WIDE_CHAR);
-            let mut look =
-                cell.flags & (Flags::BOLD_ITALIC | Flags::ALL_UNDERLINES | Flags::STRIKEOUT);
-            if self
-                .link
-                .as_ref()
-                .is_some_and(|link| link.contains(&indexed.point))
-            {
-                look |= Flags::UNDERLINE;
-            }
-            let column = indexed.point.column.0;
-            let continues = row.last().is_some_and(|last: &Stretch| {
-                !wide
-                    && last.cells == 1
-                    && last.column + last.cells == column
-                    && last.fg == fg
-                    && last.bg == bg
-                    && last.flags == look
-            });
-            let c = if cell.flags.contains(Flags::HIDDEN) {
-                ' '
-            } else {
-                cell.c
-            };
-            if continues && let Some(last) = row.last_mut() {
-                last.text.push(c);
-                last.cells += 1;
-            } else {
-                row.push(Stretch {
+            match row.last_mut().filter(goes_on) {
+                Some(last) => {
+                    last.text.push(shown);
+                    last.cells += 1;
+                }
+                None => row.push(Stretch {
                     column,
-                    text: c.to_string(),
-                    cells: if wide { 2 } else { 1 },
-                    fg,
-                    bg,
-                    flags: look,
-                });
-            }
-        }
-        let origin = bounds.origin;
-        let line = px(LINE_HEIGHT);
-        for (index, row) in rows.iter().enumerate() {
-            let y = origin.y + line * index as f32;
-            for stretch in row {
-                let at = point(origin.x + width * stretch.column as f32, y);
-                if let Some(bg) = stretch.bg {
-                    window.paint_quad(fill(
-                        Bounds::new(at, size(width * stretch.cells as f32, line)),
-                        bg,
-                    ));
-                }
-                if stretch.text.trim().is_empty()
-                    && !stretch.flags.intersects(Flags::ALL_UNDERLINES)
-                {
-                    continue;
-                }
-                self.text(
-                    &stretch.text,
-                    (stretch.fg, stretch.flags),
-                    at,
-                    width,
-                    window,
-                    cx,
-                );
+                    text: shown.to_string(),
+                    cells: if is_wide { 2 } else { 1 },
+                    look,
+                }),
             }
         }
         let cursor = content.cursor;
-        let Ok(row) = usize::try_from(cursor.point.line.0 + offset as i32) else {
-            return;
-        };
-        if cursor.shape == CursorShape::Hidden || row >= rows.len() {
+        let cursor = row_of(cursor.point.line)
+            .filter(|row| *row < rows.len() && cursor.shape != CursorShape::Hidden)
+            .map(|row| CursorCell {
+                row,
+                column: cursor.point.column.0,
+                shape: cursor.shape,
+                under: term.grid()[cursor.point].c,
+            });
+        Screen { rows, cursor }
+    }
+
+    fn look(
+        &self,
+        point: GridPoint,
+        cell: &term::cell::Cell,
+        colors: &Colors,
+        selection: Option<SelectionRange>,
+    ) -> Look {
+        let mut fg = terminal::color(cell.fg, colors, &self.ansi);
+        let mut bg = (cell.bg != Color::Named(NamedColor::Background))
+            .then(|| terminal::color(cell.bg, colors, &self.ansi));
+        if cell.flags.contains(Flags::INVERSE) {
+            let back = bg.unwrap_or(theme::well(1.).into());
+            bg = Some(fg);
+            fg = back;
+        }
+        if cell.flags.contains(Flags::DIM) {
+            fg = fg.opacity(0.7);
+        }
+        let mut flags =
+            cell.flags & (Flags::BOLD_ITALIC | Flags::ALL_UNDERLINES | Flags::STRIKEOUT);
+        if self.link.as_ref().is_some_and(|link| link.contains(&point)) {
+            flags |= Flags::UNDERLINE;
+        }
+        Look {
+            fg,
+            bg: self.lit(point, selection).or(bg),
+            flags,
+        }
+    }
+
+    fn paint(&self, bounds: Bounds<Pixels>, width: Pixels, window: &mut Window, cx: &mut App) {
+        let screen = self.read();
+        for (index, row) in screen.rows.iter().enumerate() {
+            let left = point(
+                bounds.origin.x,
+                bounds.origin.y + px(LINE_HEIGHT) * index as f32,
+            );
+            for stretch in row {
+                self.paint_stretch(stretch, left, width, window, cx);
+            }
+        }
+        if let Some(cursor) = screen.cursor {
+            self.paint_cursor(&cursor, bounds.origin, width, window, cx);
+        }
+    }
+
+    fn paint_stretch(
+        &self,
+        stretch: &Stretch,
+        left: Point<Pixels>,
+        width: Pixels,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let at = point(left.x + width * stretch.column as f32, left.y);
+        if let Some(bg) = stretch.look.bg {
+            let room = size(width * stretch.cells as f32, px(LINE_HEIGHT));
+            window.paint_quad(fill(Bounds::new(at, room), bg));
+        }
+        let is_blank = stretch.text.trim().is_empty();
+        if is_blank && !stretch.look.flags.intersects(Flags::ALL_UNDERLINES) {
             return;
         }
+        let look = (stretch.look.fg, stretch.look.flags);
+        self.text(&stretch.text, look, at, width, window, cx);
+    }
+
+    fn paint_cursor(
+        &self,
+        cursor: &CursorCell,
+        origin: Point<Pixels>,
+        width: Pixels,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let line = px(LINE_HEIGHT);
         let at = point(
-            origin.x + width * cursor.point.column.0 as f32,
-            origin.y + line * row as f32,
+            origin.x + width * cursor.column as f32,
+            origin.y + line * cursor.row as f32,
         );
         let color: Hsla = theme::text().into();
         let block = Bounds::new(at, size(width, line));
@@ -907,21 +961,13 @@ impl Painter {
             )),
             (CursorPaint::Focused(None), _) => {
                 window.paint_quad(fill(block, color.opacity(0.9)));
-                let under = term.grid()[cursor.point].c;
-                if under != ' ' {
-                    let dark: Hsla = theme::well(1.).into();
-                    self.text(
-                        &under.to_string(),
-                        (dark, Flags::empty()),
-                        at,
-                        width,
-                        window,
-                        cx,
-                    );
+                if cursor.under != ' ' {
+                    let look = (theme::well(1.).into(), Flags::empty());
+                    self.text(&cursor.under.to_string(), look, at, width, window, cx);
                 }
             }
             (CursorPaint::Unfocused, _) => {
-                window.paint_quad(outline(block, color.opacity(0.6), BorderStyle::Solid))
+                window.paint_quad(outline(block, color.opacity(0.6), BorderStyle::Solid));
             }
         }
     }

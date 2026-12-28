@@ -19,6 +19,22 @@ thread_local! {
     static HOLDING: RefCell<Vec<Glide>> = const { RefCell::new(Vec::new()) };
 }
 
+#[derive(Clone)]
+pub(crate) struct Held(Vec<Glide>);
+
+impl Held {
+    pub(crate) fn now() -> Self {
+        Self(HOLDING.with_borrow(Clone::clone))
+    }
+
+    pub(crate) fn around<R>(&self, act: impl FnOnce() -> R) -> R {
+        let outside = HOLDING.replace(self.0.clone());
+        let done = act();
+        HOLDING.set(outside);
+        done
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Nested {
     boxes: Vec<InnerBox>,
@@ -75,8 +91,9 @@ impl Glide {
         }
     }
 
-    pub(super) fn forget_boxes(&self) {
-        self.nested.borrow_mut().boxes.clear();
+    pub(crate) fn forget_boxes_in(&self, view: EntityId) {
+        let boxes = &mut self.nested.borrow_mut().boxes;
+        boxes.retain(|known| known.link.view != view);
     }
 
     fn remember_box(&self, inner: InnerBox) {

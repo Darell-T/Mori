@@ -8,13 +8,19 @@ use gpui::{
 };
 use gpui_base::input::Position;
 
-use super::{Shell, side_chat::SideBox, sidebar_edge::within_limits};
+use super::{
+    Shell,
+    regions::{Region, Regions},
+    side_chat::SideBox,
+    sidebar_edge::within_limits,
+};
 use crate::{
     branch_pull::BranchPull,
     code::CodeStyle,
     file_link::{FileLink, ProjectFileLinks},
     files_tab::{self, FileView},
     git_tab::{GitEvent, GitTab},
+    lift::{Motion, Tall, lift_across, lift_view},
     motion::{Glide, Presence},
     open_in::OpenIn,
     project_search::ProjectSearch,
@@ -240,6 +246,8 @@ pub(super) struct PaneState {
     card_motion: Presence,
     column_motion: Presence,
     last_column: ColumnContent,
+    pub(super) layout: PaneLayout,
+    git_edition: usize,
 }
 
 impl PaneState {
@@ -304,7 +312,14 @@ impl PaneState {
             shell.hear_changes_tab(event, window, cx);
         })
         .detach();
-        cx.observe(&git, |_, _, cx| cx.notify()).detach();
+        cx.observe(&git, |shell, git, cx| {
+            let edition = git.read(cx).edition();
+            if shell.panes.git_edition != edition {
+                shell.panes.git_edition = edition;
+                cx.notify();
+            }
+        })
+        .detach();
         let branch_pull = cx.new(|_| BranchPull::default());
         cx.observe(&branch_pull, |_, _, cx| cx.notify()).detach();
         Self {
@@ -336,6 +351,8 @@ impl PaneState {
                 size: PanelSize::Beside,
                 view: PanelView::Tabs,
             }),
+            layout: PaneLayout::default(),
+            git_edition: 0,
         }
     }
 }
@@ -591,46 +608,48 @@ impl Shell {
     fn terminal(&self, content: &ColumnContent, cx: &Context<Self>) -> Div {
         let height = self.panes.terminal_height;
         let terminal = div().debug_selector(|| "terminal".to_owned());
+        let grid = lift_view(&self.panes.terminal, Tall::Filling);
         if content.panel().is_none() {
-            return terminal
-                .flex_1()
-                .min_h_0()
-                .child(self.panes.terminal.clone());
+            return terminal.flex_1().min_h_0().child(grid);
         }
+        let shell = cx.entity();
+        let edge = lift_across(px(RESIZE_HANDLE_WIDTH), move |_, cx| {
+            shell.update(cx, |_, cx| Self::terminal_edge(height, cx))
+        });
         terminal
             .relative()
             .h(px(height))
             .flex_none()
             .border_t_1()
             .border_color(theme::divider())
-            .child(self.panes.terminal.clone())
+            .child(grid)
             .child(
                 div()
-                    .id("terminal-edge")
-                    .debug_selector(|| "terminal-edge".to_owned())
-                    .occlude()
                     .absolute()
                     .top(px(-RESIZE_HANDLE_WIDTH / 2.))
                     .left_0()
                     .w_full()
-                    .h(px(RESIZE_HANDLE_WIDTH))
-                    .cursor_row_resize()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        Self::start_resize(ResizeTarget::TerminalHeight, height, cx),
-                    ),
+                    .child(edge),
             )
     }
 
-    fn right_column(
-        &self,
-        width: f32,
-        progress: f32,
-        content: &ColumnContent,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> Div {
-        let frame = div()
+    fn terminal_edge(height: f32, cx: &Context<Self>) -> AnyElement {
+        div()
+            .id("terminal-edge")
+            .debug_selector(|| "terminal-edge".to_owned())
+            .occlude()
+            .size_full()
+            .cursor_row_resize()
+            .on_mouse_down(
+                MouseButton::Left,
+                Self::start_resize(ResizeTarget::TerminalHeight, height, cx),
+            )
+            .into_any_element()
+    }
+
+    pub(super) fn column(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
+        let Column { shows, width, .. } = &self.panes.layout.column;
+        div()
             .size_full()
             .flex()
             .flex_col()
@@ -639,21 +658,31 @@ impl Shell {
             .border_color(theme::ink(0.1))
             .bg(theme::surface(1.))
             .overflow_hidden()
-            .when(content.panel().is_some(), |frame| {
-                frame.child(self.side_panel(width, content, window, cx))
+            .when(shows.panel().is_some(), |frame| {
+                frame.child(self.side_panel(*width, shows, window, cx))
             })
-            .when(content.has_terminal(), |frame| {
-                frame.child(self.terminal(content, cx))
-            });
+            .when(shows.has_terminal(), |frame| {
+                frame.child(self.terminal(shows, cx))
+            })
+            .into_any_element()
+    }
+
+    fn right_column(&self, regions: &Regions, window: &Window, cx: &Context<Self>) -> Div {
+        let Column {
+            width, progress, ..
+        } = &self.panes.layout.column;
+        let column = regions
+            .of(Region::Column)
+            .draw(Motion::at(*progress), window);
         div()
             .occlude()
             .absolute()
             .top(px(PANE_GAP))
             .bottom(px(PANE_GAP))
             .right(px(PANE_GAP - 24. * (1. - progress)))
-            .w(px(width))
-            .opacity(progress)
-            .child(frame)
+            .w(px(*width))
+            .opacity(*progress)
+            .child(column)
             .child(
                 div()
                     .id("column-edge")
@@ -667,7 +696,7 @@ impl Shell {
                     .cursor_col_resize()
                     .on_mouse_down(
                         MouseButton::Left,
-                        Self::start_resize(ResizeTarget::ColumnWidth, width, cx),
+                        Self::start_resize(ResizeTarget::ColumnWidth, *width, cx),
                     ),
             )
     }
@@ -752,11 +781,7 @@ impl Shell {
         }
     }
 
-    pub(super) fn lay_out_panes(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> PaneLayout {
+    pub(super) fn lay_out_panes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let column_visible = if let RightDock::Column(content) = &self.panes.dock {
             self.panes.last_column = content.clone();
             true
@@ -792,7 +817,7 @@ impl Shell {
         let (left_inset, right_inset) =
             content_insets(panel_width, max_content_width(self.place()), covered_right);
         self.keep_chats_at_end((panel_width - left_inset - right_inset, width));
-        PaneLayout {
+        self.panes.layout = PaneLayout {
             column: Column {
                 shows: last_column,
                 width,
@@ -801,47 +826,58 @@ impl Shell {
             card_shown,
             left_inset,
             right_inset,
-            covers_chat: covered_right >= panel_width,
+            coverage: if covered_right >= panel_width {
+                Coverage::Covered
+            } else {
+                Coverage::InView
+            },
+        };
+    }
+
+    pub(super) fn card_on_show(&self, window: &Window, cx: &Context<Self>) -> Option<Div> {
+        match self.card_place(window) {
+            CardPlace::OverChat => self.card_over_chat(window, cx),
+            CardPlace::BesideChat | CardPlace::Away => {
+                self.card_beside_chat(self.panes.layout.card_shown, cx)
+            }
         }
     }
 
-    pub(super) fn wrap_with_panes(
-        &mut self,
-        content: AnyElement,
-        (layout, behind_cards): (&PaneLayout, theme::Backing),
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let Column {
-            shows,
-            width,
-            progress,
-        } = &layout.column;
+    pub(super) fn with_panes(
+        &self,
+        regions: &Regions,
+        entering: f32,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
+        let layout = &self.panes.layout;
+        let coverage = layout.coverage;
+        let is_over_chat = self.card_place(window) == CardPlace::OverChat;
+        let card = |shown: f32| {
+            let card = regions
+                .of(Region::SessionCard)
+                .draw(Motion::at(shown), window);
+            div().absolute().inset_0().child(card)
+        };
         div()
-            .relative()
+            .absolute()
             .size_full()
-            .flex()
-            .flex_col()
             .child(
                 div()
-                    .w_full()
-                    .flex_1()
-                    .min_h_0()
+                    .absolute()
+                    .inset_0()
                     .pl(px(layout.left_inset))
                     .pr(px(layout.right_inset))
-                    .when(layout.covers_chat, |chat| chat.invisible())
-                    .child(content),
+                    .when(coverage == Coverage::Covered, |chat| chat.invisible())
+                    .child(self.screen_or_chat(regions, (entering, coverage), window)),
             )
-            .children(theme::drawn_over(behind_cards, || {
-                theme::on_card(|| self.card_beside_chat(layout.card_shown, cx))
-            }))
-            .when(*progress > 0., |container| {
-                container.child(self.right_column(*width, *progress, shows, window, cx))
+            .when(!is_over_chat && layout.card_shown > 0., |panel| {
+                panel.child(card(layout.card_shown))
             })
-            .children(theme::drawn_over(behind_cards, || {
-                theme::on_card(|| self.card_over_chat(window, cx))
-            }))
-            .into_any_element()
+            .when(layout.column.progress > 0., |panel| {
+                panel.child(self.right_column(regions, window, cx))
+            })
+            .when(is_over_chat, |panel| panel.child(card(1.)))
     }
 }
 
@@ -851,12 +887,30 @@ struct Column {
     progress: f32,
 }
 
+impl Default for Column {
+    fn default() -> Self {
+        Self {
+            shows: ColumnContent::Terminal,
+            width: 0.,
+            progress: 0.,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Coverage {
+    #[default]
+    InView,
+    Covered,
+}
+
+#[derive(Default)]
 pub(super) struct PaneLayout {
     column: Column,
     card_shown: f32,
     pub(super) left_inset: f32,
     right_inset: f32,
-    covers_chat: bool,
+    coverage: Coverage,
 }
 
 pub(super) const FRAME_MARGIN: f32 = 8.;

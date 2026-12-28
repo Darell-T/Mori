@@ -17,7 +17,7 @@ use crate::{
     perf::{Counted, work_done_by},
     saved::Saved,
     shell::{
-        RunMode, Shell,
+        Root, RunMode, Shell,
         long_thread::{start_turn_in, thread_with, word},
     },
     side_panel::PanelTab,
@@ -59,11 +59,15 @@ impl Stage {
             .open_window(size(px(WINDOW.0), px(WINDOW.1)), |window, cx| {
                 let saved = (Saved::default(), None);
                 let project = std::path::PathBuf::new();
-                cx.new(|cx| Shell::new(RunMode::Test, Chosen::None, project, saved, window, cx))
+                cx.new(|cx| {
+                    Root::new(window, cx, |window, cx| {
+                        Shell::new(RunMode::Test, Chosen::None, project, saved, window, cx)
+                    })
+                })
             })
             .expect("a window opens");
         let shell = cx
-            .read_window(&window, |shell, _| shell)
+            .read_window(&window, |root, cx| root.read(cx).shell().clone())
             .expect("the window has a shell");
         let mut stage = Self {
             shell,
@@ -87,7 +91,7 @@ impl Stage {
     ) -> Option<Duration> {
         let mut took = Duration::ZERO;
         let work = work_done_by(|| took = self.timed(act));
-        (work.of(Counted::ShellRender) > 0).then_some(took)
+        (work.of(Counted::RootRender) > 0).then_some(took)
     }
 
     fn timed(&mut self, act: impl FnOnce(&Entity<Shell>, &mut Window, &mut App)) -> Duration {

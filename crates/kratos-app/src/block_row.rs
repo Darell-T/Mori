@@ -1,9 +1,9 @@
 use std::{cell::Cell, f32::consts::PI, fmt::Write as _, rc::Rc, sync::Arc, time::Duration};
 
 use gpui::{
-    AnyElement, Bounds, Context, Corners, InteractiveElement as _, IntoElement, ParentElement as _,
-    Pixels, Point, Render, RenderImage, Rgba, Styled as _, Task, Window, canvas, div, point, px,
-    size,
+    AnyElement, Bounds, Context, Corners, EventEmitter, InteractiveElement as _, IntoElement,
+    ParentElement as _, Pixels, Point, Render, RenderImage, Rgba, Styled as _, Task, Window,
+    canvas, div, point, px, size,
 };
 
 use crate::{
@@ -14,7 +14,7 @@ use crate::{
     theme::{self, Appearance},
 };
 
-const ROOM: f32 = 44.;
+pub(crate) const ROOM: f32 = 44.;
 const STANDS_ABOVE_BOX: f32 = 5.;
 const SCALE: f32 = 1.15;
 const BESIDE: f32 = 28.5;
@@ -381,8 +381,13 @@ struct Drawn {
     picture: Arc<RenderImage>,
 }
 
+pub(crate) struct LandedAsIcon;
+
+impl EventEmitter<LandedAsIcon> for BlockRow {}
+
 pub(crate) struct BlockRow {
     row: Row,
+    message_box: MessageBox,
     agent: Rgba,
     feet: Spot,
     icon: Spot,
@@ -394,6 +399,7 @@ impl BlockRow {
     pub(crate) fn new(icon: Spot) -> Self {
         Self {
             row: Row::Away,
+            message_box: MessageBox::OffScreen,
             agent: theme::text(),
             feet: Spot::default(),
             icon,
@@ -404,7 +410,16 @@ impl BlockRow {
 
     pub(crate) fn follow(&mut self, message_box: MessageBox, agent: Rgba) {
         self.agent = agent;
+        self.message_box = message_box;
         self.row = self.row.next(message_box, motion::now());
+    }
+
+    fn move_on(&mut self, now: f32, cx: &mut Context<Self>) {
+        let was_flying = self.is_becoming_icon();
+        self.row = self.row.next(self.message_box, now);
+        if was_flying && !self.is_becoming_icon() {
+            cx.emit(LandedAsIcon);
+        }
     }
 
     pub(crate) fn become_icon(&mut self, cx: &Context<Self>) {
@@ -527,6 +542,7 @@ impl Render for BlockRow {
             let picture = self.picture(&scene, window, cx);
             return self.at_the_box(scene, picture);
         }
+        self.move_on(now, cx);
         self.draw_again(now, window, cx);
         let scene = self.row.scene(now);
         let picture = self.picture(&scene, window, cx);

@@ -101,7 +101,12 @@ impl Shell {
         let task = cx.background_spawn(async move { ask(&engine) });
         cx.spawn(async move |shell, cx| {
             let answer = task.await;
-            shell.update(cx, |shell, cx| then(shell, answer, cx)).ok();
+            shell
+                .update(cx, |shell, cx| {
+                    then(shell, answer, cx);
+                    cx.notify();
+                })
+                .ok();
         })
         .detach();
         true
@@ -121,7 +126,10 @@ impl Shell {
         cx.spawn_in(window, async move |shell, cx| {
             let answer = task.await;
             shell
-                .update_in(cx, |shell, window, cx| then(shell, answer, window, cx))
+                .update_in(cx, |shell, window, cx| {
+                    then(shell, answer, window, cx);
+                    cx.notify();
+                })
                 .ok();
         })
         .detach();

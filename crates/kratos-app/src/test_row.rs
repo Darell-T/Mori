@@ -230,8 +230,8 @@ impl TestRow {
         list.into_iter().chain(output_of(run, at)).collect()
     }
 
-    fn tick_without_motion(&mut self, cx: &Context<Self>) {
-        self.next_second = if cx.reduce_motion() && self.is_shown() {
+    fn tick(&mut self, cx: &Context<Self>) {
+        self.next_second = if self.is_shown() {
             cx.spawn(async move |row, cx| {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 row.update(cx, |_, cx| cx.notify()).ok();
@@ -244,7 +244,7 @@ impl TestRow {
 
 impl Render for TestRow {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.tick_without_motion(cx);
+        self.tick(cx);
         if !self.is_shown() {
             return div();
         }

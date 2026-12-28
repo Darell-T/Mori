@@ -9,7 +9,7 @@ use gpui_base::{
     input::{InputEditorStyle, TextareaState},
 };
 
-use crate::{composer::editor_style, file_icon::FileIcon, theme};
+use crate::{composer::editor_style, file_icon::FileIcon, lift, theme};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum LastLayout {
@@ -212,6 +212,7 @@ impl Element for TextBox {
             }
         };
         self.text.prepaint(window, cx);
+        lift::redraw_only_on_changes(&self.state, window, cx);
         let tags = self.places(cx);
         let icons = self.place_icons(&tags, window, cx);
         Placed { caret, tags, icons }

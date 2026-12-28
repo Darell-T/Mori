@@ -7,7 +7,7 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, Context, Div, EventEmitter, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, Rgba, SharedString, Stateful, StatefulInteractiveElement as _,
-    Styled as _, Task, Window, div, px,
+    Styled as _, Task, Window, div, px, size,
 };
 use kratos_protocol::HelperId;
 
@@ -19,6 +19,7 @@ use crate::{
     diff,
     frost::frosted,
     helpers::{Condition, Run},
+    lift::lift,
     live::{Lines, WorkClock},
     motion,
     provider::Provider,
@@ -115,27 +116,31 @@ impl Tile {
 #[derive(Clone, Copy)]
 pub(crate) struct Pulse {
     color: Rgba,
-    strength: f32,
 }
 
 impl Pulse {
-    pub(crate) fn at(color: Rgba, seconds: f32) -> Self {
+    fn strength_at(seconds: f32) -> f32 {
         let dip = (1. - (seconds / PULSE_SECONDS * TAU).cos()) / 2.;
-        Self {
-            color,
-            strength: 1. - (1. - FAINTEST) * dip,
-        }
+        1. - (1. - FAINTEST) * dip
+    }
+
+    fn dot(self, strength: f32) -> AnyElement {
+        div()
+            .size(px(DOT))
+            .rounded_full()
+            .bg(self.color)
+            .opacity(strength)
+            .into_any_element()
+    }
+
+    fn beating_dot(self) -> AnyElement {
+        lift(size(px(DOT), px(DOT)), move |window, cx| {
+            self.dot(Self::strength_at(motion::beat(window, cx)))
+        })
+        .into_any_element()
     }
 
     pub(crate) fn mark(self, condition: Condition) -> Div {
-        let dot = |strength: f32| {
-            div()
-                .size(px(DOT))
-                .rounded_full()
-                .bg(self.color)
-                .opacity(strength)
-                .into_any_element()
-        };
         let shown: AnyElement = match condition {
             Condition::Failed => Icon::X
                 .render(MARK_COLUMN, theme::coral())
@@ -149,8 +154,8 @@ impl Pulse {
             Condition::Quiet { .. }
             | Condition::NeedsApproval
             | Condition::HasQuestion
-            | Condition::WaitsForFixes => dot(1.),
-            Condition::Working => dot(self.strength),
+            | Condition::WaitsForFixes => self.dot(1.),
+            Condition::Working => self.beating_dot(),
         };
         div()
             .w(px(MARK_COLUMN))
@@ -173,14 +178,9 @@ impl Refresh {
         &mut self,
         conditions: &[Condition],
         color: Rgba,
-        window: &Window,
         cx: &mut Context<V>,
     ) -> Pulse {
         self.0 = Task::ready(());
-        let is_moving = conditions.contains(&Condition::Working) && !cx.reduce_motion();
-        if is_moving {
-            return Pulse::at(color, motion::beat(window, cx));
-        }
         let is_running = conditions.iter().any(|condition| condition.is_running());
         if is_running {
             self.0 = cx.spawn(async move |view, cx| {
@@ -188,7 +188,7 @@ impl Refresh {
                 view.update(cx, |_, cx| cx.notify()).ok();
             });
         }
-        Pulse::at(color, 0.)
+        Pulse { color }
     }
 }
 
@@ -453,7 +453,7 @@ impl HelperTiles {
 }
 
 impl Render for HelperTiles {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = SystemTime::now();
         let Some(room) = self.room() else {
             self.refresh = Refresh::idle();
@@ -465,7 +465,7 @@ impl Render for HelperTiles {
         }
         let conditions: Vec<Condition> =
             self.tiles.iter().map(|tile| tile.condition(now)).collect();
-        let pulse = self.refresh.pulse(&conditions, self.color, window, cx);
+        let pulse = self.refresh.pulse(&conditions, self.color, cx);
         theme::drawn_over(self.backing, || {
             let ask = theme::on_card(|| self.ask_card(pulse, now, cx));
             div()
@@ -682,7 +682,7 @@ mod tests {
 
     #[test]
     fn a_dot_fades_to_under_half_and_comes_back() {
-        let at = |seconds| Pulse::at(theme::text(), seconds).strength;
+        let at = Pulse::strength_at;
         assert!((at(0.) - 1.).abs() < 0.01);
         assert!((at(PULSE_SECONDS / 2.) - FAINTEST).abs() < 0.01);
         assert!((at(PULSE_SECONDS) - 1.).abs() < 0.01);

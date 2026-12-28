@@ -165,7 +165,7 @@ fn heading_for(run: &Run) -> &'static str {
 }
 
 impl Render for HelperPanel {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = SystemTime::now();
         let conditions: Vec<Condition> = match &self.contents {
             Contents::Nothing => Vec::new(),
@@ -175,7 +175,7 @@ impl Render for HelperPanel {
                 other => vec![other],
             },
         };
-        let pulse = self.refresh.pulse(&conditions, self.color, window, cx);
+        let pulse = self.refresh.pulse(&conditions, self.color, cx);
         match &self.contents {
             Contents::Nothing => div(),
             Contents::All(tiles) => Self::all(tiles, pulse, now, cx),

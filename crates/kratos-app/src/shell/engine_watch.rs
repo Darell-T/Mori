@@ -93,6 +93,7 @@ impl Shell {
             self.closed_alerts.forget_recovered(&found);
             cx.set_global(usage::Subscriptions(found));
             cx.refresh_windows();
+            cx.notify();
         }
     }
 
