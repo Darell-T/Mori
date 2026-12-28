@@ -273,6 +273,14 @@ pub(crate) fn edited_file(followed: &Followed) -> Option<&str> {
     }
 }
 
+pub(crate) fn may_change_files(followed: &Followed) -> bool {
+    let ends_a_turn = matches!(
+        followed,
+        Followed::Event(event) if matches!(event.event, ThreadEventBody::TurnCompleted { .. })
+    );
+    ends_a_turn || edited_file(followed).is_some()
+}
+
 pub(crate) fn finishes_a_plan(followed: &Followed) -> bool {
     matches!(
         followed,

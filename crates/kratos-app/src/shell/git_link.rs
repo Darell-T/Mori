@@ -3,7 +3,7 @@ use kratos_api_client::Followed;
 
 use super::Shell;
 use crate::{
-    git_tab::{GitEvent, Pace},
+    git_tab::{ChatSource, GitEvent, GitTab, Pace, Showing},
     live,
     side_panel::PanelTab,
     threads::{Place, ThreadId},
@@ -49,7 +49,36 @@ impl Shell {
         } else {
             self.current().map(|_| Pace::Slowly)
         };
-        self.panes.git.update(cx, |git, cx| git.watch(pace, cx));
+        let chat = self.current().map(|thread| thread.id);
+        let source = self.chat_source();
+        self.panes.git.update(cx, |git, cx| {
+            git.show_chat(chat, source, cx);
+            git.watch(pace, cx);
+        });
+    }
+
+    fn chat_source(&self) -> ChatSource {
+        let Some(remote) = self.current().and_then(|thread| thread.remote()).cloned() else {
+            return ChatSource::NothingSent;
+        };
+        match self.engine.connected().cloned() {
+            Some(engine) => ChatSource::Engine { engine, remote },
+            None => ChatSource::EngineAway,
+        }
+    }
+
+    pub(super) fn show_chat_changes(&mut self, cx: &mut Context<Self>) {
+        self.show_tab(PanelTab::Changes);
+        self.panes
+            .git
+            .update(cx, |git, cx| git.show(Showing::ThisChat, cx));
+    }
+
+    pub(super) fn show_chat_file(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.show_tab(PanelTab::Changes);
+        self.panes
+            .git
+            .update(cx, |git, cx| git.open_in_chat(path, cx));
     }
 
     pub(super) fn follow_edits(
@@ -58,7 +87,11 @@ impl Shell {
         batch: &[Followed],
         cx: &mut Context<Self>,
     ) {
-        let is_following = self.place() == Place::Thread(id)
+        let is_on_screen = self.place() == Place::Thread(id);
+        if is_on_screen && batch.iter().any(live::may_change_files) {
+            self.panes.git.update(cx, GitTab::chat_was_edited);
+        }
+        let is_following = is_on_screen
             && self.panes.dock.is_panel_open()
             && self.panes.panel.follows_agent()
             && !self.is_showing_helpers();
@@ -106,11 +139,13 @@ mod tests {
 
     use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
     use kratos_protocol::{
-        AgentItem, CappedText, FileChange, FileChangeKind, ItemStatus, ThreadEventBody, TurnId,
+        AgentItem, CappedText, ChangedFileStatus, FileChange, FileChangeKind, ItemStatus,
+        ThreadEventBody, TurnId,
     };
 
     use super::*;
     use crate::{
+        engine::fake::{CHANGES, FakeEngine, changed_file, changes_to},
         live::sample_event,
         shell::{
             long_thread::{open_threads, settle},
@@ -125,12 +160,22 @@ mod tests {
         cx: &'a mut TestAppContext,
     ) -> (Entity<Shell>, &'a mut VisualTestContext) {
         cx.executor().allow_parking();
-        for name in ["one.txt", "two.txt"] {
+        let engine = FakeEngine::start();
+        let edited = ["one.txt", "two.txt"].map(|name| {
             fs::write(folder.path().join(name), "a line\n").expect("a new file");
-        }
+            changed_file(
+                name,
+                ChangedFileStatus::Untracked,
+                "@@ -0,0 +1 @@\n+a line\n",
+            )
+        });
+        engine.answer(CHANGES, 200, &changes_to(edited.into()));
         let (shell, cx) = open_threads(cx, [2]);
         shell.update_in(cx, |shell, window, cx| {
-            shell.thread_mut(0).expect("the thread").workspace = WorkspaceTarget::Project {
+            shell.engine.connect(engine.engine());
+            let thread = shell.thread_mut(0).expect("the thread");
+            thread.set_remote(kratos_protocol::ThreadId::new("t".into()));
+            thread.workspace = WorkspaceTarget::Project {
                 name: "Kratos".into(),
                 folder: folder.path().to_path_buf(),
                 place: ProjectPlace::LocalCheckout,

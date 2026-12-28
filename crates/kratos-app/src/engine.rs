@@ -17,8 +17,9 @@ use kratos_protocol::{
     ProjectTests, Provider as EngineProvider, QuestionId, RequiredText, ReviewDecision, ReviewId,
     ReviewOverview, ReviewSettings, RunTests, RunningTests, SavedToolRule, SendMessage, Seq,
     ServerMessage, SetChatAdvisor, SetChatReviewChoice, SetHelperModel, SetProjectReviewFile,
-    SetProjectTests, SetToolRule, StartSideChat, Thread as EngineThread, ThreadDetails, ThreadId,
-    ThreadSettings, Timestamp, UsageReport, Workspace, WorkspaceId, engine_home, routes,
+    SetProjectTests, SetToolRule, StartSideChat, Thread as EngineThread, ThreadChanges,
+    ThreadDetails, ThreadId, ThreadSettings, Timestamp, UsageReport, Workspace, WorkspaceId,
+    engine_home, routes,
 };
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -552,6 +553,10 @@ impl Engine {
 
     pub(crate) fn context(&self, thread: &ThreadId) -> Result<ContextReport, ClientError> {
         self.get_json(&routes::thread_context(thread))
+    }
+
+    pub(crate) fn changes(&self, thread: &ThreadId) -> Result<ThreadChanges, ClientError> {
+        self.client.thread_changes(thread)
     }
 
     pub(crate) fn archive(&self, thread: &ThreadId) -> Result<(), ClientError> {

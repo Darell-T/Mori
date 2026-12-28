@@ -213,9 +213,8 @@ fn parse_numstat(numstat: &str) -> Vec<(&str, u32, u32)> {
     counts
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Scope {
-    #[default]
     Uncommitted,
     Branch,
 }

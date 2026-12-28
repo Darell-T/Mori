@@ -337,7 +337,7 @@ impl PaneState {
             covered_right: 0.,
             drag: DragState::Idle,
             open_in: cx.new(|_| OpenIn::new()),
-            open_folder_in: cx.new(|_| OpenIn::named(project.to_path_buf())),
+            open_folder_in: cx.new(|_| OpenIn::at_folder(project.to_path_buf())),
             branch_pull,
             search,
             file_scroll: Glide::new(),

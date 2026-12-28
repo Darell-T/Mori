@@ -36,7 +36,7 @@ pub(crate) fn notice(title: impl Into<SharedString>, detail: impl Into<SharedStr
 
 pub(crate) fn notice_button(
     id: impl Into<ElementId>,
-    label: &'static str,
+    label: impl Into<SharedString>,
     action: WindowAction,
 ) -> Stateful<Div> {
     div()
@@ -54,5 +54,5 @@ pub(crate) fn notice_button(
         .cursor_pointer()
         .hover(|button| button.bg(theme::hover()))
         .on_click(move |_, window, cx| action(window, cx))
-        .child(label)
+        .child(label.into())
 }

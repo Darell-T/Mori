@@ -34,6 +34,10 @@ impl Icon {
         path: "icons/branch.svg",
         bytes: include_bytes!("../assets/icons/branch.svg"),
     };
+    pub(crate) const CALENDAR: Self = Self {
+        path: "icons/calendar.svg",
+        bytes: include_bytes!("../assets/icons/calendar.svg"),
+    };
     pub(crate) const CARD_EDGE: Self = Self {
         path: "icons/card-edge.svg",
         bytes: include_bytes!("../assets/icons/card-edge.svg"),
@@ -54,6 +58,10 @@ impl Icon {
         path: "icons/chevron-right.svg",
         bytes: include_bytes!("../assets/icons/chevron-right.svg"),
     };
+    pub(crate) const CLOCK: Self = Self {
+        path: "icons/clock.svg",
+        bytes: include_bytes!("../assets/icons/clock.svg"),
+    };
     pub(crate) const FILE: Self = Self {
         path: "icons/file.svg",
         bytes: include_bytes!("../assets/icons/file.svg"),
@@ -61,6 +69,14 @@ impl Icon {
     pub(crate) const FOLDER: Self = Self {
         path: "icons/folder.svg",
         bytes: include_bytes!("../assets/icons/folder.svg"),
+    };
+    pub(crate) const GAUGE: Self = Self {
+        path: "icons/gauge.svg",
+        bytes: include_bytes!("../assets/icons/gauge.svg"),
+    };
+    pub(crate) const LAPTOP: Self = Self {
+        path: "icons/laptop.svg",
+        bytes: include_bytes!("../assets/icons/laptop.svg"),
     };
     pub(crate) const LOCK: Self = Self {
         path: "icons/lock.svg",
@@ -259,11 +275,15 @@ impl Icon {
         bytes: include_bytes!("../assets/icons/question.svg"),
     };
 
-    const ALL: [Self; 55] = [
+    const ALL: [Self; 59] = [
         Self::ALERT,
         Self::QUESTION,
         Self::ARROW_UP,
         Self::BRANCH,
+        Self::CALENDAR,
+        Self::CLOCK,
+        Self::GAUGE,
+        Self::LAPTOP,
         Self::CHEVRON_DOWN,
         Self::CHEVRON_LEFT,
         Self::CHEVRON_RIGHT,

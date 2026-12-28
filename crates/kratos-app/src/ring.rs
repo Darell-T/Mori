@@ -12,7 +12,7 @@ const STROKE: f32 = 1.75;
 const RADIUS: f32 = (SIZE - STROKE) / 2.;
 const STEPS: u32 = 200;
 
-fn track() -> Rgba {
+pub(crate) fn track() -> Rgba {
     theme::ink(0.16)
 }
 
@@ -26,7 +26,7 @@ pub(crate) fn context_ring(used: f32) -> impl IntoElement {
     .flex_none()
 }
 
-fn fill(used: f32) -> Rgba {
+pub(crate) fn fill(used: f32) -> Rgba {
     if used >= 0.9 {
         theme::coral()
     } else if used >= 0.75 {
