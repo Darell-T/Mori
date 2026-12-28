@@ -1,5 +1,6 @@
 mod advisor;
 mod backups;
+mod chat_changes;
 mod columns;
 mod continuations;
 mod data_directory;
@@ -30,6 +31,7 @@ use rusqlite::Connection;
 pub use backups::{
     Backup, BackupError, BackupId, InvalidBackupId, RestoreError, Restored, restore,
 };
+pub use chat_changes::{ChatBaseline, ChatFile, TouchedFiles};
 pub use continuations::{ContinuationNotSendable, ContinueCheckbox};
 pub use data_directory::DirectoryError;
 pub use helper_threads::{EndHelperThread, HelperThreadEnded, HelperThreadStarted};

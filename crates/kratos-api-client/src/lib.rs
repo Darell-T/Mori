@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use kratos_protocol::{
-    CLIENT_TOKEN_FILE, CreateThread, CreateWorkspace, Seq, Thread, ThreadId, Workspace, routes,
+    CLIENT_TOKEN_FILE, CreateThread, CreateWorkspace, Seq, Thread, ThreadChanges, ThreadId,
+    Workspace, routes,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -86,6 +87,10 @@ impl Client {
 
     pub fn create_thread(&self, request: &CreateThread) -> Result<Thread, ClientError> {
         self.post(routes::THREADS, request)?.parse()
+    }
+
+    pub fn thread_changes(&self, id: &ThreadId) -> Result<ThreadChanges, ClientError> {
+        self.get(&routes::thread_changes(id))?.parse()
     }
 
     pub fn send(&self, request: &ApiRequest) -> Result<ApiReply, ClientError> {

@@ -7,6 +7,7 @@ mod advisor;
 mod agents;
 mod archive;
 mod caller_errors;
+mod chat_changes;
 mod claude_threads;
 mod codex_process;
 mod continuations;
