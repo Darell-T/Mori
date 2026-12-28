@@ -431,6 +431,11 @@ impl Shell {
             if window.is_window_active() {
                 shell.clear_desktop(cx);
                 shell
+                    .panes
+                    .git
+                    .update(cx, crate::git_tab::GitTab::look_again);
+                shell.look_for_work_elsewhere(cx);
+                shell
                     .connect
                     .update(cx, |connect, cx| connect.look_again(cx));
             }

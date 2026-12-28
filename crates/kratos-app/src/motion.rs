@@ -55,6 +55,11 @@ pub(crate) fn follow_visibility(visibility: WindowVisibility, cx: &mut App) {
     }
 }
 
+pub(crate) fn is_out_of_sight(cx: &App) -> bool {
+    cx.try_global::<Beat>()
+        .is_some_and(|beat| beat.pace == Pace::Paused)
+}
+
 pub(crate) fn beat(window: &Window, cx: &mut App) -> f32 {
     if cx.reduce_motion() {
         return 0.;

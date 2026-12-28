@@ -7,9 +7,9 @@ use gpui::SharedString;
 use kratos_api_client::Followed;
 use kratos_protocol::{
     AgentItem, Approval, ChatReviewChoice, ContextLimit, ContinuationState, HelperId, LiveUpdate,
-    MessageId, MessageInput, MessageOrigin, MessageStatus, PauseReason, QuestionId, Review,
-    ReviewId, Seq, ThreadDetails, ThreadEvent, ThreadEventBody, ThreadSettings, Timestamp, TurnId,
-    TurnOrigin, WorkProof,
+    MessageId, MessageInput, MessageOrigin, MessageStatus, PauseReason, Provider as EngineProvider,
+    QuestionId, Review, ReviewId, Seq, ThreadEvent, ThreadEventBody, ThreadRelation,
+    ThreadSettings, Timestamp, TurnId, TurnOrigin, WorkProof,
 };
 
 use crate::{
@@ -232,6 +232,7 @@ impl Start {
 pub(crate) enum History {
     #[default]
     Shown,
+    Unread,
     LoadingUpTo(Seq),
 }
 
@@ -475,14 +476,14 @@ pub(crate) enum ThreadKind {
 }
 
 impl ThreadKind {
-    pub(crate) fn of(details: &ThreadDetails) -> Self {
-        match (&details.side_chat_of, &details.helper_of) {
-            (Some(parent), _) => Self::SideChatOf(parent.clone()),
-            (None, Some(role)) => Self::HelperOf {
-                parent: role.parent.clone(),
-                main_agent: engine::subscription_of(details.thread.provider),
+    pub(crate) fn of(relation: &ThreadRelation, agent: EngineProvider) -> Self {
+        match relation {
+            ThreadRelation::Standalone => Self::OnItsOwn,
+            ThreadRelation::SideChatOf(parent) => Self::SideChatOf(parent.clone()),
+            ThreadRelation::HelperOf(parent) => Self::HelperOf {
+                parent: parent.clone(),
+                main_agent: engine::subscription_of(agent),
             },
-            (None, None) => Self::OnItsOwn,
         }
     }
 
@@ -567,6 +568,11 @@ impl Thread {
         self.visit = Visit::Left {
             entries: self.entries.len(),
         };
+    }
+
+    pub(crate) fn drop_drawings(&self) {
+        self.kept.drop_all();
+        self.selection.forget_drawn();
     }
 
     pub(crate) fn first_unseen(&self) -> Option<usize> {
@@ -1540,12 +1546,31 @@ impl Thread {
         matches!(self.status(), Status::Working | Status::Waiting)
     }
 
+    pub(crate) fn expects_news(&self) -> bool {
+        let goes_on_by_itself = matches!(
+            self.backend.allowance,
+            Allowance::UsedUp {
+                goes_on: GoesOn::ByItself,
+                ..
+            }
+        );
+        self.is_busy()
+            || goes_on_by_itself
+            || self.waiting_for().is_some()
+            || self.backend.start != Start::Over
+            || self.backend.compacting != CompactAsk::NotAsked
+            || !self.reply_mode.queued().is_empty()
+            || self.tests.running().is_some()
+            || self.helpers.any_at_work()
+    }
+
     pub(crate) fn can_go_again(&self) -> bool {
         self.backend.start == Start::Over
     }
 
     pub(crate) fn can_start_turn(&self) -> bool {
         !self.is_busy()
+            && self.backend.history != History::Unread
             && self.backend.compacting == CompactAsk::NotAsked
             && !self.backend.start.is_being_stopped()
     }

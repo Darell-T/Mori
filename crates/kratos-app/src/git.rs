@@ -1,8 +1,10 @@
 use std::{
+    collections::HashMap,
     env, fs,
     path::{Path, PathBuf},
     process,
     sync::atomic::{AtomicU64, Ordering},
+    time::SystemTime,
 };
 
 use crate::{
@@ -11,6 +13,8 @@ use crate::{
 };
 
 const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+const MOST_OF_A_NEW_FILE: u64 = 1024 * 1024;
+const MOST_OF_ALL_NEW_FILES: u64 = 16 * 1024 * 1024;
 
 fn read(folder: &Path, args: &[&str]) -> Result<String, CommandError> {
     #[cfg(test)]
@@ -63,8 +67,8 @@ pub(crate) struct Status {
     pub(crate) files: Vec<ChangedFile>,
 }
 
-fn status(folder: &Path, history: &History) -> Result<Status, CommandError> {
-    let porcelain = read(
+fn porcelain(folder: &Path) -> Result<String, CommandError> {
+    read(
         folder,
         &[
             "status",
@@ -73,33 +77,62 @@ fn status(folder: &Path, history: &History) -> Result<Status, CommandError> {
             "--untracked-files=all",
             "-z",
         ],
-    )?;
-    let (branch, mut files) = parse_status(&porcelain);
-    let numstat = match history {
-        History::Committed { .. } => read(folder, &["diff", "HEAD", "--numstat", "-z"])?,
-        History::Unborn => String::new(),
-    };
-    let counts = parse_numstat(&numstat);
-    for file in &mut files {
-        let counted = counts.iter().find(|(path, _, _)| *path == file.path);
-        (file.added, file.removed) = match (counted, &file.change) {
-            (Some(&(_, added, removed)), _) => (added, removed),
-            (None, Change::Added | Change::Untracked) => (lines_in(&folder.join(&file.path)), 0),
-            (None, _) => (0, 0),
-        };
-    }
-    Ok(Status { branch, files })
+    )
 }
 
-fn history(folder: &Path) -> History {
-    match read(folder, &["rev-parse", "--verify", "--quiet", "HEAD"]) {
-        Ok(_) => History::Committed { base: base(folder) },
-        Err(_) => History::Unborn,
+fn history(folder: &Path, porcelain: &str) -> History {
+    let is_unborn = porcelain
+        .split('\0')
+        .any(|entry| entry == "# branch.oid (initial)");
+    if is_unborn {
+        History::Unborn
+    } else {
+        History::Committed { base: base(folder) }
     }
 }
 
-fn lines_in(path: &Path) -> u32 {
-    fs::read_to_string(path).map_or(0, |text| text.lines().count() as u32)
+fn count_lines(folder: &Path, files: &mut [ChangedFile]) -> Result<(), CommandError> {
+    let numstat = read(folder, &["diff", "HEAD", "--numstat", "-z"])?;
+    let counts: HashMap<_, _> = parse_numstat(&numstat)
+        .into_iter()
+        .map(|(path, added, removed)| (path, (added, removed)))
+        .collect();
+    for file in files {
+        (file.added, file.removed) = counts.get(&*file.path).copied().unwrap_or_default();
+    }
+    Ok(())
+}
+
+fn read_new_file(path: &Path, room: &mut u64) -> String {
+    let length = fs::metadata(path).map_or(0, |file| file.len());
+    if length > MOST_OF_A_NEW_FILE.min(*room) {
+        return String::new();
+    }
+    *room -= length;
+    fs::read_to_string(path).unwrap_or_default()
+}
+
+fn read_new_files(folder: &Path, scope: Scope, files: &mut [ChangedFile], diffs: &mut Vec<Diff>) {
+    let from_git: HashMap<String, usize> = diffs
+        .iter()
+        .map(|diff| (diff.path.to_string(), diff.counts().0))
+        .collect();
+    let mut room = MOST_OF_ALL_NEW_FILES;
+    for file in files {
+        if !matches!(file.change, Change::Added | Change::Untracked) {
+            continue;
+        }
+        if let Some(added) = from_git.get(&file.path) {
+            file.added = file.added.max(*added as u32);
+            continue;
+        }
+        let text = read_new_file(&folder.join(&file.path), &mut room);
+        let diff = Diff::added_file(&file.path, &text);
+        file.added = diff.counts().0 as u32;
+        if scope == Scope::Uncommitted {
+            diffs.push(diff);
+        }
+    }
 }
 
 fn parse_status(porcelain: &str) -> (Branch, Vec<ChangedFile>) {
@@ -245,24 +278,110 @@ impl Snapshot {
     }
 }
 
-pub(crate) fn snapshot(folder: &Path, scope: Scope) -> Result<Snapshot, CommandError> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Fork {
+    base: String,
+    commit: String,
+}
+
+impl Fork {
+    fn from(folder: &Path, base: &str) -> Result<Self, CommandError> {
+        let commit = read(folder, &["merge-base", "HEAD", base])?;
+        Ok(Self {
+            base: base.to_owned(),
+            commit: commit.trim().to_owned(),
+        })
+    }
+
+    fn still_holds(&self, folder: &Path) -> bool {
+        Self::from(folder, &self.base).is_ok_and(|now| now == *self)
+    }
+}
+
+type Stamp = Option<(u64, SystemTime)>;
+
+fn stamp(path: &Path) -> Stamp {
+    let file = fs::symlink_metadata(path).ok()?;
+    Some((file.len(), file.modified().ok()?))
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Seen {
+    scope: Scope,
+    porcelain: String,
+    stamps: Vec<Stamp>,
+    fork: Option<Fork>,
+}
+
+impl Seen {
+    fn still_holds(&self, folder: &Path, scope: Scope, porcelain: &str, stamps: &[Stamp]) -> bool {
+        self.scope == scope
+            && self.porcelain == porcelain
+            && self.stamps == stamps
+            && self
+                .fork
+                .as_ref()
+                .is_none_or(|fork| fork.still_holds(folder))
+    }
+}
+
+pub(crate) enum Look {
+    SameAsBefore,
+    Changed(Box<Snapshot>, Seen),
+}
+
+pub(crate) fn look(
+    folder: &Path,
+    scope: Scope,
+    before: Option<&Seen>,
+) -> Result<Look, CommandError> {
+    let porcelain = porcelain(folder)?;
+    let (branch, mut files) = parse_status(&porcelain);
+    let stamps: Vec<_> = files
+        .iter()
+        .map(|file| stamp(&folder.join(&file.path)))
+        .collect();
+    if before.is_some_and(|before| before.still_holds(folder, scope, &porcelain, &stamps)) {
+        return Ok(Look::SameAsBefore);
+    }
     #[cfg(test)]
     crate::perf::count(crate::perf::Counted::GitSnapshot);
-    let history = history(folder);
-    let status = status(folder, &history)?;
-    let diffs = match (scope, &history) {
-        (Scope::Uncommitted, _) => uncommitted(folder, &status.files, history != History::Unborn)?,
-        (Scope::Branch, History::Committed { base: Some(base) }) => {
-            let fork = read(folder, &["merge-base", "HEAD", base])?;
-            diff_against(folder, fork.trim())?
-        }
-        (Scope::Branch, _) => Vec::new(),
+    let history = history(folder, &porcelain);
+    if history != History::Unborn {
+        count_lines(folder, &mut files)?;
+    }
+    let (mut diffs, fork) = diffs_in(folder, scope, &history)?;
+    read_new_files(folder, scope, &mut files, &mut diffs);
+    let seen = Seen {
+        scope,
+        porcelain,
+        stamps,
+        fork,
     };
-    Ok(Snapshot {
-        status,
+    let snapshot = Snapshot {
+        status: Status { branch, files },
         diffs,
         history,
-    })
+    };
+    Ok(Look::Changed(Box::new(snapshot), seen))
+}
+
+fn diffs_in(
+    folder: &Path,
+    scope: Scope,
+    history: &History,
+) -> Result<(Vec<Diff>, Option<Fork>), CommandError> {
+    match (scope, history) {
+        (Scope::Uncommitted, History::Unborn) => Ok((diff_against(folder, EMPTY_TREE)?, None)),
+        (Scope::Uncommitted, History::Committed { .. }) => {
+            Ok((diff_against(folder, "HEAD")?, None))
+        }
+        (Scope::Branch, History::Committed { base: Some(base) }) => {
+            let fork = Fork::from(folder, base)?;
+            Ok((diff_against(folder, &fork.commit)?, Some(fork)))
+        }
+        (Scope::Branch, _) => Ok((Vec::new(), None)),
+    }
 }
 
 fn diff_against(folder: &Path, commit: &str) -> Result<Vec<Diff>, CommandError> {
@@ -279,23 +398,6 @@ fn diff_against(folder: &Path, commit: &str) -> Result<Vec<Diff>, CommandError> 
         ],
     )?;
     Ok(diff::parse(&text))
-}
-
-fn uncommitted(
-    folder: &Path,
-    files: &[ChangedFile],
-    committed: bool,
-) -> Result<Vec<Diff>, CommandError> {
-    let against = if committed { "HEAD" } else { EMPTY_TREE };
-    let mut diffs = diff_against(folder, against)?;
-    for file in files {
-        let new = matches!(file.change, Change::Added | Change::Untracked);
-        if new && !diffs.iter().any(|diff| diff.path == file.path) {
-            let text = fs::read_to_string(folder.join(&file.path)).unwrap_or_default();
-            diffs.push(Diff::added_file(&file.path, &text));
-        }
-    }
-    Ok(diffs)
 }
 
 fn base(folder: &Path) -> Option<String> {
@@ -421,6 +523,29 @@ fn parse_worktrees(porcelain: &str) -> RepoState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::perf::{Counted, work_done_by};
+
+    fn snapshot(folder: &Path, scope: Scope) -> Result<Snapshot, CommandError> {
+        look_again(folder, scope, None).map(|(snapshot, _)| snapshot)
+    }
+
+    fn look_again(
+        folder: &Path,
+        scope: Scope,
+        before: Option<&Seen>,
+    ) -> Result<(Snapshot, Seen), CommandError> {
+        match look(folder, scope, before)? {
+            Look::Changed(snapshot, seen) => Ok((*snapshot, seen)),
+            Look::SameAsBefore => Err(CommandError::Failed("nothing changed".into())),
+        }
+    }
+
+    fn is_unchanged(folder: &Path, scope: Scope, before: &Seen) -> bool {
+        matches!(
+            look(folder, scope, Some(before)).expect("a look"),
+            Look::SameAsBefore
+        )
+    }
 
     fn file(path: &str, change: Change, added: u32, removed: u32) -> ChangedFile {
         ChangedFile {
@@ -572,7 +697,7 @@ mod tests {
         let path = folder.path();
         fs::write(path.join("kept.txt"), "one\nTWO\nthree\n").unwrap();
         fs::write(path.join("new.txt"), "a\nb\nc\n").unwrap();
-        let status = status(path, &history(path)).expect("status");
+        let status = snapshot(path, Scope::Uncommitted).expect("status").status;
         assert_eq!(status.branch.head, Head::Branch("main".into()));
         assert_eq!(
             status.files,
@@ -612,7 +737,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            status(path, &history(path)).expect("status").files,
+            snapshot(path, Scope::Uncommitted)
+                .expect("status")
+                .status
+                .files,
             [file("logo.png", Change::Untracked, 0, 0)]
         );
     }
@@ -646,8 +774,9 @@ mod tests {
         fs::write(path.join("kept.txt"), "changed\n").unwrap();
         fs::write(path.join("new.txt"), "new\n").unwrap();
         commit(path, &["new.txt"], "Add new").expect("commit");
-        let left: Vec<String> = status(path, &history(path))
+        let left: Vec<String> = snapshot(path, Scope::Uncommitted)
             .unwrap()
+            .status
             .files
             .into_iter()
             .map(|file| file.path)
@@ -685,6 +814,78 @@ mod tests {
         assert_eq!(snapshot.diffs[1].counts(), (2, 0));
         assert_eq!(snapshot.base(), Some("main"));
         assert!(snapshot.has_commits());
+    }
+
+    #[test]
+    fn a_second_look_at_the_same_changes_only_asks_for_the_status() {
+        let folder = repo();
+        let path = folder.path();
+        fs::write(path.join("kept.txt"), "one\nTWO\n").unwrap();
+        fs::write(path.join("new.txt"), "a\n").unwrap();
+        let (_, seen) = look_again(path, Scope::Uncommitted, None).expect("a first look");
+        let work = work_done_by(|| assert!(is_unchanged(path, Scope::Uncommitted, &seen)));
+        assert_eq!(work.of(Counted::GitProcess), 1);
+        assert_eq!(work.of(Counted::GitSnapshot), 0);
+        assert!(!is_unchanged(path, Scope::Branch, &seen));
+    }
+
+    #[test]
+    fn another_edit_to_a_changed_file_is_noticed() {
+        let folder = repo();
+        let path = folder.path();
+        fs::write(path.join("kept.txt"), "one\nTWO\n").unwrap();
+        fs::write(path.join("new.txt"), "a\n").unwrap();
+        let (_, seen) = look_again(path, Scope::Uncommitted, None).expect("a first look");
+        fs::write(path.join("kept.txt"), "one\nTWO\nthree\n").unwrap();
+        let (now, seen) = look_again(path, Scope::Uncommitted, Some(&seen)).expect("news");
+        assert_eq!(now.diffs[0].counts(), (2, 1));
+        fs::write(path.join("new.txt"), "a\nb\n").unwrap();
+        let (now, _) = look_again(path, Scope::Uncommitted, Some(&seen)).expect("news");
+        assert_eq!(now.diffs[1].counts(), (2, 0));
+    }
+
+    #[test]
+    fn the_branch_is_read_again_when_its_base_catches_up() {
+        let folder = repo();
+        let path = folder.path();
+        write(path, &["switch", "--quiet", "--create", "feature"]).unwrap();
+        fs::write(path.join("done.txt"), "committed\n").unwrap();
+        commit(path, &["done.txt"], "Add done").unwrap();
+        let (first, seen) = look_again(path, Scope::Branch, None).expect("a first look");
+        assert_eq!(first.diffs.len(), 1);
+        assert!(is_unchanged(path, Scope::Branch, &seen));
+        write(path, &["branch", "--force", "main", "feature"]).unwrap();
+        let (now, _) = look_again(path, Scope::Branch, Some(&seen)).expect("news");
+        assert!(now.diffs.is_empty());
+    }
+
+    #[test]
+    fn a_huge_new_file_is_listed_but_not_read() {
+        let folder = repo();
+        let path = folder.path();
+        let lines = "x\n".repeat(MOST_OF_A_NEW_FILE as usize);
+        fs::write(path.join("dump.txt"), lines).unwrap();
+        let now = snapshot(path, Scope::Uncommitted).expect("a snapshot");
+        assert_eq!(
+            now.status.files,
+            [file("dump.txt", Change::Untracked, 0, 0)]
+        );
+        assert!(now.diffs[0].hunks.is_empty());
+    }
+
+    #[test]
+    fn a_folder_with_no_commits_yet_lists_its_files() {
+        let folder = tempfile::tempdir().expect("temp folder");
+        let path = folder.path();
+        write(path, &["init", "--quiet"]).unwrap();
+        fs::write(path.join("staged.txt"), "a\nb\n").unwrap();
+        write(path, &["add", "staged.txt"]).unwrap();
+        fs::write(path.join("new.txt"), "a\n").unwrap();
+        let now = snapshot(path, Scope::Uncommitted).expect("a snapshot");
+        assert!(!now.has_commits());
+        let counts: Vec<_> = now.status.files.iter().map(|file| file.added).collect();
+        assert_eq!(counts, [2, 1]);
+        assert_eq!(now.diffs.len(), 2);
     }
 
     #[test]

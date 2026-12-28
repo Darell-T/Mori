@@ -322,6 +322,10 @@ impl Helpers {
         }
     }
 
+    pub(crate) fn any_at_work(&self) -> bool {
+        self.list.iter().any(Helper::is_working)
+    }
+
     pub(crate) fn is_at_work(&self, id: &HelperId) -> bool {
         self.get(id).is_some_and(Helper::is_working)
     }

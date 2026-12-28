@@ -155,10 +155,6 @@ impl ChatChanges {
         self.files()?.iter().find(|file| file.diff.path == path)
     }
 
-    pub(super) fn is_idle(&self) -> bool {
-        matches!(self.reading, Refresh::Idle)
-    }
-
     fn take(&mut self, answer: Result<Reading<Vec<ChatFile>>, ClientError>) -> bool {
         let newer = match (answer, &self.read) {
             (Ok(newer), _) => newer,
@@ -223,6 +219,7 @@ impl GitTab {
             self.keep_open_change();
             self.wanted = None;
             self.edition += 1;
+            self.look_again(cx);
             cx.notify();
         }
         self.chat.source = source;
@@ -259,16 +256,12 @@ impl GitTab {
 
     pub(crate) fn follow_edit(&mut self, path: String, cx: &mut Context<Self>) {
         self.wanted = Some(Wanted::new(path));
-        self.refresh_repo(cx);
-        self.chat_was_edited(cx);
-    }
-
-    pub(crate) fn chat_was_edited(&mut self, cx: &mut Context<Self>) {
-        self.refresh_chat(AFTER_AN_EDIT, cx);
+        self.files_were_edited(cx);
     }
 
     pub(super) fn refresh_chat(&mut self, wait: Duration, cx: &mut Context<Self>) {
-        let ChatSource::Engine { engine, remote } = self.chat.source.clone() else {
+        let source = self.chat.source.clone();
+        let (ChatSource::Engine { engine, remote }, false) = (source, self.is_resting()) else {
             self.chat.reading = Refresh::Idle;
             return;
         };

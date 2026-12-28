@@ -238,6 +238,10 @@ impl TextSelection {
         self.0.borrow().selected.span()
     }
 
+    pub(crate) fn forget_drawn(&self) {
+        self.0.borrow_mut().drawn = Vec::new();
+    }
+
     pub(crate) fn has_text(&self) -> bool {
         self.span().is_some_and(|span| span.anchor != span.head)
     }

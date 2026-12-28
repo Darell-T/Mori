@@ -53,8 +53,9 @@ impl Root {
             root.regions.of(*region).changed(cx);
         })
         .detach();
-        cx.observe_window_visibility(window, |_, window, cx| {
+        cx.observe_window_visibility(window, |root, window, cx| {
             motion::follow_visibility(window.visibility(), cx);
+            root.shell.update(cx, Shell::watch_git);
         })
         .detach();
         let screen = shell.read(cx).screen_in_front();
@@ -130,6 +131,7 @@ impl Shell {
         self.settle_question_box(window, cx);
         self.sync_pickers(cx);
         self.sync_pulls_in_tabs(cx);
+        self.follow_active_chats(cx);
         self.watch_git(cx);
         self.watch_branch_pull(cx);
         self.backdrop = self.backdrop_now(window);
