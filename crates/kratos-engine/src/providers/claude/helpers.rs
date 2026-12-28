@@ -78,7 +78,7 @@ pub(super) struct Helpers {
 }
 
 impl Helpers {
-    fn any_working(&self) -> bool {
+    pub(super) fn any_working(&self) -> bool {
         self.known.values().any(|helper| helper.run != Run::Over)
     }
 

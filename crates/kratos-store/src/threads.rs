@@ -1,8 +1,9 @@
 use kratos_protocol::{
     ContextLimit, ContextUsage, ContinuationState, CreateThread, Effort, HelperOf, Message,
     MessageId, MessageInput, MessageOrigin, PauseReason, Permission, Place, Provider, RequiredText,
-    Thread, ThreadDetails, ThreadEventBody, ThreadId, ThreadSettings, Timestamp, TurnChanges,
-    TurnId, TurnOrigin, TurnOutcome, WorkspaceId, WorktreeId,
+    Thread, ThreadDetails, ThreadEventBody, ThreadId, ThreadRelation, ThreadSettings, ThreadStatus,
+    ThreadSummary, Timestamp, TurnChanges, TurnId, TurnOrigin, TurnOutcome, WorkspaceId,
+    WorktreeId,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use uuid::Uuid;
@@ -145,6 +146,39 @@ impl Store {
         )?;
         let threads = statement.query_map([workspace_id.as_str()], thread_from_row)?;
         Ok(threads.collect::<Result<_, _>>()?)
+    }
+
+    pub fn thread_summaries(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<Vec<ThreadSummary>, StoreError> {
+        self.workspace(workspace_id)?;
+        let mut statement = self.connection.prepare_cached(
+            "SELECT t.id, t.workspace_id, t.title, t.provider, t.created_at, t.updated_at, t.model,
+                    t.archived_at IS NOT NULL,
+                    EXISTS (SELECT 1 FROM approvals WHERE thread_id = t.id AND settled_at IS NULL),
+                    EXISTS (SELECT 1 FROM questions WHERE thread_id = t.id AND settled_at IS NULL),
+                    t.running_turn IS NOT NULL, t.paused IS NOT NULL, h.parent_id, s.parent_id
+             FROM threads t
+             LEFT JOIN helper_threads h ON h.thread_id = t.id
+             LEFT JOIN side_chats s ON s.thread_id = t.id
+             WHERE t.workspace_id = ?1 ORDER BY t.created_at, t.rowid",
+        )?;
+        let rows = statement.query_map([workspace_id.as_str()], summary_from_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn can_idle_close(&self, id: &ThreadId) -> Result<bool, StoreError> {
+        let quiet: bool = self.connection.query_row(
+            "SELECT running_turn IS NULL
+                AND NOT EXISTS (SELECT 1 FROM approvals WHERE thread_id = ?1 AND settled_at IS NULL)
+                AND NOT EXISTS (SELECT 1 FROM questions WHERE thread_id = ?1 AND settled_at IS NULL)
+                AND NOT EXISTS (SELECT 1 FROM working_helpers WHERE thread_id = ?1)
+             FROM threads WHERE id = ?1",
+            [id.as_str()],
+            |row| row.get(0),
+        )?;
+        Ok(quiet && self.unfinished_helper_threads_of(id)?.is_empty())
     }
 
     pub fn provider_thread(&self, thread_id: &ThreadId) -> Result<ProviderThread, StoreError> {
@@ -610,6 +644,41 @@ fn report_format_text(settings: &ThreadSettings) -> Option<String> {
         .report_format
         .as_ref()
         .map(|format| serde_json::to_string(format).expect("a JSON object always serializes"))
+}
+
+fn summary_from_row(row: &Row<'_>) -> rusqlite::Result<ThreadSummary> {
+    Ok(ThreadSummary {
+        thread: thread_from_row(row)?,
+        model: row
+            .get::<_, Option<String>>(6)?
+            .and_then(|model| RequiredText::new(&model)),
+        status: status_from_row(row)?,
+        relation: relation_from_row(row)?,
+    })
+}
+
+fn status_from_row(row: &Row<'_>) -> rusqlite::Result<ThreadStatus> {
+    let flags = [
+        (7, ThreadStatus::Archived),
+        (8, ThreadStatus::AwaitingApproval),
+        (9, ThreadStatus::AwaitingAnswer),
+        (10, ThreadStatus::Running),
+        (11, ThreadStatus::Paused),
+    ];
+    for (column, status) in flags {
+        if row.get(column)? {
+            return Ok(status);
+        }
+    }
+    Ok(ThreadStatus::Idle)
+}
+
+fn relation_from_row(row: &Row<'_>) -> rusqlite::Result<ThreadRelation> {
+    Ok(match (row.get(12)?, row.get(13)?) {
+        (Some(id), _) => ThreadRelation::HelperOf(ThreadId::new(id)),
+        (_, Some(id)) => ThreadRelation::SideChatOf(ThreadId::new(id)),
+        _ => ThreadRelation::Standalone,
+    })
 }
 
 fn thread_from_row(row: &Row<'_>) -> rusqlite::Result<Thread> {

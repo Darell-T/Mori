@@ -55,6 +55,10 @@ pub fn threads_in(workspace_id: &WorkspaceId) -> String {
     format!("{THREADS}?workspaceId={}", encode(workspace_id.as_str()))
 }
 
+pub fn thread_summaries_in(workspace_id: &WorkspaceId) -> String {
+    format!("{}&summary=true", threads_in(workspace_id))
+}
+
 pub fn workspace_worktrees(id: &WorkspaceId) -> String {
     fill(WORKSPACE_WORKTREES, &[id.as_str()])
 }
@@ -236,6 +240,10 @@ mod tests {
         assert_eq!(
             threads_in(&WorkspaceId::new("w&x=1".to_owned())),
             "/api/threads?workspaceId=w%26x%3D1"
+        );
+        assert_eq!(
+            thread_summaries_in(&WorkspaceId::new("w&x=1".to_owned())),
+            "/api/threads?workspaceId=w%26x%3D1&summary=true"
         );
         assert_eq!(
             approval(&ApprovalId::new("é".to_owned())),

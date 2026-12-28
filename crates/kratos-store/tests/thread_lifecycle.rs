@@ -4,8 +4,8 @@ use kratos_protocol::{
     Approval, ApprovalDecision, ApprovalId, ApprovalOutcome, ApprovalRequest, AskReason,
     Continuation, ContinuationId, ContinuationState, CreateThread, CreateWorkspace, ExtraAccess,
     MessageId, MessageInput, MessageOrigin, MessageStatus, PauseReason, Provider, Question,
-    QuestionId, RequiredText, Seq, ThreadId, ThreadSettings, TurnChanges, TurnId, TurnOrigin,
-    TurnOutcome, UsageWait,
+    QuestionId, RequiredText, Seq, ThreadId, ThreadSettings, ThreadStatus, TurnChanges, TurnId,
+    TurnOrigin, TurnOutcome, UsageWait,
 };
 use kratos_store::{Enqueued, NewPlace, QueuePlace, Settle, Store, StoreError, ThreadWrite};
 use rusqlite::Connection;
@@ -146,6 +146,45 @@ fn archive(store: &mut Store, thread: &ThreadId) {
 }
 
 type Change = fn(&mut ThreadWrite<'_>) -> Result<(), StoreError>;
+
+#[test]
+fn open_prompts_and_running_turns_prevent_idle_close_and_show_in_summaries() {
+    let home = TempDir::new().unwrap();
+    let (mut store, thread) = store_with_thread(home.path());
+    let workspace = store.provider_thread(&thread).unwrap().thread.workspace_id;
+    let check = |store: &Store, status| {
+        assert_eq!(
+            store.thread_summaries(&workspace).unwrap()[0].status,
+            status
+        );
+        assert_eq!(
+            store.can_idle_close(&thread).unwrap(),
+            status == ThreadStatus::Idle
+        );
+    };
+    check(&store, ThreadStatus::Idle);
+    write(&mut store, &thread, |write| {
+        write.request_approval(approval("a"))
+    });
+    check(&store, ThreadStatus::AwaitingApproval);
+    write(&mut store, &thread, |write| {
+        write.settle_approval(
+            &ApprovalId::new("a".into()),
+            Settle::Decide(ApprovalDecision::Decline),
+        )?;
+        write.ask_question(question("q"))
+    });
+    check(&store, ThreadStatus::AwaitingAnswer);
+    write(&mut store, &thread, |write| {
+        write.settle_question(&QuestionId::new("q".into()), Settle::Decide(()))?;
+        write.start_turn(turn("turn-1"), TurnOrigin::Messages)
+    });
+    check(&store, ThreadStatus::Running);
+    write(&mut store, &thread, |write| {
+        write.complete_turn(turn("turn-1"), TurnOutcome::Completed, no_changes(), None)
+    });
+    check(&store, ThreadStatus::Idle);
+}
 
 #[test]
 fn an_archived_thread_refuses_every_change_to_its_state() {

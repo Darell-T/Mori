@@ -7,6 +7,7 @@ use kratos_protocol::{
 use kratos_store::{StoreError, ThreadWrite};
 
 use super::actor::{Actor, Command};
+use super::threads::{Session, SessionConfig, Work};
 use crate::providers::ProviderError;
 use crate::providers::commands::{CommonActor, Reply, handle_common};
 use crate::providers::queue::{self, QueueHost};
@@ -108,6 +109,9 @@ impl Actor {
     pub(super) async fn on_command(&mut self, command: Command) {
         match command {
             Command::Common(common) => handle_common(self, common).await,
+            Command::GetReady { thread_id, reply } => {
+                let _ = reply.send(self.get_ready(&thread_id).await);
+            }
             Command::Discard {
                 thread_id,
                 message_id,
@@ -125,6 +129,23 @@ impl Actor {
             }
             Command::Shutdown { .. } => {}
         }
+    }
+
+    async fn get_ready(&mut self, id: &ThreadId) -> Result<(), ProviderError> {
+        self.prepare_thread(id).await?;
+        let thread = self.threads.get_mut(id).expect("prepared thread");
+        match &mut thread.session {
+            Session::Open(open) if matches!(open.work, Work::Idle { .. }) => {
+                open.work = Work::idle()
+            }
+            Session::Closed if thread.recorded_session.is_some() => {
+                let rules = self.store.call(|store| store.tool_rules()).await?;
+                let config = SessionConfig::of(&thread.settings, &rules);
+                self.open_session(id, config);
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     async fn discard(

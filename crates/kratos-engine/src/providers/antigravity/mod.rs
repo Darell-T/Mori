@@ -69,6 +69,12 @@ pub async fn start(
 impl AntigravityProvider {
     forward_common_methods!();
 
+    pub(crate) async fn get_ready(&self, thread_id: ThreadId) -> Result<(), ProviderError> {
+        self.commands
+            .ask(|reply| actor::Command::GetReady { thread_id, reply })
+            .await
+    }
+
     pub async fn discard(
         &self,
         thread_id: ThreadId,

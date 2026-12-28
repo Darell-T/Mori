@@ -459,7 +459,7 @@ mod tests {
             claude_home: root.join("home"),
             env_set,
             stop_timeout: Duration::from_secs(5),
-            idle_close: Duration::from_secs(30 * 60),
+            idle_close: Duration::from_secs(5 * 60),
             report_turn_wait: Duration::from_secs(10),
             control_timeout: Duration::from_secs(10),
             max_line_bytes: kratos_claude_client::MAX_LINE_BYTES,
@@ -623,6 +623,30 @@ mod tests {
             closed.unwrap();
         }
         assert!(matches!(archived.await, Ok(Ok(()))));
+    }
+
+    #[tokio::test]
+    async fn a_helper_keeps_an_otherwise_idle_claude_session_alive() {
+        let mut env = setup_actor(Duration::ZERO);
+        let id = &env.thread_id;
+        let actor = &mut env.actor;
+        actor.load(id).await.unwrap();
+        let config = SessionConfig::of(&actor.threads[id].settings);
+        actor.open_session(id, config, Vec::new()).await.unwrap();
+        let opened = actor.completions.recv().await.unwrap();
+        actor.on_done(opened).await;
+        assert!(actor.threads[id].idle_since().is_some());
+        let started = serde_json::from_value(json!({
+            "task_id": "helper", "description": "Read", "is_backgrounded": true
+        }))
+        .unwrap();
+        actor
+            .on_background(id, kratos_claude_client::Background::HelperStarted(started))
+            .await;
+        assert!(actor.threads[id].idle_since().is_none());
+        actor.close_sessions_idle_for(Duration::ZERO).await;
+        assert!(actor.threads[id].open().is_some());
+        actor.shutdown().await;
     }
 
     #[tokio::test]
