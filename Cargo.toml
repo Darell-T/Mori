@@ -75,6 +75,13 @@ uuid = { version = "1.28.0", features = ["v4", "v7"] }
 lto = "thin"
 codegen-units = 1
 
+# Local zui job-3-perf patch until Darell-T/zui and Darell-T/gpui-component are pushed.
+[patch."https://github.com/Darell-T/zui"]
+gpui = { path = "../../../../zui/crates/gpui" }
+gpui_platform = { path = "../../../../zui/crates/gpui_platform" }
+gpui_windows = { path = "../../../../zui/crates/gpui_windows" }
+reqwest_client = { path = "../../../../zui/crates/reqwest_client" }
+
 [workspace.lints.rust]
 unreachable_pub = "warn"
 unsafe_code = "deny"
