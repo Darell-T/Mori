@@ -40,6 +40,7 @@ const STEPS: [&str; SCHEMA_VERSION as usize] = [
     include_str!("../migrations/0019_project_tests.sql"),
     include_str!("../migrations/0020_reviews.sql"),
     include_str!("../migrations/0021_advisor.sql"),
+    include_str!("../migrations/0022_chat_changes.sql"),
 ];
 
 fn home() -> TempDir {

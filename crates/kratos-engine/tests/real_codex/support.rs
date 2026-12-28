@@ -141,6 +141,7 @@ impl Harness {
             token,
             worktrees,
             chat_stops: kratos_engine::server::ChatStops::default(),
+            running_turns: kratos_engine::chat_changes::RunningTurns::default(),
         };
         let (shutdown, stopped) = oneshot::channel();
         let serving = tokio::spawn(server::serve(listener, state, async {

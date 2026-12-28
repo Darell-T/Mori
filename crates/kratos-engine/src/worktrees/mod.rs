@@ -1,3 +1,4 @@
+mod changes;
 mod cleanup;
 mod git;
 mod index_lock;
@@ -18,6 +19,7 @@ use kratos_store::{Checkout, KratosWorktree, NewPlace, StoreError, WorktreeReser
 use crate::store_thread::StoreThread;
 use git::{CHECKOUT, Git};
 
+pub(crate) use changes::{TouchedFile, file_key};
 pub(crate) use git::GitError;
 pub(crate) use snapshots::Snapshot;
 
@@ -40,6 +42,8 @@ pub struct Worktrees {
     git: Git,
     gh: OsString,
     scratch: PathBuf,
+    objects: PathBuf,
+    preparing_objects: tokio::sync::Mutex<()>,
     repositories: Mutex<HashMap<PathBuf, Weak<tokio::sync::Mutex<()>>>>,
     removals: Mutex<HashMap<WorktreeId, Weak<tokio::sync::Mutex<()>>>>,
 }
@@ -184,12 +188,16 @@ impl Worktrees {
     pub fn open(kratos_home: &Path, gh: OsString) -> io::Result<Worktrees> {
         let hooks_off = kratos_home.join("git-hooks-off");
         let scratch = kratos_home.join("git-scratch");
+        let objects = kratos_home.join("git-objects");
         std::fs::create_dir_all(&hooks_off)?;
         std::fs::create_dir_all(&scratch)?;
+        std::fs::create_dir_all(&objects)?;
         Ok(Worktrees {
             git: Git::new(hooks_off),
             gh,
             scratch,
+            objects,
+            preparing_objects: tokio::sync::Mutex::default(),
             repositories: Mutex::default(),
             removals: Mutex::default(),
         })

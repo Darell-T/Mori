@@ -13,9 +13,19 @@ pub(super) const CHECKOUT: Duration = Duration::from_secs(600);
 
 const MAX_STDERR_BYTES: usize = 64 * 1024;
 
+const LEAVES_THE_REPOSITORY_ALONE: [&str; 6] = [
+    "-c",
+    "core.splitIndex=false",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.safecrlf=false",
+];
+
 #[derive(Debug)]
 pub(super) struct Git {
     hooks_off: PathBuf,
+    own_objects: Option<PathBuf>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -97,7 +107,17 @@ pub(super) fn file_in(folder: &Path, path: &[u8]) -> Option<PathBuf> {
 
 impl Git {
     pub(super) fn new(hooks_off: PathBuf) -> Git {
-        Git { hooks_off }
+        Git {
+            hooks_off,
+            own_objects: None,
+        }
+    }
+
+    pub(super) fn writing_objects_to(&self, folder: PathBuf) -> Git {
+        Git {
+            hooks_off: self.hooks_off.clone(),
+            own_objects: Some(folder),
+        }
     }
 
     pub(super) async fn run(
@@ -205,12 +225,17 @@ impl Git {
         if let Some(index) = index {
             git.env("GIT_INDEX_FILE", index);
         }
+        if let Some(objects) = &self.own_objects {
+            git.env("GIT_OBJECT_DIRECTORY", objects)
+                .args(LEAVES_THE_REPOSITORY_ALONE);
+        }
         git.arg("-c")
             .arg(format!("core.hooksPath={}", self.hooks_off.display()))
             .arg("-C")
             .arg(folder)
             .args(args)
             .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_OPTIONAL_LOCKS", "0")
             .stdin(Stdio::null())
             .kill_on_drop(true);
         git

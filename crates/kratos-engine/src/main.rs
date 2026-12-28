@@ -18,6 +18,7 @@ use kratos_store::{
     BackupId, InvalidBackupId, KratosWorktree, OpenError, RestoreError, Store, StoreError,
 };
 
+use kratos_engine::chat_changes::RunningTurns;
 use kratos_engine::config::{
     ConfigError, agent_key_from_env, codex_home_from_env, home_from_env, mcp_thread_from_env,
     non_empty_var, port_from_env,
@@ -203,6 +204,7 @@ fn run_server(
             token,
             worktrees,
             chat_stops: server::ChatStops::default(),
+            running_turns: RunningTurns::default(),
         };
         let (sweep_worktrees, sweep_store) = (state.worktrees.clone(), state.store.clone());
         tokio::spawn(async move { sweep_worktrees.sweep(&sweep_store, unfinished).await });

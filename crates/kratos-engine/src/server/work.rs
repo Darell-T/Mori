@@ -9,6 +9,7 @@ use kratos_store::ProviderThread;
 
 use super::json::read_json;
 use super::{ApiError, ServerState, ThreadPath, json_reply, path};
+use crate::chat_changes::changes_of;
 use crate::worktrees::check_still_there;
 
 pub(super) async fn diff(
@@ -25,6 +26,21 @@ pub(super) async fn diff(
         .diff(FilePath::new(&thread.folder), base)
         .await?;
     Ok(json_reply(StatusCode::OK, &diff))
+}
+
+pub(super) async fn changes(
+    State(state): State<ServerState>,
+    id: ThreadPath,
+) -> Result<Response, ApiError> {
+    let thread = thread(&state, id).await?;
+    let changes = changes_of(
+        &state.store,
+        &state.worktrees,
+        &state.running_turns,
+        &thread,
+    )
+    .await?;
+    Ok(json_reply(StatusCode::OK, &changes))
 }
 
 pub(super) async fn commit(
