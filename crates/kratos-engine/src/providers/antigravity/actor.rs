@@ -9,6 +9,7 @@ use kratos_protocol::{
 use kratos_store::{StoreError, ThreadWrite};
 use tokio::sync::{mpsc, oneshot};
 
+use super::quiet::reached;
 use super::threads::{Session, SessionConfig, ThreadState, Work};
 use super::{AntigravitySettings, NAME, PROVIDER};
 use crate::hub::Hub;
@@ -132,7 +133,9 @@ impl Actor {
         let mut idle_check = tokio::time::interval(self.settings.idle_close.min(IDLE_CHECK_EVERY));
         idle_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
+            let quiet_due = self.next_quiet_turn();
             tokio::select! {
+                biased;
                 command = commands.recv() => match command {
                     Some(Command::Shutdown { reply }) => {
                         self.shutdown().await;
@@ -150,6 +153,7 @@ impl Actor {
                 Some(closed) = self.closing.join_next(), if !self.closing.is_empty() => {
                     closed.expect("an Antigravity close task never panics");
                 }
+                () = reached(quiet_due) => self.show_quiet_turns(Instant::now()),
                 _ = idle_check.tick() => self.close_idle_sessions(),
             }
         }
@@ -179,7 +183,7 @@ impl Actor {
                 finished,
             } => self.on_opened(thread_id, epoch, result, finished).await,
             Done::StopExpired { thread_id, stop_id } => {
-                self.on_stop_expired(&thread_id, stop_id).await;
+                self.on_stop_expired(&thread_id, stop_id);
             }
         }
     }
@@ -253,7 +257,7 @@ impl Actor {
                         let _ = finished.await;
                     });
                 }
-                Session::Closed => {}
+                Session::Ending(_) | Session::Closed => {}
             }
         }
         loop {

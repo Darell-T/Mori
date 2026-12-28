@@ -19,6 +19,7 @@ mod requests;
 mod session;
 mod settings;
 mod shell;
+mod stop_hooks;
 mod threads;
 mod todos;
 mod turns;

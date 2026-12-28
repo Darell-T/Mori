@@ -69,6 +69,8 @@ impl Actor {
             Notification::CommandOutputDelta(delta) => self.on_output_delta(key, delta),
             Notification::TurnPlanUpdated(updated) => self.on_todos(key, updated),
             Notification::ThreadTokenUsageUpdated(usage) => self.on_token_usage(key, usage),
+            Notification::HookStarted(started) => self.on_hook_started(key, started),
+            Notification::HookCompleted(completed) => self.on_hook_completed(key, completed),
             _ => {}
         }
     }

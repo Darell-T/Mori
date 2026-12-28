@@ -1,5 +1,5 @@
 use std::io;
-use std::process::ExitStatus;
+use std::process::{ExitStatus, Stdio};
 
 use tokio::process::{Child, Command};
 use tokio::signal::unix::{SignalKind, signal};
@@ -25,17 +25,12 @@ impl Tree {
         let Some(group) = self.group.take() else {
             return Ok(());
         };
-        #[allow(unsafe_code, reason = "killpg has no safe wrapper in std")]
-        let result = unsafe { libc::killpg(group, libc::SIGKILL) };
-        if result == 0 {
-            return Ok(());
+        let outside_the_group = descendants(group);
+        let ended = end_group(group);
+        for process in outside_the_group {
+            end_process(process);
         }
-        let error = io::Error::last_os_error();
-        match error.raw_os_error() {
-            Some(libc::ESRCH) => Ok(()),
-            Some(libc::EPERM) if matches!(leader_exited(group), Ok(true)) => Ok(()),
-            _ => Err(error),
-        }
+        ended
     }
 
     pub(crate) async fn wait(&mut self, child: &mut Child) -> io::Result<ExitStatus> {
@@ -61,6 +56,64 @@ impl Tree {
         self.end()?;
         child.wait().await
     }
+}
+
+fn end_group(group: libc::pid_t) -> io::Result<()> {
+    #[allow(unsafe_code, reason = "killpg has no safe wrapper in std")]
+    let result = unsafe { libc::killpg(group, libc::SIGKILL) };
+    if result == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::ESRCH) => Ok(()),
+        Some(libc::EPERM) if matches!(leader_exited(group), Ok(true)) => Ok(()),
+        _ => Err(error),
+    }
+}
+
+fn descendants(leader: libc::pid_t) -> Vec<libc::pid_t> {
+    if !matches!(leader_exited(leader), Ok(false)) {
+        return Vec::new();
+    }
+    let listed = std::process::Command::new("ps")
+        .args(["-A", "-o", "pid=,ppid="])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    listed.map_or_else(
+        |_| Vec::new(),
+        |listed| descendants_in(&String::from_utf8_lossy(&listed.stdout), leader),
+    )
+}
+
+fn descendants_in(listed: &str, leader: libc::pid_t) -> Vec<libc::pid_t> {
+    let parents: Vec<(libc::pid_t, libc::pid_t)> = listed
+        .lines()
+        .filter_map(|line| {
+            let mut ids = line.split_whitespace().map(str::parse);
+            Some((ids.next()?.ok()?, ids.next()?.ok()?))
+        })
+        .collect();
+    let mut found = vec![leader];
+    let mut next = 0;
+    while let Some(&parent) = found.get(next) {
+        let children = parents
+            .iter()
+            .filter(|(id, of)| *of == parent && !found.contains(id))
+            .map(|(id, _)| *id)
+            .collect::<Vec<_>>();
+        found.extend(children);
+        next += 1;
+    }
+    found.split_off(1)
+}
+
+fn end_process(process: libc::pid_t) {
+    #[allow(unsafe_code, reason = "kill has no safe wrapper in std")]
+    unsafe {
+        libc::kill(process, libc::SIGKILL)
+    };
 }
 
 fn leader_exited(group: libc::pid_t) -> io::Result<bool> {
@@ -104,6 +157,13 @@ mod tests {
     use tokio::process::Command;
 
     use crate::OwnedChild;
+
+    #[test]
+    fn descendants_are_followed_through_every_generation_and_no_one_else_is() {
+        let listed = "  1 0\n 10 1\n 11 10\n 12 11\n 13 10\n 20 1\n 21 20\nnonsense\n";
+        assert_eq!(super::descendants_in(listed, 10), [11, 13, 12]);
+        assert!(super::descendants_in(listed, 21).is_empty());
+    }
 
     #[tokio::test]
     async fn a_stopped_leader_does_not_end_its_live_group() {

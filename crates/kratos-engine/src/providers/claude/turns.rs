@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use kratos_claude_client::{Control, TurnResult};
 use kratos_protocol::{
     Message, MessageId, MessageOrigin, MessageStatus, Provider, ThreadId, ThreadSettings, TurnId,
@@ -17,7 +19,9 @@ use crate::providers::queue::{
     QueueHost, begin_submission, check_steerable, lowered_settings, mark_refused,
     next_ready_message, report_format_pause_message,
 };
-use crate::providers::stops::{answer_stops, draft_queued, fail_stops};
+use crate::providers::stops::{
+    HOOK_STOP_GRACE, answer_stops, draft_queued_behind_a_stop, fail_stops,
+};
 use crate::providers::{publish_context, worktree_gone};
 use crate::usage::LimitStop;
 
@@ -243,6 +247,7 @@ impl Actor {
         {
             return;
         }
+        self.clear_hooks(thread_id);
         let thread = self.threads.get_mut(thread_id).expect("found above");
         let end = thread.reported_end(&result);
         let stop = end.stop();
@@ -379,14 +384,11 @@ impl Actor {
             let _ = reply.send(Ok(()));
             return;
         }
-        if let Err(error) = draft_queued(self, thread_id).await {
-            let _ = reply.send(Err(error));
-            return;
-        }
         let thread = self.threads.get_mut(thread_id).expect("loaded above");
         if let Some(reply) = thread.join_stop(reply) {
             self.interrupt(thread_id, vec![reply]);
         }
+        draft_queued_behind_a_stop(self, thread_id).await;
     }
 
     pub(super) fn interrupt(&mut self, thread_id: &ThreadId, waiters: Vec<Reply<()>>) {
@@ -404,10 +406,13 @@ impl Actor {
             return;
         }
         let claude = open.claude.clone();
-        let (timeout, control_timeout) =
+        let (mut timeout, control_timeout) =
             (self.settings.stop_timeout, self.settings.control_timeout);
+        if open.work.is_held_by_a_hook() {
+            timeout = timeout.min(HOOK_STOP_GRACE);
+        }
+        self.expire_stop(thread_id, stop_id, timeout);
         let thread_id = thread_id.clone();
-        let expired = thread_id.clone();
         self.spawn(async move {
             let result = claude
                 .control_within(Control::Interrupt, control_timeout)
@@ -420,13 +425,13 @@ impl Actor {
             }
             .into()
         });
+    }
+
+    pub(super) fn expire_stop(&self, thread_id: &ThreadId, stop_id: StopId, after: Duration) {
+        let thread_id = thread_id.clone();
         self.spawn(async move {
-            tokio::time::sleep(timeout).await;
-            TurnDone::StopExpired {
-                thread_id: expired,
-                stop_id,
-            }
-            .into()
+            tokio::time::sleep(after).await;
+            TurnDone::StopExpired { thread_id, stop_id }.into()
         });
     }
 
@@ -465,7 +470,7 @@ impl Actor {
             .and_then(ThreadState::open)
             .is_some_and(|open| open.work.is_interrupting(stop_id));
         if expired {
-            self.close_session(thread_id, STOP_FAILED);
+            self.terminate_session(thread_id, STOP_FAILED);
         }
     }
 }

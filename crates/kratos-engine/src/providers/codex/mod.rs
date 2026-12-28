@@ -5,6 +5,7 @@ mod commands;
 mod compact;
 mod connection;
 mod helpers;
+mod hooks;
 mod incoming;
 pub mod policy;
 mod profiles;

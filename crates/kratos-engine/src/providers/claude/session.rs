@@ -2,7 +2,9 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use kratos_claude_client::{Launch, McpConfig, SessionId, SessionStart, SettingSource, connect};
+use kratos_claude_client::{
+    Claude, Launch, McpConfig, SessionId, SessionStart, SettingSource, connect,
+};
 use kratos_protocol::{Provider, ThreadId};
 use tokio::sync::{mpsc, oneshot};
 
@@ -89,16 +91,20 @@ impl Actor {
         let env_set = self.settings.env_set.clone();
         let done = self.done.clone();
         let support = self.support.clone();
+        let mut launch = launch;
         tokio::spawn(async move {
             let result = match support.supported(&program, &env_set).await {
                 Err(why) => Err(why),
-                Ok(()) => connect(
-                    launch,
-                    hooks::initialize(report_format),
-                    permissions::startup,
-                )
-                .await
-                .map_err(|error| error.to_string()),
+                Ok(hook_events) => {
+                    launch.hook_events = hook_events;
+                    connect(
+                        launch,
+                        hooks::initialize(report_format),
+                        permissions::startup,
+                    )
+                    .await
+                    .map_err(|error| error.to_string())
+                }
             };
             let completion = Done::Opened {
                 thread_id,
@@ -435,15 +441,21 @@ impl Actor {
     }
 
     pub(super) fn close_session(&mut self, thread_id: &ThreadId, reason: &str) {
-        let Some(claude) = self
-            .threads
-            .get_mut(thread_id)
-            .and_then(|thread| thread.begin_closing(reason))
-        else {
-            return;
-        };
+        if let Some(claude) = self.begin_closing(thread_id, reason) {
+            self.retiring.spawn(async move { claude.close().await });
+        }
+    }
+
+    pub(super) fn terminate_session(&mut self, thread_id: &ThreadId, reason: &str) {
+        if let Some(claude) = self.begin_closing(thread_id, reason) {
+            self.retiring.spawn(async move { claude.terminate().await });
+        }
+    }
+
+    fn begin_closing(&mut self, thread_id: &ThreadId, reason: &str) -> Option<Claude> {
+        let claude = self.threads.get_mut(thread_id)?.begin_closing(reason)?;
         eprintln!("closing Claude for thread {thread_id}: {reason}");
-        self.retiring.spawn(async move { claude.close().await });
+        Some(claude)
     }
 }
 

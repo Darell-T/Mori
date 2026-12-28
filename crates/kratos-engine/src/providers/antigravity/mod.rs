@@ -2,6 +2,7 @@ mod actor;
 mod asks;
 mod commands;
 mod models;
+mod quiet;
 mod session;
 mod steps;
 mod threads;

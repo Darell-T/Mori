@@ -1,12 +1,25 @@
 use std::time::Instant;
 
-use kratos_claude_client::{Assistant, Incoming, IterationTokens, StreamEvent, StreamMessage};
+use kratos_claude_client::{
+    ApiRetry, Assistant, Incoming, IterationTokens, StreamEvent, StreamMessage,
+};
 use kratos_protocol::{AgentItem, LiveUpdate, ThreadEventBody, ThreadId, TurnId};
 
 use super::actor::{Actor, SessionEvent};
 use super::helpers::FollowUp;
+use super::stop_hooks::begins_output;
 use super::threads::{ProcessProgress, ThreadState};
 use super::{ends, wire};
+
+fn retry_message(retry: &ApiRetry) -> String {
+    let status = retry
+        .error_status
+        .map_or_else(String::new, |status| format!(", status {status}"));
+    format!(
+        "Claude's request failed ({}{status}). Claude tries again in {} ms, attempt {} of {}",
+        retry.error, retry.retry_delay_ms, retry.attempt, retry.max_retries
+    )
+}
 
 impl Actor {
     pub(super) async fn on_event(&mut self, event: SessionEvent) {
@@ -62,23 +75,28 @@ impl Actor {
             StreamMessage::Assistant(assistant) => self.on_assistant(thread_id, &assistant).await,
             StreamMessage::StreamEvent(stream) => self.on_stream(thread_id, &stream),
             StreamMessage::Result(result) => self.on_result(thread_id, result).await,
+            other => self.on_system_message(thread_id, other).await,
+        }
+    }
+
+    async fn on_system_message(&mut self, thread_id: &ThreadId, message: StreamMessage) {
+        match message {
             StreamMessage::RateLimit(event) => self.on_rate_limit(thread_id, event).await,
             StreamMessage::ApiRetry(retry) => {
-                let status = retry
-                    .error_status
-                    .map_or_else(String::new, |status| format!(", status {status}"));
-                let message = format!(
-                    "Claude's request failed ({}{status}). Claude tries again in {} ms, attempt {} \
-                     of {}",
-                    retry.error, retry.retry_delay_ms, retry.attempt, retry.max_retries
-                );
-                self.provider_retrying(thread_id, message).await;
+                self.provider_retrying(thread_id, retry_message(&retry))
+                    .await;
             }
             StreamMessage::Background(background) => {
                 self.on_background(thread_id, background).await;
             }
             StreamMessage::Compact(progress) => self.on_compact(thread_id, progress).await,
-            StreamMessage::Unrecognized { .. } => {}
+            StreamMessage::Hook(news) => self.on_hook_news(thread_id, news),
+            StreamMessage::Init(_)
+            | StreamMessage::Replay { .. }
+            | StreamMessage::Assistant(_)
+            | StreamMessage::StreamEvent(_)
+            | StreamMessage::Result(_)
+            | StreamMessage::Unrecognized { .. } => {}
         }
     }
 
@@ -108,6 +126,7 @@ impl Actor {
             self.on_helper_said(thread_id, assistant).await;
             return;
         }
+        self.clear_hooks(thread_id);
         let ids = assistant.user_message_uuids.as_deref().unwrap_or_default();
         let turn = self.assistant_turn(thread_id, ids).await;
         if let Some(turn) = self
@@ -174,6 +193,9 @@ impl Actor {
         let is_a_helpers = stream.parent_tool_use_id.is_some();
         if is_a_helpers {
             return;
+        }
+        if begins_output(stream) {
+            self.clear_hooks(thread_id);
         }
         let Some((turn_id, window)) = self
             .threads

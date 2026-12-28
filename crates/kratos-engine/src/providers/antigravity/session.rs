@@ -56,7 +56,7 @@ impl Actor {
         let opening_session = Session::Opening { epoch, finished };
         let replaced = match std::mem::replace(&mut thread.session, opening_session) {
             Session::Open(open) => Some(open.agent),
-            Session::Opening { .. } | Session::Closed => None,
+            Session::Opening { .. } | Session::Ending(_) | Session::Closed => None,
         };
         let opening = Opening {
             settings: self.settings.clone(),
@@ -158,7 +158,7 @@ impl Actor {
             return;
         };
         let incoming = match remember_commands(thread, event.incoming) {
-            Some(incoming) if matches!(thread.session, Session::Open(_)) => incoming,
+            Some(incoming) if thread.session.takes(&incoming) => incoming,
             _ => return,
         };
         let thread_id = event.thread_id;
@@ -193,7 +193,7 @@ impl Actor {
             .map_or(Session::Closed, |thread| thread.session);
         self.closing.spawn(async move {
             match session {
-                Session::Open(open) => open.agent.close().await,
+                Session::Open(open) | Session::Ending(open) => open.agent.close().await,
                 Session::Opening { finished, .. } => {
                     let _ = finished.await;
                 }

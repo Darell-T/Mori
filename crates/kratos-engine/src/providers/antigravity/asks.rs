@@ -30,6 +30,7 @@ enum Verdict {
 
 impl Actor {
     pub(super) async fn on_permission(&mut self, thread_id: &ThreadId, ask: PermissionAsk) {
+        self.end_quiet(thread_id);
         let Some(turn) = self.threads.get(thread_id).and_then(ThreadState::turn) else {
             return;
         };

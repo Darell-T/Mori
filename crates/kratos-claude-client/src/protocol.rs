@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::context::CompactProgress;
+use crate::hooks::HookNews;
 use crate::tasks::Background;
 use crate::usage::{ApiRetry, RateLimitStatus, RateLimitType, TurnContext};
 
@@ -242,6 +243,7 @@ pub enum StreamMessage {
     ApiRetry(ApiRetry),
     Background(Background),
     Compact(CompactProgress),
+    Hook(HookNews),
     Unrecognized { kind: String, raw: Value },
 }
 
@@ -284,6 +286,9 @@ impl StreamMessage {
         }
         if let Some(progress) = CompactProgress::of(&raw) {
             return Ok(Self::Compact(progress));
+        }
+        if let Some(news) = HookNews::of(&raw) {
+            return Ok(Self::Hook(news));
         }
         if raw["subtype"] != "init" {
             return Ok(Self::Unrecognized {
