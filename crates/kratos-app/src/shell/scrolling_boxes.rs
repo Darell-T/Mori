@@ -175,6 +175,7 @@ fn output_inside_a_list_passes_scroll_to_the_list_and_then_the_chat(cx: &mut Tes
 
 #[gpui::test]
 fn a_command_that_slides_under_the_pointer_waits_for_the_turn_to_end(cx: &mut TestAppContext) {
+    let _clock = motion::hold_clock();
     let mut chat = Chat::with(ran(&lines(60)), cx);
     let (bounds, _) = chat.inner(COMMAND);
     chat.turns(bounds.center(), -300.);

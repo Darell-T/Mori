@@ -68,6 +68,7 @@ pub(crate) fn instant() -> Instant {
 #[cfg(test)]
 thread_local! {
     static OFFSET: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+    static HELD: Cell<Option<Instant>> = const { Cell::new(None) };
     static MOVING: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -90,8 +91,23 @@ pub(crate) fn was_moving() -> bool {
 }
 
 #[cfg(test)]
+pub(crate) struct HeldClock(Option<Instant>);
+
+#[cfg(test)]
+impl Drop for HeldClock {
+    fn drop(&mut self) {
+        HELD.with(|held| held.set(self.0));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn hold_clock() -> HeldClock {
+    HeldClock(HELD.with(|held| held.replace(Some(Instant::now()))))
+}
+
+#[cfg(test)]
 pub(crate) fn instant() -> Instant {
-    Instant::now() + OFFSET.with(Cell::get)
+    HELD.with(Cell::get).unwrap_or_else(Instant::now) + OFFSET.with(Cell::get)
 }
 
 #[cfg(test)]
