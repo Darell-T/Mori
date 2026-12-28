@@ -1,4 +1,4 @@
-use std::rc::Rc;
+use std::{path::Path, rc::Rc};
 
 use gpui::{
     AnyElement, Context, Div, IntoElement, ParentElement, SharedString, Styled, Window, div, px,
@@ -6,17 +6,23 @@ use gpui::{
 
 use super::{
     Shell,
+    compacting::compact_now,
     panes::{CardOverChat, CardPlace, PANE_GAP},
 };
 use crate::{
+    assets::Icon,
     escape::closes_on_escape,
     git::Head,
+    git_tab::GitTab,
     project_chip::{OnBranch, WorksOn},
     pulls_page::Opening,
     saved::SessionCard,
-    session_card::{Actions, Changed, Contents, Project, WorksIn, session_card},
+    session_card::{
+        Actions, Branch, Changed, Contents, ContextUse, Project, WorksIn, session_card,
+    },
     side_panel::PanelTab,
     threads::{ProjectPlace, Thread, ThreadId, WorkspaceTarget},
+    usage,
 };
 
 impl Shell {
@@ -116,19 +122,48 @@ impl Shell {
     fn card(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let thread = self.current()?;
         let git = self.panes.git.read(cx);
-        let head = git.branch().map(|branch| &branch.head);
-        let (added, removed) = git.lines_changed();
-        let project = works_in(&thread.workspace, head).map(|works_in| Project {
-            works_in,
-            open_in: self.panes.open_folder_in.clone(),
-            changed: Changed { added, removed },
-            pull: self.panes.branch_pull.read(cx).found().cloned(),
-        });
+        let unused = thread.entries.is_empty().then_some(0.);
         let contents = Contents {
-            project,
-            context_used: thread.context.fraction(),
+            project: self.card_project(thread, git, cx),
+            plan: usage::subscription(thread.in_charge().model.subscription, cx),
+            context: ContextUse {
+                used: thread.context.fraction().or(unused),
+                compact: compact_now(thread),
+            },
         };
-        let actions = Actions {
+        let card = session_card(contents, &Self::card_actions(thread.id, cx));
+        Some(thread.transcript.holding(card).into_any_element())
+    }
+
+    fn card_project<'a>(
+        &self,
+        thread: &Thread,
+        git: &'a GitTab,
+        cx: &Context<Self>,
+    ) -> Option<Project<'a>> {
+        let WorkspaceTarget::Project {
+            name,
+            folder,
+            place,
+        } = &thread.workspace
+        else {
+            return None;
+        };
+        let head = git.branch().map(|branch| &branch.head);
+        Some(Project {
+            name: name.clone(),
+            open_in: self.panes.open_folder_in.clone(),
+            works_in: works_in(folder, place),
+            branch: branch_in(place, head).map(|name| Branch {
+                name,
+                pull: self.panes.branch_pull.read(cx).found().cloned(),
+            }),
+            changed: git.chat_files().map_or(Changed::NotKnown, Changed::Files),
+        })
+    }
+
+    fn card_actions(chat: ThreadId, cx: &Context<Self>) -> Actions {
+        Actions {
             open_pull: Self::action(cx, |shell, window, cx| {
                 let found = shell.panes.branch_pull.read(cx).found().cloned();
                 if let Some(pull) = found {
@@ -136,10 +171,12 @@ impl Shell {
                     shell.open_pull(folder, pull, Opening::InFront, window, cx);
                 }
             }),
-            show_changes: Self::action(cx, |shell, _, _| shell.show_tab(PanelTab::Changes)),
-        };
-        let card = session_card(contents, actions);
-        Some(thread.transcript.holding(card).into_any_element())
+            show_changes: Self::action(cx, |shell, _, cx| shell.show_chat_changes(cx)),
+            show_file: Self::callback(cx, |shell, path: SharedString, _, cx| {
+                shell.show_chat_file(&path, cx);
+            }),
+            compact: Self::action(cx, move |shell, _, cx| shell.compact(chat, cx)),
+        }
     }
 }
 
@@ -150,19 +187,21 @@ fn branch_name(head: Option<&Head>) -> Option<SharedString> {
     }
 }
 
-fn works_in(workspace: &WorkspaceTarget, head: Option<&Head>) -> Option<WorksIn> {
-    let WorkspaceTarget::Project {
-        name,
-        folder,
-        place,
-    } = workspace
-    else {
-        return None;
-    };
-    let branch = branch_name(head);
-    Some(match place {
+fn branch_in(place: &ProjectPlace, head: Option<&Head>) -> Option<SharedString> {
+    match place {
+        ProjectPlace::LocalCheckout => branch_name(head),
+        ProjectPlace::NewWorktree => None,
+        ProjectPlace::ExistingWorktree { label, .. } => {
+            branch_name(head).or_else(|| Some(label.clone()))
+        }
+    }
+}
+
+fn works_in(folder: &Path, place: &ProjectPlace) -> WorksIn {
+    match place {
         ProjectPlace::LocalCheckout => WorksIn {
-            name: branch.unwrap_or_else(|| name.clone()),
+            name: "Local checkout",
+            icon: Icon::LAPTOP,
             explained: format!(
                 "Works in your own copy of the project: {}",
                 folder.display()
@@ -170,36 +209,48 @@ fn works_in(workspace: &WorkspaceTarget, head: Option<&Head>) -> Option<WorksIn>
             .into(),
         },
         ProjectPlace::NewWorktree => WorksIn {
-            name: "New worktree".into(),
+            name: "New worktree",
+            icon: Icon::COPY,
             explained: "Kratos is making a separate copy of the project for this thread".into(),
         },
-        ProjectPlace::ExistingWorktree { path, label } => WorksIn {
-            name: branch.unwrap_or_else(|| label.clone()),
+        ProjectPlace::ExistingWorktree { path, .. } => WorksIn {
+            name: "Worktree",
+            icon: Icon::COPY,
             explained: format!(
                 "Works in a separate copy of the project: {}",
                 path.display()
             )
             .into(),
         },
-    })
+    }
 }
 
 #[cfg(test)]
 pub(super) mod tests {
-    use gpui::{Modifiers, TestAppContext, VisualTestContext, size};
+    use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, size};
+    use kratos_protocol::{
+        ChangedFile, ChangedFileStatus, ThreadEventBody, TurnChanges, TurnId, TurnOutcome,
+    };
 
     use super::*;
     use crate::dictation::AVAILABLE;
     use crate::{
         branch_pull::BranchPull,
         cli::run,
+        compacted::ContextSize,
         editors::Editor,
+        engine::fake::{CHANGES, FakeEngine, changed_file, changes_to},
+        git::Scope,
+        git_tab::Showing,
+        live::sample_event,
+        perf::Counted,
         pulls::sample_pull,
         shell::{
             long_thread::{open_threads, settle},
             panes::RightDock,
         },
-        threads::Place,
+        threads::{ContextLevel, Place},
+        usage::{Limit, Subscription},
     };
 
     pub(in crate::shell) fn repo_on(branch: &str) -> tempfile::TempDir {
@@ -217,35 +268,78 @@ pub(super) mod tests {
         folder
     }
 
-    #[gpui::test]
-    fn the_card_shows_the_threads_branch_and_pr(cx: &mut TestAppContext) {
+    const COMPACT: &str = "/api/threads/t/compact";
+
+    fn in_dirty_repo<'a>(
+        folder: &tempfile::TempDir,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<Shell>, FakeEngine, &'a mut VisualTestContext) {
         cx.executor().allow_parking();
-        let folder = repo_on("side-work");
-        std::fs::write(folder.path().join("new.txt"), "one\ntwo\n").expect("a new file");
+        std::fs::write(folder.path().join("mine.txt"), "one\ntwo\n").expect("a new file");
+        let engine = FakeEngine::start();
         let (shell, cx) = open_threads(cx, [2]);
         assert!(
             cx.debug_bounds("thread-works-in").is_none(),
             "no project, no branch"
         );
-        shell.update_in(cx, |shell, window, cx| {
-            shell.thread_mut(0).expect("the thread").workspace = WorkspaceTarget::Project {
+        shell.update(cx, |shell, cx| {
+            shell.engine.connect(engine.engine());
+            let thread = shell.thread_mut(0).expect("the thread");
+            thread.set_remote(kratos_protocol::ThreadId::new("t".into()));
+            thread.workspace = WorkspaceTarget::Project {
                 name: "Kratos".into(),
                 folder: folder.path().to_path_buf(),
                 place: ProjectPlace::LocalCheckout,
             };
-            shell.sync_panes_folder(window, cx);
-            let git = shell.panes.git.clone();
-            git.update(cx, |git, cx| {
-                git.watch(Some(crate::git_tab::Pace::Closely), cx)
-            });
             cx.notify();
         });
-        cx.run_until_parked();
+        settle(cx);
+        (shell, engine, cx)
+    }
+
+    fn agent_edits(
+        shell: &Entity<Shell>,
+        engine: &FakeEngine,
+        files: Vec<ChangedFile>,
+        cx: &mut VisualTestContext,
+    ) {
+        engine.answer(CHANGES, 200, &changes_to(files));
+        let ended = sample_event(ThreadEventBody::TurnCompleted {
+            turn_id: TurnId::new("turn".into()),
+            outcome: TurnOutcome::Completed,
+            changes: TurnChanges::default(),
+            context: None,
+        });
+        shell.update(cx, |shell, cx| {
+            shell.apply_live_events(0, vec![ended], cx);
+            cx.notify();
+        });
+        settle(cx);
+    }
+
+    fn edited(path: &str) -> ChangedFile {
+        let hunk = "@@ -1,2 +1,3 @@\n one\n-two\n+2\n+three\n";
+        changed_file(path, ChangedFileStatus::Modified, hunk)
+    }
+
+    fn on_changes_tab(shell: &Entity<Shell>, cx: &VisualTestContext) -> (bool, Option<String>) {
+        shell.read_with(cx, |shell, cx| {
+            let is_open =
+                shell.panes.dock != RightDock::Closed && shell.panes.panel.shows(PanelTab::Changes);
+            let path = shell.panes.git.read(cx).open_path().map(str::to_owned);
+            (is_open, path)
+        })
+    }
+
+    #[gpui::test]
+    fn the_card_shows_the_threads_branch_and_pr(cx: &mut TestAppContext) {
+        let folder = repo_on("side-work");
+        let (shell, _engine, cx) = in_dirty_repo(&folder, cx);
         shell.read_with(cx, |shell, cx| {
             let git = shell.panes.git.read(cx);
             assert_eq!(git.feature_branch(), Some("side-work"));
-            assert_eq!(git.lines_changed(), (2, 0));
         });
+        assert!(cx.debug_bounds("thread-pull").is_none());
         shell.update(cx, |shell, cx| {
             shell.panes.branch_pull.update(cx, |found, cx| {
                 *found = BranchPull::already_found(folder.path(), sample_pull(52, "side-work"));
@@ -253,20 +347,14 @@ pub(super) mod tests {
             });
         });
         cx.run_until_parked();
-        cx.debug_bounds("thread-works-in")
-            .expect("the branch shows");
-        cx.debug_bounds("thread-pull")
-            .expect("the pull request shows");
-        let changes = cx.debug_bounds("thread-changes").expect("the counts show");
-        cx.simulate_click(changes.center(), Modifiers::none());
-        shell.read_with(cx, |shell, _| {
-            assert_ne!(shell.panes.dock, RightDock::Closed);
-            assert!(shell.panes.panel.shows(PanelTab::Changes));
-        });
-        press("session-card-toggle", cx);
+        let project = cx.debug_bounds("card-project").expect("the project shows");
+        let checkout = cx.debug_bounds("thread-works-in").expect("where it works");
+        let branch = cx.debug_bounds("thread-branch").expect("the branch shows");
         let pull = cx
             .debug_bounds("thread-pull")
             .expect("the pull request shows");
+        assert!(project.bottom() <= checkout.top() && checkout.bottom() <= branch.top());
+        assert!(branch.contains(&pull.center()), "it sits on the branch row");
         cx.simulate_click(pull.center(), Modifiers::none());
         shell.read_with(cx, |shell, cx| {
             let Place::PullRequest(page) = shell.place() else {
@@ -274,6 +362,137 @@ pub(super) mod tests {
             };
             assert_eq!(shell.pulls.page(page).read(cx).pull().number, 52);
         });
+    }
+
+    #[gpui::test]
+    fn a_new_chat_in_a_dirty_repo_shows_no_changes(cx: &mut TestAppContext) {
+        let folder = repo_on("side-work");
+        let (shell, _engine, cx) = in_dirty_repo(&folder, cx);
+        assert!(cx.debug_bounds("thread-changes-none").is_some());
+        assert!(cx.debug_bounds("thread-changes-lines").is_none());
+        assert!(cx.debug_bounds("thread-file-0").is_none());
+
+        press("thread-changes", cx);
+        assert_eq!(on_changes_tab(&shell, cx), (true, None));
+        assert!(cx.debug_bounds("no-chat-changes").is_some());
+        assert!(cx.debug_bounds("changed-0").is_none());
+
+        press("see-uncommitted", cx);
+        let shown = Some("mine.txt".to_owned());
+        assert_eq!(on_changes_tab(&shell, cx), (true, shown));
+        assert!(cx.debug_bounds("changed-0").is_some());
+    }
+
+    #[gpui::test]
+    fn files_the_chat_changed_are_listed_and_open_in_this_chat(cx: &mut TestAppContext) {
+        let folder = repo_on("side-work");
+        let (shell, engine, cx) = in_dirty_repo(&folder, cx);
+        agent_edits(
+            &shell,
+            &engine,
+            vec![edited("src/one.rs"), edited("src/two.rs")],
+            cx,
+        );
+        shell.read_with(cx, |shell, cx| {
+            let files = shell
+                .panes
+                .git
+                .read(cx)
+                .chat_files()
+                .expect("they are read");
+            assert_eq!(crate::git_tab::lines_changed(files), (4, 2));
+        });
+        assert!(cx.debug_bounds("thread-changes-none").is_none());
+        assert!(cx.debug_bounds("thread-changes-lines").is_some());
+        assert!(cx.debug_bounds("thread-file-2").is_none(), "not mine.txt");
+        shell.update(cx, |shell, cx| {
+            let uncommitted = Showing::Repo(Scope::Uncommitted);
+            let git = shell.panes.git.clone();
+            git.update(cx, |git, cx| git.show(uncommitted, cx));
+        });
+        settle(cx);
+
+        press("thread-file-1", cx);
+        let second = Some("src/two.rs".to_owned());
+        assert_eq!(on_changes_tab(&shell, cx), (true, second));
+        assert!(cx.debug_bounds("changed-1").is_some());
+
+        press("Uncommitted", cx);
+        let mine = Some("mine.txt".to_owned());
+        assert_eq!(on_changes_tab(&shell, cx), (true, mine));
+        assert!(cx.debug_bounds("changed-1").is_none());
+    }
+
+    #[gpui::test]
+    fn a_long_list_of_files_ends_in_how_many_more(cx: &mut TestAppContext) {
+        let folder = repo_on("side-work");
+        let (shell, engine, cx) = in_dirty_repo(&folder, cx);
+        let files = (0..9).map(|number| edited(&format!("{number}.rs")));
+        agent_edits(&shell, &engine, files.collect(), cx);
+        assert!(cx.debug_bounds("thread-file-5").is_some());
+        assert!(cx.debug_bounds("thread-file-6").is_none());
+        press("thread-more-files", cx);
+        assert!(on_changes_tab(&shell, cx).0);
+    }
+
+    fn plan(limits: &[(&str, f32)]) -> Subscription {
+        let limits = limits.iter().map(|(period, used)| Limit {
+            period: (*period).to_owned(),
+            used: *used,
+            resets_at: None,
+        });
+        Subscription {
+            provider: crate::provider::Model::default().subscription,
+            plan: "Pro".into(),
+            blocked: false,
+            limits: limits.collect(),
+        }
+    }
+
+    #[gpui::test]
+    fn the_card_shows_limits_and_context_and_compacts(cx: &mut TestAppContext) {
+        let folder = repo_on("side-work");
+        let (shell, engine, cx) = in_dirty_repo(&folder, cx);
+        assert!(cx.debug_bounds("card-session").is_none(), "not known");
+        press("card-compact", cx);
+        assert_eq!(engine.heard("POST", COMPACT), 0, "nothing to compact yet");
+
+        shell.update(cx, |shell, cx| {
+            let known = plan(&[("5-hour", 0.38), ("Weekly", 0.61)]);
+            shell.show_usage(vec![known], cx);
+            let size = ContextSize {
+                tokens: 32_000,
+                window: 200_000,
+            };
+            shell.thread_mut(0).expect("the chat").context = ContextLevel::Used(size);
+        });
+        settle(cx);
+        agent_edits(&shell, &engine, vec![edited("one.rs")], cx);
+        let frame = crate::perf::work_done_by(|| {
+            shell.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+        });
+        assert!(frame.of(Counted::SessionCardRender) > 0);
+        assert_eq!(frame.of(Counted::PaintedPath), 0);
+
+        let rows = [
+            "thread-file-0",
+            "card-session",
+            "card-weekly",
+            "card-context",
+        ]
+        .map(|name| cx.debug_bounds(name).expect(name));
+        assert!(rows.windows(2).all(|two| two[0].bottom() <= two[1].top()));
+        let card = cx.debug_bounds("session-card").expect("the card");
+        let bar = cx.debug_bounds("card-context-bar").expect("the bar");
+        let compact = cx.debug_bounds("card-compact").expect("the button");
+        assert!(bar.size.width > px(60.), "{bar:?}");
+        assert!(bar.right() < compact.left() && compact.right() < card.right());
+
+        press("card-compact", cx);
+        assert_eq!(engine.heard("POST", COMPACT), 1);
+        press("card-compact", cx);
+        assert_eq!(engine.heard("POST", COMPACT), 1, "one is on its way");
     }
 
     #[gpui::test]
@@ -524,22 +743,15 @@ pub(super) mod tests {
 
     #[test]
     fn a_worktree_shows_its_label_until_git_answers() {
-        let workspace = WorkspaceTarget::Project {
-            name: "Kratos".into(),
-            folder: "/kratos".into(),
-            place: ProjectPlace::ExistingWorktree {
-                path: "/trees/side".into(),
-                label: "side-work".into(),
-            },
+        let place = ProjectPlace::ExistingWorktree {
+            path: "/trees/side".into(),
+            label: "side-work".into(),
         };
-        let name = |head: Option<&Head>| works_in(&workspace, head).expect("a project").name;
+        let name = |head: Option<&Head>| branch_in(&place, head).expect("a branch");
         assert_eq!(name(None), "side-work");
         assert_eq!(name(Some(&Head::Detached)), "side-work");
         assert_eq!(name(Some(&Head::Branch("renamed".into()))), "renamed");
-        assert_eq!(works_in(&WorkspaceTarget::NoProject, None), None);
-
-        let long = "feature/a-name-too-long-for-the-card";
-        let place = works_in(&workspace, Some(&Head::Branch(long.into()))).expect("a project");
-        assert!(place.in_full().starts_with(long), "hovering shows it whole");
+        assert_eq!(works_in(Path::new("/kratos"), &place).name, "Worktree");
+        assert_eq!(branch_in(&ProjectPlace::NewWorktree, None), None);
     }
 }

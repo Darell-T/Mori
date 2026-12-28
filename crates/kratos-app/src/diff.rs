@@ -96,6 +96,23 @@ impl Hunk {
 }
 
 impl Diff {
+    pub(crate) fn named(path: &str, patch: &str) -> Self {
+        let plain: String = patch
+            .lines()
+            .map(|line| match line.strip_prefix("diff --git ") {
+                Some(_) => "diff --git a/file b/file\n".to_owned(),
+                None => format!("{line}\n"),
+            })
+            .collect();
+        Self {
+            path: Cow::Owned(path.to_owned()),
+            hunks: parse(&plain)
+                .into_iter()
+                .flat_map(|diff| diff.hunks.into_owned())
+                .collect(),
+        }
+    }
+
     pub(crate) fn added_file(path: &str, text: &str) -> Self {
         let lines: Vec<Line> = text
             .lines()
@@ -339,6 +356,16 @@ pub(crate) const SAMPLE: Diff = Diff {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_patch_keeps_the_name_it_is_given_when_git_writes_the_path_in_quotes() {
+        let patch = "diff --git \"a/caf\\303\\251.txt\" \"b/caf\\303\\251.txt\"\n\
+                     @@ -1 +1 @@\n-old\n+new\n";
+        let diff = Diff::named("café.txt", patch);
+        assert_eq!(diff.path, "café.txt");
+        assert_eq!(diff.counts(), (1, 1));
+        assert!(Diff::named("empty.txt", "").hunks.is_empty());
+    }
 
     #[test]
     fn the_changed_part_is_what_the_lines_do_not_share() {

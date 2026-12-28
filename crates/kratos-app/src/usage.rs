@@ -14,6 +14,8 @@ use kratos_protocol::{Allowance, UsageBucket, UsageReport};
 use crate::{engine, provider::Provider, theme};
 
 const LOW_PERCENT: u32 = 25;
+pub(crate) const FIVE_HOURS: &str = "5-hour";
+pub(crate) const WEEKLY: &str = "Weekly";
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Limit {
@@ -27,7 +29,11 @@ impl Limit {
         (100. - (self.used.clamp(0., 1.) * 100.).round()).max(0.) as u32
     }
 
-    fn title(&self, now: &DateTime<Local>) -> String {
+    pub(crate) fn is_low(&self) -> bool {
+        self.left_percent() <= LOW_PERCENT
+    }
+
+    pub(crate) fn title(&self, now: &DateTime<Local>) -> String {
         match self.resets_at.map(DateTime::<Local>::from) {
             Some(at) if at > *now => format!("{}, resets {}", self.period, reset_time(&at, now)),
             Some(_) | None => self.period.clone(),
@@ -44,6 +50,10 @@ pub(crate) struct Subscription {
 }
 
 impl Subscription {
+    pub(crate) fn limit(&self, period: &str) -> Option<&Limit> {
+        self.limits.iter().find(|limit| limit.period == period)
+    }
+
     pub(crate) fn outage(&self, now: SystemTime) -> Option<Outage> {
         if !self.blocked {
             return None;
@@ -170,8 +180,8 @@ fn limits(bucket: &UsageBucket) -> impl Iterator<Item = Limit> + '_ {
 
 fn period_name(minutes: Option<i64>) -> String {
     match minutes {
-        Some(300) => "5-hour".to_owned(),
-        Some(10_080) => "Weekly".to_owned(),
+        Some(300) => FIVE_HOURS.to_owned(),
+        Some(10_080) => WEEKLY.to_owned(),
         Some(43_200) => "Monthly".to_owned(),
         Some(minutes) if minutes % 1440 == 0 => format!("{}-day", minutes / 1440),
         Some(minutes) => format!("{}-hour", minutes / 60),
@@ -255,7 +265,7 @@ pub(crate) fn plan_of(provider: Provider, cx: &App) -> Option<Div> {
 
 fn limit_row(index: usize, limit: &Limit, now: &DateTime<Local>) -> Div {
     let left = limit.left_percent();
-    let (words_color, bar_color) = if left <= LOW_PERCENT {
+    let (words_color, bar_color) = if limit.is_low() {
         (theme::orange(), theme::orange())
     } else {
         (theme::text(), theme::text_soft())

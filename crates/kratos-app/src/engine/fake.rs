@@ -8,7 +8,9 @@ use std::{
 };
 
 use kratos_api_client::Client;
-use kratos_protocol::ThreadSettings;
+use kratos_protocol::{
+    ChangedFile, ChangedFileStatus, ChangesBaseline, ThreadChanges, ThreadSettings,
+};
 
 use super::Engine;
 
@@ -156,6 +158,14 @@ fn reply_to(path: &str) -> String {
         })
         .to_string();
     }
+    if path.ends_with("/changes") {
+        return serde_json::json!({
+            "baseline": { "kind": "noTurnYet" },
+            "files": [],
+            "truncated": false
+        })
+        .to_string();
+    }
     if path.ends_with("/messages") {
         return serde_json::json!({
             "id": "m-1",
@@ -178,6 +188,31 @@ fn reply_to(path: &str) -> String {
         return side_chat.to_string();
     }
     "{}".to_owned()
+}
+
+pub(crate) const CHANGES: &str = "/api/threads/t/changes";
+
+pub(crate) fn changes_to(files: Vec<ChangedFile>) -> serde_json::Value {
+    let baseline = ChangesBaseline::Tree {
+        tree: "first".into(),
+    };
+    let changes = ThreadChanges {
+        files,
+        ..ThreadChanges::none_since(baseline)
+    };
+    serde_json::to_value(changes).expect("json")
+}
+
+pub(crate) fn changed_file(path: &str, status: ChangedFileStatus, hunk: &str) -> ChangedFile {
+    let starting = |sign: char| hunk.lines().filter(|line| line.starts_with(sign)).count() as u64;
+    ChangedFile {
+        path: path.to_owned(),
+        status,
+        added: starting('+'),
+        removed: starting('-'),
+        diff: format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n{hunk}"),
+        shared: false,
+    }
 }
 
 pub(crate) fn thread_details(id: &str) -> serde_json::Value {
