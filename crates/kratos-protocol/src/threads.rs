@@ -259,6 +259,37 @@ fn trimmed_workspace_id<'de, D: Deserializer<'de>>(
 #[serde(rename_all = "camelCase")]
 pub struct ListThreads {
     pub workspace_id: WorkspaceId,
+    #[serde(default)]
+    pub summary: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadSummary {
+    #[serde(flatten)]
+    pub thread: Thread,
+    pub model: Option<RequiredText>,
+    pub status: ThreadStatus,
+    pub relation: ThreadRelation,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ThreadStatus {
+    Idle,
+    Running,
+    AwaitingApproval,
+    AwaitingAnswer,
+    Paused,
+    Archived,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ThreadRelation {
+    Standalone,
+    SideChatOf(ThreadId),
+    HelperOf(ThreadId),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]

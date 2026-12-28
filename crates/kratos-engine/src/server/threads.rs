@@ -22,8 +22,17 @@ pub(super) async fn list_threads(
     State(state): State<ServerState>,
     query: Result<Query<ListThreads>, QueryRejection>,
 ) -> Result<Response, ApiError> {
-    let Query(ListThreads { workspace_id }) =
-        query.map_err(|rejection| ApiError::bad_request(rejection.body_text()))?;
+    let Query(ListThreads {
+        workspace_id,
+        summary,
+    }) = query.map_err(|rejection| ApiError::bad_request(rejection.body_text()))?;
+    if summary {
+        let summaries = state
+            .store
+            .call(move |store| store.thread_summaries(&workspace_id))
+            .await?;
+        return Ok(json_reply(StatusCode::OK, &summaries));
+    }
     let threads = state
         .store
         .call(move |store| store.list_threads(&workspace_id))

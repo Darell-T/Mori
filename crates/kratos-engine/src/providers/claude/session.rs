@@ -436,7 +436,9 @@ impl Actor {
             .map(|(thread_id, _)| thread_id.clone())
             .collect();
         for thread_id in idle {
-            self.retire_session(&thread_id).await;
+            if crate::providers::can_idle_close(&self.store, &thread_id).await {
+                self.retire_session(&thread_id).await;
+            }
         }
     }
 

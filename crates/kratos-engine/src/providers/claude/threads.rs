@@ -758,7 +758,8 @@ impl ThreadState {
         let Session::Open(open) = &self.session else {
             return None;
         };
-        (!self.is_busy() && !self.holds_background_work()).then_some(open.last_active)
+        (!self.is_busy() && !open.holds_background_work() && !open.helpers.any_working())
+            .then_some(open.last_active)
     }
 
     pub(super) fn turn_settings(&self) -> &ThreadSettings {

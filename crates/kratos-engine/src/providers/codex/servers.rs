@@ -11,7 +11,7 @@ use super::connection::Restarts;
 use super::room::archived_error;
 
 pub(super) const MAX_SERVERS: usize = 8;
-pub(super) const THREAD_IDLE_CLOSE: Duration = Duration::from_secs(30 * 60);
+pub(super) const THREAD_IDLE_CLOSE: Duration = Duration::from_secs(5 * 60);
 pub(super) const ACCOUNT_IDLE_CLOSE: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

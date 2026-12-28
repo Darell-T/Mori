@@ -27,6 +27,10 @@ const RESTARTED: &str = "Kratos restarted before Antigravity confirmed it had th
 
 pub(super) enum Command {
     Common(CommonCommand),
+    GetReady {
+        thread_id: ThreadId,
+        reply: Reply<()>,
+    },
     Discard {
         thread_id: ThreadId,
         message_id: MessageId,
@@ -154,7 +158,7 @@ impl Actor {
                     closed.expect("an Antigravity close task never panics");
                 }
                 () = reached(quiet_due) => self.show_quiet_turns(Instant::now()),
-                _ = idle_check.tick() => self.close_idle_sessions(),
+                _ = idle_check.tick() => self.close_idle_sessions().await,
             }
         }
     }
@@ -228,12 +232,13 @@ impl Actor {
         }
     }
 
-    fn close_idle_sessions(&mut self) {
+    async fn close_idle_sessions(&mut self) {
         let Some(before) = Instant::now().checked_sub(self.settings.idle_close) else {
             return;
         };
-        for thread in self.threads.values_mut() {
+        for (id, thread) in &mut self.threads {
             if thread.is_idle_since(before)
+                && crate::providers::can_idle_close(&self.store, id).await
                 && let Session::Open(open) = std::mem::replace(&mut thread.session, Session::Closed)
             {
                 self.closing.spawn(async move { open.agent.close().await });

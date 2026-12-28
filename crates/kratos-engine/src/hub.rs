@@ -3,6 +3,7 @@ use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use futures_util::stream::{self, Stream};
 use kratos_protocol::{
@@ -11,6 +12,7 @@ use kratos_protocol::{
 };
 use kratos_store::{Store, StoreError, ThreadWrite};
 use tokio::sync::{broadcast, mpsc, watch};
+use tokio::time::Instant;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 
@@ -18,6 +20,7 @@ use crate::store_thread::StoreThread;
 
 pub(crate) const PAGE_BYTES: usize = 64 * 1024;
 const LIVE_BACKLOG: usize = 256;
+const DELTA_WINDOW: Duration = Duration::from_millis(6);
 
 pub type EventPages = Pin<Box<dyn Stream<Item = Result<Vec<ThreadEvent>, StoreError>> + Send>>;
 
@@ -280,14 +283,40 @@ struct RunningTurn {
     turn_id: TurnId,
     replies: Vec<ReplySoFar>,
     hooks: Vec<ActiveHook>,
+    stream: Option<ReplyStream>,
+}
+
+struct ReplyStream {
+    index: usize,
+    pending: Option<(Instant, usize)>,
 }
 
 impl RunningTurn {
+    fn start_stream(&mut self, item_id: &str, delta: &str) {
+        let index = self
+            .replies
+            .iter()
+            .position(|reply| reply.item_id == item_id)
+            .unwrap_or_else(|| {
+                self.replies.push(ReplySoFar {
+                    item_id: item_id.to_owned(),
+                    text: String::new(),
+                });
+                self.replies.len() - 1
+            });
+        self.replies[index].text.push_str(delta);
+        self.stream = Some(ReplyStream {
+            index,
+            pending: None,
+        });
+    }
+
     fn new(turn_id: &TurnId) -> RunningTurn {
         RunningTurn {
             turn_id: turn_id.clone(),
             replies: Vec::new(),
             hooks: Vec::new(),
+            stream: None,
         }
     }
 }
@@ -297,11 +326,26 @@ impl Channels {
         let mut channels = self.lock();
         let channel = channels.entry(thread_id.clone()).or_default();
         let live = channel.live.get_or_insert_with(LiveState::new);
-        live.remember(&update);
-        let _ = live.sender.send(update);
+        if let Some(deadline) = live.publish(update) {
+            self.flush_at(thread_id.clone(), deadline);
+        }
         if !channel.has_activity() {
             channels.remove(thread_id);
         }
+    }
+
+    fn flush_at(&self, thread_id: ThreadId, deadline: Instant) {
+        let channels = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep_until(deadline).await;
+            if let Some(live) = channels
+                .lock()
+                .get_mut(&thread_id)
+                .and_then(|c| c.live.as_mut())
+            {
+                live.flush(Some(deadline));
+            }
+        });
     }
 
     fn after_commit(&self, thread_id: &ThreadId, events: &[ThreadEvent]) {
@@ -313,6 +357,7 @@ impl Channels {
             return;
         };
         if let Some(live) = &mut channel.live {
+            live.finish_stream();
             for event in events {
                 match &event.event {
                     ThreadEventBody::TurnCompleted { turn_id, .. } => live.end_turn(turn_id),
@@ -341,6 +386,7 @@ impl Channels {
             .or_default()
             .live
             .get_or_insert_with(LiveState::new);
+        live.flush(None);
         live.watchers += 1;
         let snapshot = live.running.as_ref().map(|running| LiveUpdate::Snapshot {
             turn_id: running.turn_id.clone(),
@@ -425,13 +471,40 @@ impl LiveState {
         }
     }
 
+    fn publish(&mut self, update: LiveUpdate) -> Option<Instant> {
+        if let LiveUpdate::ReplyDelta {
+            turn_id,
+            item_id,
+            delta,
+        } = &update
+            && let Some(turn) = &mut self.running
+            && turn.turn_id == *turn_id
+            && let Some(stream) = &mut turn.stream
+            && turn.replies[stream.index].item_id == *item_id
+        {
+            let text = &mut turn.replies[stream.index].text;
+            let start = text.len();
+            text.push_str(delta);
+            if self.watchers == 0 || stream.pending.is_some() {
+                return None;
+            }
+            let deadline = Instant::now() + DELTA_WINDOW;
+            stream.pending = Some((deadline, start));
+            return Some(deadline);
+        }
+        self.finish_stream();
+        self.remember(&update);
+        let _ = self.sender.send(update);
+        None
+    }
+
     fn remember(&mut self, update: &LiveUpdate) {
         match update {
             LiveUpdate::ReplyDelta {
                 turn_id,
                 item_id,
                 delta,
-            } => self.extend_reply(turn_id, item_id, delta),
+            } => self.running_turn(turn_id).start_stream(item_id, delta),
             LiveUpdate::Hook {
                 turn_id,
                 hook_id,
@@ -443,6 +516,33 @@ impl LiveState {
                 state: HookState::Finished,
             } => self.hook_finished(turn_id, hook_id),
             _ => {}
+        }
+    }
+
+    fn finish_stream(&mut self) {
+        self.flush(None);
+        if let Some(turn) = &mut self.running {
+            turn.stream = None;
+        }
+    }
+
+    fn flush(&mut self, deadline: Option<Instant>) {
+        let Some(turn) = &mut self.running else {
+            return;
+        };
+        let Some(stream) = &mut turn.stream else {
+            return;
+        };
+        if let Some((_, start)) = stream
+            .pending
+            .take_if(|(due, _)| deadline.is_none_or(|d| d == *due))
+        {
+            let reply = &turn.replies[stream.index];
+            let _ = self.sender.send(LiveUpdate::ReplyDelta {
+                turn_id: turn.turn_id.clone(),
+                item_id: reply.item_id.clone(),
+                delta: reply.text[start..].to_owned(),
+            });
         }
     }
 
@@ -472,21 +572,6 @@ impl LiveState {
             && running.turn_id == *turn_id
         {
             running.hooks.retain(|hook| hook.hook_id != *hook_id);
-        }
-    }
-
-    fn extend_reply(&mut self, turn_id: &TurnId, item_id: &str, delta: &str) {
-        let running = self.running_turn(turn_id);
-        match running
-            .replies
-            .iter_mut()
-            .find(|reply| reply.item_id == item_id)
-        {
-            Some(reply) => reply.text.push_str(delta),
-            None => running.replies.push(ReplySoFar {
-                item_id: item_id.to_owned(),
-                text: delta.to_owned(),
-            }),
         }
     }
 }
@@ -540,6 +625,96 @@ mod tests {
 
     use super::*;
     use crate::store_thread;
+
+    fn delta(turn: &str, item: &str, text: &str) -> LiveUpdate {
+        LiveUpdate::ReplyDelta {
+            turn_id: TurnId::new(turn.into()),
+            item_id: item.into(),
+            delta: text.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn first_delta_is_immediate_and_a_burst_flushes_without_another_event() {
+        let channels = Channels::default();
+        let id = ThreadId::new("chat".into());
+        let (_, mut watch) = channels.watch(&id);
+        let reply = |text| delta("turn", "reply", text);
+        channels.publish(&id, reply("first"));
+        assert_eq!(watch.try_recv().unwrap(), reply("first"));
+        for _ in 0..512 {
+            channels.publish(&id, reply("é"));
+        }
+        assert!(matches!(
+            watch.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        let batch = tokio::time::timeout(Duration::from_secs(1), watch.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(batch, reply(&"é".repeat(512)));
+        assert!(watch.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_new_item_turn_or_hook_never_overtakes_pending_text() {
+        let channels = Channels::default();
+        let id = ThreadId::new("chat".into());
+        let (_, mut watch) = channels.watch(&id);
+        let updates = [
+            delta("one", "a", "1"),
+            delta("one", "a", "2"),
+            delta("one", "b", "3"),
+            delta("one", "b", "4"),
+            delta("two", "b", "5"),
+            delta("two", "b", "6"),
+            LiveUpdate::Hook {
+                turn_id: TurnId::new("two".into()),
+                hook_id: HookId::new("hook".into()),
+                state: HookState::Finished,
+            },
+        ];
+        for update in &updates {
+            channels.publish(&id, update.clone());
+        }
+        for expected in updates {
+            assert_eq!(watch.try_recv().unwrap(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_includes_pending_text_once_and_commit_flushes_the_rest() {
+        let home = tempfile::tempdir().unwrap();
+        let (hub, id) = hub_with_a_thread(home.path());
+        let (_, mut first) = hub.watch_live(&id);
+        let reply = |text| delta("turn", "reply", text);
+        hub.publish(&id, reply("a"));
+        hub.publish(&id, reply("b"));
+        let (snapshot, mut joined) = hub.watch_live(&id);
+        assert!(
+            matches!(snapshot, Some(LiveUpdate::Snapshot { replies, .. }) if replies[0].text == "ab")
+        );
+        assert_eq!(first.try_recv().unwrap(), reply("a"));
+        assert_eq!(first.try_recv().unwrap(), reply("b"));
+        hub.publish(&id, reply("c"));
+        hub.publish(&id, reply("d"));
+        hub.append(
+            id.clone(),
+            ThreadEventBody::TurnCompleted {
+                turn_id: TurnId::new("turn".into()),
+                outcome: kratos_protocol::TurnOutcome::Completed,
+                changes: kratos_protocol::TurnChanges::default(),
+                context: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(joined.try_recv().unwrap(), reply("cd"));
+        assert!(hub.watch_live(&id).0.is_none());
+        tokio::time::sleep(DELTA_WINDOW * 2).await;
+        assert!(joined.is_empty());
+    }
 
     fn hub_with_a_thread(home: &std::path::Path) -> (Hub, ThreadId) {
         let mut store = Store::open(home).unwrap();
