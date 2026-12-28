@@ -154,6 +154,19 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let drawn = self.region(region, window, cx);
+        if matches!(region, Region::Screen | Region::Column) {
+            self.look_up_files(cx);
+        }
+        drawn
+    }
+
+    fn region(
+        &mut self,
+        region: Region,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         match region {
             Region::TitleBar => {
                 title_bar::title_bar(self.title_bar_props(window, cx)).into_any_element()

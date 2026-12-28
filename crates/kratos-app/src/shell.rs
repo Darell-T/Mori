@@ -779,13 +779,14 @@ impl Shell {
             copied: self.copied.key_in(thread.id),
             code: InlineCode::Tinted,
             text_size: scaled(crate::markdown::TEXT_SIZE),
-            files: &self.panes.file_links,
+            files: self.panes.file_links.here(),
             thread: crate::approval_box::ThreadRules {
                 folder: &self.panes.folder,
                 access: thread.defaults.access,
                 agent: thread.in_charge().model.subscription,
             },
             selection: Some(&thread.selection),
+            kept: &thread.kept,
         }
     }
 

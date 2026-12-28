@@ -157,6 +157,7 @@ impl PullPage {
             files: &ProjectFileLinks::nowhere(),
             thread: ThreadRules::nowhere(),
             selection: None,
+            kept: &self.kept,
         };
         let mut written = 0;
         let mut groups = 0;

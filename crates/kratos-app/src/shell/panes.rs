@@ -17,7 +17,7 @@ use super::{
 use crate::{
     branch_pull::BranchPull,
     code::CodeStyle,
-    file_link::{FileLink, ProjectFileLinks},
+    file_link::{FileLink, LinksByFolder},
     files_tab::{self, FileView},
     git_tab::{GitEvent, GitTab},
     lift::{Motion, Tall, lift_across, lift_view},
@@ -222,7 +222,7 @@ pub(super) enum CardPlace {
 
 pub(super) struct PaneState {
     pub(super) folder: PathBuf,
-    pub(super) file_links: ProjectFileLinks,
+    pub(super) file_links: LinksByFolder,
     pub(super) dock: RightDock,
     pub(super) panel: SidePanel,
     pub(super) file: Option<FileView>,
@@ -324,7 +324,7 @@ impl PaneState {
         cx.observe(&branch_pull, |_, _, cx| cx.notify()).detach();
         Self {
             folder: project.to_path_buf(),
-            file_links: ProjectFileLinks::new(project.to_path_buf()),
+            file_links: LinksByFolder::at(project.to_path_buf()),
             dock: RightDock::Closed,
             panel: SidePanel::default(),
             file: None,

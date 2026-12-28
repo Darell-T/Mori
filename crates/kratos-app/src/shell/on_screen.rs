@@ -1,11 +1,10 @@
 use std::path::PathBuf;
 
-use gpui::{Context, SharedString, Window};
+use gpui::{AppContext as _, Context, SharedString, Window};
 
-use super::{ProjectFiles, Shell};
+use super::{ProjectFiles, Shell, regions::Region};
 use crate::{
     advisor::Switched,
-    file_link::ProjectFileLinks,
     settings_page::Section,
     threads::{Place, ThreadId, WorkspaceTarget},
     tree::FileTree,
@@ -92,6 +91,27 @@ impl Shell {
         }
     }
 
+    pub(super) fn look_up_files(&self, cx: &Context<Self>) {
+        let links = self.panes.file_links.here().clone();
+        let Some(look_up) = links.to_look_up() else {
+            return;
+        };
+        let looking = cx.background_spawn(async move { look_up.run() });
+        cx.spawn(async move |shell, cx| {
+            let found = looking.await;
+            if links.learn(found) {
+                shell
+                    .update(cx, |shell, cx| {
+                        shell.find_in_new_links(cx);
+                        cx.emit(Region::Screen);
+                        cx.emit(Region::Column);
+                    })
+                    .ok();
+            }
+        })
+        .detach();
+    }
+
     fn folder_on_screen(&self, cx: &Context<Self>) -> PathBuf {
         match self.current().map(|thread| &thread.workspace) {
             None => self.project_folder(cx),
@@ -125,7 +145,7 @@ impl Shell {
         self.panes
             .open_folder_in
             .update(cx, |open_in, _| open_in.aim_at_folder(folder.clone()));
-        self.panes.file_links = ProjectFileLinks::new(folder.clone());
+        self.panes.file_links.go_to(folder.clone());
         self.panes.folder = folder;
         self.find_skills(cx);
         cx.notify();

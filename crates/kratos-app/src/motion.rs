@@ -271,8 +271,16 @@ pub(crate) struct Glide {
     target_y: Rc<Cell<Option<f32>>>,
     last_frame: Rc<Cell<Option<Instant>>>,
     resting: Rc<Cell<Resting>>,
+    aim: Rc<Cell<Aim>>,
     viewport_height: Rc<Cell<Pixels>>,
     nested: Rc<RefCell<Nested>>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Aim {
+    #[default]
+    Place,
+    Item(usize),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -289,6 +297,7 @@ impl Glide {
             target_y: Rc::default(),
             last_frame: Rc::default(),
             resting: Rc::default(),
+            aim: Rc::default(),
             viewport_height: Rc::default(),
             nested: Rc::default(),
         }
@@ -323,8 +332,26 @@ impl Glide {
         f32::from(into_view - self.handle.offset().y)
     }
 
-    pub(crate) fn glide_to(&self, top: f32) {
+    pub(crate) fn glide_to_item(&self, item: usize, top: f32) {
         self.set_target_y(ITEM_MARGIN - top);
+        self.aim.set(Aim::Item(item));
+    }
+
+    pub(crate) fn aimed_at(&self) -> Option<usize> {
+        match self.aim.get() {
+            Aim::Item(item) if self.is_moving() => Some(item),
+            Aim::Item(_) | Aim::Place => None,
+        }
+    }
+
+    pub(crate) fn is_moving(&self) -> bool {
+        self.target_y.get().is_some()
+    }
+
+    pub(crate) fn keep_aiming_at_end(&self) {
+        if self.is_moving() && self.is_at_end() && self.aim.get() == Aim::Place {
+            self.glide_to_end();
+        }
     }
 
     pub(crate) fn content_above_grew(&self, by: f32) {
@@ -373,6 +400,7 @@ impl Glide {
         } else {
             Resting::Elsewhere
         });
+        self.aim.set(Aim::Place);
         self.target_y.set(Some(target_y));
     }
 
@@ -411,6 +439,10 @@ impl Glide {
             window.request_animation_frame();
         }
         self.handle.set_offset(point(offset.x, px(next_y)));
+        if self.is_resting_at_end() {
+            self.handle.scroll_to_bottom();
+            window.request_animation_frame();
+        }
     }
 
     pub(crate) fn wheel(&self) -> impl IntoElement + use<> {
