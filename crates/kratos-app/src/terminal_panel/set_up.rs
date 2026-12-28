@@ -1,14 +1,10 @@
 use std::time::Duration;
 
-use alacritty_terminal::{grid::Dimensions as _, index::Column};
+use alacritty_terminal::{Term, event::EventListener};
 use gpui::{Context, Task, Window};
 
 use super::{TerminalEvent, TerminalPanel};
-use crate::{
-    agent_check::Step,
-    connect::SetUp,
-    terminal::{Session, ShellKind},
-};
+use crate::{agent_check::Step, connect::SetUp, terminal::ShellKind};
 
 const PROMPT_SETTLES: Duration = Duration::from_millis(350);
 
@@ -74,7 +70,7 @@ impl TerminalPanel {
         let Work::WaitingForPrompt { set_up, .. } = self.tabs[index].work else {
             return;
         };
-        let prompt = cursor_row(&self.tabs[index].session.borrow());
+        let prompt = cursor_line(&self.tabs[index].session.borrow().term.lock());
         if prompt.is_empty() {
             self.type_soon(index, set_up, cx);
             return;
@@ -101,7 +97,8 @@ impl TerminalPanel {
                 self.type_soon(index, set_up, cx);
             }
             Work::Running { set_up, prompt } => {
-                let is_back = cursor_row(&self.tabs[index].session.borrow()) == *prompt;
+                let is_back =
+                    cursor_line(&self.tabs[index].session.borrow().term.lock()) == *prompt;
                 if is_back {
                     let ended = *set_up;
                     self.tabs[index].work = Work::Yours;
@@ -142,11 +139,42 @@ impl TerminalPanel {
     }
 }
 
-fn cursor_row(session: &Session) -> String {
-    let term = session.term.lock();
-    let line = &term.grid()[term.grid().cursor.point.line];
-    let text: String = (0..term.columns())
-        .map(|column| line[Column(column)].c)
-        .collect();
-    text.trim().to_owned()
+fn cursor_line<T: EventListener>(term: &Term<T>) -> String {
+    let cursor = term.grid().cursor.point;
+    let start = term.line_search_left(cursor);
+    let end = term.line_search_right(cursor);
+    term.bounds_to_string(start, end).trim().to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use alacritty_terminal::{
+        event::VoidListener,
+        term::{Config, test::TermSize},
+        vte::ansi::Processor,
+    };
+
+    use super::*;
+
+    fn prompt_shown(columns: usize, printed: &str) -> String {
+        let mut term = Term::new(Config::default(), &TermSize::new(columns, 24), VoidListener);
+        let mut parser: Processor = Processor::new();
+        parser.advance(&mut term, printed.as_bytes());
+        cursor_line(&term)
+    }
+
+    #[test]
+    fn a_prompt_that_wraps_before_its_last_space_is_still_seen() {
+        let prompt = format!("{}:project runner$", "h".repeat(64));
+        assert_eq!(prompt.len(), 80);
+        let printed = format!("Last login: today\r\n{prompt} ");
+        for columns in [40, 80, 200] {
+            assert_eq!(prompt_shown(columns, &printed), prompt, "{columns} columns");
+        }
+    }
+
+    #[test]
+    fn output_above_an_empty_line_is_not_a_prompt() {
+        assert_eq!(prompt_shown(80, "Loading the profile\r\n"), "");
+    }
 }

@@ -10,6 +10,7 @@ use crate::{fail, initialize_response, reply, send, usage_answer};
 #[derive(Clone, Copy, PartialEq)]
 enum Interrupts {
     Acknowledge,
+    EndTurn,
     Hang,
     Reject,
 }
@@ -22,6 +23,17 @@ enum Usage {
 enum UsageMode {
     Immediate(Usage),
     Holding { reply: Usage, held: Vec<Value> },
+}
+
+impl Interrupts {
+    fn named(mode: Option<&str>) -> Self {
+        match mode {
+            Some("endTurn") => Self::EndTurn,
+            Some("hang") => Self::Hang,
+            Some("reject") => Self::Reject,
+            _ => Self::Acknowledge,
+        }
+    }
 }
 
 impl UsageMode {
@@ -57,7 +69,7 @@ pub(crate) fn run(log: &Path) {
         initializing: None,
         received: Vec::new(),
         received_at: Vec::new(),
-        interrupts: Interrupts::Acknowledge,
+        interrupts: Interrupts::named(std::env::var("FAKE_CLAUDE_INTERRUPTS").ok().as_deref()),
         usage: UsageMode::Immediate(Usage::Answer(json!({}))),
         context: Value::Null,
     }));
@@ -182,9 +194,30 @@ fn interrupt(script: &Shared, message: &Value) {
     let mode = lock(script).interrupts;
     match mode {
         Interrupts::Acknowledge => reply(message, json!({"still_queued": []})),
+        Interrupts::EndTurn => {
+            reply(message, json!({"still_queued": []}));
+            end_interrupted_turn(script);
+        }
         Interrupts::Hang => {}
         Interrupts::Reject => fail(message, "Interrupt rejected"),
     }
+}
+
+fn end_interrupted_turn(script: &Shared) {
+    let sent: Vec<Value> = lock(script)
+        .received
+        .iter()
+        .filter(|message| message["type"] == "user")
+        .map(|message| message["uuid"].clone())
+        .collect();
+    send(&json!({
+        "type": "result",
+        "subtype": "error_during_execution",
+        "is_error": true,
+        "errors": ["Interrupted by user"],
+        "terminal_reason": "aborted_streaming",
+        "user_message_uuids": sent,
+    }));
 }
 
 fn serve_controls(listener: &TcpListener, script: &Shared) {
@@ -233,11 +266,7 @@ fn control(script: &Shared, method: &Value, params: &Value) -> Value {
 }
 
 fn set_interrupts(script: &Shared, params: &Value) -> Value {
-    lock(script).interrupts = match params["mode"].as_str() {
-        Some("hang") => Interrupts::Hang,
-        Some("reject") => Interrupts::Reject,
-        _ => Interrupts::Acknowledge,
-    };
+    lock(script).interrupts = Interrupts::named(params["mode"].as_str());
     json!({})
 }
 

@@ -96,7 +96,9 @@ impl RunningEngine {
 
     pub(crate) fn start_with_answering_claude(home: &Path) -> RunningEngine {
         let mut command = command(home, "0");
-        command.env_remove("FAKE_CLAUDE_SILENT");
+        command
+            .env_remove("FAKE_CLAUDE_SILENT")
+            .env("FAKE_CLAUDE_INTERRUPTS", "endTurn");
         Self::from_child(home, command.spawn().unwrap())
     }
 
