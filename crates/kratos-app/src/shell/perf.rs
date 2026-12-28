@@ -108,6 +108,7 @@ fn a_live_line_tick_draws_no_shell_and_no_transcript(cx: &mut TestAppContext) {
     settle(cx);
     assert!(cx.debug_bounds("live-line").is_some());
     let _kept = keep_pictures();
+    std::thread::sleep(Duration::from_millis(450));
     settle(cx);
     let tick = work_done_by(|| motion::let_a_beat_pass(cx));
     tick.report("one live-line animation tick");
