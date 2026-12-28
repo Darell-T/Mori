@@ -80,7 +80,7 @@ impl LiveLine {
         let (before, now) = (self.squeeze.in_chat(chat), motion::now());
         self.squeeze = match (chat, step.as_ref().map(|step| step.pace)) {
             _ if cx.reduce_motion() => Squeeze::NotCompacting,
-            (None, _) | (_, Some(Pace::Waiting)) => Squeeze::NotCompacting,
+            (None, _) | (_, Some(Pace::Waiting | Pace::Stopping)) => Squeeze::NotCompacting,
             (Some(chat), Some(Pace::Compacting)) => before.carry_on(chat, now),
             (Some(_), Some(Pace::Working) | None) => before.finish(now),
         };
@@ -152,7 +152,7 @@ impl LiveLine {
         };
         let still = cx.reduce_motion();
         let mark = match step.pace {
-            Pace::Working | Pace::Compacting => {
+            Pace::Working | Pace::Compacting | Pace::Stopping => {
                 if still {
                     self.draw_again_after(Duration::from_secs(1), cx);
                 }
@@ -170,10 +170,10 @@ impl LiveLine {
             }
         };
         let words = match step.pace {
-            Pace::Working | Pace::Compacting if !still => {
+            Pace::Working | Pace::Compacting | Pace::Stopping if !still => {
                 swept(step.words.clone(), self.color, |_| motion::now())
             }
-            Pace::Working | Pace::Compacting | Pace::Waiting => div()
+            Pace::Working | Pace::Compacting | Pace::Stopping | Pace::Waiting => div()
                 .min_w_0()
                 .truncate()
                 .text_color(theme::text_soft())
@@ -457,6 +457,11 @@ mod tests {
         assert_eq!(after_compacting((0, Some(working("Reading"))), cx), shown);
         assert_eq!(after_compacting((1, None), cx), None);
         assert_eq!(after_compacting((0, asking.clone()), cx), asking);
+        let stopping = Some(LiveStep {
+            pace: Pace::Stopping,
+            ..working("Stopping…")
+        });
+        assert_eq!(after_compacting((0, stopping.clone()), cx), stopping);
         cx.update(|cx| cx.set_reduce_motion(true));
         assert_eq!(after_compacting((0, None), cx), None);
     }

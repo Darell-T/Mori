@@ -65,6 +65,7 @@ pub(crate) fn turn(
     let group: SharedString = format!("turn-{entry}").into();
     let parts = steps::rows(turn, shown, entry, scope);
     let over = matches!(status, Status::Done | Status::Stopped);
+    let still_stopping = is_last && turn.is_stopping();
     let only_compacted = turn.live.only_compacted();
     let copy_and_retry = [(Icon::COPY, Act::Copy), (Icon::RETRY, Act::Retry)];
     let offered = match prompt {
@@ -79,7 +80,9 @@ pub(crate) fn turn(
         .gap(px(6.))
         .children(parts)
         .children(steps::work_on_now(turn, entry, scope))
-        .when(status == Status::Stopped, |turn| turn.child(stopped()))
+        .when(status == Status::Stopped && !still_stopping, |turn| {
+            turn.child(stopped())
+        })
         .children(proof)
         .when(over && !only_compacted, |turn| {
             turn.child(actions(entry, offered, is_last, group, scope))

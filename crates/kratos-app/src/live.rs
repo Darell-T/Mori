@@ -7,9 +7,9 @@ use std::{
 use gpui::SharedString;
 use kratos_api_client::Followed;
 use kratos_protocol::{
-    AgentItem, Approval, ApprovalDecision, ApprovalId, AskedIn, CommandPurpose, FileChange,
-    HelperId, ItemStatus, LiveUpdate, MessageStatus, PauseReason, QuestionId, ThreadEvent,
-    ThreadEventBody, Todo, TurnId, TurnOutcome,
+    ActiveHook, AgentItem, Approval, ApprovalDecision, ApprovalId, AskedIn, CommandPurpose,
+    FileChange, HelperId, HookId, HookState, ItemStatus, LiveUpdate, MessageStatus, PauseReason,
+    QuestionId, ReplySoFar, ThreadEvent, ThreadEventBody, Todo, TurnId, TurnOutcome,
 };
 
 pub(crate) use crate::trouble::Trouble;
@@ -59,6 +59,7 @@ pub(crate) enum Moment {
     Thinking { heading: Option<SharedString> },
     Compacting,
     OnStep { id: String },
+    OnHook { label: SharedString },
     Replying,
 }
 
@@ -298,6 +299,7 @@ pub(crate) struct Live {
     pub(crate) steps: HashMap<String, StepFacts>,
     pub(crate) todos: Arc<[Todo]>,
     pub(crate) end: Option<End>,
+    hooks: Vec<ActiveHook>,
     tests: Box<AgentsTests>,
 }
 
@@ -312,6 +314,7 @@ impl Live {
             steps: HashMap::new(),
             todos: Arc::default(),
             end: None,
+            hooks: Vec::new(),
             tests: Box::default(),
         }
     }
@@ -495,6 +498,34 @@ impl Live {
         })
     }
 
+    pub(crate) fn moment_now(&self) -> Moment {
+        self.hooks.last().map_or_else(
+            || self.moment.clone(),
+            |hook| Moment::OnHook {
+                label: hook.label.clone().into(),
+            },
+        )
+    }
+
+    fn is_about(&self, turn: &TurnId) -> bool {
+        self.turn.as_ref().is_none_or(|own| own == turn)
+    }
+
+    fn hook_moved_on(&mut self, turn: &TurnId, hook_id: HookId, state: HookState) -> bool {
+        if !self.is_about(turn) {
+            return false;
+        }
+        let before = self.hooks.len();
+        self.hooks.retain(|hook| hook.hook_id != hook_id);
+        match state {
+            HookState::Running { label } => {
+                self.hooks.push(ActiveHook { hook_id, label });
+                true
+            }
+            HookState::Finished => self.hooks.len() != before,
+        }
+    }
+
     pub(crate) fn step_on_now(&self) -> Option<usize> {
         match &self.moment {
             Moment::OnStep { id } => self
@@ -502,7 +533,10 @@ impl Live {
                 .iter()
                 .position(|part| part.id() == Some(id.as_str())),
             Moment::Starting => self.parts.iter().rposition(Part::is_running),
-            Moment::Thinking { .. } | Moment::Compacting | Moment::Replying => None,
+            Moment::Thinking { .. }
+            | Moment::Compacting
+            | Moment::OnHook { .. }
+            | Moment::Replying => None,
         }
     }
 
@@ -531,6 +565,7 @@ impl Live {
     }
 
     pub(crate) fn fail(&mut self, trouble: Trouble) {
+        self.hooks.clear();
         self.report(trouble);
         self.end = Some(End::Failed);
     }
@@ -671,15 +706,15 @@ impl Live {
         match update {
             LiveUpdate::ReplyDelta { item_id, delta, .. } => {
                 self.moment = Moment::Replying;
+                self.hooks.clear();
                 self.push_reply_delta(item_id, &delta);
                 true
             }
-            LiveUpdate::Snapshot { replies, .. } => {
-                for reply in replies {
-                    self.put_reply(reply.item_id, reply.text);
-                }
-                true
-            }
+            LiveUpdate::Snapshot {
+                turn_id,
+                replies,
+                hooks,
+            } => self.catch_up(&turn_id, replies, hooks),
             LiveUpdate::ItemStarted { item, .. } => {
                 self.tests.step_began(&item);
                 self.item(item, false)
@@ -702,13 +737,34 @@ impl Live {
                 self.moment = Moment::Compacting;
                 true
             }
+            LiveUpdate::Hook {
+                turn_id,
+                hook_id,
+                state,
+            } => self.hook_moved_on(&turn_id, hook_id, state),
             LiveUpdate::Context { .. }
-            | LiveUpdate::Hook { .. }
             | LiveUpdate::Waiting { .. }
             | LiveUpdate::TestsStarted { .. }
             | LiveUpdate::TestOutput { .. }
             | LiveUpdate::TestsEnded { .. } => false,
         }
+    }
+
+    fn catch_up(
+        &mut self,
+        turn: &TurnId,
+        replies: Vec<ReplySoFar>,
+        hooks: Vec<ActiveHook>,
+    ) -> bool {
+        self.hooks = if self.is_about(turn) {
+            hooks
+        } else {
+            Vec::new()
+        };
+        for reply in replies {
+            self.put_reply(reply.item_id, reply.text);
+        }
+        true
     }
 
     fn event(&mut self, event: ThreadEventBody) -> bool {
@@ -737,6 +793,7 @@ impl Live {
     }
 
     fn finish(&mut self, outcome: TurnOutcome) {
+        self.hooks.clear();
         match outcome {
             TurnOutcome::Completed => self.end = Some(End::Done),
             TurnOutcome::Interrupted => self.end = Some(End::Stopped),
@@ -1111,7 +1168,7 @@ pub(crate) fn sample_event(body: ThreadEventBody) -> Followed {
 
 #[cfg(test)]
 mod tests {
-    use kratos_protocol::{ApprovalRequest, ReplySoFar, TurnId};
+    use kratos_protocol::{ApprovalRequest, TurnId};
 
     use super::*;
 

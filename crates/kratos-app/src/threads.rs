@@ -643,6 +643,17 @@ impl Thread {
         is_done
     }
 
+    pub(crate) fn stop_answered(&mut self) {
+        let never_started = self
+            .entries
+            .iter_mut()
+            .filter_map(Entry::turn_mut)
+            .filter(|turn| turn.live.turn.is_none());
+        for turn in never_started {
+            turn.nothing_left_to_stop();
+        }
+    }
+
     pub(crate) fn could_not_stop(&mut self) {
         self.backend.start = Start::Over;
         self.entries
@@ -1273,7 +1284,7 @@ impl Thread {
             .iter_mut()
             .rev()
             .filter_map(Entry::turn_mut)
-            .map(|turn| &mut turn.live)
+            .map(|turn| &mut *turn.live)
             .find(|live| live.end.is_none())
     }
 
@@ -1492,7 +1503,7 @@ impl Thread {
             .filter_map(Entry::turn_mut)
             .find_map(|turn| {
                 turn.live.question_stage_mut(id)?;
-                Some(&mut turn.live)
+                Some(&mut *turn.live)
             })
     }
 
