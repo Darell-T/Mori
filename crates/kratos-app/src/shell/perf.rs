@@ -55,7 +55,7 @@ fn long_turn(id: ThreadId) -> Thread {
                     id: format!("command-{number}"),
                     command: format!("cargo test -p kratos-app case_{number}"),
                     purpose: kratos_protocol::CommandPurpose::Run,
-                    output: "test result: ok. 212 passed; 0 failed\n".repeat(20).into(),
+                    output: "test result: ok. 212 passed; 0 failed\n".repeat(20),
                     state: StepState::Done,
                 },
                 Part::Reply {
@@ -109,14 +109,158 @@ fn a_live_line_tick_draws_no_shell_and_no_transcript(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("live-line").is_some());
     let _kept = keep_pictures();
     settle(cx);
-    let tick = work_done_by(|| {
-        cx.executor().advance_clock(motion::EACH_BEAT);
-        cx.run_until_parked();
-    });
+    let tick = work_done_by(|| motion::let_a_beat_pass(cx));
     tick.report("one live-line animation tick");
     assert!(tick.of(Counted::LiveLineRender) > 0);
     assert_eq!(tick.of(Counted::ShellRender), 0);
     assert_eq!(tick.of(Counted::TranscriptRender), 0);
+}
+
+fn turn_wheel(delta: ScrollDelta, cx: &mut VisualTestContext) {
+    cx.simulate_event(ScrollWheelEvent {
+        position: point(px(800.), px(300.)),
+        delta,
+        ..Default::default()
+    });
+}
+
+#[gpui::test]
+fn a_trackpad_moves_the_chat_at_once_and_a_wheel_click_glides(cx: &mut TestAppContext) {
+    let (_shell, cx) = open_threads(cx, [LONG_CHAT]);
+    let newest = |cx: &mut VisualTestContext| {
+        let entry = cx.debug_bounds("entry-199").expect("the newest entry");
+        f32::from(entry.top())
+    };
+    let top = newest(cx);
+    turn_wheel(ScrollDelta::Pixels(point(px(0.), px(40.))), cx);
+    assert_eq!(newest(cx), top + 40., "one to one");
+    turn_wheel(ScrollDelta::Pixels(point(px(0.), px(7.))), cx);
+    assert_eq!(newest(cx), top + 47., "every time");
+    settle(cx);
+    let start = newest(cx);
+    turn_wheel(ScrollDelta::Lines(point(0., 3.)), cx);
+    let first = newest(cx) - start;
+    settle(cx);
+    let whole = newest(cx) - start;
+    assert!(whole > 20. && first < whole - 1., "{first} of {whole}");
+}
+
+#[gpui::test]
+fn an_unfocused_window_and_a_hidden_one_draw_nothing_while_idle(cx: &mut TestAppContext) {
+    let (shell, cx) = open_threads(cx, [4]);
+    let types = |text: &str, cx: &mut VisualTestContext| {
+        cx.simulate_input(text);
+        shell.read_with(cx, |shell, cx| shell.reply.read(cx).value().to_string())
+    };
+    let activate = |cx: &mut VisualTestContext| {
+        cx.update(|window, _| window.activate_window());
+        settle(cx);
+    };
+    activate(cx);
+    assert_eq!(types("a", cx), "a");
+    let typing = a_minute_later(cx);
+    typing.report("a minute with the caret blinking in the window in front");
+    within(&typing, Counted::RootRender, 1..=120);
+    cx.deactivate_window();
+    settle(cx);
+    let unfocused = a_minute_later(cx);
+    unfocused.report("a minute with another window in front");
+    assert_eq!(unfocused, Counts::default());
+    activate(cx);
+    assert_eq!(types("b", cx), "ab");
+    cx.simulate_visibility(WindowVisibility::Hidden);
+    cx.run_until_parked();
+    assert_eq!(a_minute_later(cx), Counts::default());
+    cx.simulate_visibility(WindowVisibility::Visible);
+    settle(cx);
+    assert_eq!(types("c", cx), "abc", "you type on where you were");
+}
+
+#[gpui::test]
+fn resizing_over_a_wallpaper_never_waits_for_the_picture(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().expect("a folder");
+    let path = folder.path().join("dunes.png");
+    image::RgbaImage::new(64, 36)
+        .save(&path)
+        .expect("a picture");
+    let (shell, cx) = open_threads(cx, [4]);
+    shell.update(cx, |shell, cx| {
+        let picture = crate::wallpaper::load(&path).expect("it loads");
+        shell.wallpaper.set_image(picture, path);
+        shell.wallpaper.settings.in_chats = crate::wallpaper::InChats::Shown;
+        cx.notify();
+    });
+    settle(cx);
+    let resizing = work_done_by(|| {
+        for step in 1..=24_u8 {
+            let smaller = f32::from(step) * 8.;
+            cx.simulate_resize(size(px(1440. - smaller), px(900. - smaller)));
+            cx.executor().advance_clock(Duration::from_millis(8));
+            cx.run_until_parked();
+            let picture = cx.debug_bounds("chat-picture").expect("the last picture");
+            assert!(picture.size.width > px(0.));
+        }
+    });
+    resizing.report("24 quick window resizes with a wallpaper");
+    assert!(resizing.of(Counted::ShellRender) >= 24);
+    assert_eq!(resizing.of(Counted::WallpaperProcessed), 0);
+    let settled = work_done_by(|| settle(cx));
+    assert_eq!(settled.of(Counted::WallpaperProcessed), 1, "the last size");
+    let rested = a_minute_later(cx);
+    assert_eq!(rested.of(Counted::WallpaperProcessed), 0);
+}
+
+fn end_of(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> f32 {
+    shell.read_with(cx, |shell, _| {
+        let thread = shell.current().expect("the chat");
+        f32::from(thread.transcript.handle.max_offset().y)
+    })
+}
+
+#[gpui::test]
+fn a_burst_of_words_is_written_calmly_and_the_chat_glides_along(cx: &mut TestAppContext) {
+    let (shell, cx) = open_threads(cx, [12]);
+    start_turn(&shell, 0, cx);
+    settle(cx);
+    shell.update(cx, |shell, _| shell.mode = super::RunMode::Live);
+    let is_revealing = |cx: &mut VisualTestContext| {
+        shell.read_with(cx, |shell, _| {
+            shell.thread(0).is_some_and(Thread::is_revealing)
+        })
+    };
+    let burst = "Calm words you can read as they come.\n\n".repeat(40);
+    hear_words(&shell, 0, &burst, cx);
+    assert!(is_revealing(cx));
+    let said = shell.read_with(cx, |shell, _| {
+        shell.thread(0).and_then(|it| it.last_reply().map(str::len))
+    });
+    assert_eq!(said, Some(burst.len()), "the chat knows them all");
+    let (mut frames, mut top, mut end) = (0, scrolled(&shell, cx), end_of(&shell, cx));
+    while is_revealing(cx) && frames < 900 {
+        motion::let_a_beat_pass(cx);
+        let now = (scrolled(&shell, cx), end_of(&shell, cx));
+        assert!(now.0 >= top && now.0 - top < 160., "{top} to {}", now.0);
+        assert!(now.1 - end < 160., "{end} to {}", now.1);
+        (top, end) = now;
+        frames += 1;
+    }
+    assert!((20..900).contains(&frames), "written in {frames} frames");
+    settle(cx);
+    assert!((scrolled(&shell, cx) - end_of(&shell, cx)).abs() < 1.5);
+    hear_words(&shell, 0, &burst, cx);
+    assert!(is_revealing(cx));
+    let ends = sample_event(ThreadEventBody::TurnCompleted {
+        turn_id: TurnId::new("turn".into()),
+        outcome: TurnOutcome::Completed,
+        changes: TurnChanges::default(),
+        context: None,
+    });
+    shell.update(cx, |shell, cx| {
+        shell.apply_live_events(0, vec![ends], cx);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(!is_revealing(cx), "a finished turn shows every word");
 }
 
 #[gpui::test]
@@ -124,7 +268,7 @@ fn a_scroll_frame_reads_no_markdown_again(cx: &mut TestAppContext) {
     let (_shell, cx) = open_threads(cx, [LONG_CHAT]);
     cx.simulate_event(ScrollWheelEvent {
         position: point(px(800.), px(300.)),
-        delta: ScrollDelta::Pixels(point(px(0.), px(600.))),
+        delta: ScrollDelta::Lines(point(0., 25.)),
         ..Default::default()
     });
     motion::advance(Duration::from_millis(8));
@@ -529,7 +673,7 @@ fn git_rests_while_a_chat_is_idle_and_never_runs_while_hidden(cx: &mut TestAppCo
     within(&hidden, Counted::GitProcess, 0..=0);
     let hidden = a_minute_later(cx);
     hidden.report("a minute with the window hidden");
-    within(&hidden, Counted::GitProcess, 0..=0);
+    assert_eq!(hidden, Counts::default(), "a hidden window draws nothing");
 
     let back = work_done_by(|| {
         cx.simulate_visibility(WindowVisibility::Visible);

@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     collections::HashMap,
     sync::Arc,
     time::{Duration, Instant, SystemTime},
@@ -19,9 +20,11 @@ use crate::{
     compacted::{CompactEnd, ContextSize},
     diff::{Diff, Line},
     helpers::{Talk, TalkKind},
+    motion,
     plan::{PlanStage, Proposal},
     provider::Provider,
-    test_runs::{AgentsTests, Counts, RunningTest, StartedBy},
+    reveal::Reveal,
+    test_runs::{AgentsTests, Counts, RunningTest, StartedBy, keep_end},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -179,7 +182,7 @@ pub(crate) enum Part {
         id: String,
         command: String,
         purpose: CommandPurpose,
-        output: SharedString,
+        output: String,
         state: StepState,
     },
     Changes {
@@ -320,6 +323,12 @@ pub(crate) fn plan_as_reply(followed: Followed) -> Followed {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Replies {
+    count: usize,
+    last: usize,
+}
+
 pub(crate) struct Live {
     pub(crate) started: Instant,
     pub(crate) clock: WorkClock,
@@ -329,6 +338,7 @@ pub(crate) struct Live {
     pub(crate) steps: HashMap<String, StepFacts>,
     pub(crate) todos: Arc<[Todo]>,
     pub(crate) end: Option<End>,
+    reveal: Cell<Reveal>,
     hooks: Vec<ActiveHook>,
     tests: Box<AgentsTests>,
 }
@@ -344,6 +354,7 @@ impl Live {
             steps: HashMap::new(),
             todos: Arc::default(),
             end: None,
+            reveal: Cell::default(),
             hooks: Vec::new(),
             tests: Box::default(),
         }
@@ -482,12 +493,8 @@ impl Live {
         else {
             return false;
         };
-        let mut text = format!("{output}{more}");
-        if text.len() > KEPT_OUTPUT * 2 {
-            let from = text.ceil_char_boundary(text.len() - KEPT_OUTPUT);
-            text = text.split_off(from);
-        }
-        *output = text.into();
+        output.push_str(more);
+        keep_end(output);
         true
     }
 
@@ -523,7 +530,7 @@ impl Live {
             since,
             counts: Counts::of(counter),
             failed_tests: counter.failed_tests().to_vec(),
-            output: output.clone(),
+            output: output.clone().into(),
             why_not_stopped: None,
         })
     }
@@ -914,6 +921,48 @@ impl Live {
         })
     }
 
+    pub(crate) fn replies(&self) -> Replies {
+        let texts = self.parts.iter().filter_map(|part| match part {
+            Part::Reply { text, .. } => Some(text.len()),
+            _ => None,
+        });
+        texts.fold(Replies::default(), |before, length| Replies {
+            count: before.count + 1,
+            last: length,
+        })
+    }
+
+    pub(crate) fn reveal_from(&self, before: Replies) {
+        let now = self.replies();
+        let shown = if now.count == before.count {
+            before.last
+        } else {
+            0
+        };
+        if self.end.is_none() && now != before {
+            let reveal = self.reveal.get().words_arrived(shown, motion::instant());
+            self.reveal.set(reveal);
+        }
+    }
+
+    pub(crate) fn show_every_word(&self) {
+        self.reveal.take();
+    }
+
+    pub(crate) fn is_revealing(&self) -> bool {
+        self.end.is_none() && self.reveal.get().is_behind(self.replies().last)
+    }
+
+    pub(crate) fn shown_of(&self, text: &str) -> usize {
+        if self.end.is_some() {
+            self.reveal.take();
+            return text.len();
+        }
+        let reveal = self.reveal.get().moved(text, motion::instant());
+        self.reveal.set(reveal);
+        reveal.end_in(text)
+    }
+
     fn push_reply_delta(&mut self, id: String, delta: &str) {
         if let Some(Part::Reply { text, .. }) = self
             .parts
@@ -980,7 +1029,7 @@ impl Live {
                 id,
                 command,
                 purpose,
-                output: output.text.into(),
+                output: output.text,
                 state: step_state(status, finished),
             },
             AgentItem::FileChanges {

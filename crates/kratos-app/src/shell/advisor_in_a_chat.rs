@@ -173,7 +173,9 @@ fn the_command_switches_it_and_is_not_sent_to_the_agent(cx: &mut TestAppContext)
     let (shell, engine, cx) = with_engine(cx);
     engine.answer(ADVISOR, 200, &off());
     shell.update_in(cx, |shell, window, cx| {
-        shell.reply.update(cx, |reply, cx| reply.focus(window, cx));
+        shell
+            .reply
+            .update(cx, |reply, cx| crate::text_box::type_in(reply, window, cx));
     });
     cx.simulate_input("/adv");
     settle(cx);

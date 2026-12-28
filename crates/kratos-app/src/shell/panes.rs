@@ -425,7 +425,7 @@ impl Shell {
         self.attached_files_mut().push(lines);
         self.active_input()
             .clone()
-            .update(cx, |input, cx| input.focus(window, cx));
+            .update(cx, |input, cx| crate::text_box::type_in(input, window, cx));
     }
 
     fn quote_in_message(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -444,7 +444,7 @@ impl Shell {
             let start = if written.is_empty() { "" } else { "\n\n" };
             input.set_cursor_position(end_of(&written), window, cx);
             input.insert(format!("{start}{text}"), window, cx);
-            input.focus(window, cx);
+            crate::text_box::type_in(input, window, cx);
         });
         self.keep_draft(cx);
         cx.notify();
@@ -478,7 +478,7 @@ impl Shell {
     fn hide_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.panes.dock.close_terminal();
         let input = self.active_input().clone();
-        input.update(cx, |state, cx| state.focus(window, cx));
+        input.update(cx, |state, cx| crate::text_box::type_in(state, window, cx));
         cx.notify();
     }
 

@@ -651,10 +651,7 @@ mod tests {
         let counted = seen.clone();
         let watch = cx.update(|_, cx| cx.observe(row, move |_, _| counted.set(counted.get() + 1)));
         for _ in 0..30 {
-            cx.executor().advance_clock(motion::EACH_BEAT);
-            cx.run_until_parked();
-            cx.update(|window, cx| window.simulate_next_frame(cx));
-            cx.run_until_parked();
+            motion::let_a_beat_pass(cx);
         }
         drop(watch);
         seen.get()

@@ -434,12 +434,16 @@ fn every_wallpaper_setting_changes_the_picture_behind_a_chat(cx: &mut TestAppCon
     };
     shell.update(cx, |shell, _| shell.wallpaper.set_image(loaded, picture));
     let mut look = |settings: WallpaperSettings| {
-        shell.update_in(cx, |shell, window, _| {
+        shell.update(cx, |shell, cx| {
             shell.wallpaper.settings = settings;
-            let (panel, origin) = (size(px(900.), px(700.)), gpui::point(px(248.), px(40.)));
-            let behind = shell.wallpaper.behind_chat(window, panel, origin);
-            let dim = shell.wallpaper.dim_in_chats();
-            (behind.expect("the picture").look(), dim)
+            cx.notify();
+        });
+        settle(cx);
+        shell.read_with(cx, |shell, _| {
+            let crate::wallpaper::Backdrop::Chat(behind) = &shell.backdrop else {
+                panic!("the picture is behind the chat");
+            };
+            (behind.look(), shell.wallpaper.dim_in_chats())
         })
     };
     for slider in WallpaperSlider::ALL {

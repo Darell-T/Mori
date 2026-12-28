@@ -342,7 +342,7 @@ fn dictation_button(size: f32, message: Entity<TextareaState>) -> Stateful<Div> 
         .child(Icon::MIC.render(16., theme::text()))
         .tooltip(hint("Dictate"))
         .on_click(move |_, window, cx| {
-            message.update(cx, |state, cx| state.focus(window, cx));
+            message.update(cx, |state, cx| crate::text_box::type_in(state, window, cx));
             dictation::start();
         })
 }

@@ -601,7 +601,8 @@ impl GitTab {
             comments.pick(line, window, cx);
         }
         if let Some(open) = comments.open() {
-            open.text.update(cx, |text, cx| text.focus(window, cx));
+            open.text
+                .update(cx, |text, cx| crate::text_box::type_in(text, window, cx));
         }
         cx.notify();
     }

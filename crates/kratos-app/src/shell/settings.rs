@@ -389,7 +389,7 @@ impl Shell {
                 self.schedule_save(cx);
             }
             WallpaperChange::Remove => {
-                self.wallpaper.clear();
+                self.remove_wallpaper(cx);
                 self.save_immediately(cx);
             }
         }

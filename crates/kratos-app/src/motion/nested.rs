@@ -10,7 +10,7 @@ use gpui::{
     ScrollWheelEvent, Stateful, StatefulInteractiveElement as _, Window,
 };
 
-use super::{Glide, instant};
+use super::{Glide, Turned, instant};
 
 const GESTURE: Duration = Duration::from_millis(150);
 const LEAST_LEFT_OVER: f32 = 0.01;
@@ -104,7 +104,7 @@ impl Glide {
 
     pub(super) fn takes_wheel(
         &self,
-        delta_y: f32,
+        turned: Turned,
         (own, view): (&Hitbox, EntityId),
         window: &Window,
         cx: &mut App,
@@ -120,7 +120,7 @@ impl Glide {
         };
         let links: Vec<Link> = inner.into_iter().chain(once(outer)).collect();
         let first = self.nested.borrow().gesture.first_asked(&links);
-        if let Some(scroller) = share(delta_y, &links[first..], cx) {
+        if let Some(scroller) = share(turned, &links[first..], cx) {
             self.nested.borrow_mut().gesture = Gesture::Moved {
                 scroller,
                 at: instant(),
@@ -153,11 +153,11 @@ impl Glide {
     }
 }
 
-fn share(delta_y: f32, links: &[Link], cx: &mut App) -> Option<Scroller> {
-    let mut left = delta_y;
+fn share(turned: Turned, links: &[Link], cx: &mut App) -> Option<Scroller> {
+    let mut left = turned.by;
     let mut last_moved = None;
     for link in links {
-        let left_over = link.glide.take(left);
+        let left_over = link.glide.take(Turned { by: left, ..turned });
         cx.notify(link.view);
         if left_over != left {
             last_moved = Some(link.scroller.clone());

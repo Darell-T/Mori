@@ -145,7 +145,8 @@ impl Shell {
         }
         self.tabs.front_mut().replace(Place::Thread(id));
         self.arrive_from(left, window, cx);
-        self.reply.update(cx, |state, cx| state.focus(window, cx));
+        self.reply
+            .update(cx, |state, cx| crate::text_box::type_in(state, window, cx));
     }
 
     fn send_queued_now(&mut self, id: ThreadId, index: usize, cx: &mut Context<Self>) {

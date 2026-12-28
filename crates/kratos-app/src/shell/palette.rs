@@ -15,7 +15,7 @@ impl Shell {
             self.overlay = Overlay::None;
         }
         let input = self.active_input().clone();
-        input.update(cx, |state, cx| state.focus(window, cx));
+        input.update(cx, |state, cx| crate::text_box::type_in(state, window, cx));
         cx.notify();
     }
 
@@ -27,7 +27,7 @@ impl Shell {
         self.close_pictures(window, cx);
         let input = cx.new(|cx| {
             let state = ui::textarea((1, 1), "Search threads, files and actions", window, cx);
-            state.focus(window, cx);
+            crate::text_box::type_in(&state, window, cx);
             state
         });
         cx.subscribe_in(&input, window, |shell, _, event: &InputEvent, _, cx| {
