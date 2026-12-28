@@ -245,12 +245,20 @@ fn runs(shown: Vec<Shown>) -> Vec<(usize, Vec<Shown>)> {
 }
 
 pub(crate) struct Turn {
-    pub(crate) live: Live,
-    stopped: bool,
+    pub(crate) live: Box<Live>,
+    stop: StopAsk,
     open: Vec<usize>,
     steps: StepsFold,
     pub(crate) checked: Option<Box<CheckedWork>>,
     pub(crate) review: Option<Box<ShownReview>>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum StopAsk {
+    #[default]
+    NotAsked,
+    Stopping,
+    Stopped,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -264,8 +272,8 @@ enum StepsFold {
 impl Turn {
     pub(crate) fn live() -> Self {
         Self {
-            live: Live::new(),
-            stopped: false,
+            live: Box::new(Live::new()),
+            stop: StopAsk::NotAsked,
             open: Vec::new(),
             steps: StepsFold::Folded,
             checked: None,
@@ -301,7 +309,7 @@ impl Turn {
         match &self.live.end {
             Some(End::Done | End::Failed | End::NotSent) => Status::Done,
             Some(End::Stopped) => Status::Stopped,
-            None if self.stopped => Status::Stopped,
+            None if self.stop != StopAsk::NotAsked => Status::Stopped,
             None if self.live.waiting() => Status::Waiting,
             None => Status::Working,
         }
@@ -344,7 +352,7 @@ impl Turn {
     }
 
     pub(crate) fn open_question(&self) -> Option<(&QuestionId, &AnswerSheet)> {
-        if self.stopped {
+        if self.stop != StopAsk::NotAsked {
             return None;
         }
         self.live.open_question()
@@ -352,14 +360,24 @@ impl Turn {
 
     pub(crate) fn stop(&mut self) {
         if matches!(self.status(), Status::Working | Status::Waiting) {
-            self.stopped = true;
+            self.stop = StopAsk::Stopping;
+        }
+    }
+
+    pub(crate) fn is_stopping(&self) -> bool {
+        self.stop == StopAsk::Stopping && self.live.end.is_none()
+    }
+
+    pub(crate) fn nothing_left_to_stop(&mut self) {
+        if self.is_stopping() {
+            self.stop = StopAsk::Stopped;
         }
     }
 
     pub(crate) fn could_not_stop(&mut self) -> bool {
-        let is_still_working = self.stopped && self.live.end.is_none();
+        let is_still_working = self.is_stopping();
         if is_still_working {
-            self.stopped = false;
+            self.stop = StopAsk::NotAsked;
             self.live.report(crate::live::Trouble::new(
                 "The agent could not be stopped",
                 "It is still working. Press Stop to try again.",
@@ -469,13 +487,11 @@ impl Turn {
     }
 
     pub(crate) fn live_step(&self, folder: &Path) -> Option<LiveStep> {
-        let status = self.status();
-        if matches!(status, Status::Done | Status::Stopped) {
-            return None;
-        }
-        let (words, pace) = match self.now(folder) {
-            Some(now) => (format!("{} {}", now.words, now.target), now.pace),
-            None => (String::new(), Pace::Working),
+        let (words, pace) = match (self.status(), self.now(folder)) {
+            _ if self.is_stopping() => ("Stopping…".to_owned(), Pace::Stopping),
+            (Status::Done | Status::Stopped, _) => return None,
+            (_, Some(now)) => (format!("{} {}", now.words, now.target), now.pace),
+            (_, None) => (String::new(), Pace::Working),
         };
         Some(LiveStep {
             words: words.trim().to_owned().into(),
@@ -556,6 +572,7 @@ pub(crate) enum Pace {
     Working,
     Compacting,
     Waiting,
+    Stopping,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -565,50 +582,50 @@ struct Now {
     pace: Pace,
 }
 
+impl Now {
+    fn working(words: SharedString, target: SharedString) -> Self {
+        Self {
+            words,
+            target,
+            pace: Pace::Working,
+        }
+    }
+}
+
 fn working_line(live: &Live, folder: &Path) -> Option<Now> {
-    let (words, target) = match &live.moment {
-        Moment::Replying => return None,
-        Moment::Starting if !live.parts.is_empty() && live.step_on_now().is_none() => return None,
+    match live.moment_now() {
+        Moment::Replying => None,
+        Moment::Starting if !live.parts.is_empty() && live.step_on_now().is_none() => None,
         Moment::Thinking {
-            heading: Some(heading),
-        } => (heading.clone(), SharedString::default()),
-        Moment::Compacting => {
-            return Some(Now {
-                words: "Compacting".into(),
-                target: SharedString::default(),
-                pace: Pace::Compacting,
-            });
+            heading: Some(words),
         }
+        | Moment::OnHook { label: words } => Some(Now::working(words, SharedString::default())),
+        Moment::Compacting => Some(Now {
+            words: "Compacting".into(),
+            target: SharedString::default(),
+            pace: Pace::Compacting,
+        }),
         Moment::Starting | Moment::Thinking { heading: None } | Moment::OnStep { .. } => {
-            let step = live.step_on_now();
-            if let Some(reason) = step.and_then(|step| reason_for(live, step)) {
-                return Some(Now {
-                    words: reason,
-                    target: SharedString::default(),
-                    pace: Pace::Working,
-                });
-            }
-            let waits_for = step
-                .filter(|&step| is_told_by_a_message(live, step))
-                .and_then(|_| unanswered(live));
-            if let Some(helpers) = waits_for {
-                return Some(Now {
-                    words: "Waiting for".into(),
-                    target: helpers,
-                    pace: Pace::Working,
-                });
-            }
-            match step.and_then(|step| step_of(&live.parts[step], folder)) {
-                Some(step) => (step.tool.running().into(), step.target),
-                None => ("Thinking".into(), SharedString::default()),
-            }
+            Some(step_line(live, folder))
         }
-    };
-    Some(Now {
-        words,
-        target,
-        pace: Pace::Working,
-    })
+    }
+}
+
+fn step_line(live: &Live, folder: &Path) -> Now {
+    let step = live.step_on_now();
+    if let Some(reason) = step.and_then(|step| reason_for(live, step)) {
+        return Now::working(reason, SharedString::default());
+    }
+    let waits_for = step
+        .filter(|&step| is_told_by_a_message(live, step))
+        .and_then(|_| unanswered(live));
+    if let Some(helpers) = waits_for {
+        return Now::working("Waiting for".into(), helpers);
+    }
+    match step.and_then(|step| step_of(&live.parts[step], folder)) {
+        Some(step) => Now::working(step.tool.running().into(), step.target),
+        None => Now::working("Thinking".into(), SharedString::default()),
+    }
 }
 
 fn reason_for(live: &Live, step: usize) -> Option<SharedString> {
@@ -1047,8 +1064,8 @@ mod tests {
     mod steps {
         use kratos_api_client::Followed;
         use kratos_protocol::{
-            AgentItem, ApprovalId, CappedText, FileChange, FileChangeKind, ItemStatus, LiveUpdate,
-            ThreadEventBody, TurnId, TurnOutcome,
+            ActiveHook, AgentItem, ApprovalId, CappedText, FileChange, FileChangeKind, HookId,
+            HookState, ItemStatus, LiveUpdate, ReplySoFar, ThreadEventBody, TurnId, TurnOutcome,
         };
 
         use super::*;
@@ -1206,6 +1223,114 @@ mod tests {
                 rows(&turn),
                 ["Ran python -m unittest", "Edited src/convert.py"]
             );
+        }
+
+        const STOP_HOOK: &str = "Running your stop hook…";
+        const LINT: &str = "Running your lint…";
+
+        fn hook_of(turn: &str, id: &str, state: HookState) -> Followed {
+            Followed::Live(LiveUpdate::Hook {
+                turn_id: TurnId::new(turn.into()),
+                hook_id: HookId::new(id.into()),
+                state,
+            })
+        }
+
+        fn hook_runs(id: &str, label: &str) -> Followed {
+            let label = label.into();
+            hook_of("turn", id, HookState::Running { label })
+        }
+
+        fn hook_ends(id: &str) -> Followed {
+            hook_of("turn", id, HookState::Finished)
+        }
+
+        fn replies(text: &str) -> Followed {
+            Followed::Live(LiveUpdate::ReplyDelta {
+                turn_id: turn_id(),
+                item_id: "m1".into(),
+                delta: text.into(),
+            })
+        }
+
+        fn missed(hooks: Vec<ActiveHook>) -> Followed {
+            Followed::Live(LiveUpdate::Snapshot {
+                turn_id: turn_id(),
+                replies: vec![ReplySoFar {
+                    item_id: "m1".into(),
+                    text: "Done.".into(),
+                }],
+                hooks,
+            })
+        }
+
+        #[test]
+        fn a_running_hook_is_work_until_it_or_the_turn_ends() {
+            for ends in [hook_ends("h1"), ended()] {
+                let mut turn = after(vec![replies("Done."), hook_runs("h1", STOP_HOOK)]);
+                let step = turn.live_step(folder()).expect("the hook runs");
+                assert_eq!((step.words.as_ref(), step.pace), (STOP_HOOK, Pace::Working));
+                assert!(turn.live.apply(ends));
+                assert_eq!(line(&turn), "");
+            }
+        }
+
+        #[test]
+        fn hooks_side_by_side_stay_shown_until_the_last_one_ends() {
+            let mut turn = after(vec![
+                started(run("c1", ItemStatus::InProgress)),
+                hook_runs("h1", STOP_HOOK),
+                hook_runs("h2", LINT),
+            ]);
+            assert_eq!(line(&turn), LINT);
+            turn.live.apply(hook_ends("h2"));
+            assert_eq!(line(&turn), STOP_HOOK);
+            assert!(!turn.live.apply(hook_ends("h2")), "it ended already");
+            turn.live.apply(hook_ends("h1"));
+            assert_eq!(line(&turn), "Running python -m unittest");
+        }
+
+        #[test]
+        fn new_words_and_a_reconnect_drop_hooks_that_are_over() {
+            let hooks = || vec![hook_runs("h1", STOP_HOOK), hook_runs("h2", LINT)];
+            let mut turn = after(hooks());
+            turn.live.apply(replies("One more thing"));
+            assert_eq!(line(&turn), "");
+
+            let mut turn = after(hooks());
+            turn.live.apply(missed(vec![ActiveHook {
+                hook_id: HookId::new("h1".into()),
+                label: STOP_HOOK.into(),
+            }]));
+            assert_eq!(line(&turn), STOP_HOOK);
+            turn.live.apply(missed(Vec::new()));
+            assert_eq!(line(&turn), "");
+        }
+
+        #[test]
+        fn a_hook_of_another_turn_is_not_shown() {
+            let mut turn = Turn::live();
+            turn.live.turn = Some(turn_id());
+            let label = STOP_HOOK.into();
+            let late = hook_of("before", "h1", HookState::Running { label });
+            assert!(!turn.live.apply(late));
+            assert_eq!(line(&turn), "Thinking");
+        }
+
+        #[test]
+        fn a_stop_shows_at_once_and_a_failed_one_gives_the_line_back() {
+            let mut turn = after(vec![hook_runs("h1", STOP_HOOK)]);
+            turn.stop();
+            let step = turn.live_step(folder()).expect("it is still stopping");
+            assert_eq!(
+                (step.words.as_ref(), step.pace),
+                ("Stopping…", Pace::Stopping)
+            );
+            assert!(turn.could_not_stop());
+            assert_eq!(line(&turn), STOP_HOOK);
+            turn.stop();
+            turn.live.apply(ended());
+            assert_eq!(turn.live_step(folder()), None);
         }
 
         fn because(item: AgentItem, reason: &str) -> Followed {
