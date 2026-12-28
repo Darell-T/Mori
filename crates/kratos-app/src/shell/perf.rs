@@ -15,6 +15,7 @@ use super::{
 use crate::{
     agent::Turn,
     compacted::ContextSize,
+    lift::in_tests::keep_pictures,
     live::{End, Part, StepState, sample_event},
     motion,
     perf::{Counted, Counts, work_done_by},
@@ -94,7 +95,7 @@ fn within(counts: &Counts, counted: Counted, baseline: std::ops::RangeInclusive<
 }
 
 #[gpui::test]
-fn a_live_line_tick_draws_the_whole_window(cx: &mut TestAppContext) {
+fn a_live_line_tick_draws_no_shell_and_no_transcript(cx: &mut TestAppContext) {
     let (shell, cx) = open_threads(cx, [30]);
     start_turn(&shell, 0, cx);
     shell.update(cx, |shell, cx| {
@@ -103,12 +104,16 @@ fn a_live_line_tick_draws_the_whole_window(cx: &mut TestAppContext) {
     });
     settle(cx);
     assert!(cx.debug_bounds("live-line").is_some());
+    let _kept = keep_pictures();
+    settle(cx);
     let tick = work_done_by(|| {
         cx.executor().advance_clock(motion::EACH_BEAT);
         cx.run_until_parked();
     });
     tick.report("one live-line animation tick");
-    within(&tick, Counted::ShellRender, 0..=1);
+    assert!(tick.of(Counted::LiveLineRender) > 0);
+    assert_eq!(tick.of(Counted::ShellRender), 0);
+    assert_eq!(tick.of(Counted::TranscriptRender), 0);
 }
 
 #[gpui::test]
@@ -122,7 +127,8 @@ fn a_scroll_frame_reads_its_markdown_again(cx: &mut TestAppContext) {
     motion::advance(Duration::from_millis(8));
     let frame = work_done_by(|| next_frame(cx));
     frame.report("one scroll frame of a 200-entry chat, no new text");
-    within(&frame, Counted::ShellRender, 1..=1);
+    assert_eq!(frame.of(Counted::ShellRender), 0);
+    within(&frame, Counted::TranscriptRender, 1..=1);
 }
 
 fn followed_off_screen(

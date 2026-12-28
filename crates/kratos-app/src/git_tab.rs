@@ -43,6 +43,7 @@ pub(crate) struct GitTab {
     scroll: Glide,
     size: Size,
     watching: Watch,
+    edition: usize,
 }
 
 struct ProjectChanges {
@@ -242,6 +243,7 @@ impl GitTab {
             scroll: Glide::new(),
             size: Size { width: 0. },
             watching: Watch::default(),
+            edition: 0,
         }
     }
 
@@ -257,6 +259,7 @@ impl GitTab {
             .unwrap_or_else(|| Unfinished::new(window, cx));
         let arriving = ProjectChanges::unread(folder, unfinished);
         let left = std::mem::replace(&mut self.project, arriving);
+        self.edition += 1;
         let mut unfinished = left.unfinished;
         if matches!(unfinished.commit.activity, Activity::Done(_)) {
             unfinished.commit.activity = Activity::Idle;
@@ -300,6 +303,10 @@ impl GitTab {
             self.size = size;
             cx.notify();
         }
+    }
+
+    pub(crate) fn edition(&self) -> usize {
+        self.edition
     }
 
     pub(crate) fn count(&self) -> Option<usize> {
@@ -396,6 +403,7 @@ impl GitTab {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 self.project.read = Reading::Failed(why(&error).into());
+                self.edition += 1;
                 cx.notify();
                 return;
             }
@@ -408,6 +416,7 @@ impl GitTab {
             files.any(|file| file.path == *path)
         });
         self.project.read = Reading::Read(snapshot);
+        self.edition += 1;
         self.keep_open_change();
         let open = self.project.open.as_ref().map(|open| &*open.diff.path);
         self.project.unfinished.forget_blank_comments(open, cx);
@@ -557,6 +566,7 @@ impl GitTab {
         if scope != self.scope {
             self.scope = scope;
             self.project.read = Reading::Loading;
+            self.edition += 1;
             self.refresh(cx);
             cx.notify();
         }

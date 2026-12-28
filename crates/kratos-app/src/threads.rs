@@ -1718,8 +1718,12 @@ mod tests {
     }
 
     fn said(text: &str) -> Followed {
+        said_in("turn", text)
+    }
+
+    fn said_in(turn: &str, text: &str) -> Followed {
         event(ThreadEventBody::ItemCompleted {
-            turn_id: TurnId::new("turn".into()),
+            turn_id: TurnId::new(turn.into()),
             item: AgentItem::Message {
                 id: format!("i-{text}"),
                 text: text.into(),
@@ -1841,7 +1845,7 @@ mod tests {
                 origin: TurnOrigin::Messages,
             }),
             accepted("second", "turn-2"),
-            said("two"),
+            said_in("turn-2", "two"),
         ] {
             thread.follow(followed);
         }

@@ -1,10 +1,14 @@
-use std::time::Duration;
+use std::{
+    fmt::Display,
+    time::{Duration, Instant},
+};
 
 use super::*;
 use crate::{
     compacted::{LineAt, compacted_line},
     file_icon::FileIcon,
     helper_line::talk_line,
+    lift::lift_across,
     markdown::without_backticks,
     trouble::trouble_pill,
     viewer::Pictures,
@@ -117,6 +121,7 @@ pub(super) fn part(
     #[cfg(test)]
     crate::perf::count(crate::perf::Counted::TurnPart);
     match shown {
+        Shown::Thinking { done: false, .. } => thinking_since(turn.live.started),
         Shown::Thinking { seconds, .. } => thought(seconds).into_any_element(),
         Shown::Answered { summary, answer } => answered(summary, answer),
         Shown::Decided {
@@ -280,7 +285,15 @@ fn step_name(target: SharedString) -> Div {
         .child(target)
 }
 
-fn thought(seconds: u32) -> impl IntoElement {
+fn thinking_since(started: Instant) -> AnyElement {
+    let draw = move |_: &mut Window, _: &mut App| {
+        let seconds = started.elapsed().as_secs().max(1);
+        thought(seconds).into_any_element()
+    };
+    lift_across(px(ROW_HEIGHT), draw).into_any_element()
+}
+
+fn thought(seconds: impl Display) -> impl IntoElement {
     status_row(Icon::THOUGHT.render(ICON_SIDE, theme::text_muted()))
         .text_color(theme::text_muted())
         .child(format!("Thought for {seconds}s"))

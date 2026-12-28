@@ -95,7 +95,7 @@ pub(super) fn open_threads(
 ) -> (Entity<Shell>, &mut VisualTestContext) {
     cx.update(gpui_base::init);
     cx.update(crate::keys::bind);
-    let (shell, cx) = cx.add_window_view(shell);
+    let (shell, cx) = super::root::open_shell(cx, shell);
     cx.simulate_resize(size(px(1440.), px(900.)));
     shell.update(cx, |shell, _| {
         for messages in lengths {

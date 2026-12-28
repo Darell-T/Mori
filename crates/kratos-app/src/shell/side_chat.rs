@@ -391,7 +391,7 @@ impl Shell {
             &scope,
             &Self::jumps_in(id, cx),
             0.,
-            (None, composer),
+            (None, Some(composer)),
         )
         .into_any_element()
     }

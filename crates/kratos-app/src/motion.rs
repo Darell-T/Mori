@@ -11,11 +11,11 @@ use std::{
 use gpui::{
     Animation, AnimationElement, AnimationExt as _, App, DispatchPhase, Div, ElementId, EntityId,
     Global, HitboxBehavior, IntoElement, ParentElement, Pixels, ScrollHandle, ScrollWheelEvent,
-    Styled, Window, canvas, div, ease_in_out, ease_out_quint, point, px,
+    Styled, Window, WindowVisibility, canvas, div, ease_in_out, ease_out_quint, point, px,
 };
 
 use nested::Nested;
-pub(crate) use nested::{passes_scroll_on, scrolls_inside};
+pub(crate) use nested::{Held, passes_scroll_on, scrolls_inside};
 
 pub(crate) fn frame(window: &mut Window) -> f32 {
     window.request_animation_frame();
@@ -24,12 +24,36 @@ pub(crate) fn frame(window: &mut Window) -> f32 {
 
 pub(crate) const EACH_BEAT: Duration = Duration::from_millis(33);
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Pace {
+    #[default]
+    Beating,
+    Paused,
+}
+
 #[derive(Default)]
 struct Beat {
     waiting: Vec<EntityId>,
+    pace: Pace,
 }
 
 impl Global for Beat {}
+
+fn draw_what_waits(cx: &mut App) {
+    for view in take(&mut cx.default_global::<Beat>().waiting) {
+        cx.notify(view);
+    }
+}
+
+pub(crate) fn follow_visibility(visibility: WindowVisibility, cx: &mut App) {
+    cx.default_global::<Beat>().pace = match visibility {
+        WindowVisibility::Visible => Pace::Beating,
+        WindowVisibility::Hidden => Pace::Paused,
+    };
+    if visibility == WindowVisibility::Visible {
+        draw_what_waits(cx);
+    }
+}
 
 pub(crate) fn beat(window: &Window, cx: &mut App) -> f32 {
     if cx.reduce_motion() {
@@ -45,8 +69,8 @@ pub(crate) fn beat(window: &Window, cx: &mut App) -> f32 {
         cx.spawn(async move |cx| {
             cx.background_executor().timer(EACH_BEAT).await;
             cx.update(|cx| {
-                for view in take(&mut cx.default_global::<Beat>().waiting) {
-                    cx.notify(view);
+                if cx.default_global::<Beat>().pace == Pace::Beating {
+                    draw_what_waits(cx);
                 }
             });
         })
@@ -191,6 +215,33 @@ impl Presence {
         }
         let eased = ease_in_out(ratio);
         if self.visible { eased } else { 1. - eased }
+    }
+}
+
+pub(crate) struct Arrival<S> {
+    screen: S,
+    since: Instant,
+}
+
+impl<S: PartialEq> Arrival<S> {
+    pub(crate) fn of(screen: S) -> Self {
+        Self {
+            screen,
+            since: instant(),
+        }
+    }
+
+    pub(crate) fn progress(&mut self, screen: S, window: &Window, cx: &App) -> f32 {
+        if self.screen != screen {
+            *self = Self::of(screen);
+        }
+        let elapsed = instant().duration_since(self.since).as_secs_f32();
+        let ratio = (elapsed / SCREEN_ENTER_DURATION.as_secs_f32()).min(1.);
+        if ratio >= 1. || cx.reduce_motion() {
+            return 1.;
+        }
+        window.request_animation_frame();
+        ease_out_quint()(ratio)
     }
 }
 
@@ -352,7 +403,7 @@ impl Glide {
         canvas(
             move |bounds, window, _| {
                 resized.keep_end_in_view(bounds.size.height);
-                resized.forget_boxes();
+                resized.forget_boxes_in(window.current_view());
                 window.insert_hitbox(bounds, HitboxBehavior::Normal)
             },
             move |_, hitbox, window, _| {

@@ -283,13 +283,20 @@ mod tests {
         assert!(cx.debug_bounds("approve-plan").is_none());
     }
 
-    fn ended(outcome: TurnOutcome) -> ThreadEventBody {
-        ThreadEventBody::TurnCompleted {
-            turn_id: turn_id(),
-            outcome,
-            changes: TurnChanges::default(),
-            context: None,
-        }
+    fn built(turn: &str, outcome: TurnOutcome) -> Vec<ThreadEventBody> {
+        let turn_id = TurnId::new(turn.into());
+        vec![
+            ThreadEventBody::TurnStarted {
+                turn_id: turn_id.clone(),
+                origin: TurnOrigin::Messages,
+            },
+            ThreadEventBody::TurnCompleted {
+                turn_id,
+                outcome,
+                changes: TurnChanges::default(),
+                context: None,
+            },
+        ]
     }
 
     #[gpui::test]
@@ -298,13 +305,10 @@ mod tests {
         click("plan-link", cx);
         click("approve-plan", cx);
         let first = fake.sent_to("/api/threads/t/messages").len();
-        hear(
-            &shell,
-            vec![ended(TurnOutcome::Failed {
-                error: "windows sandbox failed".into(),
-            })],
-            cx,
-        );
+        let failed = TurnOutcome::Failed {
+            error: "windows sandbox failed".into(),
+        };
+        hear(&shell, built("first-build", failed), cx);
         assert_eq!(work(&shell, cx), Some(PlanWork::BuildFailed));
 
         click("build-again", cx);
@@ -313,7 +317,7 @@ mod tests {
         assert_eq!(sent.len(), first + 1);
         assert!(sent.concat().contains(plan::BUILD));
 
-        hear(&shell, vec![ended(TurnOutcome::Completed)], cx);
+        hear(&shell, built("second-build", TurnOutcome::Completed), cx);
         assert_eq!(work(&shell, cx), Some(PlanWork::Started));
     }
 

@@ -61,7 +61,7 @@ pub(crate) fn thread(
     scope: &Scope,
     jumps: &Jumps,
     left_of_chat: f32,
-    (find_bar, composer): (Option<AnyElement>, AnyElement),
+    (find_bar, composer): (Option<AnyElement>, Option<AnyElement>),
 ) -> impl IntoElement {
     #[cfg(test)]
     crate::perf::count(crate::perf::Counted::TranscriptRender);
@@ -168,7 +168,7 @@ pub(crate) fn thread(
         .flex_col()
         .children(find_bar.map(above_chat))
         .child(transcript_view)
-        .child(transcript.holding(composer_place(composer)))
+        .children(composer.map(|composer| transcript.holding(composer_place(composer))))
 }
 
 fn proof_under(
