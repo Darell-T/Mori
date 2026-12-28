@@ -88,7 +88,7 @@ mod tests {
     use crate::{
         agent::Status,
         engine::{Started, fake::FakeEngine},
-        live::sample_event,
+        live::{End, sample_event},
         threads::ProjectPlace,
     };
 
@@ -274,6 +274,38 @@ mod tests {
         settle(cx);
         assert_eq!(status(&shell, cx), Status::Stopped);
         assert_eq!(doing(&shell, cx), None);
+    }
+
+    #[gpui::test]
+    fn the_end_of_a_stopped_turn_leaves_the_message_sent_after_it_working(cx: &mut TestAppContext) {
+        let (shell, _engine, cx) = works_and_runs_a_hook(cx);
+        shell.update(cx, |shell, cx| {
+            shell.stop_turn(0, cx);
+            shell.send_to_thread(0, "Do this instead".into(), Vec::new(), cx);
+        });
+        settle(cx);
+        hear(&shell, was_interrupted().split_off(2), cx);
+        assert_eq!(status(&shell, cx), Status::Working);
+        assert_eq!(doing(&shell, cx).as_deref(), Some("Thinking"));
+
+        let turn_id = TurnId::new("next".into());
+        let origin = TurnOrigin::Messages;
+        hear(
+            &shell,
+            vec![ThreadEventBody::TurnStarted {
+                turn_id: turn_id.clone(),
+                origin,
+            }],
+            cx,
+        );
+        let turns: Vec<_> = shell.read_with(cx, |shell, _| {
+            let turns = shell.thread(0).expect("the chat").turns();
+            turns
+                .map(|turn| (turn.live.turn.clone(), turn.live.end.clone()))
+                .collect()
+        });
+        let stopped = (Some(TurnId::new("turn".into())), Some(End::Stopped));
+        assert_eq!(turns, [stopped, (Some(turn_id), None)]);
     }
 
     #[gpui::test]

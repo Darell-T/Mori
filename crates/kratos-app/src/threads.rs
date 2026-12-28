@@ -769,9 +769,21 @@ impl Thread {
             &followed,
             Followed::Event(event) if matches!(event.event, ThreadEventBody::QuestionAsked { .. })
         );
-        let changed = self.running_live().is_some_and(|live| live.apply(followed));
+        let changed = self.apply_to_its_turn(followed);
         if asks {
             self.keep_question_behind_draft();
+        }
+        changed
+    }
+
+    fn apply_to_its_turn(&mut self, followed: Followed) -> bool {
+        let owner = live::turn_of(&followed).and_then(|id| self.turn_with_id(id));
+        let Some((entry, turn)) = owner else {
+            return self.running_live().is_some_and(|live| live.apply(followed));
+        };
+        let changed = turn.live.apply(followed);
+        if changed {
+            self.nearby.changed_from(entry);
         }
         changed
     }
