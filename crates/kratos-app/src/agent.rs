@@ -1303,7 +1303,11 @@ mod tests {
                 label: STOP_HOOK.into(),
             }]));
             assert_eq!(line(&turn), STOP_HOOK);
-            turn.live.apply(missed(Vec::new()));
+            turn.live.apply(Followed::Live(LiveUpdate::Snapshot {
+                turn_id: turn_id(),
+                replies: Vec::new(),
+                hooks: Vec::new(),
+            }));
             assert_eq!(line(&turn), "");
         }
 

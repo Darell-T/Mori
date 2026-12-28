@@ -233,6 +233,28 @@ pub(crate) fn context_used(followed: &Followed) -> Option<ContextSize> {
     ContextSize::of(usage)
 }
 
+pub(crate) fn turn_of(followed: &Followed) -> Option<&TurnId> {
+    match followed {
+        Followed::Live(
+            LiveUpdate::ReplyDelta { turn_id, .. }
+            | LiveUpdate::Snapshot { turn_id, .. }
+            | LiveUpdate::ItemStarted { turn_id, .. }
+            | LiveUpdate::Thinking { turn_id, .. }
+            | LiveUpdate::OutputDelta { turn_id, .. }
+            | LiveUpdate::Todos { turn_id, .. }
+            | LiveUpdate::Compacting { turn_id }
+            | LiveUpdate::Hook { turn_id, .. },
+        ) => Some(turn_id),
+        Followed::Event(event) => match &event.event {
+            ThreadEventBody::ItemCompleted { turn_id, .. }
+            | ThreadEventBody::TurnCompleted { turn_id, .. }
+            | ThreadEventBody::ProviderError { turn_id, .. } => Some(turn_id),
+            _ => None,
+        },
+        Followed::Live(_) => None,
+    }
+}
+
 pub(crate) fn edited_file(followed: &Followed) -> Option<&str> {
     let Followed::Event(event) = followed else {
         return None;

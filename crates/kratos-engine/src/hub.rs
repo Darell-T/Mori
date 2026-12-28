@@ -290,10 +290,6 @@ impl RunningTurn {
             hooks: Vec::new(),
         }
     }
-
-    fn has_nothing_to_show(&self) -> bool {
-        self.replies.is_empty() && self.hooks.is_empty()
-    }
 }
 
 impl Channels {
@@ -476,9 +472,6 @@ impl LiveState {
             && running.turn_id == *turn_id
         {
             running.hooks.retain(|hook| hook.hook_id != *hook_id);
-            if running.has_nothing_to_show() {
-                self.running = None;
-            }
         }
     }
 
@@ -710,26 +703,38 @@ mod tests {
         let running = |label: &str| HookState::Running {
             label: label.into(),
         };
-        let shown = || match hub.watch_live(&thread_id).0 {
-            Some(LiveUpdate::Snapshot { hooks, .. }) => {
-                hooks.into_iter().map(|hook| hook.label).collect()
+        let shown = || -> Option<Vec<String>> {
+            match hub.watch_live(&thread_id).0 {
+                Some(LiveUpdate::Snapshot { hooks, .. }) => {
+                    Some(hooks.into_iter().map(|hook| hook.label).collect())
+                }
+                _ => None,
             }
-            _ => Vec::new(),
         };
+        let labels = |labels: &[&str]| Some(labels.iter().map(ToString::to_string).collect());
 
         hub.publish(&thread_id, hook("a", running("Lint")));
         hub.publish(&thread_id, hook("b", running("Test")));
-        assert_eq!(shown(), ["Lint", "Test"]);
+        assert_eq!(shown(), labels(&["Lint", "Test"]));
 
         hub.publish(&thread_id, hook("a", HookState::Finished));
-        assert_eq!(shown(), ["Test"]);
+        assert_eq!(shown(), labels(&["Test"]));
 
         hub.publish(&thread_id, hook("b", HookState::Finished));
-        assert_eq!(shown(), Vec::<String>::new());
+        assert_eq!(
+            shown(),
+            labels(&[]),
+            "a late follower is told that no hook runs any more"
+        );
+
+        hub.append(thread_id.clone(), interrupted("t1"))
+            .await
+            .unwrap();
+        assert_eq!(shown(), None);
         assert_eq!(
             hub.channels.lock().len(),
             0,
-            "a turn with nothing left to show keeps no channel"
+            "an ended turn keeps no channel"
         );
     }
 
@@ -737,11 +742,10 @@ mod tests {
     async fn the_end_of_a_turn_clears_a_hook_that_never_reported_its_end() {
         let home = tempfile::tempdir().unwrap();
         let (hub, thread_id) = hub_with_a_thread(home.path());
-        let turn_id = TurnId::new("t1".into());
         hub.publish(
             &thread_id,
             LiveUpdate::Hook {
-                turn_id: turn_id.clone(),
+                turn_id: TurnId::new("t1".into()),
                 hook_id: HookId::new("lost".into()),
                 state: HookState::Running {
                     label: "Lint".into(),
@@ -750,19 +754,20 @@ mod tests {
         );
         assert!(hub.watch_live(&thread_id).0.is_some());
 
-        hub.append(
-            thread_id.clone(),
-            ThreadEventBody::TurnCompleted {
-                turn_id,
-                outcome: kratos_protocol::TurnOutcome::Interrupted,
-                changes: kratos_protocol::TurnChanges::default(),
-                context: None,
-            },
-        )
-        .await
-        .unwrap();
+        hub.append(thread_id.clone(), interrupted("t1"))
+            .await
+            .unwrap();
 
         assert!(hub.watch_live(&thread_id).0.is_none());
+    }
+
+    fn interrupted(turn_id: &str) -> ThreadEventBody {
+        ThreadEventBody::TurnCompleted {
+            turn_id: TurnId::new(turn_id.into()),
+            outcome: kratos_protocol::TurnOutcome::Interrupted,
+            changes: kratos_protocol::TurnChanges::default(),
+            context: None,
+        }
     }
 
     async fn poll_once<F: Future + Unpin>(future: &mut F) -> Poll<F::Output> {
