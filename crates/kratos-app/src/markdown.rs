@@ -1,4 +1,4 @@
-use std::ops::Range;
+use std::{iter::Peekable, ops::Range, rc::Rc};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -7,7 +7,9 @@ use gpui::{
     StatefulInteractiveElement, StrikethroughStyle, Styled, StyledText, TextLayout, TextRun,
     UnderlineStyle, canvas, div, font, point, px, size,
 };
-use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{
+    CodeBlockKind, Event, HeadingLevel, OffsetIter, Options, Parser, Tag, TagEnd,
+};
 
 use crate::{
     agent::{Act, OnAct},
@@ -16,16 +18,17 @@ use crate::{
     code::{self, CodeStyle},
     file_icon::FileIcon,
     file_link::{FileLink, ProjectFileLinks},
-    language::{Carry, Language},
     selection::{TextId, TextSelection},
     theme,
     ui::hint,
 };
 
+mod kept;
 mod links;
 mod passages;
 mod typed;
-use links::with_file_links;
+use kept::Words;
+pub(crate) use kept::{Doc, Kept};
 pub(crate) use passages::{Passage, replied, typed_words};
 
 pub(crate) const TEXT_SIZE: f32 = 14.5;
@@ -44,6 +47,28 @@ pub(crate) struct Scope<'a> {
     pub(crate) files: &'a ProjectFileLinks,
     pub(crate) thread: ThreadRules<'a>,
     pub(crate) selection: Option<&'a TextSelection>,
+    pub(crate) kept: &'a Kept,
+}
+
+struct Page<'a> {
+    doc: &'a Doc,
+    at: (usize, usize),
+    scope: &'a Scope<'a>,
+}
+
+impl Page<'_> {
+    fn text_id(&self, block: usize) -> TextId {
+        TextId {
+            entry: self.at.0,
+            part: self.at.1,
+            block,
+            line: 0,
+        }
+    }
+
+    fn words(&self, id: TextId, inline: &Inline) -> Rc<Words> {
+        self.doc.words(id, inline, self.scope.files)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,29 +145,69 @@ fn plain<'a>(event: &'a Event) -> &'a str {
 fn parse(text: &str) -> Vec<Block> {
     #[cfg(test)]
     crate::perf::count(crate::perf::Counted::MarkdownParse);
-    let mut events =
-        Parser::new_ext(text, Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES).peekable();
-    blocks(&mut events, None)
+    blocks(&mut Events::of(text), None)
 }
 
-type Events<'a> = std::iter::Peekable<Parser<'a>>;
+struct Events<'a> {
+    left: Peekable<OffsetIter<'a>>,
+    defines_links: bool,
+}
+
+impl<'a> Events<'a> {
+    fn of(text: &'a str) -> Self {
+        let options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES;
+        let parser = Parser::new_ext(text, options);
+        let defines_links = parser.reference_definitions().iter().next().is_some();
+        Self {
+            defines_links,
+            left: parser.into_offset_iter().peekable(),
+        }
+    }
+
+    fn peek(&mut self) -> Option<&Event<'a>> {
+        self.left.peek().map(|(event, _)| event)
+    }
+
+    fn start(&mut self) -> Option<usize> {
+        self.left.peek().map(|(_, range)| range.start)
+    }
+
+    fn next_if(&mut self, wanted: impl FnOnce(&Event) -> bool) -> Option<Event<'a>> {
+        self.left
+            .next_if(|(event, _)| wanted(event))
+            .map(|(event, _)| event)
+    }
+}
+
+impl<'a> Iterator for Events<'a> {
+    type Item = Event<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.left.next().map(|(event, _)| event)
+    }
+}
 
 fn blocks(events: &mut Events, until: Option<TagEnd>) -> Vec<Block> {
     let mut found = Vec::new();
-    loop {
-        if events.peek().is_some_and(is_inline) {
-            found.push(Block::Paragraph(inline(events, None)));
-            continue;
+    while let Some(event) = events.peek() {
+        if matches!(event, Event::End(end) if Some(*end) == until) {
+            events.next();
+            break;
         }
-        match events.next() {
-            None => break,
-            Some(Event::End(end)) if Some(end) == until => break,
-            Some(Event::Start(tag)) => found.extend(block(events, tag)),
-            Some(Event::Rule) => found.push(Block::Rule),
-            Some(_) => {}
-        }
+        found.extend(next_block(events));
     }
     found
+}
+
+fn next_block(events: &mut Events) -> Option<Block> {
+    if events.peek().is_some_and(is_inline) {
+        return Some(Block::Paragraph(inline(events, None)));
+    }
+    match events.next()? {
+        Event::Start(tag) => block(events, tag),
+        Event::Rule => Some(Block::Rule),
+        _ => None,
+    }
 }
 
 fn block(events: &mut Events, tag: Tag) -> Option<Block> {
@@ -264,8 +329,9 @@ pub(crate) fn without_backticks(text: &str) -> SharedString {
 }
 
 pub(crate) fn render(text: &str, at: (usize, usize), scope: &Scope) -> Div {
-    let mut counter = 0;
-    column(&parse(text), at, &mut counter, scope)
+    let doc = scope.kept.reply(at, text);
+    let blocks = (0..doc.len()).map(|index| doc.draw(index, at, scope));
+    div().flex().flex_col().gap(px(10.)).children(blocks)
 }
 
 pub(crate) fn as_typed(
@@ -274,25 +340,24 @@ pub(crate) fn as_typed(
     at: (usize, usize),
     scope: &Scope,
 ) -> AnyElement {
-    let blocks = typed::blocks(&text);
-    let id_of = |block| TextId {
-        entry: at.0,
-        part: at.1,
-        block,
-        line: 0,
+    let doc = scope.kept.typed(at, &text);
+    let page = Page {
+        doc: &doc,
+        at,
+        scope,
     };
-    if !blocks.iter().any(Block::has_code) {
-        return selectable(text, id_of(0), scope).into_any_element();
+    if !doc.blocks().any(Block::has_code) {
+        return selectable(text, page.text_id(0), scope).into_any_element();
     }
-    let shown = blocks.iter().enumerate().map(|(index, block)| {
+    let shown = doc.blocks().enumerate().map(|(index, block)| {
         let id = format!("typed-{}-{}-{index}", at.0, at.1);
-        let place = (id_of(index + 1), id);
+        let place = (page.text_id(index + 1), id);
         match block {
             Block::Paragraph(inline) => {
-                paragraph(inline, place, text_size, FontWeight::NORMAL, scope)
+                paragraph(inline, place, text_size, FontWeight::NORMAL, &page)
             }
             Block::Code { language, text } => {
-                theme::on_card(|| code(language, text, place, scope).into_any_element())
+                theme::on_card(|| code(language, text, place, &page).into_any_element())
             }
             _ => div().into_any_element(),
         }
@@ -318,37 +383,28 @@ pub(crate) fn selectable(text: SharedString, id: TextId, scope: &Scope) -> Div {
         .child(styled)
 }
 
-fn column(blocks: &[Block], at: (usize, usize), counter: &mut usize, scope: &Scope) -> Div {
+fn column(blocks: &[Block], counter: &mut usize, page: &Page) -> Div {
     div().flex().flex_col().gap(px(10.)).children(
         blocks
             .iter()
-            .map(|block| block_element(block, at, counter, scope)),
+            .map(|block| block_element(block, counter, page)),
     )
 }
 
-fn block_element(
-    block: &Block,
-    at: (usize, usize),
-    counter: &mut usize,
-    scope: &Scope,
-) -> AnyElement {
+fn block_element(block: &Block, counter: &mut usize, page: &Page) -> AnyElement {
+    let scope = page.scope;
     *counter += 1;
     #[cfg(test)]
     crate::perf::count(crate::perf::Counted::MarkdownBlock);
-    let id = format!("md-{}-{}-{}", at.0, at.1, counter);
-    let text_id = TextId {
-        entry: at.0,
-        part: at.1,
-        block: *counter,
-        line: 0,
-    };
+    let id = format!("md-{}-{}-{}", page.at.0, page.at.1, counter);
+    let text_id = page.text_id(*counter);
     match block {
         Block::Paragraph(inline) => paragraph(
             inline,
             (text_id, id),
             scope.text_size,
             FontWeight::NORMAL,
-            scope,
+            page,
         ),
         Block::Heading(level, inline) => {
             let bump = [(HeadingLevel::H1, 3.5), (HeadingLevel::H2, 2.)]
@@ -362,22 +418,22 @@ fn block_element(
                     (text_id, id),
                     scope.text_size + bump,
                     FontWeight::SEMIBOLD,
-                    scope,
+                    page,
                 ))
                 .into_any_element()
         }
         Block::Code { language, text } => {
-            theme::on_card(|| code(language, text, (text_id, id), scope).into_any_element())
+            theme::on_card(|| code(language, text, (text_id, id), page).into_any_element())
         }
-        Block::List { start, items } => list_element(*start, items, at, counter, scope),
+        Block::List { start, items } => list_element(*start, items, counter, page),
         Block::Quote(inner) => div()
             .pl(px(12.))
             .border_l_2()
             .border_color(theme::ink(0.15))
             .text_color(theme::text_soft())
-            .child(column(inner, at, counter, scope))
+            .child(column(inner, counter, page))
             .into_any_element(),
-        Block::Table(rows) => table_element(rows, (text_id, &id), scope),
+        Block::Table(rows) => table_element(rows, (text_id, &id), page),
         Block::Rule => div()
             .h(px(1.))
             .my(px(4.))
@@ -389,10 +445,10 @@ fn block_element(
 fn list_element(
     start: Option<u64>,
     items: &[Vec<Block>],
-    at: (usize, usize),
     counter: &mut usize,
-    scope: &Scope,
+    page: &Page,
 ) -> AnyElement {
+    let text_size = page.scope.text_size;
     div()
         .flex()
         .flex_col()
@@ -412,22 +468,17 @@ fn list_element(
                         .flex()
                         .justify_end()
                         .pr(px(4.))
-                        .text_size(px(scope.text_size))
-                        .line_height(px(scope.text_size * LINE_HEIGHT / TEXT_SIZE))
+                        .text_size(px(text_size))
+                        .line_height(px(text_size * LINE_HEIGHT / TEXT_SIZE))
                         .text_color(theme::text_muted())
                         .child(marker),
                 )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(column(item, at, counter, scope)),
-                )
+                .child(div().flex_1().min_w_0().child(column(item, counter, page)))
         }))
         .into_any_element()
 }
 
-fn table_element(rows: &[Vec<Inline>], (text_id, id): (TextId, &str), scope: &Scope) -> AnyElement {
+fn table_element(rows: &[Vec<Inline>], (text_id, id): (TextId, &str), page: &Page) -> AnyElement {
     let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
     let mut cells = 0..;
     div()
@@ -464,13 +515,13 @@ fn table_element(rows: &[Vec<Inline>], (text_id, id): (TextId, &str), scope: &Sc
                                         },
                                         format!("{id}-{at}-{column}"),
                                     ),
-                                    scope.text_size - 1.,
+                                    page.scope.text_size - 1.,
                                     if head {
                                         FontWeight::MEDIUM
                                     } else {
                                         FontWeight::NORMAL
                                     },
-                                    scope,
+                                    page,
                                 ))
                         }))
                 })),
@@ -483,12 +534,13 @@ fn paragraph(
     (text_id, id): (TextId, String),
     text_size: f32,
     weight: FontWeight,
-    scope: &Scope,
+    page: &Page,
 ) -> AnyElement {
-    let inline = with_file_links(inline, scope.files);
+    let scope = page.scope;
+    let words = page.words(text_id, inline);
     let base = font(theme::UI_FONT);
-    let styled =
-        StyledText::new(inline.text.clone()).with_runs(runs(&inline, &base, weight, scope.code));
+    let runs = runs(words.text.len(), &words.marks, (&base, weight), scope.code);
+    let styled = StyledText::new(words.text.clone()).with_runs(runs);
     let line_height = text_size * LINE_HEIGHT / TEXT_SIZE;
     let text = div()
         .relative()
@@ -496,19 +548,15 @@ fn paragraph(
         .line_height(px(line_height))
         .text_color(theme::text())
         .children(scope.selection.map(|selection| {
-            selection.behind(text_id, inline.text.clone().into(), styled.layout().clone())
+            selection.behind(text_id, words.text.clone(), styled.layout().clone())
         }));
-    let links: Vec<(Range<usize>, Target)> = inline
-        .marks
-        .iter()
-        .filter_map(|(range, mark)| Some((range.clone(), Target::of(mark)?)))
-        .collect();
+    let links = words.links.clone();
     if links.is_empty() {
         return text.child(styled).into_any_element();
     }
     let layout = styled.layout().clone();
     let icons = file_icons(&links, layout.clone(), text_size, line_height);
-    let hand = hand_over_links(&links, layout.clone());
+    let hand = hand_over_links(links.clone(), layout.clone());
     let explained = links.clone();
     let act = scope.act.clone();
     let id = SharedString::from(id);
@@ -557,10 +605,9 @@ fn link_at<'a>(
 }
 
 fn hand_over_links(
-    links: &[(Range<usize>, Target)],
+    links: Rc<[(Range<usize>, Target)]>,
     layout: TextLayout,
 ) -> impl IntoElement + use<> {
-    let links = links.to_vec();
     canvas(
         |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
         move |_, hitbox, window, _| {
@@ -638,8 +685,13 @@ fn file_icons(
     .size_full()
 }
 
-fn runs(inline: &Inline, base: &gpui::Font, weight: FontWeight, code: InlineCode) -> Vec<TextRun> {
-    code::interval_cuts(0..inline.text.len(), &inline.marks)
+fn runs(
+    length: usize,
+    marks: &[(Range<usize>, Mark)],
+    (base, weight): (&gpui::Font, FontWeight),
+    code: InlineCode,
+) -> Vec<TextRun> {
+    code::interval_cuts(0..length, marks)
         .into_iter()
         .map(|piece| {
             let mut run = TextRun {
@@ -651,7 +703,7 @@ fn runs(inline: &Inline, base: &gpui::Font, weight: FontWeight, code: InlineCode
                 strikethrough: None,
             };
             run.font.weight = weight;
-            for mark in code::covering(&inline.marks, &piece) {
+            for mark in code::covering(marks, &piece) {
                 apply(&mut run, mark, code);
             }
             run
@@ -700,34 +752,33 @@ fn code(
     language: &str,
     text: &str,
     (text_id, id): (TextId, String),
-    scope: &Scope,
+    page: &Page,
 ) -> impl IntoElement {
-    let id = SharedString::from(id);
-    let style = scope.style.reading(Language::named(language));
-    let mut carry = Carry::Nothing;
+    let (id, scope) = (SharedString::from(id), page.scope);
+    let style = scope.style;
     let copied = scope.copied == Some(&id);
     let act = scope.act.clone();
     let copy = Act::CopyText {
         key: id.clone(),
         text: text.to_owned().into(),
     };
-    let lines = text.lines().enumerate().map(|(number, line)| {
-        let line = if line.is_empty() { " " } else { line };
-        let words = style.next_line(line, None, &mut carry);
-        let id = TextId {
-            line: number,
-            ..text_id
-        };
-        div()
-            .relative()
-            .h(px(style.line_height()))
-            .whitespace_nowrap()
-            .text_color(style.plain)
-            .children(scope.selection.map(|selection| {
-                selection.behind(id, line.to_owned().into(), words.layout().clone())
-            }))
-            .child(words)
-    });
+    let kept = page.doc.code(text_id.block, language, text);
+    let (texts, lines): (Vec<_>, Vec<_>) = kept
+        .iter()
+        .map(|line| {
+            let words = style.painted(line);
+            let drawn = (line.text.clone(), words.layout().clone());
+            let row = div()
+                .h(px(style.line_height()))
+                .whitespace_nowrap()
+                .text_color(style.plain)
+                .child(words);
+            (drawn, row)
+        })
+        .unzip();
+    let behind = scope
+        .selection
+        .map(|selection| selection.behind_lines(text_id, texts));
     div()
         .rounded(px(10.))
         .border_1()
@@ -770,24 +821,27 @@ fn code(
                 ),
         )
         .child(
-            div()
-                .id(SharedString::from(format!("{id}-body")))
-                .overflow_x_scroll()
-                .px(px(14.))
-                .py(px(10.))
-                .font_family(style.font.clone())
-                .text_size(px(style.size))
-                .line_height(px(style.line_height()))
-                .flex()
-                .flex_col()
-                .items_start()
-                .children(lines),
+            div().relative().children(behind).child(
+                div()
+                    .id(SharedString::from(format!("{id}-body")))
+                    .overflow_x_scroll()
+                    .px(px(14.))
+                    .py(px(10.))
+                    .font_family(style.font.clone())
+                    .text_size(px(style.size))
+                    .line_height(px(style.line_height()))
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .children(lines),
+            ),
         )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::language::Language;
 
     fn text(inline: &str) -> Inline {
         Inline {
@@ -835,7 +889,8 @@ mod tests {
             panic!("a paragraph");
         };
         let code_color = |code| {
-            let runs = runs(inline, &font(theme::UI_FONT), FontWeight::NORMAL, code);
+            let base = (&font(theme::UI_FONT), FontWeight::NORMAL);
+            let runs = runs(inline.text.len(), &inline.marks, base, code);
             runs[1].color
         };
         let text: Hsla = theme::text().into();

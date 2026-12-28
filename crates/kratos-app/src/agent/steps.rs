@@ -1,7 +1,7 @@
 use std::time::Duration;
 
-use super::*;
-use crate::diff;
+use super::{view::Piece, *};
+use crate::{diff, nearby::RowId};
 use gpui::{ClickEvent, Svg};
 
 const KEPT: usize = 4;
@@ -9,6 +9,10 @@ const FEWEST_FOLDED: usize = 2;
 const WORDS: f32 = 14.5;
 const BOX_TEXT: f32 = 12.5;
 const LIVE_LINES: usize = 10;
+const ROW_GAP: f32 = 6.;
+const TEXT_ROOM: f32 = 4.;
+const BLOCK_GAP: f32 = 10.;
+const GUESSED_PART: f32 = 60.;
 
 struct Line {
     calls: Vec<Call>,
@@ -180,94 +184,167 @@ fn folded_away(lines: usize, is_over: bool) -> usize {
     }
 }
 
-pub(super) fn rows(turn: &Turn, shown: Vec<Shown>, entry: usize, scope: &Scope) -> Vec<AnyElement> {
-    let is_over = matches!(turn.status(), Status::Done | Status::Stopped);
-    let laid_out = laid_out(shown);
-    let every: Vec<&Line> = laid_out
-        .iter()
-        .filter_map(|row| match row {
-            Row::Steps(lines) => Some(lines),
-            Row::Part(..) => None,
-        })
-        .flatten()
-        .collect();
-    let folded = match turn.steps {
-        StepsFold::AlwaysOpen => 0,
-        StepsFold::Folded | StepsFold::Open => folded_away(every.len(), is_over),
-    };
-    let mut fold = (folded > 0).then(|| {
-        let heading = if is_over {
-            finished_heading(turn, &every)
-        } else {
-            earlier_heading(turn, &every[..folded])
+struct Folding {
+    away: usize,
+    heading: Option<Div>,
+}
+
+impl Folding {
+    fn of(turn: &Turn, laid_out: &[Row]) -> Self {
+        let every: Vec<&Line> = laid_out
+            .iter()
+            .filter_map(|row| match row {
+                Row::Steps(lines) => Some(lines),
+                Row::Part(..) => None,
+            })
+            .flatten()
+            .collect();
+        let away = match turn.steps {
+            StepsFold::AlwaysOpen => 0,
+            StepsFold::Folded | StepsFold::Open => folded_away(every.len(), is_over(turn)),
         };
-        fold_row(heading, turn, entry, scope)
-    });
+        let heading = (away > 0).then(|| {
+            if is_over(turn) {
+                finished_heading(turn, &every)
+            } else {
+                earlier_heading(turn, &every[..away])
+            }
+        });
+        Self { away, heading }
+    }
+}
+
+fn is_over(turn: &Turn) -> bool {
+    matches!(turn.status(), Status::Done | Status::Stopped)
+}
+
+pub(super) fn rows<'a>(
+    turn: &'a Turn,
+    shown: Vec<Shown>,
+    entry: usize,
+    scope: &'a Scope<'a>,
+) -> Placed<'a> {
+    let laid_out = laid_out(shown);
+    let mut folding = Folding::of(turn, &laid_out);
     let mut before = 0;
     let mut placed = Placed::default();
     for row in laid_out {
         match row {
             Row::Part(index, shown) => placed.part(shown, index, (turn, entry, scope)),
             Row::Steps(lines) => {
-                if let Some(fold) = fold.take() {
-                    placed.on_its_own(fold);
+                if let Some(heading) = folding.heading.take() {
+                    placed.row(RowId::Fold, view::ROW_HEIGHT, move || {
+                        fold_row(heading, turn, entry, scope)
+                    });
                 }
-                let first = before;
+                let hidden = match turn.steps_are_open() {
+                    true => 0,
+                    false => folding.away.saturating_sub(before),
+                };
                 before += lines.len();
-                placed.list.extend(
-                    lines
-                        .iter()
-                        .enumerate()
-                        .filter(|(at, _)| turn.steps_are_open() || first + at >= folded)
-                        .map(|(at, line)| {
-                            let order = if is_over { at } else { 0 };
-                            appearing(step_line(line, turn, entry, scope), line, (entry, order))
-                        }),
-                );
+                placed.steps(lines, hidden, (turn, entry, scope));
             }
         }
     }
-    placed.finished()
+    placed
 }
 
 fn is_a_line(shown: &Shown) -> bool {
     matches!(shown, Shown::Talk { talk, .. } if !talk.kind.is_a_bubble())
 }
 
-#[derive(Default)]
-struct Placed {
-    rows: Vec<AnyElement>,
-    list: Vec<AnyElement>,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Last {
+    #[default]
+    Nothing,
+    Line,
+    Row,
 }
 
-impl Placed {
-    fn part(&mut self, shown: Shown, index: usize, at: (&Turn, usize, &Scope)) {
+#[derive(Default)]
+pub(super) struct Placed<'a> {
+    pub(super) pieces: Vec<Piece<'a>>,
+    last: Last,
+}
+
+impl<'a> Placed<'a> {
+    fn steps(&mut self, lines: Vec<Line>, hidden: usize, at: (&'a Turn, usize, &'a Scope<'a>)) {
         let (turn, entry, scope) = at;
+        for (at, line) in lines.into_iter().enumerate().skip(hidden) {
+            let order = if is_over(turn) { at } else { 0 };
+            self.line(RowId::Step(line.first().step), move || {
+                let row = step_line(&line, turn, entry, scope);
+                appearing(row, &line, (entry, order))
+            });
+        }
+    }
+
+    pub(super) fn work_on_now(&mut self, turn: &Turn, entry: usize, scope: &Scope) {
+        if let Some(now) = work_on_now(turn, entry, scope) {
+            self.row(RowId::WorkOnNow, view::ROW_HEIGHT, || now);
+        }
+    }
+
+    fn part(&mut self, shown: Shown, index: usize, at: (&'a Turn, usize, &'a Scope<'a>)) {
+        let (turn, entry, scope) = at;
+        if let Shown::Text(text) = &shown {
+            self.text(text, (entry, index), scope);
+            return;
+        }
         let is_line = is_a_line(&shown);
-        let part = view::part(shown, index, turn, entry, scope);
+        let draw = move || view::part(shown, index, turn, entry, scope);
         if is_line {
-            self.list.push(part);
+            self.line(RowId::Part(index), draw);
         } else {
-            self.on_its_own(part);
+            self.row(RowId::Part(index), GUESSED_PART, draw);
         }
     }
 
-    fn on_its_own(&mut self, row: AnyElement) {
-        self.end_list();
-        self.rows.push(row);
-    }
-
-    fn end_list(&mut self) {
-        let list = std::mem::take(&mut self.list);
-        if !list.is_empty() {
-            self.rows
-                .push(div().flex().flex_col().children(list).into_any_element());
+    fn text(&mut self, text: &str, at: (usize, usize), scope: &'a Scope<'a>) {
+        let doc = scope.kept.reply(at, text);
+        for block in 0..doc.len() {
+            let above = match block {
+                0 => self.gap_before(Last::Row) + TEXT_ROOM,
+                _ => BLOCK_GAP,
+            };
+            let below = if block + 1 == doc.len() {
+                TEXT_ROOM
+            } else {
+                0.
+            };
+            let doc = doc.clone();
+            self.pieces.push(Piece {
+                id: RowId::Block(at.1, doc.first_id(block)),
+                around: (above, below),
+                guess: doc.guessed_height(block, scope),
+                draw: Box::new(move || doc.draw(block, at, scope)),
+            });
         }
     }
 
-    fn finished(mut self) -> Vec<AnyElement> {
-        self.end_list();
-        self.rows
+    fn gap_before(&mut self, next: Last) -> f32 {
+        match (std::mem::replace(&mut self.last, next), next) {
+            (Last::Nothing, _) | (Last::Line, Last::Line) => 0.,
+            _ => ROW_GAP,
+        }
+    }
+
+    pub(super) fn row(&mut self, id: RowId, guess: f32, draw: impl FnOnce() -> AnyElement + 'a) {
+        self.put(id, Last::Row, guess, draw);
+    }
+
+    fn line(&mut self, id: RowId, draw: impl FnOnce() -> AnyElement + 'a) {
+        self.put(id, Last::Line, view::ROW_HEIGHT, draw);
+    }
+
+    fn put(&mut self, id: RowId, kind: Last, guess: f32, draw: impl FnOnce() -> AnyElement + 'a) {
+        let above = self.gap_before(kind);
+        self.pieces.push(Piece {
+            id,
+            around: (above, 0.),
+            guess,
+            draw: Box::new(draw),
+        });
     }
 }
 
@@ -551,7 +628,7 @@ fn work_of<'a>(part: &'a Part, folder: &Path) -> Option<Work<'a>> {
     })
 }
 
-pub(super) fn work_on_now(turn: &Turn, entry: usize, scope: &Scope) -> Option<AnyElement> {
+fn work_on_now(turn: &Turn, entry: usize, scope: &Scope) -> Option<AnyElement> {
     if turn.status() != Status::Working {
         return None;
     }

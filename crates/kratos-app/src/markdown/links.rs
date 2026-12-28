@@ -84,7 +84,12 @@ mod tests {
         let Block::Paragraph(inline) = &parse(text)[0] else {
             panic!("a paragraph");
         };
-        with_file_links(inline, &ProjectFileLinks::new(folder.path().to_path_buf()))
+        let files = ProjectFileLinks::new(folder.path().to_path_buf());
+        with_file_links(inline, &files);
+        if let Some(look_up) = files.to_look_up() {
+            files.learn(look_up.run());
+        }
+        with_file_links(inline, &files)
     }
 
     fn marked(inline: &Inline) -> Vec<(&str, &Mark)> {

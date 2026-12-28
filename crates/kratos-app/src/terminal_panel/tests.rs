@@ -190,7 +190,15 @@ fn ctrl_click_on_a_printed_path_opens_the_file_at_its_line(cx: &mut TestAppConte
             grid.origin.y + px(LINE_HEIGHT * (row as f32 + 0.5)),
         )
     });
+    cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::secondary_key());
+    cx.run_until_parked();
+    assert_eq!(
+        opened.take(),
+        [("src/main.rs".to_owned(), Some(5))],
+        "a path nobody pointed at before opens too"
+    );
     cx.simulate_mouse_move(at, None, Modifiers::secondary_key());
+    cx.run_until_parked();
     assert!(
         panel.read_with(cx, |panel, _| panel.link.is_some()),
         "holding Ctrl over the path underlines it"

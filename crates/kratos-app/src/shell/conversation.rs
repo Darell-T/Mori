@@ -197,8 +197,8 @@ impl Shell {
         else {
             return false;
         };
-        let passages =
-            crate::thread_view::passages(thread, &self.panes.file_links, &self.panes.folder);
+        let files = self.panes.file_links.here();
+        let passages = crate::thread_view::passages(thread, files, &self.panes.folder);
         let copied = thread.selection.copied_from(&passages);
         cx.write_to_clipboard(ClipboardItem::new_string(copied));
         true

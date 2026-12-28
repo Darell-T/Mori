@@ -11,6 +11,7 @@ use kratos_protocol::{LiveUpdate, TurnId};
 use super::{Overlay, Shell};
 use crate::{
     agent::{Act, Turn},
+    file_link::FileLink,
     files_tab::FileView,
     live::{End, Part},
     provider::Model,
@@ -618,7 +619,7 @@ fn a_file_link_opens_the_side_panel_at_its_line(cx: &mut TestAppContext) {
             place: ProjectPlace::LocalCheckout,
         };
         shell.sync_panes_folder(window, cx);
-        let link = shell.panes.file_links.find("notes.md:30").expect("a link");
+        let link = FileLink::find("notes.md:30", folder.path()).expect("a link");
         let id = shell.current().expect("the current thread").id;
         shell.act_in_thread(id, (0, Act::OpenLink(link)), window, cx);
         assert!(shell.panes.dock.is_panel_open());

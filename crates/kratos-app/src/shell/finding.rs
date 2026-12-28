@@ -69,7 +69,7 @@ impl Shell {
 
     fn passages_in(&self, chat: ThreadId) -> Vec<Passage> {
         self.thread(chat).map_or_else(Vec::new, |thread| {
-            crate::thread_view::passages(thread, &self.panes.file_links, &self.panes.folder)
+            crate::thread_view::passages(thread, self.panes.file_links.here(), &self.panes.folder)
         })
     }
 
@@ -115,7 +115,7 @@ impl Shell {
         let chat = finding.chat;
         if let Some(thread) = self.thread(chat) {
             if let Some(hit) = &current {
-                thread.nearby.bring_near(hit.text.entry);
+                thread.nearby.bring_near(hit.text);
             }
             thread.selection.mark_matches(query, current);
         }
@@ -133,6 +133,12 @@ impl Shell {
             cx.background_executor().timer(COUNT_AGAIN).await;
             shell.update(cx, |shell, cx| shell.count_again(cx)).ok();
         });
+    }
+
+    pub(super) fn find_in_new_links(&mut self, cx: &mut Context<Self>) {
+        if let Find::Open(finding) = &self.find {
+            self.find_in_new_words(finding.chat, cx);
+        }
     }
 
     fn count_again(&mut self, cx: &mut Context<Self>) {

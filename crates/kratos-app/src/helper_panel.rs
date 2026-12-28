@@ -290,13 +290,8 @@ pub(crate) fn helpers_talk(helper: &Helper, scroll: &Glide, scope: &Scope) -> An
                 .py(px(12.))
                 .flex()
                 .flex_col()
-                .gap(px(6.))
-                .children(model_line(model))
-                .children(
-                    helpers_side(&helper.turn, ENTRY, scope)
-                        .into_iter()
-                        .map(|row| div().flex_none().w_full().child(row)),
-                ),
+                .children(model_line(model).map(|line| line.pb(px(6.))))
+                .children(helpers_side(&helper.turn, ENTRY, scope)),
         )
         .into_any_element()
 }

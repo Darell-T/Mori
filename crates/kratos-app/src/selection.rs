@@ -56,6 +56,15 @@ enum Selected {
     Kept(Span),
 }
 
+impl Selected {
+    fn span(self) -> Option<Span> {
+        match self {
+            Self::Nothing => None,
+            Self::Dragging(span) | Self::Kept(span) => Some(span),
+        }
+    }
+}
+
 struct Drawn {
     id: TextId,
     text: SharedString,
@@ -121,6 +130,9 @@ struct Finding {
 
 impl Finding {
     fn paint(&mut self, id: TextId, text: &str, layout: &TextLayout, window: &mut Window) {
+        if self.query.is_empty() {
+            return;
+        }
         for range in text_match::matches(text, &self.query) {
             let is_current = self
                 .current
@@ -223,10 +235,7 @@ pub(crate) struct TextSelection(Rc<RefCell<State>>);
 
 impl TextSelection {
     fn span(&self) -> Option<Span> {
-        match self.0.borrow().selected {
-            Selected::Nothing => None,
-            Selected::Dragging(span) | Selected::Kept(span) => Some(span),
-        }
+        self.0.borrow().selected.span()
     }
 
     pub(crate) fn has_text(&self) -> bool {
@@ -302,35 +311,75 @@ impl TextSelection {
                 })
             },
             move |_, on_screen, window, _| {
-                selection
-                    .0
-                    .borrow_mut()
-                    .finding
-                    .paint(id, &text, &layout, window);
-                let Some((visible, hitbox)) = on_screen else {
-                    return;
-                };
-                window.set_cursor_style(CursorStyle::IBeam, &hitbox);
-                let range = selection
-                    .span()
-                    .and_then(|span| span.range_in(id, text.len()));
-                if let Some(range) = range {
-                    for line in lines_of(&layout, range) {
-                        window.paint_quad(fill(line, theme::selection()));
-                    }
-                }
-                selection.0.borrow_mut().drawn.push(Drawn {
-                    id,
-                    text,
-                    layout,
-                    visible,
+                let visible = on_screen.map(|(visible, hitbox)| {
+                    window.set_cursor_style(CursorStyle::IBeam, &hitbox);
+                    visible
                 });
+                selection.paint_behind((id, text, layout), visible, window);
             },
         )
         .absolute()
         .top_0()
         .left_0()
         .size_full()
+    }
+
+    pub(crate) fn behind_lines(
+        &self,
+        first: TextId,
+        lines: Vec<(SharedString, TextLayout)>,
+    ) -> impl IntoElement + use<> {
+        let selection = self.clone();
+        canvas(
+            |bounds, window, _| {
+                let is_on_screen = bounds.intersects(&window.content_mask().bounds);
+                is_on_screen.then(|| window.insert_hitbox(bounds, HitboxBehavior::Normal))
+            },
+            move |_, hitbox, window, _| {
+                if let Some(hitbox) = hitbox {
+                    window.set_cursor_style(CursorStyle::IBeam, &hitbox);
+                }
+                let mask = window.content_mask().bounds;
+                for (line, (text, layout)) in lines.into_iter().enumerate() {
+                    let id = TextId { line, ..first };
+                    let visible = layout.bounds().intersect(&mask);
+                    let visible = (!visible.is_empty()).then_some(visible);
+                    selection.paint_behind((id, text, layout), visible, window);
+                }
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+    }
+
+    fn paint_behind(
+        &self,
+        (id, text, layout): (TextId, SharedString, TextLayout),
+        visible: Option<Bounds<Pixels>>,
+        window: &mut Window,
+    ) {
+        let mut state = self.0.borrow_mut();
+        state.finding.paint(id, &text, &layout, window);
+        let Some(visible) = visible else {
+            return;
+        };
+        let range = state
+            .selected
+            .span()
+            .and_then(|span| span.range_in(id, text.len()));
+        if let Some(range) = range {
+            for line in lines_of(&layout, range) {
+                window.paint_quad(fill(line, theme::selection()));
+            }
+        }
+        state.drawn.push(Drawn {
+            id,
+            text,
+            layout,
+            visible,
+        });
     }
 
     pub(crate) fn mouse(&self, glide: &Glide) -> impl IntoElement + use<> {
@@ -451,6 +500,32 @@ fn lines_of(layout: &TextLayout, range: Range<usize>) -> Vec<Bounds<Pixels>> {
     );
     let last = Bounds::from_corners(point(sides.left(), end.y), point(end.x, end.y + line));
     vec![first, between, last]
+}
+
+#[cfg(test)]
+impl TextSelection {
+    pub(crate) fn first_text_in_view(&self) -> Option<(TextId, Pixels)> {
+        let state = self.0.borrow();
+        let whole = |drawn: &&Drawn| drawn.visible.size == drawn.layout.bounds().size;
+        let first = state.drawn.iter().find(whole)?;
+        Some((first.id, first.visible.top()))
+    }
+
+    pub(crate) fn top_of(&self, id: TextId) -> Option<Pixels> {
+        let state = self.0.borrow();
+        let drawn = state.drawn.iter().find(|drawn| drawn.id == id)?;
+        Some(drawn.layout.bounds().top())
+    }
+
+    pub(crate) fn bounds_of_text_with(&self, words: &str) -> Option<Bounds<Pixels>> {
+        let state = self.0.borrow();
+        let drawn = state.drawn.iter().find(|it| it.text.contains(words))?;
+        Some(drawn.layout.bounds())
+    }
+
+    pub(crate) fn top_of_text_with(&self, words: &str) -> Option<Pixels> {
+        self.bounds_of_text_with(words).map(|bounds| bounds.top())
+    }
 }
 
 #[cfg(test)]

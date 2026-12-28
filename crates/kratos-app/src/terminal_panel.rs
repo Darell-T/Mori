@@ -33,7 +33,7 @@ use crate::{
     assets::Icon,
     code::CodeStyle,
     connect::SetUp,
-    file_link::FileLink,
+    file_link::{FileLink, LinksByFolder},
     menu,
     terminal::{self, GridSize, Press, Session, ShellKind},
     terminal_panel::{find::Search, set_up::Work},
@@ -83,6 +83,8 @@ pub(crate) struct TerminalPanel {
     scrolled: f32,
     composing: Option<SharedString>,
     link: Option<Match>,
+    pointed: Option<Point<Pixels>>,
+    files: LinksByFolder,
     search: Option<Search>,
 }
 
@@ -102,6 +104,7 @@ impl TerminalPanel {
             tabs: Vec::new(),
             active: 0,
             next_id: 0,
+            files: LinksByFolder::at(folder.clone()),
             folder,
             font: font(style.terminal_font.clone()),
             ansi: style.ansi,
@@ -113,6 +116,7 @@ impl TerminalPanel {
             scrolled: 0.,
             composing: None,
             link: None,
+            pointed: None,
             search: None,
         }
     }
@@ -146,8 +150,10 @@ impl TerminalPanel {
     }
 
     pub(crate) fn set_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
+        self.files.go_to(folder.clone());
         self.folder = folder;
         self.failed = None;
+        self.pointed = None;
         self.search = None;
         self.link = None;
         if let Some(index) = self.nearest_tab(0) {
