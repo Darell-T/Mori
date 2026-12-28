@@ -43,6 +43,10 @@ pub(super) enum StepChange {
 }
 
 impl Steps {
+    pub(super) fn any_running(&self) -> bool {
+        !self.running.is_empty()
+    }
+
     pub(super) fn apply(&mut self, update: ToolCall) -> StepChange {
         let id = update.tool_call_id.clone();
         let known = self.running.remove(&id);

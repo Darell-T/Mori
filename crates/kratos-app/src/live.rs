@@ -703,6 +703,7 @@ impl Live {
                 true
             }
             LiveUpdate::Context { .. }
+            | LiveUpdate::Hook { .. }
             | LiveUpdate::Waiting { .. }
             | LiveUpdate::TestsStarted { .. }
             | LiveUpdate::TestOutput { .. }
@@ -1219,6 +1220,7 @@ mod tests {
                     text: "Second".into(),
                 },
             ],
+            hooks: Vec::new(),
         }));
         assert_eq!(texts(&live), ["Hello there", "Second"]);
     }

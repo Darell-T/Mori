@@ -55,6 +55,8 @@ pub enum LiveUpdate {
     Snapshot {
         turn_id: TurnId,
         replies: Vec<ReplySoFar>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        hooks: Vec<ActiveHook>,
     },
     ItemStarted {
         turn_id: TurnId,
@@ -83,6 +85,11 @@ pub enum LiveUpdate {
     Compacting {
         turn_id: TurnId,
     },
+    Hook {
+        turn_id: TurnId,
+        hook_id: HookId,
+        state: HookState,
+    },
     Waiting {
         reason: String,
     },
@@ -105,4 +112,23 @@ pub enum LiveUpdate {
 pub struct ReplySoFar {
     pub item_id: String,
     pub text: String,
+}
+
+string_id! {
+    #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    HookId
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum HookState {
+    Running { label: String },
+    Finished,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveHook {
+    pub hook_id: HookId,
+    pub label: String,
 }

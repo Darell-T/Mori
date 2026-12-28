@@ -1,12 +1,13 @@
 use std::time::Instant;
 
-use kratos_acp_client::{Agent, PermissionAsk, PromptId, SessionId};
+use kratos_acp_client::{Agent, Incoming, PermissionAsk, PromptId, SessionId};
 use kratos_protocol::{
     CompactedSize, ContextUsage, Effort, MessageId, MessageOrigin, Permission, SavedToolRule,
     SlashCommand, ThreadSettings, ToolRule, TurnId,
 };
 use tokio::sync::oneshot;
 
+use super::quiet::Quiet;
 use super::steps::Steps;
 use crate::providers::changes::ChangesRecorder;
 use crate::providers::requests::WaitingMap;
@@ -110,6 +111,7 @@ pub(super) struct Turn {
     pub requests: WaitingApprovals,
     pub stop: StopRequest,
     pub context: Option<ContextUsage>,
+    pub quiet: Quiet,
 }
 
 impl Turn {
@@ -132,6 +134,7 @@ impl Turn {
             requests: WaitingApprovals::default(),
             stop: StopRequest::default(),
             context: None,
+            quiet: Quiet::default(),
         }
     }
 
@@ -197,6 +200,7 @@ pub(super) enum Session {
         finished: oneshot::Receiver<()>,
     },
     Open(OpenSession),
+    Ending(OpenSession),
 }
 
 impl Session {
@@ -204,7 +208,39 @@ impl Session {
         match self {
             Self::Closed => None,
             Self::Opening { epoch, .. } => Some(*epoch),
-            Self::Open(open) => Some(open.epoch),
+            Self::Open(open) | Self::Ending(open) => Some(open.epoch),
+        }
+    }
+
+    pub(super) fn takes(&self, incoming: &Incoming) -> bool {
+        match self {
+            Self::Open(_) => true,
+            Self::Ending(_) => matches!(incoming, Incoming::Exited(_)),
+            Self::Closed | Self::Opening { .. } => false,
+        }
+    }
+
+    pub(super) fn begin_ending(&mut self) -> Option<Agent> {
+        match std::mem::replace(self, Self::Closed) {
+            Self::Open(open) => {
+                let agent = open.agent.clone();
+                *self = Self::Ending(open);
+                Some(agent)
+            }
+            other => {
+                *self = other;
+                None
+            }
+        }
+    }
+
+    pub(super) fn end_work(&mut self) -> Option<Turn> {
+        let (Self::Open(open) | Self::Ending(open)) = self else {
+            return None;
+        };
+        match std::mem::replace(&mut open.work, Work::idle()) {
+            Work::Running(turn) => Some(*turn),
+            Work::Idle { .. } => None,
         }
     }
 }
@@ -248,6 +284,10 @@ impl ThreadState {
             Session::Open(OpenSession {
                 work: Work::Running(turn),
                 ..
+            })
+            | Session::Ending(OpenSession {
+                work: Work::Running(turn),
+                ..
             }) => Some(turn),
             _ => None,
         }
@@ -256,6 +296,10 @@ impl ThreadState {
     pub(super) fn turn_mut(&mut self) -> Option<&mut Turn> {
         match &mut self.session {
             Session::Open(OpenSession {
+                work: Work::Running(turn),
+                ..
+            })
+            | Session::Ending(OpenSession {
                 work: Work::Running(turn),
                 ..
             }) => Some(turn),

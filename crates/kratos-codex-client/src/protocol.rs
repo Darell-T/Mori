@@ -94,6 +94,8 @@ notifications! {
     TurnStarted = "turn/started": types::TurnStartedNotification;
     TurnCompleted = "turn/completed": types::TurnCompletedNotification;
     Error = "error": types::ErrorNotification;
+    HookStarted = "hook/started": types::HookStartedNotification;
+    HookCompleted = "hook/completed": types::HookCompletedNotification;
     ServerRequestResolved = "serverRequest/resolved": types::ServerRequestResolvedNotification;
     ThreadClosed = "thread/closed": types::ThreadClosedNotification;
     ThreadTokenUsageUpdated = "thread/tokenUsage/updated": types::ThreadTokenUsageUpdatedNotification;

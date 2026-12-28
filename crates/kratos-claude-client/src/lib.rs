@@ -1,5 +1,6 @@
 mod connection;
 mod context;
+mod hooks;
 mod launch;
 mod locate;
 mod protocol;
@@ -16,7 +17,8 @@ pub use context::{
     CompactBoundary, CompactProgress, CompactTrigger, ContextAgent, ContextCategory, ContextRead,
     ContextSkills, ContextTool, MemoryFile,
 };
-pub use launch::{BuiltInTools, Launch, McpConfig, PermissionMode, SettingSource};
+pub use hooks::{HookNews, HookStage};
+pub use launch::{BuiltInTools, HookEvents, Launch, McpConfig, PermissionMode, SettingSource};
 pub use locate::{LocateError, locate_claude};
 pub use protocol::{
     Account, Assistant, CanUseTool, ControlRequest, Elicitation, HookCallback, HookMatcher,

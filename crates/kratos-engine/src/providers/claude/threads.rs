@@ -14,6 +14,7 @@ use super::requests::WaitingRequests;
 use super::todos::TodoList;
 use crate::providers::changes::ChangesRecorder;
 use crate::providers::restarts::backoff_wait;
+use crate::providers::running_hooks::RunningHooks;
 pub(super) use crate::providers::stops::StopId;
 
 const LONGEST_RESTART_WAIT: Duration = Duration::from_secs(60);
@@ -273,7 +274,20 @@ impl SessionWork {
     }
 
     pub(super) fn is_interrupting(&self, id: StopId) -> bool {
-        matches!(self.stop, StopState::Interrupting { id: current, .. } if current == id)
+        self.current_stop() == Some(id)
+    }
+
+    pub(super) fn current_stop(&self) -> Option<StopId> {
+        match self.stop {
+            StopState::Interrupting { id, .. } => Some(id),
+            StopState::NotStopping | StopState::AfterSend { .. } => None,
+        }
+    }
+
+    pub(super) fn is_held_by_a_hook(&self) -> bool {
+        self.turn
+            .as_ref()
+            .is_some_and(|turn| !turn.hooks.is_empty())
     }
 
     pub(super) fn join_stop(&mut self, reply: Reply<()>) -> Option<Reply<()>> {
@@ -604,6 +618,7 @@ pub(super) struct RunningTurn {
     pub rejection: Rejection,
     pub answering_model: Option<String>,
     pub changes: ChangesRecorder,
+    pub hooks: RunningHooks,
 }
 
 impl RunningTurn {
@@ -616,6 +631,7 @@ impl RunningTurn {
             rejection: Rejection::None,
             answering_model: None,
             changes: ChangesRecorder::default(),
+            hooks: RunningHooks::default(),
         }
     }
 

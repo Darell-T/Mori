@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
 use kratos_claude_client::{
-    Latest, ReleaseError, UPDATE_LIMIT, Version, check_native, installed_version, latest_version,
-    update,
+    HookEvents, Latest, ReleaseError, UPDATE_LIMIT, Version, check_native, installed_version,
+    latest_version, update,
 };
 use kratos_protocol::{CliRelease, CliUpdate};
 use tokio::sync::watch;
@@ -14,10 +14,16 @@ use tokio::task::{AbortHandle, JoinHandle};
 use crate::providers::ProviderError;
 
 const OLDEST: Version = Version::new(2, 1, 303);
+const HOOK_EVENTS_SINCE: Version = Version::new(2, 1, 303);
+
+struct Passed {
+    changed_at: SystemTime,
+    hook_events: HookEvents,
+}
 
 #[derive(Default)]
 pub(super) struct SupportCheck {
-    passed_for: Mutex<Option<SystemTime>>,
+    passed: Mutex<Option<Passed>>,
 }
 
 impl SupportCheck {
@@ -25,22 +31,28 @@ impl SupportCheck {
         &self,
         program: &Path,
         env_set: &[(OsString, OsString)],
-    ) -> Result<(), String> {
+    ) -> Result<HookEvents, String> {
         let changed_at = std::fs::metadata(program)
             .and_then(|file| file.modified())
             .ok();
-        if changed_at.is_some() && *self.passed_for() == changed_at {
-            return Ok(());
+        let known = self
+            .passed()
+            .as_ref()
+            .filter(|passed| Some(passed.changed_at) == changed_at)
+            .map(|passed| passed.hook_events);
+        if let Some(hook_events) = known {
+            return Ok(hook_events);
         }
-        supported(program, env_set).await?;
-        *self.passed_for() = changed_at;
-        Ok(())
+        let hook_events = supported(program, env_set).await?;
+        *self.passed() = changed_at.map(|changed_at| Passed {
+            changed_at,
+            hook_events,
+        });
+        Ok(hook_events)
     }
 
-    fn passed_for(&self) -> MutexGuard<'_, Option<SystemTime>> {
-        self.passed_for
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+    fn passed(&self) -> MutexGuard<'_, Option<Passed>> {
+        self.passed.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -195,12 +207,13 @@ fn update_error(error: ReleaseError) -> ProviderError {
     }
 }
 
-async fn supported(program: &Path, env_set: &[(OsString, OsString)]) -> Result<(), String> {
+async fn supported(program: &Path, env_set: &[(OsString, OsString)]) -> Result<HookEvents, String> {
     match installed_version(program, env_set).await {
         Ok(installed) if installed < OLDEST => Err(format!(
             "Claude Code {installed} is older than {OLDEST}, the oldest release Kratos runs. \
              Update it from Kratos, then resume the thread"
         )),
-        _ => Ok(()),
+        Ok(installed) if installed >= HOOK_EVENTS_SINCE => Ok(HookEvents::Included),
+        _ => Ok(HookEvents::LeftOut),
     }
 }

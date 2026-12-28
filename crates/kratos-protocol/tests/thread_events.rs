@@ -1,12 +1,12 @@
 use kratos_protocol::{
-    AccessLimit, AgentItem, Approval, ApprovalDecision, ApprovalId, ApprovalRequest, AskReason,
-    CappedText, CompactStart, CompactedSize, Compaction, ContextLimit, ContextUsage, Continuation,
-    ContinuationId, ContinuationState, EditActivity, Effort, ExtraAccess, FileChange,
-    FileChangeKind, ItemStatus, LiveUpdate, Message, MessageId, MessageInput, MessageOrigin,
-    MessageStatus, NetworkAccess, PathAccess, PathAccessMode, PauseReason, Permission, Provider,
-    Question, QuestionId, QuestionItem, QuestionOption, ReplySoFar, RequiredText, SendMessage,
-    ServerMessage, ThreadEventBody, ThreadId, ThreadSettings, Timestamp, TurnChanges, TurnId,
-    TurnOrigin, TurnOutcome, UsageWait,
+    AccessLimit, ActiveHook, AgentItem, Approval, ApprovalDecision, ApprovalId, ApprovalRequest,
+    AskReason, CappedText, CompactStart, CompactedSize, Compaction, ContextLimit, ContextUsage,
+    Continuation, ContinuationId, ContinuationState, EditActivity, Effort, ExtraAccess, FileChange,
+    FileChangeKind, HookId, HookState, ItemStatus, LiveUpdate, Message, MessageId, MessageInput,
+    MessageOrigin, MessageStatus, NetworkAccess, PathAccess, PathAccessMode, PauseReason,
+    Permission, Provider, Question, QuestionId, QuestionItem, QuestionOption, ReplySoFar,
+    RequiredText, SendMessage, ServerMessage, ThreadEventBody, ThreadId, ThreadSettings, Timestamp,
+    TurnChanges, TurnId, TurnOrigin, TurnOutcome, UsageWait,
 };
 use std::fmt::Debug;
 
@@ -469,9 +469,40 @@ fn live_updates_have_their_socket_shape() {
                     item_id: "i-1".into(),
                     text: "Hello".into(),
                 }],
+                hooks: Vec::new(),
             },
         },
         r#"{"type":"live","threadId":"t","update":{"kind":"snapshot","turnId":"turn-1","replies":[{"itemId":"i-1","text":"Hello"}]}}"#,
+    );
+}
+
+#[test]
+fn hooks_have_their_socket_shape_alone_and_in_a_snapshot() {
+    let hook = |state| LiveUpdate::Hook {
+        turn_id: turn(),
+        hook_id: HookId::new("h-1".into()),
+        state,
+    };
+    assert_wire(
+        hook(HookState::Running {
+            label: "Checking".into(),
+        }),
+        r#"{"kind":"hook","turnId":"turn-1","hookId":"h-1","state":{"kind":"running","label":"Checking"}}"#,
+    );
+    assert_wire(
+        hook(HookState::Finished),
+        r#"{"kind":"hook","turnId":"turn-1","hookId":"h-1","state":{"kind":"finished"}}"#,
+    );
+    assert_wire(
+        LiveUpdate::Snapshot {
+            turn_id: turn(),
+            replies: Vec::new(),
+            hooks: vec![ActiveHook {
+                hook_id: HookId::new("h-1".into()),
+                label: "Checking".into(),
+            }],
+        },
+        r#"{"kind":"snapshot","turnId":"turn-1","replies":[],"hooks":[{"hookId":"h-1","label":"Checking"}]}"#,
     );
 }
 

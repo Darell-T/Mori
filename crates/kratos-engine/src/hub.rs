@@ -6,8 +6,8 @@ use std::task::{Context, Poll};
 
 use futures_util::stream::{self, Stream};
 use kratos_protocol::{
-    AskedIn, ContinuationId, LiveUpdate, ReplySoFar, Seq, ThreadEvent, ThreadEventBody, ThreadId,
-    TurnId,
+    ActiveHook, AskedIn, ContinuationId, HookId, HookState, LiveUpdate, ReplySoFar, Seq,
+    ThreadEvent, ThreadEventBody, ThreadId, TurnId,
 };
 use kratos_store::{Store, StoreError, ThreadWrite};
 use tokio::sync::{broadcast, mpsc, watch};
@@ -273,12 +273,27 @@ impl ThreadChannel {
 struct LiveState {
     sender: broadcast::Sender<LiveUpdate>,
     watchers: usize,
-    running: Option<RunningReplies>,
+    running: Option<RunningTurn>,
 }
 
-struct RunningReplies {
+struct RunningTurn {
     turn_id: TurnId,
     replies: Vec<ReplySoFar>,
+    hooks: Vec<ActiveHook>,
+}
+
+impl RunningTurn {
+    fn new(turn_id: &TurnId) -> RunningTurn {
+        RunningTurn {
+            turn_id: turn_id.clone(),
+            replies: Vec::new(),
+            hooks: Vec::new(),
+        }
+    }
+
+    fn has_nothing_to_show(&self) -> bool {
+        self.replies.is_empty() && self.hooks.is_empty()
+    }
 }
 
 impl Channels {
@@ -286,14 +301,7 @@ impl Channels {
         let mut channels = self.lock();
         let channel = channels.entry(thread_id.clone()).or_default();
         let live = channel.live.get_or_insert_with(LiveState::new);
-        if let LiveUpdate::ReplyDelta {
-            turn_id,
-            item_id,
-            delta,
-        } = &update
-        {
-            live.extend_reply(turn_id, item_id, delta);
-        }
+        live.remember(&update);
         let _ = live.sender.send(update);
         if !channel.has_activity() {
             channels.remove(thread_id);
@@ -341,6 +349,7 @@ impl Channels {
         let snapshot = live.running.as_ref().map(|running| LiveUpdate::Snapshot {
             turn_id: running.turn_id.clone(),
             replies: running.replies.clone(),
+            hooks: running.hooks.clone(),
         });
         let watch = LiveWatch {
             receiver: live.sender.subscribe(),
@@ -420,7 +429,28 @@ impl LiveState {
         }
     }
 
-    fn extend_reply(&mut self, turn_id: &TurnId, item_id: &str, delta: &str) {
+    fn remember(&mut self, update: &LiveUpdate) {
+        match update {
+            LiveUpdate::ReplyDelta {
+                turn_id,
+                item_id,
+                delta,
+            } => self.extend_reply(turn_id, item_id, delta),
+            LiveUpdate::Hook {
+                turn_id,
+                hook_id,
+                state: HookState::Running { label },
+            } => self.hook_started(turn_id, hook_id, label),
+            LiveUpdate::Hook {
+                turn_id,
+                hook_id,
+                state: HookState::Finished,
+            } => self.hook_finished(turn_id, hook_id),
+            _ => {}
+        }
+    }
+
+    fn running_turn(&mut self, turn_id: &TurnId) -> &mut RunningTurn {
         if self
             .running
             .as_ref()
@@ -428,10 +458,32 @@ impl LiveState {
         {
             self.running = None;
         }
-        let running = self.running.get_or_insert_with(|| RunningReplies {
-            turn_id: turn_id.clone(),
-            replies: Vec::new(),
+        self.running
+            .get_or_insert_with(|| RunningTurn::new(turn_id))
+    }
+
+    fn hook_started(&mut self, turn_id: &TurnId, hook_id: &HookId, label: &str) {
+        let hooks = &mut self.running_turn(turn_id).hooks;
+        hooks.retain(|hook| hook.hook_id != *hook_id);
+        hooks.push(ActiveHook {
+            hook_id: hook_id.clone(),
+            label: label.to_owned(),
         });
+    }
+
+    fn hook_finished(&mut self, turn_id: &TurnId, hook_id: &HookId) {
+        if let Some(running) = &mut self.running
+            && running.turn_id == *turn_id
+        {
+            running.hooks.retain(|hook| hook.hook_id != *hook_id);
+            if running.has_nothing_to_show() {
+                self.running = None;
+            }
+        }
+    }
+
+    fn extend_reply(&mut self, turn_id: &TurnId, item_id: &str, delta: &str) {
+        let running = self.running_turn(turn_id);
         match running
             .replies
             .iter_mut()
@@ -644,6 +696,73 @@ mod tests {
             0,
             "dropping the last watcher after turn completion must remove the channel entry"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_reconnect_shows_every_hook_still_running_and_none_that_finished() {
+        let home = tempfile::tempdir().unwrap();
+        let (hub, thread_id) = hub_with_a_thread(home.path());
+        let hook = |hook_id: &str, state| LiveUpdate::Hook {
+            turn_id: TurnId::new("t1".into()),
+            hook_id: HookId::new(hook_id.into()),
+            state,
+        };
+        let running = |label: &str| HookState::Running {
+            label: label.into(),
+        };
+        let shown = || match hub.watch_live(&thread_id).0 {
+            Some(LiveUpdate::Snapshot { hooks, .. }) => {
+                hooks.into_iter().map(|hook| hook.label).collect()
+            }
+            _ => Vec::new(),
+        };
+
+        hub.publish(&thread_id, hook("a", running("Lint")));
+        hub.publish(&thread_id, hook("b", running("Test")));
+        assert_eq!(shown(), ["Lint", "Test"]);
+
+        hub.publish(&thread_id, hook("a", HookState::Finished));
+        assert_eq!(shown(), ["Test"]);
+
+        hub.publish(&thread_id, hook("b", HookState::Finished));
+        assert_eq!(shown(), Vec::<String>::new());
+        assert_eq!(
+            hub.channels.lock().len(),
+            0,
+            "a turn with nothing left to show keeps no channel"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_end_of_a_turn_clears_a_hook_that_never_reported_its_end() {
+        let home = tempfile::tempdir().unwrap();
+        let (hub, thread_id) = hub_with_a_thread(home.path());
+        let turn_id = TurnId::new("t1".into());
+        hub.publish(
+            &thread_id,
+            LiveUpdate::Hook {
+                turn_id: turn_id.clone(),
+                hook_id: HookId::new("lost".into()),
+                state: HookState::Running {
+                    label: "Lint".into(),
+                },
+            },
+        );
+        assert!(hub.watch_live(&thread_id).0.is_some());
+
+        hub.append(
+            thread_id.clone(),
+            ThreadEventBody::TurnCompleted {
+                turn_id,
+                outcome: kratos_protocol::TurnOutcome::Interrupted,
+                changes: kratos_protocol::TurnChanges::default(),
+                context: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(hub.watch_live(&thread_id).0.is_none());
     }
 
     async fn poll_once<F: Future + Unpin>(future: &mut F) -> Poll<F::Output> {

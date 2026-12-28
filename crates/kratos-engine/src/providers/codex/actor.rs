@@ -249,6 +249,7 @@ impl Actor {
         let mut idle_check = tokio::time::interval(IDLE_CHECK);
         loop {
             tokio::select! {
+                biased;
                 command = commands.recv() => match command {
                     Some(Command::Shutdown { reply }) => {
                         self.shutdown().await;

@@ -1,9 +1,13 @@
+use std::time::Duration;
+
 use kratos_protocol::ThreadId;
 use uuid::Uuid;
 
 use super::ProviderError;
 use super::commands::Reply;
 use super::queue::QueueHost;
+
+pub(crate) const HOOK_STOP_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct StopId(pub Uuid);
@@ -48,7 +52,14 @@ impl StopRequest {
     }
 
     pub(crate) fn is_current(&self, id: StopId) -> bool {
-        matches!(self, Self::Requested { stop_id, .. } if *stop_id == id)
+        self.current() == Some(id)
+    }
+
+    pub(crate) fn current(&self) -> Option<StopId> {
+        match self {
+            Self::Requested { stop_id, .. } => Some(*stop_id),
+            Self::NotRequested => None,
+        }
     }
 }
 
@@ -61,6 +72,12 @@ pub(crate) fn answer_stops(waiters: Vec<Reply<()>>) {
 pub(crate) fn fail_stops(waiters: Vec<Reply<()>>, message: &str) {
     for waiter in waiters {
         let _ = waiter.send(Err(ProviderError::Unavailable(message.to_owned())));
+    }
+}
+
+pub(crate) async fn draft_queued_behind_a_stop<H: QueueHost>(host: &mut H, thread_id: &ThreadId) {
+    if let Err(error) = draft_queued(host, thread_id).await {
+        eprintln!("cannot turn the messages queued in {thread_id} into drafts: {error}");
     }
 }
 

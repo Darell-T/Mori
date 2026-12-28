@@ -519,6 +519,7 @@ impl Actor {
     }
 
     pub(super) async fn detach(&mut self, thread_id: &ThreadId, error: &str) {
+        self.clear_hooks(thread_id);
         let Some(thread) = self.threads.get_mut(thread_id) else {
             return;
         };
