@@ -10,11 +10,12 @@ use kratos_protocol::{
     SetToolRule, ThreadDetails, ThreadEventBody, ThreadRelation, ThreadSummary,
 };
 
-use super::{Shell, engine_connection::EngineState, navigation::row_activity};
+use super::{RunMode, Shell, engine_connection::EngineState, navigation::row_activity};
 use crate::{
     agent::{Answer, Status},
     engine::{self, Engine, Listed, Started},
     live::Trouble,
+    motion,
     provider::Provider,
     threads::{CompactAsk, History, Start, Thread, ThreadId, ThreadKind},
 };
@@ -418,9 +419,11 @@ impl Shell {
     ) {
         self.follow_edits(id, &batch, cx);
         self.follow_plan(id, &batch);
+        let is_calm = self.reveals_calmly(id, cx);
         let Some(thread) = self.thread_mut(id) else {
             return;
         };
+        let writing = thread.writing_before(&batch, is_calm);
         let was_compacting = thread.backend.compacting != CompactAsk::NotAsked;
         let changed = batch.iter().fold(false, |changed, event| {
             thread.follow(event.clone()) | changed
@@ -429,8 +432,9 @@ impl Shell {
         let compact_ended = was_compacting && thread.backend.compacting == CompactAsk::NotAsked;
         let sends_queued =
             thread.early_stop_is_done() || compact_ended || thread.status() == Status::Done;
+        thread.write_on(writing);
         if changed && thread.transcript.is_at_end() {
-            thread.transcript.scroll_to_bottom();
+            thread.keep_up_with_end(is_calm);
         }
         self.follow_open_helper();
         self.follow_helpers_move(id, &batch);
@@ -444,6 +448,13 @@ impl Shell {
         for helper in self.helpers_at_work(id, &batch) {
             self.load_helper_chat(&helper, cx);
         }
+    }
+
+    fn reveals_calmly(&self, id: ThreadId, cx: &Context<Self>) -> bool {
+        self.mode == RunMode::Live
+            && !cx.reduce_motion()
+            && !motion::is_out_of_sight(cx)
+            && self.shows_words_of(id)
     }
 
     fn follow_questions(&mut self, id: ThreadId, batch: &[Followed], cx: &mut Context<Self>) {

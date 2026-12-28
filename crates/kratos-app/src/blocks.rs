@@ -4,7 +4,7 @@ use gpui::{App, RenderImage, Rgba, Window};
 
 use crate::{compacting_blocks, theme};
 
-const FRAMES_PER_SECOND: f32 = 30.;
+const FRAMES_PER_SECOND: f32 = 60.;
 pub(crate) const SIZE: (f32, f32) = (22.5, 27.5);
 const LOOP: f32 = 1.2;
 pub(crate) const BLOCKS: usize = 3;
@@ -232,13 +232,13 @@ mod tests {
     }
 
     #[test]
-    fn the_loop_replays_its_frames_thirty_times_a_second() {
+    fn the_loop_replays_its_frames_sixty_times_a_second() {
         assert_eq!(Move::Working.frame_at(0.), 0);
-        assert_eq!(Move::Working.frame_at(0.51), 15);
+        assert_eq!(Move::Working.frame_at(0.51), 30);
         assert_eq!(Move::Working.frame_at(LOOP + 0.01), 0);
         assert_eq!(
             [Move::Working, Move::Compacting].map(Move::frames),
-            [36, 84]
+            [72, 168]
         );
     }
 

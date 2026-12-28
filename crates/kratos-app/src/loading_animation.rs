@@ -1,9 +1,9 @@
 use std::{f32::consts::PI, rc::Rc};
 
 use gpui::{
-    AnyElement, App, Bounds, Div, Font, IntoElement, ParentElement, Pixels, RenderOnce, Rgba,
-    SharedString, Styled, TextAlign, TextRun, Window, canvas, div, fill, point, px, size,
-    transparent_black,
+    AnyElement, App, Bounds, Div, ElementId, Font, FontId, GlyphId, IntoElement, ParentElement,
+    Pixels, Point, RenderOnce, Rgba, ShapedLine, SharedString, Styled, TextRun, Window, canvas,
+    div, fill, point, px, size, transparent_black,
 };
 
 use crate::{lift::lift, motion, theme};
@@ -130,13 +130,13 @@ fn ease(share: f32) -> f32 {
 }
 
 pub(crate) fn shimmer(words: impl Into<SharedString>, color: Rgba) -> Div {
-    swept(words, color, motion::frame)
+    swept(words, color, |window, cx| motion::beat(window, cx))
 }
 
 pub(crate) fn swept(
     words: impl Into<SharedString>,
     color: Rgba,
-    clock: fn(&mut Window) -> f32,
+    clock: fn(&mut Window, &mut App) -> f32,
 ) -> Div {
     let words = words.into();
     let painted = words.clone();
@@ -151,8 +151,8 @@ pub(crate) fn swept(
             canvas(
                 |_, _, _| {},
                 move |bounds, (), window, cx| {
-                    let time = clock(window);
-                    paint_shimmer(&painted, (colors, time), bounds, window, cx);
+                    let time = clock(window, cx);
+                    paint_shimmer(&painted, (colors, time), bounds, window);
                 },
             )
             .absolute()
@@ -160,65 +160,135 @@ pub(crate) fn swept(
         )
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct Fitting {
+    words: SharedString,
+    font: Font,
+    size: Pixels,
+    width: Pixels,
+}
+
+#[derive(Clone, Copy)]
+struct Letter {
+    number: usize,
+    font: FontId,
+    glyph: GlyphId,
+    at: Point<Pixels>,
+    look: LetterLook,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LetterLook {
+    Tinted,
+    OwnColors,
+}
+
+struct Fitted {
+    of: Fitting,
+    letters: Vec<Letter>,
+    count: usize,
+    ascent: Pixels,
+    height: Pixels,
+}
+
+impl Fitted {
+    fn shape(of: Fitting, window: &Window) -> Self {
+        #[cfg(test)]
+        crate::perf::count(crate::perf::Counted::ShimmerShaped);
+        let line = fitted_line(&of, window);
+        let number_of = |index: usize| line.text[..index].chars().count();
+        let letters = line
+            .runs
+            .iter()
+            .flat_map(|run| run.glyphs.iter().map(move |glyph| (run.font_id, glyph)))
+            .map(|(font, glyph)| Letter {
+                number: number_of(glyph.index),
+                font,
+                glyph: glyph.id,
+                at: glyph.position,
+                look: if glyph.is_emoji {
+                    LetterLook::OwnColors
+                } else {
+                    LetterLook::Tinted
+                },
+            })
+            .collect();
+        Self {
+            letters,
+            count: line.text.chars().count(),
+            ascent: line.ascent,
+            height: line.ascent + line.descent,
+            of,
+        }
+    }
+}
+
+fn kept_fitting(of: Fitting, window: &mut Window) -> Rc<Fitted> {
+    let id = ElementId::Name(of.words.clone());
+    window.with_global_id(id, |id, window| {
+        window.with_element_state(id, |known: Option<Rc<Fitted>>, window| {
+            let fitted = known
+                .filter(|known| known.of == of)
+                .unwrap_or_else(|| Rc::new(Fitted::shape(of, window)));
+            (fitted.clone(), fitted)
+        })
+    })
+}
+
 fn paint_shimmer(
     words: &SharedString,
     ((muted, color), time): ((Rgba, Rgba), f32),
     bounds: Bounds<Pixels>,
     window: &mut Window,
-    cx: &mut App,
 ) {
     let style = window.text_style();
     let size = style.font_size.to_pixels(window.rem_size());
-    let words = fitted(words, (style.font(), size), bounds.size.width, window);
-    let letters = words.chars().count();
-    let runs: Vec<TextRun> = words
-        .chars()
-        .enumerate()
-        .map(|(index, letter)| TextRun {
-            len: letter.len_utf8(),
-            font: style.font(),
-            color: theme::blend(muted, color, glow(index, letters, time)).into(),
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        })
-        .collect();
-    let line = window.text_system().shape_line(words, size, &runs, None);
-    line.paint(
-        bounds.origin,
-        bounds.size.height,
-        TextAlign::Left,
-        None,
-        window,
-        cx,
-    )
-    .ok();
+    let fitting = Fitting {
+        words: words.clone(),
+        font: style.font(),
+        size,
+        width: bounds.size.width,
+    };
+    let fitted = kept_fitting(fitting, window);
+    let above = (bounds.size.height - fitted.height) / 2. + fitted.ascent;
+    let start = bounds.origin + point(px(0.), above);
+    window.paint_layer(bounds, |window| {
+        for letter in &fitted.letters {
+            let at = start + letter.at;
+            let painted = match letter.look {
+                LetterLook::OwnColors => window.paint_emoji(at, letter.font, letter.glyph, size),
+                LetterLook::Tinted => {
+                    let lit = glow(letter.number, fitted.count, time);
+                    let tint = theme::blend(muted, color, lit).into();
+                    window.paint_glyph(at, letter.font, letter.glyph, size, tint)
+                }
+            };
+            painted.ok();
+        }
+    });
 }
 
-fn fitted(
-    words: &SharedString,
-    (font, size): (Font, Pixels),
-    width: Pixels,
-    window: &Window,
-) -> SharedString {
+fn fitted_line(of: &Fitting, window: &Window) -> ShapedLine {
     let shape = |words: SharedString| {
         let run = TextRun {
             len: words.len(),
-            font: font.clone(),
+            font: of.font.clone(),
             color: transparent_black(),
             background_color: None,
             underline: None,
             strikethrough: None,
         };
-        window.text_system().shape_line(words, size, &[run], None)
+        window
+            .text_system()
+            .shape_line(words, of.size, &[run], None)
     };
-    let whole = shape(words.clone());
-    if whole.width <= width + px(1.) {
-        return words.clone();
+    let whole = shape(of.words.clone());
+    if whole.width <= of.width + px(1.) {
+        return whole;
     }
-    let room = width - shape("…".into()).width;
+    let room = of.width - shape("…".into()).width;
     let cut = whole.index_for_x(room).unwrap_or_default();
-    format!("{}…", words[..cut].trim_end()).into()
+    shape(format!("{}…", of.words[..cut].trim_end()).into())
 }
 
 fn glow(index: usize, letters: usize, time: f32) -> f32 {
@@ -249,6 +319,39 @@ mod tests {
     }
 
     use super::*;
+
+    struct Installing;
+
+    impl gpui::Render for Installing {
+        fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            div()
+                .w(px(90.))
+                .child(shimmer("Installing the newest version", theme::text()))
+        }
+    }
+
+    #[gpui::test]
+    fn a_shimmer_shapes_its_words_once_and_keeps_moving(cx: &mut gpui::TestAppContext) {
+        use crate::perf::{Counted, work_done_by};
+        let mut shown = None;
+        let first = work_done_by(|| {
+            let (view, cx) = cx.add_window_view(|_, _| Installing);
+            cx.run_until_parked();
+            shown = Some((view, cx));
+        });
+        assert!((1..=2).contains(&first.of(Counted::ShimmerShaped)));
+        let (view, cx) = shown.expect("the window");
+        let redraws = Rc::new(std::cell::Cell::new(0));
+        let seen = redraws.clone();
+        let _watch = cx.update(|_, cx| cx.observe(&view, move |_, _| seen.set(seen.get() + 1)));
+        let moving = work_done_by(|| {
+            for _ in 0..30 {
+                motion::let_a_beat_pass(cx);
+            }
+        });
+        assert!(redraws.get() >= 29, "it moves on every frame");
+        assert_eq!(moving.of(Counted::ShimmerShaped), 0);
+    }
 
     #[test]
     fn the_band_lights_the_letter_it_is_over_and_leaves_the_far_ones_muted() {

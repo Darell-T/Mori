@@ -299,6 +299,10 @@ pub(crate) fn glass() -> Rgba {
     }
 }
 
+pub(crate) fn bubble_over_picture() -> Rgba {
+    with_alpha(current().panel, PANEL_TINT_ALPHA)
+}
+
 pub(crate) fn floating() -> Rgba {
     match GLASS.get() {
         Glass::Clear => readable_tint(current().panel, CLEAR_TEXT_SURFACE_ALPHA),

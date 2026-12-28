@@ -42,6 +42,13 @@ const TEST_NEWS: &str = "[Kratos ran `";
 pub(crate) type ThreadId = u32;
 pub(crate) type QueuedMessage = (SharedString, Vec<SharedString>);
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Writing {
+    NothingNew,
+    AtOnce,
+    CalmlyFrom { turns: usize, newest: live::Replies },
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ThreadDefaults {
     pub(crate) model: Model,
@@ -687,6 +694,63 @@ impl Thread {
 
     pub(crate) fn is_asking(&self) -> bool {
         self.open_question().is_some() || self.waiting_approvals().is_some()
+    }
+
+    pub(crate) fn is_revealing(&self) -> bool {
+        self.newest_live().is_some_and(Live::is_revealing)
+    }
+
+    fn newest_live(&self) -> Option<&Live> {
+        self.turns().next_back().map(|turn| &*turn.live)
+    }
+
+    pub(crate) fn writing_before(&self, batch: &[Followed], is_calm: bool) -> Writing {
+        if !is_calm {
+            return Writing::AtOnce;
+        }
+        if !batch.iter().any(|followed| self.brings_new_words(followed)) {
+            return Writing::NothingNew;
+        }
+        Writing::CalmlyFrom {
+            turns: self.turns().count(),
+            newest: self.newest_live().map(Live::replies).unwrap_or_default(),
+        }
+    }
+
+    pub(crate) fn write_on(&self, writing: Writing) {
+        let Some(live) = self.newest_live() else {
+            return;
+        };
+        match writing {
+            Writing::NothingNew => {}
+            Writing::AtOnce => live.show_every_word(),
+            Writing::CalmlyFrom { turns, newest } if turns == self.turns().count() => {
+                live.reveal_from(newest);
+            }
+            Writing::CalmlyFrom { .. } => live.reveal_from(live::Replies::default()),
+        }
+    }
+
+    pub(crate) fn keep_up_with_end(&self, is_calm: bool) {
+        if is_calm {
+            self.transcript.follow_end();
+        } else {
+            self.transcript.scroll_to_bottom();
+        }
+    }
+
+    fn brings_new_words(&self, followed: &Followed) -> bool {
+        let Followed::Event(event) = followed else {
+            return matches!(followed, Followed::Live(LiveUpdate::ReplyDelta { .. }));
+        };
+        let is_message = matches!(
+            &event.event,
+            ThreadEventBody::ItemCompleted {
+                item: AgentItem::Message { .. },
+                ..
+            }
+        );
+        is_message && event.at.instant() >= self.shown_since
     }
 
     pub(crate) fn unopened(&self) -> Unopened {

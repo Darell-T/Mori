@@ -82,6 +82,7 @@ mod testing;
 mod tests_in_a_chat;
 mod text_sizing;
 mod viewing;
+mod wallpapering;
 
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement,
@@ -237,6 +238,7 @@ pub(crate) struct Shell {
     recall: recalling::Recall,
     overlay: Overlay,
     focus: FocusHandle,
+    typing_before: keeping_focus::TypingBefore,
     window_place: WindowPlace,
     looks: BTreeMap<String, Look>,
     persistence: Option<Persistence>,
@@ -264,7 +266,7 @@ impl Shell {
         let message = composer_input(composer::ROWS, MESSAGE_HINT, window, cx);
         let reply = composer_input(composer::ROWS, conversation::REPLY_HINT, window, cx);
         let side_reply = side_chat::composer_input(window, cx);
-        message.update(cx, |state, cx| state.focus(window, cx));
+        message.update(cx, |state, cx| crate::text_box::type_in(state, window, cx));
         let system_appearance = map_window_appearance(window.appearance());
         text_size::set(saved.text_size);
         let code_style = zed::code_style(saved.theme.appearance(system_appearance)).scaled();
@@ -416,6 +418,7 @@ impl Shell {
             recall: recalling::Recall::Nothing,
             overlay: Overlay::None,
             focus: cx.focus_handle(),
+            typing_before: keeping_focus::TypingBefore::default(),
             window_place: WindowPlace::of(window.window_bounds()),
             looks: saved.looks,
             persistence: settings_path.map(Persistence::new),
@@ -632,7 +635,7 @@ impl Shell {
         }
     }
 
-    fn backdrop_now(&mut self, window: &mut Window) -> Backdrop {
+    fn backdrop_now(&mut self, window: &Window) -> Backdrop {
         let left = self.panel_left(window);
         let (panel, origin) = (panel_size(window, left), panel_origin(left));
         let picture = match self.place() {

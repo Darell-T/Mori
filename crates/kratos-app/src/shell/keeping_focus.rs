@@ -1,10 +1,60 @@
-use gpui::{Context, Window};
+use gpui::{Context, WeakFocusHandle, Window, WindowVisibility};
 
 use super::Shell;
 use crate::threads::Place;
 
+#[derive(Default)]
+pub(super) enum TypingBefore {
+    #[default]
+    Unchanged,
+    Hidden(WeakFocusHandle),
+}
+
 impl Shell {
+    pub(super) fn rest_the_caret(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match window.visibility() {
+            WindowVisibility::Hidden => self.stop_typing_while_hidden(window, cx),
+            WindowVisibility::Visible => self.type_again(window, cx),
+        }
+    }
+
+    fn stop_typing_while_hidden(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(typing) = window.focused(cx) else {
+            return;
+        };
+        self.typing_before = TypingBefore::Hidden(typing.downgrade());
+        window.blur();
+        let shown = window.window_handle();
+        cx.defer(move |cx| {
+            shown
+                .update(cx, |_, window, cx| window.draw(cx).clear())
+                .ok();
+        });
+    }
+
+    fn type_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let TypingBefore::Hidden(typing) = std::mem::take(&mut self.typing_before) else {
+            return;
+        };
+        if window.focused(cx).is_none()
+            && let Some(typing) = typing.upgrade()
+        {
+            typing.focus(window, cx);
+        }
+        cx.on_next_frame(window, |_, window, cx| {
+            cx.on_next_frame(window, |shell, window, cx| {
+                if !shell.focus.contains_focused(window, cx) {
+                    shell.take_back_lost_focus(window, cx);
+                }
+            });
+        });
+        cx.notify();
+    }
+
     pub(super) fn take_back_lost_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.visibility() == WindowVisibility::Hidden {
+            return;
+        }
         let shows_message_box = matches!(self.place(), Place::Home | Place::Thread(_))
             && !self.panes.dock.is_full_panel();
         if shows_message_box {

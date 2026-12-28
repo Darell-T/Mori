@@ -210,7 +210,7 @@ impl TestsNow {
     }
 }
 
-fn keep_end(output: &mut String) {
+pub(crate) fn keep_end(output: &mut String) {
     if output.len() > KEPT_OUTPUT * 2 {
         let from = output.ceil_char_boundary(output.len() - KEPT_OUTPUT);
         output.drain(..from);

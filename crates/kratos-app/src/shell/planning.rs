@@ -75,7 +75,8 @@ impl Shell {
 
     fn revise_plan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.set_plan(true, cx);
-        self.reply.update(cx, |reply, cx| reply.focus(window, cx));
+        self.reply
+            .update(cx, |reply, cx| crate::text_box::type_in(reply, window, cx));
     }
 
     fn open_decision(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -89,7 +90,8 @@ impl Shell {
             sheet: AnswerSheet::reopen(&decision),
             decision,
         };
-        self.reply.update(cx, |reply, cx| reply.focus(window, cx));
+        self.reply
+            .update(cx, |reply, cx| crate::text_box::type_in(reply, window, cx));
     }
 
     pub(super) fn close_decision(&mut self) {

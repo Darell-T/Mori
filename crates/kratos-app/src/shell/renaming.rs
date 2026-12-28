@@ -18,7 +18,7 @@ impl Shell {
         let input = cx.new(|cx| {
             let mut state = ui::textarea((1, 1), "", window, cx).submit_on_enter(true);
             state.set_value(title, window, cx);
-            state.focus(window, cx);
+            crate::text_box::type_in(&state, window, cx);
             state.select_all(window, cx);
             state
         });
@@ -56,7 +56,7 @@ impl Shell {
         }
         if input.focus_handle(cx).is_focused(window) {
             let active = self.active_input().clone();
-            active.update(cx, |state, cx| state.focus(window, cx));
+            active.update(cx, |state, cx| crate::text_box::type_in(state, window, cx));
         }
         cx.notify();
     }

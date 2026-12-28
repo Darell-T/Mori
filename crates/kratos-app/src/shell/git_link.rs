@@ -37,7 +37,7 @@ impl Shell {
         let input = self.active_input().clone();
         input.update(cx, |input, cx| {
             input.insert(comments.to_owned(), window, cx);
-            input.focus(window, cx);
+            crate::text_box::type_in(input, window, cx);
         });
     }
 

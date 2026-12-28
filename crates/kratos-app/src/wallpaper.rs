@@ -3,9 +3,10 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
 use gpui::{
@@ -16,6 +17,7 @@ use image::{Frame, ImageResult, RgbaImage, imageops::FilterType};
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    frost::{self, FrostedPicture},
     home::wallpaper_focus,
     slider::SliderRange,
     theme::{self, Appearance, Backing},
@@ -27,6 +29,8 @@ const DITHER_LEVELS: u8 = 8;
 const BLUR_REFERENCE_HEIGHT: f32 = 650.;
 const FOCUS_POINT: (f32, f32) = (0.5, 0.4);
 const COPYING: &str = ".copying-";
+const SIZE_SETTLES: Duration = Duration::from_millis(90);
+const FROST_SHRINKS: u32 = 8;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -167,21 +171,95 @@ impl WallpaperSlider {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct RenderKey {
+pub(crate) struct RenderKey {
+    picture: u64,
     pixels: Size<u32>,
     dither: bool,
     brightness: u8,
     blur: u8,
 }
 
-struct Rendered {
+pub(crate) struct Rendered {
     key: RenderKey,
+    of: Size<f32>,
     image: Arc<RenderImage>,
+    frosted: Arc<RenderImage>,
 }
 
+impl Rendered {
+    fn pictures(self) -> Vec<Arc<RenderImage>> {
+        vec![self.image, self.frosted]
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Wallpaper {
-    source: RgbaImage,
-    cached: Option<Box<Rendered>>,
+    number: u64,
+    size: Size<f32>,
+}
+
+#[derive(Default)]
+enum Work {
+    #[default]
+    Resting,
+    Making {
+        key: RenderKey,
+        _wanted: Arc<()>,
+        _task: Task<()>,
+    },
+    Failed(RenderKey),
+}
+
+impl Work {
+    fn is_about(&self, wanted: RenderKey) -> bool {
+        match self {
+            Self::Resting => false,
+            Self::Making { key, .. } | Self::Failed(key) => *key == wanted,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Wanted {
+    key: RenderKey,
+    scale: f32,
+}
+
+pub(crate) struct Job {
+    path: PathBuf,
+    of: Size<f32>,
+    asked: Wanted,
+    wait: Duration,
+}
+
+#[derive(Default)]
+enum Asked {
+    #[default]
+    Nothing,
+    For(Wanted),
+}
+
+#[derive(Default)]
+enum Shown {
+    #[default]
+    Nothing,
+    Picture(Box<Rendered>),
+}
+
+impl Shown {
+    fn key(&self) -> Option<RenderKey> {
+        match self {
+            Self::Nothing => None,
+            Self::Picture(shown) => Some(shown.key),
+        }
+    }
+
+    fn pictures(self) -> Vec<Arc<RenderImage>> {
+        match self {
+            Self::Nothing => Vec::new(),
+            Self::Picture(shown) => shown.pictures(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -224,6 +302,9 @@ enum NextPicture {
 pub(crate) struct WallpaperState {
     chosen: Chosen,
     next: NextPicture,
+    shown: Shown,
+    wanted: Asked,
+    work: Work,
     pub(crate) settings: WallpaperSettings,
 }
 
@@ -232,6 +313,9 @@ impl WallpaperState {
         Self {
             chosen,
             next: NextPicture::None,
+            shown: Shown::Nothing,
+            wanted: Asked::Nothing,
+            work: Work::Resting,
             settings,
         }
     }
@@ -241,9 +325,59 @@ impl WallpaperState {
         self.next = NextPicture::None;
     }
 
-    pub(crate) fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) -> Vec<Arc<RenderImage>> {
         self.chosen = Chosen::None;
         self.next = NextPicture::None;
+        self.work = Work::Resting;
+        std::mem::take(&mut self.shown).pictures()
+    }
+
+    pub(crate) fn next_job(&mut self) -> Option<Job> {
+        let Asked::For(asked) = std::mem::take(&mut self.wanted) else {
+            return None;
+        };
+        if self.shown.key() == Some(asked.key) {
+            self.work = Work::Resting;
+            return None;
+        }
+        let Chosen::Loaded { path, image } = &self.chosen else {
+            return None;
+        };
+        if self.work.is_about(asked.key) {
+            return None;
+        }
+        let is_same_picture = self
+            .shown
+            .key()
+            .is_some_and(|shown| shown.picture == asked.key.picture);
+        let wait = if is_same_picture {
+            SIZE_SETTLES
+        } else {
+            Duration::ZERO
+        };
+        Some(Job {
+            path: path.clone(),
+            of: image.size,
+            asked,
+            wait,
+        })
+    }
+
+    pub(crate) fn making(&mut self, key: RenderKey, wanted: Arc<()>, task: Task<()>) {
+        self.work = Work::Making {
+            key,
+            _wanted: wanted,
+            _task: task,
+        };
+    }
+
+    pub(crate) fn made(&mut self, key: RenderKey, made: Option<Rendered>) -> Vec<Arc<RenderImage>> {
+        let Some(made) = made else {
+            self.work = Work::Failed(key);
+            return Vec::new();
+        };
+        self.work = Work::Resting;
+        std::mem::replace(&mut self.shown, Shown::Picture(Box::new(made))).pictures()
     }
 
     pub(crate) fn wait_for(&mut self, loading: Task<()>) {
@@ -271,7 +405,7 @@ impl WallpaperState {
 
     pub(crate) fn behind_chat(
         &mut self,
-        window: &mut Window,
+        window: &Window,
         panel: Size<Pixels>,
         panel_origin: Point<Pixels>,
     ) -> Option<ChatPicture> {
@@ -286,33 +420,36 @@ impl WallpaperState {
 
     pub(crate) fn prepare_layer(
         &mut self,
-        window: &mut Window,
+        window: &Window,
         panel: Size<Pixels>,
         panel_origin: Point<Pixels>,
     ) -> Option<WallpaperLayer> {
-        let Chosen::Loaded { image, .. } = &mut self.chosen else {
+        let Chosen::Loaded { image, .. } = &self.chosen else {
             return None;
         };
         let focus = wallpaper_focus(panel) + panel_origin;
-        let placed = image.placement(window.viewport_size(), focus);
         let scale = window.scale_factor();
-        let snap = |length: Pixels| (f32::from(length) * scale).round();
-        let pixels = size(
-            snap(placed.size.width) as u32,
-            snap(placed.size.height) as u32,
-        );
+        let place = |of| snapped(placement(of, window.viewport_size(), focus), scale);
+        let pixels = place(image.size)
+            .size
+            .map(|length| (f32::from(length) * scale).round() as u32);
+        self.wanted = Asked::For(Wanted {
+            key: RenderKey {
+                picture: image.number,
+                pixels,
+                dither: self.settings.dither,
+                brightness: self.settings.brightness,
+                blur: self.settings.blur,
+            },
+            scale,
+        });
+        let Shown::Picture(shown) = &self.shown else {
+            return None;
+        };
         Some(WallpaperLayer {
-            image: image.render_image(pixels, self.settings, window),
-            bounds: Bounds::new(
-                point(
-                    px(snap(placed.origin.x) / scale),
-                    px(snap(placed.origin.y) / scale),
-                ),
-                size(
-                    px(pixels.width as f32 / scale),
-                    px(pixels.height as f32 / scale),
-                ),
-            ),
+            image: shown.image.clone(),
+            frosted: shown.frosted.clone(),
+            bounds: place(shown.of),
             fade_fraction: f32::from(self.settings.fade) / 100.,
         })
     }
@@ -325,6 +462,14 @@ pub(crate) struct ChatPicture {
 }
 
 impl ChatPicture {
+    pub(crate) fn frosted(&self) -> FrostedPicture {
+        FrostedPicture {
+            picture: self.layer.frosted.clone(),
+            bounds: self.layer.bounds,
+            strength: self.strength,
+        }
+    }
+
     pub(crate) fn render(self) -> impl IntoElement {
         let panel = theme::current().panel;
         div()
@@ -375,6 +520,7 @@ impl Backdrop {
 #[derive(Clone)]
 pub(crate) struct WallpaperLayer {
     image: Arc<RenderImage>,
+    frosted: Arc<RenderImage>,
     bounds: Bounds<Pixels>,
     fade_fraction: f32,
 }
@@ -493,88 +639,108 @@ impl OwnCopy {
 }
 
 pub(crate) fn load(path: &Path) -> ImageResult<Wallpaper> {
-    Ok(Wallpaper {
-        source: image::open(path)?.to_rgba8(),
-        cached: None,
-    })
+    let picture = image::open(path)?;
+    Ok(Wallpaper::sized(picture.width(), picture.height()))
+}
+
+pub(crate) fn measure(path: &Path) -> ImageResult<Wallpaper> {
+    let (width, height) = image::image_dimensions(path)?;
+    Ok(Wallpaper::sized(width, height))
 }
 
 impl Wallpaper {
-    fn size(&self) -> Size<f32> {
-        size(self.source.width() as f32, self.source.height() as f32)
+    fn sized(width: u32, height: u32) -> Self {
+        static PICTURES: AtomicU64 = AtomicU64::new(0);
+        Self {
+            number: PICTURES.fetch_add(1, Ordering::Relaxed),
+            size: size(width as f32, height as f32),
+        }
+    }
+}
+
+impl Job {
+    pub(crate) fn key(&self) -> RenderKey {
+        self.asked.key
     }
 
-    fn render_image(
-        &mut self,
-        pixels: Size<u32>,
-        settings: WallpaperSettings,
-        window: &mut Window,
-    ) -> Arc<RenderImage> {
-        let key = RenderKey {
-            pixels,
-            dither: settings.dither,
-            brightness: settings.brightness,
-            blur: settings.blur,
-        };
-        if let Some(cached) = &self.cached
-            && cached.key == key
-        {
-            return cached.image.clone();
-        }
+    pub(crate) fn wait(&self) -> Duration {
+        self.wait
+    }
+
+    pub(crate) fn run(self, wanted: &Weak<()>) -> Option<Rendered> {
         #[cfg(test)]
         crate::perf::count(crate::perf::Counted::WallpaperProcessed);
-        let mut rendered = image::imageops::resize(
-            &self.source,
-            pixels.width.max(1),
-            pixels.height.max(1),
+        let is_wanted = || (wanted.strong_count() > 0).then_some(());
+        let Wanted { key, scale } = self.asked;
+        is_wanted()?;
+        let source = image::open(&self.path)
+            .inspect_err(|error| eprintln!("kratos: the wallpaper was not read: {error}"))
+            .ok()?
+            .into_rgba8();
+        is_wanted()?;
+        let mut picture = image::imageops::resize(
+            &source,
+            key.pixels.width.max(1),
+            key.pixels.height.max(1),
             FilterType::CatmullRom,
         );
-        if settings.brightness != 100 {
-            rendered = adjust_brightness(rendered, f32::from(settings.brightness) / 100.);
+        drop(source);
+        is_wanted()?;
+        if key.brightness != 100 {
+            picture = adjust_brightness(picture, f32::from(key.brightness) / 100.);
         }
-        if settings.blur > 0 {
-            let sigma = f32::from(settings.blur) * pixels.height as f32 / BLUR_REFERENCE_HEIGHT;
-            rendered = image::imageops::fast_blur(&rendered, sigma);
+        if key.blur > 0 {
+            let sigma = f32::from(key.blur) * key.pixels.height as f32 / BLUR_REFERENCE_HEIGHT;
+            picture = image::imageops::fast_blur(&picture, sigma);
         }
-        if settings.dither {
-            rendered = apply_dither(&rendered);
+        is_wanted()?;
+        let frosted = drawable(frosted_copy(&picture, scale));
+        if key.dither {
+            picture = apply_dither(&picture);
         }
-        let image = drawable(rendered);
-        let now = Rendered {
+        Some(Rendered {
             key,
-            image: image.clone(),
-        };
-        if let Some(previous) = self.cached.replace(Box::new(now)) {
-            window.drop_image(previous.image).ok();
-        }
-        image
+            of: self.of,
+            image: drawable(picture),
+            frosted,
+        })
     }
+}
 
-    fn placement(&self, panel: Size<Pixels>, focus_at: Point<Pixels>) -> Bounds<Pixels> {
-        let (panel_w, panel_h) = (f32::from(panel.width), f32::from(panel.height));
-        let (target_x, target_y) = (f32::from(focus_at.x), f32::from(focus_at.y));
-        let image_size = self.size();
-        let (focus_x, focus_y) = (
-            FOCUS_POINT.0 * image_size.width,
-            FOCUS_POINT.1 * image_size.height,
-        );
-        let (rem_x, rem_y) = (image_size.width - focus_x, image_size.height - focus_y);
-        let scale = [
-            target_x / focus_x,
-            (panel_w - target_x) / rem_x,
-            target_y / focus_y,
-            (panel_h - target_y) / rem_y,
-        ]
-        .into_iter()
-        .fold(0., f32::max);
-        Bounds::new(
-            point(
-                px(target_x - focus_x * scale),
-                px(target_y - focus_y * scale),
-            ),
-            size(px(image_size.width * scale), px(image_size.height * scale)),
-        )
-    }
+fn frosted_copy(picture: &RgbaImage, scale: f32) -> RgbaImage {
+    let small = image::imageops::thumbnail(
+        picture,
+        (picture.width() / FROST_SHRINKS).max(1),
+        (picture.height() / FROST_SHRINKS).max(1),
+    );
+    image::imageops::fast_blur(&small, frost::BLUR_RADIUS * scale / FROST_SHRINKS as f32)
+}
+
+fn snapped(placed: Bounds<Pixels>, scale: f32) -> Bounds<Pixels> {
+    let snap = |length: Pixels| px((f32::from(length) * scale).round() / scale);
+    Bounds::new(placed.origin.map(snap), placed.size.map(snap))
+}
+
+fn placement(of: Size<f32>, panel: Size<Pixels>, focus_at: Point<Pixels>) -> Bounds<Pixels> {
+    let (panel_w, panel_h) = (f32::from(panel.width), f32::from(panel.height));
+    let (target_x, target_y) = (f32::from(focus_at.x), f32::from(focus_at.y));
+    let (focus_x, focus_y) = (FOCUS_POINT.0 * of.width, FOCUS_POINT.1 * of.height);
+    let (rem_x, rem_y) = (of.width - focus_x, of.height - focus_y);
+    let scale = [
+        target_x / focus_x,
+        (panel_w - target_x) / rem_x,
+        target_y / focus_y,
+        (panel_h - target_y) / rem_y,
+    ]
+    .into_iter()
+    .fold(0., f32::max);
+    Bounds::new(
+        point(
+            px(target_x - focus_x * scale),
+            px(target_y - focus_y * scale),
+        ),
+        size(px(of.width * scale), px(of.height * scale)),
+    )
 }
 
 fn drawable(mut picture: RgbaImage) -> Arc<RenderImage> {
@@ -805,18 +971,11 @@ mod tests {
         assert_eq!(strength, [0.4, 0.2]);
     }
 
-    fn blank_wallpaper(width: u32, height: u32) -> Wallpaper {
-        Wallpaper {
-            source: RgbaImage::new(width, height),
-            cached: None,
-        }
-    }
-
     #[test]
     fn placement_aligns_focus_and_covers_panel() {
         let panel = size(px(1166.), px(846.));
         let target = point(px(583.), px(280.));
-        let placed = blank_wallpaper(1920, 1080).placement(panel, target);
+        let placed = placement(size(1920., 1080.), panel, target);
         let focus = placed.origin
             + point(
                 placed.size.width * FOCUS_POINT.0,

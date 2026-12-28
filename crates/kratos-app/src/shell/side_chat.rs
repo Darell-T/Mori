@@ -183,7 +183,7 @@ impl Shell {
         self.show_tab(PanelTab::SideChat);
         self.show_newest_aside();
         self.side_reply
-            .update(cx, |reply, cx| reply.focus(window, cx));
+            .update(cx, |reply, cx| crate::text_box::type_in(reply, window, cx));
         cx.notify();
     }
 
@@ -520,7 +520,7 @@ mod tests {
         cx.update(|window, cx| {
             input.update(cx, |input, cx| {
                 input.set_value(text.to_owned(), window, cx);
-                input.focus(window, cx);
+                crate::text_box::type_in(input, window, cx);
             });
         });
         settle(cx);

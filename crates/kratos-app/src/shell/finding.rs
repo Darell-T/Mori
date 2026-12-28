@@ -34,14 +34,14 @@ impl Shell {
         };
         if let Find::Open(finding) = &self.find {
             finding.input.update(cx, |input, cx| {
-                input.focus(window, cx);
+                crate::text_box::type_in(input, window, cx);
                 input.select_all(window, cx);
             });
             return;
         }
         let input = cx.new(|cx| {
             let input = ui::textarea((1, 1), "Find in this thread", window, cx);
-            input.focus(window, cx);
+            crate::text_box::type_in(&input, window, cx);
             input
         });
         cx.subscribe(&input, |shell, _, event: &InputEvent, cx| {

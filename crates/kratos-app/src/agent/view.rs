@@ -136,7 +136,8 @@ pub(crate) fn planned<'a>(
     checks: Option<AnyElement>,
     scope: &'a Scope<'a>,
 ) -> Planned<'a> {
-    let (shown, status) = turn.progress(scope.thread.folder);
+    let (mut shown, status) = turn.progress(scope.thread.folder);
+    turn.hold_back_new_words(&mut shown);
     let mut placed = steps::rows(turn, shown, entry, scope);
     placed.work_on_now(turn, entry, scope);
     let still_stopping = is_last && turn.is_stopping();
@@ -559,7 +560,7 @@ mod tests {
             id: id.into(),
             command: command.into(),
             purpose: CommandPurpose::Run,
-            output: SharedString::default(),
+            output: String::new(),
             state: StepState::Done,
         }
     }
@@ -597,7 +598,7 @@ mod tests {
             id: "c1".into(),
             command: "cargo test".into(),
             purpose: CommandPurpose::Run,
-            output: SharedString::default(),
+            output: String::new(),
             state: if done {
                 StepState::Done
             } else {
