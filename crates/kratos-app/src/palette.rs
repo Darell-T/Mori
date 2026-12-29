@@ -5,11 +5,11 @@ use gpui::{
     AnimationExt as _, AnyElement, App, Entity, InteractiveElement, IntoElement, MouseButton,
     ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, px, rgba,
 };
-use gpui_base::{Textarea, input::TextareaState};
+use gpui_base::input::TextareaState;
 
 use crate::{
     assets::Icon, file_icon::FileIcon, frost::frosted, menu, motion, motion::Glide,
-    provider::Provider, theme, threads::ThreadId, ui::WindowAction,
+    provider::Provider, text_box::TextBox, theme, threads::ThreadId, ui::WindowAction,
 };
 
 const WIDTH: f32 = 600.;
@@ -73,7 +73,7 @@ impl Palette {
     }
 }
 
-pub(crate) fn score(label: &str, query: &str) -> Option<i32> {
+fn score(label: &str, query: &str) -> Option<i32> {
     let label = label.to_lowercase();
     let query = query.trim().to_lowercase();
     if query.is_empty() {
@@ -103,7 +103,7 @@ pub(crate) fn filter(commands: Vec<Command>, query: &str) -> Vec<Command> {
         .collect()
 }
 
-pub(crate) type OnRun = Rc<dyn Fn(Run, &mut Window, &mut App)>;
+type OnRun = Rc<dyn Fn(Run, &mut Window, &mut App)>;
 
 pub(crate) fn render(
     palette: &Palette,
@@ -126,10 +126,7 @@ pub(crate) fn render(
                 .on_click(move |_, window, cx| run(what.clone(), window, cx))
                 .child(match command.mark {
                     Mark::Icon(icon) => icon.render(15., theme::text_muted()).into_any_element(),
-                    Mark::Provider(provider) => provider
-                        .mark()
-                        .render(14., provider.tint())
-                        .into_any_element(),
+                    Mark::Provider(provider) => provider.logo(14.).into_any_element(),
                     Mark::File => FileIcon::file(&command.label)
                         .render(15.)
                         .into_any_element(),
@@ -187,7 +184,7 @@ pub(crate) fn render(
                         .border_color(theme::divider())
                         .text_size(px(15.))
                         .child(Icon::SEARCH.render(16., theme::text_muted()))
-                        .child(div().flex_1().child(Textarea::new(&palette.input))),
+                        .child(div().flex_1().child(TextBox::new(&palette.input))),
                 )
                 .child(
                     div()

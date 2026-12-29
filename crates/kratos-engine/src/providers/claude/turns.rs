@@ -1,15 +1,18 @@
 use kratos_claude_client::{Control, TurnResult};
 use kratos_protocol::{
-    Message, MessageId, MessageStatus, Provider, ThreadId, ThreadSettings, TurnId, TurnOrigin,
+    Message, MessageId, MessageOrigin, MessageStatus, Provider, ThreadId, ThreadSettings, TurnId,
+    TurnOrigin,
 };
 use kratos_store::{StoreError, ThreadWrite};
 
 use super::actor::{Actor, Reply, TurnDone};
+use super::context::Compacting;
 use super::ends::{Stop, TurnEnd, end_turn};
 use super::threads::{
     InFlight, JoinedTurn, ProcessProgress, SessionConfig, StopAtTurnEnd, StopId, ThreadState,
 };
 use super::{ProviderError, wire};
+use crate::providers::plans::build_finished_plan;
 use crate::providers::queue::{
     QueueHost, begin_submission, check_steerable, lowered_settings, mark_refused,
     next_ready_message, report_format_pause_message,
@@ -68,7 +71,7 @@ impl Actor {
                 self.start_turn(thread_id, next).await;
                 return;
             }
-            self.retire_session(thread_id);
+            self.retire_session(thread_id).await;
         }
         let _ = self.open_session(thread_id, wanted, Vec::new()).await;
     }
@@ -100,6 +103,9 @@ impl Actor {
         };
         let claude = open.claude.clone();
         let native = wire::native_id(&message.id).to_string();
+        if message.origin == MessageOrigin::Compact {
+            open.work.compacting = Compacting::asked();
+        }
         open.work.send(InFlight {
             message_id: message.id.clone(),
             native: native.clone(),
@@ -203,6 +209,9 @@ impl Actor {
             let delivered = thread.messages_named(ids);
             return (!delivered.is_empty()).then_some(delivered);
         }
+        if let Some(asked) = thread.compact_message().filter(|_| !thread.runs_own_turn()) {
+            return Some(vec![asked]);
+        }
         if thread.awaits_background_turn() {
             self.start_background_turn(thread_id).await;
         }
@@ -244,6 +253,8 @@ impl Actor {
         if let Some(usage) = context {
             self.record_turn_context(thread_id, &turn_id, usage);
         }
+        self.stop_helpers_of_ended_turn(thread_id).await;
+        let ended_turn = turn_id.clone();
         if matches!(stop, Stop::UsageLimit { .. }) {
             let _ = self.limit_stops.send(LimitStop {
                 thread_id: thread_id.clone(),
@@ -251,6 +262,7 @@ impl Actor {
                 provider: Provider::Claude,
             });
         }
+        build_finished_plan(self, thread_id, &ended_turn).await;
         self.dispatch(thread_id).await;
     }
 

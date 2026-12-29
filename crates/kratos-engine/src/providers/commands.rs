@@ -1,3 +1,4 @@
+use kratos_store::Enqueued;
 use std::collections::BTreeMap;
 
 use kratos_protocol::{
@@ -7,7 +8,7 @@ use kratos_protocol::{
 use tokio::sync::{mpsc, oneshot};
 
 use super::queue::{self, QueueHost};
-use super::{Continued, ProviderError, Sent};
+use super::{Continued, ProviderError, reply_questions};
 
 pub(crate) type Reply<T> = oneshot::Sender<Result<T, ProviderError>>;
 
@@ -17,7 +18,7 @@ pub(crate) enum QueueCommand {
         message_id: MessageId,
         input: Vec<MessageInput>,
         origin: MessageOrigin,
-        reply: Reply<Sent>,
+        reply: Reply<Enqueued>,
     },
     Steer {
         thread_id: ThreadId,
@@ -44,6 +45,10 @@ pub(crate) enum QueueCommand {
         reply: Reply<()>,
     },
     Stop {
+        thread_id: ThreadId,
+        reply: Reply<()>,
+    },
+    Compact {
         thread_id: ThreadId,
         reply: Reply<()>,
     },
@@ -126,7 +131,7 @@ macro_rules! forward_common_methods {
             message_id: kratos_protocol::MessageId,
             input: Vec<kratos_protocol::MessageInput>,
             origin: kratos_protocol::MessageOrigin,
-        ) -> Result<crate::providers::Sent, ProviderError> {
+        ) -> Result<kratos_store::Enqueued, ProviderError> {
             self.commands
                 .send(thread_id, message_id, input, origin)
                 .await
@@ -161,6 +166,13 @@ macro_rules! forward_common_methods {
             thread_id: kratos_protocol::ThreadId,
         ) -> Result<(), ProviderError> {
             self.commands.stop(thread_id).await
+        }
+
+        pub async fn compact(
+            &self,
+            thread_id: kratos_protocol::ThreadId,
+        ) -> Result<(), ProviderError> {
+            self.commands.compact(thread_id).await
         }
 
         pub async fn resume(
@@ -274,7 +286,7 @@ where
         message_id: MessageId,
         input: Vec<MessageInput>,
         origin: MessageOrigin,
-    ) -> Result<Sent, ProviderError> {
+    ) -> Result<Enqueued, ProviderError> {
         self.ask(|reply| {
             QueueCommand::Send {
                 thread_id,
@@ -338,6 +350,11 @@ where
 
     pub(crate) async fn stop(&self, thread_id: ThreadId) -> Result<(), ProviderError> {
         self.ask(|reply| QueueCommand::Stop { thread_id, reply }.into())
+            .await
+    }
+
+    pub(crate) async fn compact(&self, thread_id: ThreadId) -> Result<(), ProviderError> {
+        self.ask(|reply| QueueCommand::Compact { thread_id, reply }.into())
             .await
     }
 
@@ -456,7 +473,7 @@ pub(crate) trait CommonActor: QueueHost {
     fn check_settings(&self, settings: &ThreadSettings) -> Result<(), ProviderError>;
     async fn access(&mut self, thread_id: &ThreadId) -> Result<AccessLimit, ProviderError>;
     fn runs_background_work(&mut self, thread_id: &ThreadId, reply: Reply<bool>);
-    fn close_thread(&mut self, thread_id: &ThreadId, reply: Reply<()>);
+    async fn close_thread(&mut self, thread_id: &ThreadId, reply: Reply<()>);
     async fn decide(
         &mut self,
         approval_id: ApprovalId,
@@ -530,6 +547,10 @@ async fn handle_queue<A: CommonActor>(actor: &mut A, command: QueueCommand) {
             let _ = reply.send(resumed);
             actor.dispatch(&thread_id).await;
         }
+        QueueCommand::Compact { thread_id, reply } => {
+            let _ = reply.send(queue::compact(actor, &thread_id).await);
+            actor.dispatch(&thread_id).await;
+        }
         QueueCommand::Stop { thread_id, reply } => actor.stop(&thread_id, reply).await,
     }
 }
@@ -552,7 +573,9 @@ async fn handle_thread<A: CommonActor>(actor: &mut A, command: ThreadCommand) {
         ThreadCommand::RunsBackgroundWork { thread_id, reply } => {
             actor.runs_background_work(&thread_id, reply);
         }
-        ThreadCommand::Close { thread_id, reply } => actor.close_thread(&thread_id, reply),
+        ThreadCommand::Close { thread_id, reply } => {
+            actor.close_thread(&thread_id, reply).await;
+        }
         ThreadCommand::Decide {
             approval_id,
             decision,
@@ -566,7 +589,8 @@ async fn handle_thread<A: CommonActor>(actor: &mut A, command: ThreadCommand) {
             limit,
             reply,
         } => {
-            let _ = reply.send(actor.answer(question_id, answers, limit).await);
+            let answered = reply_questions::answer(actor, question_id, answers, limit).await;
+            let _ = reply.send(answered);
         }
     }
 }

@@ -1,8 +1,8 @@
 use std::{
     cmp::Reverse,
+    collections::BTreeMap,
     env, fs,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -10,24 +10,39 @@ use std::{
 use gpui::SharedString;
 use kratos_api_client::{Client, ClientError, EventSocket, Followed, Incoming};
 use kratos_protocol::{
-    ApprovalDecision, ApprovalId, ArchiveThread, ClientMessage, CreateThread, CreateWorkspace,
-    DEFAULT_PORT, DecideApproval, Effort as EngineEffort, HOME_VAR, MessageInput, Permission,
-    Place, PlaceRequest, Provider as EngineProvider, RequiredText, SavedToolRule, SendMessage, Seq,
-    ServerMessage, SetToolRule, Thread as EngineThread, ThreadDetails, ThreadId, ThreadSettings,
-    UsageReport, Workspace, engine_home, routes,
+    AdvisorSettings, AnswerQuestion, ApprovalDecision, ApprovalId, ArchiveThread, ChatAdvisor,
+    ChatReviewChoice, ChatReviews, ClientMessage, ContextLimit, ContextReport, CreateThread,
+    CreateWorkspace, DEFAULT_PORT, DecideApproval, Effort as EngineEffort, GetReady, HOME_VAR,
+    HandOffThread, HelperModels, Message, MessageInput, Permission, Place, PlaceRequest,
+    ProjectTests, Provider as EngineProvider, QuestionId, RequiredText, ReviewDecision, ReviewId,
+    ReviewOverview, ReviewSettings, RunTests, RunningTests, SavedToolRule, SendMessage, Seq,
+    ServerMessage, SetChatAdvisor, SetChatReviewChoice, SetHelperModel, SetProjectReviewFile,
+    SetProjectTests, SetToolRule, StartSideChat, Thread as EngineThread, ThreadDetails, ThreadId,
+    ThreadSettings, Timestamp, UsageReport, Workspace, WorkspaceId, engine_home, routes,
 };
+use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{
     access::Access,
+    antigravity_models,
     effort::Effort,
+    projects::Project,
     provider::{Model, Provider},
-    threads::{self, ProjectPlace, Thread, ThreadDefaults, WorkspaceTarget},
+    threads::{
+        self, History, LastSent, OwnLimit, ProjectPlace, Thread, ThreadDefaults, ThreadKind,
+        WorkspaceTarget,
+    },
     ui,
 };
 
+#[cfg(test)]
+pub(crate) mod fake;
+pub(crate) mod starting;
+
 const QUIET: Duration = Duration::from_secs(1);
-const LAUNCH_WAIT: Duration = Duration::from_secs(15);
-const LAUNCH_POLL: Duration = Duration::from_millis(200);
+const ENGINE_GONE_POLL: Duration = Duration::from_secs(3);
+const TURN_END_WAIT: Duration = Duration::from_secs(10);
+const TURN_END_POLL: Duration = Duration::from_millis(100);
 
 pub(crate) enum UsageStep {
     Report(UsageReport),
@@ -43,6 +58,7 @@ pub(crate) struct Engine {
     home: PathBuf,
 }
 
+#[derive(Clone)]
 pub(crate) struct Saved {
     pub(crate) project: String,
     pub(crate) folder: String,
@@ -55,37 +71,36 @@ pub(crate) struct Order {
     pub(crate) place: PlaceRequest,
 }
 
+pub(crate) struct Started {
+    pub(crate) title: String,
+    pub(crate) thread: ThreadId,
+    pub(crate) place: ProjectPlace,
+}
+
 impl Engine {
-    pub(crate) fn local_or_launched() -> Option<Self> {
-        Self::local().or_else(Self::launch)
+    fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, ClientError> {
+        self.client.get(path)?.parse()
     }
 
-    fn launch() -> Option<Self> {
-        let mut command = Command::new(engine_program());
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt as _;
-            use windows_sys::Win32::System::Threading::{
-                CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, DETACHED_PROCESS,
-            };
-            command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
-        }
-        if let Err(error) = command.spawn() {
-            eprintln!("kratos: the engine did not start: {error}");
-            return None;
-        }
-        let deadline = Instant::now() + LAUNCH_WAIT;
-        while Instant::now() < deadline {
-            if let Some(engine) = Self::local() {
-                return Some(engine);
-            }
-            thread::sleep(LAUNCH_POLL);
-        }
-        None
+    fn put_json<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &impl Serialize,
+    ) -> Result<T, ClientError> {
+        self.client.put(path, body)?.parse()
+    }
+
+    fn post_json<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &impl Serialize,
+    ) -> Result<T, ClientError> {
+        self.client.post(path, body)?.parse()
+    }
+
+    fn post_empty(&self, path: &str) -> Result<(), ClientError> {
+        self.post_json::<serde_json::Value>(path, &serde_json::json!({}))
+            .map(drop)
     }
 
     fn local() -> Option<Self> {
@@ -93,20 +108,44 @@ impl Engine {
         let client = Client::new(&format!("http://127.0.0.1:{DEFAULT_PORT}"))
             .ok()?
             .with_token_from(&home);
-        let alive = client
+        let engine = Self { client, home };
+        engine.answers().then_some(engine)
+    }
+
+    pub(crate) fn answers(&self) -> bool {
+        self.client
             .get(routes::HEALTH)
-            .is_ok_and(|reply| reply.status == 200);
-        alive.then_some(Self { client, home })
+            .is_ok_and(|reply| reply.status == 200)
     }
 
     pub(crate) fn saved_threads(&self) -> Result<Vec<Saved>, ClientError> {
-        let workspaces: Vec<Workspace> = self.client.get(routes::WORKSPACES)?.parse()?;
-        let mut saved = Vec::new();
-        for workspace in workspaces {
-            self.workspace_threads(&workspace, &mut saved)?;
-        }
+        let mut saved = self.every_thread()?;
+        saved.retain(|saved| saved.details.archived_at.is_none());
         saved.sort_by_key(|saved| Reverse(saved.details.thread.updated_at.instant()));
         Ok(saved)
+    }
+
+    pub(crate) fn deleted_threads(&self) -> Result<Vec<Saved>, ClientError> {
+        let mut deleted = self.every_thread()?;
+        deleted.retain(|saved| {
+            let details = &saved.details;
+            details.archived_at.is_some()
+                && details.side_chat_of.is_none()
+                && details.helper_of.is_none()
+        });
+        deleted.sort_by_key(|saved| {
+            Reverse(saved.details.archived_at.as_ref().map(Timestamp::instant))
+        });
+        Ok(deleted)
+    }
+
+    fn every_thread(&self) -> Result<Vec<Saved>, ClientError> {
+        let workspaces: Vec<Workspace> = self.get_json(routes::WORKSPACES)?;
+        let mut threads = Vec::new();
+        for workspace in workspaces {
+            self.workspace_threads(&workspace, &mut threads)?;
+        }
+        Ok(threads)
     }
 
     fn workspace_threads(
@@ -114,26 +153,112 @@ impl Engine {
         workspace: &Workspace,
         saved: &mut Vec<Saved>,
     ) -> Result<(), ClientError> {
-        let threads: Vec<EngineThread> = self
-            .client
-            .get(&routes::threads_in(&workspace.id))?
-            .parse()?;
+        let threads: Vec<EngineThread> = self.get_json(&routes::threads_in(&workspace.id))?;
         for thread in threads {
-            let details: ThreadDetails = self.client.get(&routes::thread(&thread.id))?.parse()?;
-            if details.archived_at.is_none() {
-                let in_no_project = Path::new(&workspace.path) == self.no_project_folder();
-                saved.push(Saved {
-                    project: if in_no_project {
-                        String::new()
-                    } else {
-                        workspace.name.clone()
-                    },
-                    folder: workspace.path.clone(),
-                    details,
-                });
-            }
+            let details = self.details(&thread.id)?;
+            saved.push(self.saved_in(workspace, details));
         }
         Ok(())
+    }
+
+    fn saved_in(&self, workspace: &Workspace, details: ThreadDetails) -> Saved {
+        let in_no_project = Path::new(&workspace.path) == self.no_project_folder();
+        Saved {
+            project: if in_no_project {
+                String::new()
+            } else {
+                workspace.name.clone()
+            },
+            folder: workspace.path.clone(),
+            details,
+        }
+    }
+
+    pub(crate) fn helper_chat(&self, helper: &ThreadId) -> Option<Saved> {
+        let details = self.details(helper).ok()?;
+        details.helper_of.as_ref()?;
+        let workspaces: Vec<Workspace> = self.get_json(routes::WORKSPACES).ok()?;
+        let workspace = workspaces
+            .into_iter()
+            .find(|workspace| workspace.id == details.thread.workspace_id)?;
+        Some(self.saved_in(&workspace, details))
+    }
+
+    pub(crate) fn helper_models(&self) -> Result<HelperModels, ClientError> {
+        self.get_json(routes::HELPER_MODELS)
+    }
+
+    pub(crate) fn set_helper_model(
+        &self,
+        request: &SetHelperModel,
+    ) -> Result<HelperModels, ClientError> {
+        self.put_json(routes::HELPER_MODELS, request)
+    }
+
+    pub(crate) fn reviews(&self) -> Result<ReviewOverview, ClientError> {
+        self.get_json(routes::REVIEW_SETTINGS)
+    }
+
+    pub(crate) fn set_review_settings(
+        &self,
+        settings: &ReviewSettings,
+    ) -> Result<ReviewOverview, ClientError> {
+        self.put_json(routes::REVIEW_SETTINGS, settings)
+    }
+
+    pub(crate) fn set_project_review_file(
+        &self,
+        project: &WorkspaceId,
+        request: &SetProjectReviewFile,
+    ) -> Result<ReviewOverview, ClientError> {
+        self.put_json(&routes::workspace_review_file(project), request)
+    }
+
+    pub(crate) fn advisor_settings(&self) -> Result<AdvisorSettings, ClientError> {
+        self.get_json(routes::ADVISOR_SETTINGS)
+    }
+
+    pub(crate) fn set_advisor_settings(
+        &self,
+        settings: &AdvisorSettings,
+    ) -> Result<AdvisorSettings, ClientError> {
+        self.put_json(routes::ADVISOR_SETTINGS, settings)
+    }
+
+    pub(crate) fn chat_advisor(&self, thread: &ThreadId) -> Result<ChatAdvisor, ClientError> {
+        self.get_json(&routes::thread_advisor(thread))
+    }
+
+    pub(crate) fn set_chat_advisor(
+        &self,
+        thread: &ThreadId,
+        is_on: bool,
+    ) -> Result<ChatAdvisor, ClientError> {
+        self.put_json(&routes::thread_advisor(thread), &SetChatAdvisor { is_on })
+    }
+
+    pub(crate) fn chat_reviews(&self, thread: &ThreadId) -> Result<ChatReviews, ClientError> {
+        self.get_json(&routes::thread_reviews(thread))
+    }
+
+    pub(crate) fn set_review_choice(
+        &self,
+        thread: &ThreadId,
+        choice: ChatReviewChoice,
+    ) -> Result<ChatReviews, ClientError> {
+        self.put_json(
+            &routes::thread_reviews(thread),
+            &SetChatReviewChoice { choice },
+        )
+    }
+
+    pub(crate) fn decide_review(
+        &self,
+        thread: &ThreadId,
+        review: &ReviewId,
+        decision: &ReviewDecision,
+    ) -> Result<ChatReviews, ClientError> {
+        self.post_json(&routes::review(thread, review), decision)
     }
 
     pub(crate) fn start(
@@ -142,7 +267,7 @@ impl Engine {
         title: &str,
         order: Order,
         text: &str,
-    ) -> Result<ThreadId, ClientError> {
+    ) -> Result<Started, ClientError> {
         if folder == self.no_project_folder() {
             let _ = fs::create_dir_all(folder);
         }
@@ -154,36 +279,94 @@ impl Engine {
             settings: Some(order.settings),
             place: Some(order.place),
         })?;
+        let details: ThreadDetails = self.details(&thread.id)?;
         self.send(&thread.id, text)?;
-        Ok(thread.id)
+        Ok(Started {
+            title: thread.title.as_str().to_owned(),
+            thread: thread.id,
+            place: (&details.place).into(),
+        })
+    }
+
+    pub(crate) fn get_ready(&self, ready: &GetReady) -> Result<(), ClientError> {
+        self.post_json::<serde_json::Value>(routes::AGENTS_GET_READY, ready)
+            .map(drop)
+    }
+
+    pub(crate) fn start_side_chat(
+        &self,
+        parent: &ThreadId,
+        title: &str,
+        text: &str,
+    ) -> Result<Started, ClientError> {
+        let request = StartSideChat {
+            title: required(title, "Side chat"),
+            input: vec![MessageInput::Text {
+                text: required(text, "Continue"),
+            }],
+        };
+        let details: ThreadDetails =
+            self.post_json(&routes::thread_side_chats(parent), &request)?;
+        Ok(Started {
+            title: details.thread.title.as_str().to_owned(),
+            place: (&details.place).into(),
+            thread: details.thread.id,
+        })
+    }
+
+    pub(crate) fn promote(&self, side_chat: &ThreadId) -> Result<(), ClientError> {
+        self.post_empty(&routes::thread_promote(side_chat))
     }
 
     pub(crate) fn send(&self, thread: &ThreadId, text: &str) -> Result<(), ClientError> {
+        self.post_message(thread, text).map(drop)
+    }
+
+    fn post_message(&self, thread: &ThreadId, text: &str) -> Result<Message, ClientError> {
         let message = SendMessage {
             message_id: None,
             input: vec![MessageInput::Text {
                 text: required(text, "Continue"),
             }],
         };
+        self.post_json(&routes::thread_messages(thread), &message)
+    }
+
+    pub(crate) fn steer(&self, thread: &ThreadId, text: &str) -> Result<(), ClientError> {
+        let message = self.post_message(thread, text)?;
         self.client
-            .post(&routes::thread_messages(thread), &message)?
-            .parse::<serde_json::Value>()
+            .post(
+                &routes::message_steer(thread, &message.id),
+                &serde_json::json!({}),
+            )
             .map(drop)
     }
 
+    pub(crate) fn answer(
+        &self,
+        question: &QuestionId,
+        answers: BTreeMap<String, Vec<String>>,
+    ) -> Result<(), ClientError> {
+        self.post_json::<serde_json::Value>(
+            &routes::question(question),
+            &AnswerQuestion { answers },
+        )
+        .map(drop)
+    }
+
     pub(crate) fn usage(&self) -> Result<UsageReport, ClientError> {
-        self.client.get(routes::USAGE)?.parse()
+        self.get_json(routes::USAGE)
     }
 
     pub(crate) fn tool_rules(&self) -> Result<Vec<SavedToolRule>, ClientError> {
-        self.client.get(routes::TOOL_RULES)?.parse()
+        self.get_json(routes::TOOL_RULES)
     }
 
     pub(crate) fn set_tool_rule(
         &self,
         request: &SetToolRule,
     ) -> Result<Vec<SavedToolRule>, ClientError> {
-        self.client.put(routes::TOOL_RULES, request)?.parse()
+        self.put_json(routes::TOOL_RULES, request)
     }
 
     pub(crate) fn no_project_folder(&self) -> PathBuf {
@@ -193,35 +376,194 @@ impl Engine {
     pub(crate) fn send_with(
         &self,
         thread: &ThreadId,
-        settings: &ThreadSettings,
+        order: &Order,
         text: &str,
     ) -> Result<(), ClientError> {
-        let details: ThreadDetails = self.client.get(&routes::thread(thread))?.parse()?;
-        if details.settings != *settings {
-            self.client
-                .put(&routes::thread_settings(thread), settings)?
-                .parse::<serde_json::Value>()?;
+        let details = self.details(thread)?;
+        if details.thread.provider != order.provider {
+            return self.hand_off(thread, order, Some(text));
+        }
+        if details.settings != order.settings {
+            self.set_settings(thread, &order.settings)?;
         }
         self.send(thread, text)?;
         if details.paused.is_some() {
-            self.client
-                .post(&routes::thread_resume(thread), &serde_json::json!({}))?
-                .parse::<serde_json::Value>()?;
+            self.post_empty(&routes::thread_resume(thread))?;
         }
         Ok(())
     }
 
-    pub(crate) fn stop(&self, thread: &ThreadId) -> Result<(), ClientError> {
-        self.client
-            .post(&routes::thread_stop(thread), &serde_json::json!({}))
+    pub(crate) fn hand_off(
+        &self,
+        thread: &ThreadId,
+        order: &Order,
+        text: Option<&str>,
+    ) -> Result<(), ClientError> {
+        let details = self.details_between_turns(thread)?;
+        let allowed = ThreadSettings {
+            permission: order.settings.permission,
+            plan_mode: order.settings.plan_mode,
+            ..details.settings.clone()
+        };
+        if details.settings != allowed {
+            self.set_settings(thread, &allowed)?;
+        }
+        let request = HandOffThread {
+            provider: order.provider,
+            model: order.settings.model.clone(),
+            effort: order.settings.effort,
+            input: text
+                .map(|text| MessageInput::Text {
+                    text: required(text, "Continue"),
+                })
+                .into_iter()
+                .collect(),
+        };
+        self.post_json::<ThreadDetails>(&routes::thread_handoff(thread), &request)
             .map(drop)
     }
 
-    pub(crate) fn archive(&self, thread: &ThreadId) -> Result<(), ClientError> {
-        self.client
-            .post(&routes::thread_archive(thread), &ArchiveThread::default())?
-            .parse::<serde_json::Value>()
+    fn details(&self, thread: &ThreadId) -> Result<ThreadDetails, ClientError> {
+        self.get_json(&routes::thread(thread))
+    }
+
+    fn details_between_turns(&self, thread: &ThreadId) -> Result<ThreadDetails, ClientError> {
+        let deadline = Instant::now() + TURN_END_WAIT;
+        loop {
+            let details = self.details(thread)?;
+            if details.running_turn.is_none() || Instant::now() >= deadline {
+                return Ok(details);
+            }
+            thread::sleep(TURN_END_POLL);
+        }
+    }
+
+    fn set_settings(
+        &self,
+        thread: &ThreadId,
+        settings: &ThreadSettings,
+    ) -> Result<(), ClientError> {
+        self.put_json::<serde_json::Value>(&routes::thread_settings(thread), settings)
             .map(drop)
+    }
+
+    pub(crate) fn stop(&self, thread: &ThreadId) -> Result<(), ClientError> {
+        self.post_empty(&routes::thread_stop(thread))
+    }
+
+    pub(crate) fn projects(&self) -> Result<Vec<Project>, ClientError> {
+        let workspaces: Vec<Workspace> = self.get_json(routes::WORKSPACES)?;
+        let no_project = self.no_project_folder();
+        let tests: Vec<ProjectTests> = self.get_json(routes::PROJECT_TESTS)?;
+        let projects = tests.into_iter().filter_map(|tests| {
+            let workspace = workspaces
+                .iter()
+                .find(|workspace| workspace.id == tests.workspace_id)?;
+            (Path::new(&workspace.path) != no_project).then(|| Project {
+                name: workspace.name.clone().into(),
+                tests,
+            })
+        });
+        Ok(projects.collect())
+    }
+
+    pub(crate) fn set_project_tests(
+        &self,
+        project: &WorkspaceId,
+        request: &SetProjectTests,
+    ) -> Result<ProjectTests, ClientError> {
+        self.put_json(&routes::workspace_tests(project), request)
+    }
+
+    fn project_tests_of(
+        &self,
+        thread: &ThreadId,
+    ) -> Result<(WorkspaceId, Option<ProjectTests>), ClientError> {
+        let workspace = self.details(thread)?.thread.workspace_id;
+        let projects: Vec<ProjectTests> = self.get_json(routes::PROJECT_TESTS)?;
+        let known = projects
+            .into_iter()
+            .find(|tests| tests.workspace_id == workspace);
+        Ok((workspace, known))
+    }
+
+    pub(crate) fn projects_test_command(
+        &self,
+        thread: &ThreadId,
+    ) -> Result<Option<String>, ClientError> {
+        let (_, known) = self.project_tests_of(thread)?;
+        Ok(known.and_then(|tests| tests.test_command.command().map(str::to_owned)))
+    }
+
+    pub(crate) fn count_as_test(
+        &self,
+        thread: &ThreadId,
+        command: &str,
+    ) -> Result<ProjectTests, ClientError> {
+        let (workspace, known) = self.project_tests_of(thread)?;
+        let request = SetProjectTests {
+            test_command: RequiredText::new(command),
+            run_when: known.map(|tests| tests.run_when).unwrap_or_default(),
+        };
+        self.set_project_tests(&workspace, &request)
+    }
+
+    pub(crate) fn run_tests(
+        &self,
+        thread: &ThreadId,
+        command: &str,
+    ) -> Result<RunningTests, ClientError> {
+        let request = RunTests {
+            command: RequiredText::new(command),
+        };
+        self.post_json(&routes::thread_tests(thread), &request)
+    }
+
+    pub(crate) fn stop_tests(&self, thread: &ThreadId) -> Result<(), ClientError> {
+        self.client
+            .delete(&routes::thread_tests(thread))?
+            .parse::<Option<RunningTests>>()
+            .map(drop)
+    }
+
+    pub(crate) fn running_tests(
+        &self,
+        thread: &ThreadId,
+    ) -> Result<Option<RunningTests>, ClientError> {
+        self.get_json(&routes::thread_tests(thread))
+    }
+
+    pub(crate) fn compact(&self, thread: &ThreadId) -> Result<(), ClientError> {
+        self.post_json::<ThreadDetails>(&routes::thread_compact(thread), &serde_json::json!({}))
+            .map(drop)
+    }
+
+    pub(crate) fn limit_context(
+        &self,
+        thread: &ThreadId,
+        limit: Option<ContextLimit>,
+    ) -> Result<(), ClientError> {
+        let settings = ThreadSettings {
+            context_limit_tokens: limit,
+            ..self.details(thread)?.settings
+        };
+        self.set_settings(thread, &settings)
+    }
+
+    pub(crate) fn context(&self, thread: &ThreadId) -> Result<ContextReport, ClientError> {
+        self.get_json(&routes::thread_context(thread))
+    }
+
+    pub(crate) fn archive(&self, thread: &ThreadId) -> Result<(), ClientError> {
+        self.post_json::<serde_json::Value>(
+            &routes::thread_archive(thread),
+            &ArchiveThread::default(),
+        )
+        .map(drop)
+    }
+
+    pub(crate) fn restore(&self, thread: &ThreadId) -> Result<(), ClientError> {
+        self.post_empty(&routes::thread_restore(thread))
     }
 
     pub(crate) fn decide(
@@ -264,6 +606,7 @@ impl Engine {
                         }
                     }
                     Err(ClientError::TimedOut(_)) => {}
+                    Err(error) if engine_may_come_back(&error) => thread::sleep(ENGINE_GONE_POLL),
                     Err(_) => return,
                 }
             }
@@ -273,7 +616,7 @@ impl Engine {
 
     fn workspace(&self, folder: &Path) -> Result<Workspace, ClientError> {
         let path = folder.to_string_lossy().into_owned();
-        let known: Vec<Workspace> = self.client.get(routes::WORKSPACES)?.parse()?;
+        let known: Vec<Workspace> = self.get_json(routes::WORKSPACES)?;
         if let Some(workspace) = known.into_iter().find(|workspace| workspace.path == path) {
             return Ok(workspace);
         }
@@ -294,17 +637,17 @@ impl TryFrom<Provider> for EngineProvider {
         match provider {
             Provider::Claude => Ok(Self::Claude),
             Provider::OpenAi => Ok(Self::Codex),
+            Provider::Antigravity => Ok(Self::Antigravity),
             Provider::GrokBuild => Err(()),
         }
     }
 }
 
-impl From<EngineProvider> for Provider {
-    fn from(provider: EngineProvider) -> Self {
-        match provider {
-            EngineProvider::Claude => Self::Claude,
-            EngineProvider::Codex => Self::OpenAi,
-        }
+pub(crate) fn subscription_of(provider: EngineProvider) -> Provider {
+    match provider {
+        EngineProvider::Claude => Provider::Claude,
+        EngineProvider::Codex => Provider::OpenAi,
+        EngineProvider::Antigravity => Provider::Antigravity,
     }
 }
 
@@ -375,35 +718,36 @@ impl From<&WorkspaceTarget> for PlaceRequest {
     }
 }
 
+fn engine_may_come_back(error: &ClientError) -> bool {
+    matches!(
+        error,
+        ClientError::EngineGone(_) | ClientError::Handshake(_) | ClientError::TokenRead { .. }
+    )
+}
+
 pub(crate) fn order(thread: &Thread) -> Option<Order> {
     let model = thread.defaults.model;
     let provider = EngineProvider::try_from(model.subscription).ok()?;
+    let settings = ThreadSettings {
+        model: model.engine_name.and_then(RequiredText::new),
+        permission: thread.defaults.access.into(),
+        plan_mode: thread.defaults.plan,
+        effort: (!model.efforts.is_empty()).then(|| thread.defaults.effort().into()),
+        ..ThreadSettings::default()
+    };
     Some(Order {
         provider,
         settings: ThreadSettings {
-            model: model_alias(provider, model.name).and_then(|name| RequiredText::new(&name)),
-            permission: thread.defaults.access.into(),
-            plan_mode: thread.defaults.plan,
-            effort: Some(thread.defaults.effort().into()),
-            ..ThreadSettings::default()
+            context_limit_tokens: thread.backend.own_limit.when_sending(&settings),
+            ..settings
         },
         place: (&thread.workspace).into(),
     })
 }
 
-fn engine_program() -> PathBuf {
-    let name = format!("kratos-engine{}", env::consts::EXE_SUFFIX);
-    env::current_exe()
-        .ok()
-        .and_then(|own| own.parent().map(|folder| folder.join(&name)))
-        .filter(|beside| beside.is_file())
-        .unwrap_or_else(|| PathBuf::from(name))
-}
-
 pub(crate) fn saved_thread(id: threads::ThreadId, saved: Saved) -> Thread {
     let details = &saved.details;
-    let subscription = details.thread.provider.into();
-    let model = saved_model(subscription, details);
+    let model = saved_model(details);
     let mut thread = Thread::new(id, details.thread.title.clone().into(), model);
     thread.defaults = ThreadDefaults::new(
         model,
@@ -415,52 +759,79 @@ pub(crate) fn saved_thread(id: threads::ThreadId, saved: Saved) -> Thread {
         details.settings.permission.into(),
         details.settings.plan_mode,
     );
+    thread.backend.last_sent = LastSent::With(thread.defaults);
+    thread.backend.own_limit = OwnLimit::of(&details.settings);
+    thread.backend.history = History::up_to(details.last_seq);
     thread.workspace = workspace_from_saved(&saved);
     thread.when = "earlier";
     thread.set_remote(details.thread.id.clone());
+    thread.kind = ThreadKind::of(details);
     thread
 }
 
-fn saved_model(subscription: Provider, details: &ThreadDetails) -> Model {
-    let chosen = details.settings.model.as_ref().and_then(|model| {
-        subscription.models().iter().copied().find(|known| {
-            model_alias(details.thread.provider, known.name).as_deref() == Some(model.as_str())
-        })
-    });
-    chosen.unwrap_or_else(|| subscription.default_model())
+fn saved_model(details: &ThreadDetails) -> Model {
+    let settings = &details.settings;
+    chosen_model(
+        details.thread.provider,
+        settings.model.as_ref(),
+        settings.effort,
+    )
+}
+
+pub(crate) fn chosen_model(
+    provider: EngineProvider,
+    name: Option<&RequiredText>,
+    effort: Option<EngineEffort>,
+) -> Model {
+    let Some(name) = name else {
+        return match provider {
+            EngineProvider::Antigravity => antigravity_models::AGY_PICKS,
+            EngineProvider::Claude | EngineProvider::Codex => {
+                subscription_of(provider).default_model()
+            }
+        };
+    };
+    model_called(provider, name.as_str()).unwrap_or_else(|| match provider {
+        EngineProvider::Antigravity => {
+            antigravity_models::unlisted(name.as_str(), effort.map(Effort::from))
+        }
+        EngineProvider::Claude | EngineProvider::Codex => subscription_of(provider).default_model(),
+    })
+}
+
+pub(crate) fn model_called(provider: EngineProvider, name: &str) -> Option<Model> {
+    subscription_of(provider).find_model(|known| known.engine_name == Some(name))
+}
+
+pub(crate) fn can_run(provider: Provider) -> bool {
+    EngineProvider::try_from(provider).is_ok()
 }
 
 fn workspace_from_saved(saved: &Saved) -> WorkspaceTarget {
     if saved.project.is_empty() || saved.folder.is_empty() {
         return WorkspaceTarget::NoProject;
     }
-    let place = match &saved.details.place {
-        Place::ProjectFolder => ProjectPlace::LocalCheckout,
-        Place::Worktree(worktree) => {
-            let path = PathBuf::from(&worktree.path);
-            let label = worktree
-                .branch
-                .as_deref()
-                .map(SharedString::from)
-                .unwrap_or_else(|| ui::file_name(&path));
-            ProjectPlace::ExistingWorktree { path, label }
-        }
-    };
     WorkspaceTarget::Project {
         name: saved.project.clone().into(),
         folder: PathBuf::from(&saved.folder),
-        place,
+        place: (&saved.details.place).into(),
     }
 }
 
-fn model_alias(provider: EngineProvider, name: &str) -> Option<String> {
-    let name = name.to_lowercase();
-    match provider {
-        EngineProvider::Claude => ["opus", "fable", "sonnet", "haiku"]
-            .into_iter()
-            .find(|alias| name.contains(alias))
-            .map(str::to_owned),
-        EngineProvider::Codex => Some(name),
+impl From<&Place> for ProjectPlace {
+    fn from(place: &Place) -> Self {
+        match place {
+            Place::ProjectFolder => Self::LocalCheckout,
+            Place::Worktree(worktree) => {
+                let path = PathBuf::from(&worktree.path);
+                let label = worktree
+                    .branch
+                    .as_deref()
+                    .map(SharedString::from)
+                    .unwrap_or_else(|| ui::file_name(&path));
+                Self::ExistingWorktree { path, label }
+            }
+        }
     }
 }
 
@@ -476,25 +847,47 @@ mod tests {
     use kratos_api_client::Followed;
 
     #[test]
-    fn a_model_runs_by_the_name_its_cli_knows() {
-        let alias = |provider, name| model_alias(provider, name);
-        assert_eq!(
-            alias(EngineProvider::Claude, "Opus 5.5").as_deref(),
-            Some("opus")
-        );
-        assert_eq!(
-            alias(EngineProvider::Claude, "Fable 5.2").as_deref(),
-            Some("fable")
-        );
-        assert_eq!(
-            alias(EngineProvider::Claude, "Haiku 5.5").as_deref(),
-            Some("haiku")
-        );
-        assert_eq!(alias(EngineProvider::Claude, "Mythos"), None);
-        assert_eq!(
-            alias(EngineProvider::Codex, "GPT-6-Luna").as_deref(),
-            Some("gpt-6-luna")
-        );
+    fn a_chat_waits_for_an_engine_that_is_restarting() {
+        assert!(engine_may_come_back(&ClientError::EngineGone("e".into())));
+        assert!(engine_may_come_back(&ClientError::Handshake(401)));
+        assert!(!engine_may_come_back(&ClientError::Engine(
+            "no such thread".into()
+        )));
+    }
+
+    #[test]
+    fn every_model_that_can_run_reopens_by_the_name_its_agent_knows() {
+        for provider in Provider::ALL.into_iter().filter(|each| can_run(*each)) {
+            let engine_provider = EngineProvider::try_from(provider).expect("it runs");
+            for model in provider.models() {
+                if let Some(name) = model.engine_name {
+                    assert_eq!(model_called(engine_provider, name), Some(*model));
+                }
+            }
+        }
+        assert_eq!(model_called(EngineProvider::Claude, "mythos"), None);
+    }
+
+    #[test]
+    fn a_chat_on_a_model_no_longer_offered_keeps_it() {
+        let name = RequiredText::new("gpt-5.6-terra").expect("a name");
+        let model = chosen_model(EngineProvider::Codex, Some(&name), None);
+        assert_eq!(model.name, "GPT-5.6-Terra");
+        assert!(!Provider::OpenAi.models().contains(&model));
+        let order = order(&Thread::new(0, "Check".into(), model)).expect("it still runs");
+        assert_eq!(order.settings.model, Some(name));
+    }
+
+    #[test]
+    fn a_model_with_no_effort_levels_sends_no_effort() {
+        let model = Model {
+            efforts: &[],
+            ..Provider::Antigravity.default_model()
+        };
+        let thread = Thread::new(0, "Check".into(), model);
+        let order = order(&thread).expect("Antigravity runs in the engine");
+        assert_eq!(order.provider, EngineProvider::Antigravity);
+        assert_eq!(order.settings.effort, None);
     }
 
     #[test]
@@ -527,6 +920,24 @@ mod tests {
     }
 
     #[test]
+    fn a_compact_mark_is_sent_with_its_own_model_and_no_other() {
+        let [first, other, ..] = Provider::Claude.models() else {
+            panic!("two models");
+        };
+        let mut thread = Thread::new(0, "Check".into(), *first);
+        let limit = ContextLimit::new(400_000);
+        let with_mark = ThreadSettings {
+            context_limit_tokens: limit,
+            ..order(&thread).expect("runs").settings
+        };
+        thread.backend.own_limit = OwnLimit::of(&with_mark);
+        assert_eq!(order(&thread).expect("runs").settings, with_mark);
+        thread.defaults.set_model(*other);
+        let moved = order(&thread).expect("runs").settings;
+        assert_eq!(moved.context_limit_tokens, None);
+    }
+
+    #[test]
     fn no_project_saved_thread_reopens_without_a_project() {
         use kratos_protocol::{Timestamp, WorkspaceId};
         let now = Timestamp::now().unwrap();
@@ -543,6 +954,8 @@ mod tests {
                     updated_at: now,
                 },
                 place: Place::ProjectFolder,
+                side_chat_of: None,
+                helper_of: None,
                 archived_at: None,
                 settings: ThreadSettings::default(),
                 paused: None,
@@ -556,6 +969,51 @@ mod tests {
         };
         assert_eq!(workspace_from_saved(&saved), WorkspaceTarget::NoProject);
         assert_eq!(saved_thread(1, saved).workspace, WorkspaceTarget::NoProject);
+    }
+
+    #[test]
+    fn reopening_an_antigravity_thread_before_models_load_keeps_its_model_and_effort() {
+        use kratos_protocol::{Timestamp, WorkspaceId};
+        let now = Timestamp::now().unwrap();
+        let saved = Saved {
+            project: "repo".into(),
+            folder: "/tmp/repo".into(),
+            details: ThreadDetails {
+                thread: EngineThread {
+                    id: ThreadId::new("t-agy".into()),
+                    workspace_id: WorkspaceId::new("w1".into()),
+                    title: "Antigravity chat".into(),
+                    provider: EngineProvider::Antigravity,
+                    created_at: now.clone(),
+                    updated_at: now,
+                },
+                place: Place::ProjectFolder,
+                side_chat_of: None,
+                helper_of: None,
+                archived_at: None,
+                settings: ThreadSettings {
+                    model: RequiredText::new("gemini-4-neon"),
+                    effort: Some(EngineEffort::High),
+                    ..ThreadSettings::default()
+                },
+                paused: None,
+                running_turn: None,
+                queue: Vec::new(),
+                drafts: Vec::new(),
+                approvals: Vec::new(),
+                questions: Vec::new(),
+                last_seq: Seq::BEFORE_FIRST,
+            },
+        };
+        let reopened = saved_thread(2, saved);
+        let mapped = order(&reopened).expect("Antigravity runs in the engine");
+        assert_eq!(
+            mapped.settings.model.as_ref().map(RequiredText::as_str),
+            Some("gemini-4-neon"),
+            "reopened thread lost its model and fell back to {:?}",
+            reopened.defaults.model.name,
+        );
+        assert_eq!(mapped.settings.effort, Some(EngineEffort::High));
     }
 
     fn settle(
@@ -587,7 +1045,9 @@ mod tests {
     fn a_real_thread_asks_streams_stops_and_reopens() {
         use crate::{agent::Turn, threads::Entry};
         let folder = PathBuf::from(env::var_os("KRATOS_LIVE_FOLDER").expect("a test folder"));
-        let engine = Engine::local_or_launched().expect("the engine runs");
+        let engine = starting::Starts::default()
+            .reach_engine()
+            .expect("the engine runs");
         let wanted = env::var("KRATOS_LIVE_MODEL").expect("a model name such as Haiku 5.5");
         let chosen = [Provider::Claude, Provider::OpenAi]
             .iter()
@@ -606,7 +1066,8 @@ mod tests {
         let order = order(&thread).expect("the model runs in the engine");
         let id = engine
             .start(&folder, "Live check", order, ask)
-            .expect("the thread starts");
+            .expect("the thread starts")
+            .thread;
         let followed = engine.follow(id.clone());
         settle(&mut thread, &followed, |thread| {
             thread.needs_you() || !thread.is_busy()
@@ -663,7 +1124,9 @@ mod tests {
     #[ignore = "drives a real CLI through a running engine"]
     fn a_thread_with_no_project_runs_in_its_own_folder_and_reopens_outside_any_project() {
         use crate::{agent::Turn, threads::Entry};
-        let engine = Engine::local_or_launched().expect("the engine runs");
+        let engine = starting::Starts::default()
+            .reach_engine()
+            .expect("the engine runs");
         let wanted = env::var("KRATOS_LIVE_MODEL").expect("a model name such as Haiku 5.5");
         let chosen = [Provider::Claude, Provider::OpenAi]
             .iter()
@@ -686,7 +1149,8 @@ mod tests {
                 order(&thread).expect("runs"),
                 ask,
             )
-            .expect("the thread starts");
+            .expect("the thread starts")
+            .thread;
         let followed = engine.follow(id.clone());
         settle(&mut thread, &followed, |thread| !thread.is_busy());
         assert!(
@@ -711,8 +1175,34 @@ mod tests {
             .iter()
             .find_map(|entry| match entry {
                 crate::threads::Entry::Agent(turn) => Some(turn.text()),
-                crate::threads::Entry::You { .. } => None,
+                crate::threads::Entry::You { .. } | crate::threads::Entry::TookOver(_) => None,
             })
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_deleted_helper_is_not_in_the_archive_list() {
+        let engine = fake::FakeEngine::start();
+        let mut helper = fake::thread_details("h");
+        helper["helperOf"] = serde_json::json!({ "parent": "t", "kind": "builder" });
+        let mut chat = fake::thread_details("c");
+        for details in [&mut helper, &mut chat] {
+            details["archivedAt"] = "2026-12-24T00:00:00.000Z".into();
+        }
+        let at = "2026-12-23T00:00:00.000Z";
+        let workspace = serde_json::json!({
+            "id": "w", "name": "kratos", "path": "C:/kratos", "createdAt": at,
+        });
+        engine.answer(routes::WORKSPACES, 200, &serde_json::json!([workspace]));
+        let path = routes::threads_in(&kratos_protocol::WorkspaceId::new("w".into()));
+        engine.answer(&path, 200, &serde_json::json!([helper, chat]));
+        engine.answer("/api/threads/h", 200, &helper);
+        engine.answer("/api/threads/c", 200, &chat);
+        let deleted = engine.engine().deleted_threads().expect("the list");
+        let ids: Vec<_> = deleted
+            .iter()
+            .map(|saved| saved.details.thread.id.as_str())
+            .collect();
+        assert_eq!(ids, ["c"]);
     }
 }

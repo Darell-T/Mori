@@ -31,9 +31,11 @@ methods! {
     ThreadStart = "thread/start": types::ThreadStartParams => types::ThreadStartResponse;
     ThreadResume = "thread/resume": types::ThreadResumeParams => types::ThreadResumeResponse;
     ThreadFork = "thread/fork": types::ThreadForkParams => types::ThreadForkResponse;
+    ThreadCompactStart = "thread/compact/start": types::ThreadCompactStartParams => types::ThreadCompactStartResponse;
     ThreadRead = "thread/read": types::ThreadReadParams => types::ThreadReadResponse;
     ThreadUnsubscribe = "thread/unsubscribe": types::ThreadUnsubscribeParams => types::ThreadUnsubscribeResponse;
     ThreadBackgroundTerminalsList = "thread/backgroundTerminals/list": types::ThreadBackgroundTerminalsListParams => types::ThreadBackgroundTerminalsListResponse;
+    ThreadBackgroundTerminalsTerminate = "thread/backgroundTerminals/terminate": types::ThreadBackgroundTerminalsTerminateParams => types::ThreadBackgroundTerminalsTerminateResponse;
     TurnStart = "turn/start": types::TurnStartParams => types::TurnStartResponse;
     TurnSteer = "turn/steer": types::TurnSteerParams => types::TurnSteerResponse;
     TurnInterrupt = "turn/interrupt": types::TurnInterruptParams => types::TurnInterruptResponse;
@@ -84,6 +86,9 @@ macro_rules! notifications {
 
 notifications! {
     AgentMessageDelta = "item/agentMessage/delta": types::AgentMessageDeltaNotification;
+    CommandOutputDelta = "item/commandExecution/outputDelta": types::CommandExecutionOutputDeltaNotification;
+    TurnPlanUpdated = "turn/plan/updated": types::TurnPlanUpdatedNotification;
+    ReasoningSummaryTextDelta = "item/reasoning/summaryTextDelta": types::ReasoningSummaryTextDeltaNotification;
     ItemStarted = "item/started": types::ItemStartedNotification;
     ItemCompleted = "item/completed": types::ItemCompletedNotification;
     TurnStarted = "turn/started": types::TurnStartedNotification;
@@ -150,6 +155,16 @@ server_requests! {
 }
 
 impl ServerRequest {
+    pub fn approved_item(&self) -> Option<&str> {
+        match self {
+            ServerRequest::CommandApproval(params) => Some(&params.item_id),
+            ServerRequest::FileChangeApproval(params) => Some(&params.item_id),
+            ServerRequest::UserInput(_)
+            | ServerRequest::Permissions(_)
+            | ServerRequest::McpElicitation(_) => None,
+        }
+    }
+
     pub fn thread_id(&self) -> &str {
         use types::McpServerElicitationRequestParams as Elicitation;
         match self {

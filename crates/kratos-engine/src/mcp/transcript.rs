@@ -1,10 +1,12 @@
 use kratos_protocol::{
-    AgentItem, CappedText, MessageInput, MessageOrigin, PauseReason, ThreadEventBody, TurnOutcome,
+    AgentItem, CappedText, MessageOrigin, PauseReason, ThreadEventBody, TurnOutcome,
 };
 
-pub(crate) const MAX_TRANSCRIPT_BYTES: usize = 16 * 1024;
+use crate::handoff::input_text;
 
-pub(super) fn line(event: &ThreadEventBody) -> Option<String> {
+const MAX_TRANSCRIPT_BYTES: usize = 16 * 1024;
+
+pub(crate) fn line(event: &ThreadEventBody) -> Option<String> {
     match event {
         ThreadEventBody::UserMessage { text } => Some(format!("user: {text}")),
         ThreadEventBody::MessageQueued { input, origin, .. } => {
@@ -16,7 +18,8 @@ pub(super) fn line(event: &ThreadEventBody) -> Option<String> {
         }
         ThreadEventBody::ThreadPaused { reason } => Some(format!("paused: {}", pause_text(reason))),
         ThreadEventBody::ThreadArchived => Some("archived".to_owned()),
-        ThreadEventBody::HandedOff { from, to } => {
+        ThreadEventBody::ThreadRestored => Some("restored".to_owned()),
+        ThreadEventBody::HandedOff { from, to, .. } => {
             Some(format!("moved from {} to {}", from.as_str(), to.as_str()))
         }
         other => waiting_line(other),
@@ -28,33 +31,9 @@ fn waiting_line(event: &ThreadEventBody) -> Option<String> {
         ThreadEventBody::ApprovalRequested { approval } => {
             Some(format!("waiting for approval {}", approval.id))
         }
-        ThreadEventBody::CrewApprovalRequested { role, approval, .. } => Some(format!(
-            "crew {} waiting for approval {}",
-            role.as_str(),
-            approval.id
-        )),
         ThreadEventBody::QuestionAsked { question } => {
             Some(format!("waiting for an answer to question {}", question.id))
         }
-        ThreadEventBody::CrewQuestionAsked { role, question, .. } => Some(format!(
-            "crew {} waiting for an answer to question {}",
-            role.as_str(),
-            question.id
-        )),
-        ThreadEventBody::CrewContinuationChanged {
-            role, continuation, ..
-        } => match &continuation.state {
-            kratos_protocol::ContinuationState::AwaitingUser { why } => Some(format!(
-                "crew {} usage limit needs user: {why}",
-                role.as_str()
-            )),
-            kratos_protocol::ContinuationState::Cancelled { reason } => Some(format!(
-                "crew {} usage limit continuation cancelled: {reason}",
-                role.as_str()
-            )),
-            kratos_protocol::ContinuationState::Scheduled
-            | kratos_protocol::ContinuationState::Sent { .. } => None,
-        },
         ThreadEventBody::UserMessage { .. }
         | ThreadEventBody::MessageQueued { .. }
         | ThreadEventBody::MessageStatusChanged { .. }
@@ -68,13 +47,23 @@ fn waiting_line(event: &ThreadEventBody) -> Option<String> {
         | ThreadEventBody::ThreadPaused { .. }
         | ThreadEventBody::ThreadResumed
         | ThreadEventBody::ThreadArchived
+        | ThreadEventBody::ThreadRestored
         | ThreadEventBody::SettingsChanged { .. }
         | ThreadEventBody::ProviderError { .. }
         | ThreadEventBody::ContinuationChanged { .. }
         | ThreadEventBody::ProviderSession { .. }
         | ThreadEventBody::HandedOff { .. }
-        | ThreadEventBody::CrewApprovalResolved { .. }
-        | ThreadEventBody::CrewQuestionResolved { .. } => None,
+        | ThreadEventBody::ContextCompacted { .. }
+        | ThreadEventBody::CompactFailed { .. }
+        | ThreadEventBody::HelperStarted { .. }
+        | ThreadEventBody::HelperModelKnown { .. }
+        | ThreadEventBody::HelperMessaged { .. }
+        | ThreadEventBody::HelperStep { .. }
+        | ThreadEventBody::HelperEnded { .. }
+        | ThreadEventBody::WorkProven { .. }
+        | ThreadEventBody::ReviewChanged { .. }
+        | ThreadEventBody::ReviewChoiceChanged { .. }
+        | ThreadEventBody::AdvisorChanged { .. } => None,
     }
 }
 
@@ -104,6 +93,14 @@ fn writer(origin: &MessageOrigin) -> String {
     match origin {
         MessageOrigin::Thread { thread_id, .. } => format!("thread {}", thread_id.as_str()),
         MessageOrigin::Handoff { from } => format!("Kratos handoff from {}", from.as_str()),
+        MessageOrigin::SideChat { parent } => {
+            format!("the user, in a side chat about thread {parent}")
+        }
+        MessageOrigin::HelperReport { helper } => format!("Kratos, with news of helper {helper}"),
+        MessageOrigin::Advisor { .. } => "the advisor".to_owned(),
+        MessageOrigin::Review { .. } => "Kratos, with what its reviewer found".to_owned(),
+        MessageOrigin::FinishedPlan => "Kratos, starting the finished plan".to_owned(),
+        MessageOrigin::Compact => "the user, asking to compact the chat".to_owned(),
         MessageOrigin::User | MessageOrigin::Continuation { .. } => "user".to_owned(),
     }
 }
@@ -125,18 +122,6 @@ fn item_line(item: &AgentItem) -> Option<String> {
         }
         AgentItem::Other { .. } => None,
     }
-}
-
-fn input_text(input: &[MessageInput]) -> String {
-    let parts: Vec<String> = input
-        .iter()
-        .map(|part| match part {
-            MessageInput::Text { text } => text.as_str().to_owned(),
-            MessageInput::Image { path } => format!("[image {}]", path.as_str()),
-            MessageInput::File { path } => format!("[file {}]", path.as_str()),
-        })
-        .collect();
-    parts.join(" ")
 }
 
 fn outcome_text(outcome: &TurnOutcome) -> String {
@@ -204,44 +189,6 @@ mod tests {
         assert_eq!(
             line(&paused).as_deref(),
             Some("paused: usage limit until 2026-10-30T12:00:00.000Z")
-        );
-        let run_id = kratos_protocol::crews::CrewRunId::new("run-1".to_owned());
-        let slot_id = kratos_protocol::crews::RosterSlotId::new("builder".to_owned());
-        let thread_id = kratos_protocol::ThreadId::new("t-1".to_owned());
-        let crew_approval = ThreadEventBody::CrewApprovalRequested {
-            run_id: run_id.clone(),
-            role: kratos_protocol::crews::CrewRole::Builder,
-            slot_id: slot_id.clone(),
-            thread_id: thread_id.clone(),
-            approval: Box::new(kratos_protocol::Approval {
-                id: kratos_protocol::ApprovalId::new("a-1".to_owned()),
-                turn_id: TurnId::new("turn".to_owned()),
-                request: kratos_protocol::ApprovalRequest::Permissions {
-                    reason: None,
-                    access: kratos_protocol::ExtraAccess::default(),
-                },
-                why: kratos_protocol::AskReason::AskEveryAction,
-            }),
-        };
-        assert_eq!(
-            line(&crew_approval).as_deref(),
-            Some("crew builder waiting for approval a-1")
-        );
-        let crew_question = ThreadEventBody::CrewQuestionAsked {
-            run_id,
-            role: kratos_protocol::crews::CrewRole::Builder,
-            slot_id,
-            thread_id,
-            question: Box::new(kratos_protocol::Question {
-                id: kratos_protocol::QuestionId::new("q-1".to_owned()),
-                turn_id: TurnId::new("turn".to_owned()),
-                items: Vec::new(),
-                blocking: true,
-            }),
-        };
-        assert_eq!(
-            line(&crew_question).as_deref(),
-            Some("crew builder waiting for an answer to question q-1")
         );
     }
 

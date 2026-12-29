@@ -1,13 +1,27 @@
+use std::time::Duration;
+
 use super::*;
+use crate::{
+    compacted::{LineAt, compacted_line},
+    file_icon::FileIcon,
+    helper_line::talk_line,
+    markdown::without_backticks,
+    trouble::trouble_pill,
+    viewer::Pictures,
+};
 
 pub(crate) type OpenFile = Rc<dyn Fn(SharedString, &mut Window, &mut App)>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Act {
-    Open(SharedString),
+    OpenLink(FileLink),
+    SeePictures(Pictures),
     Toggle(usize),
-    Fold(usize, bool),
+    Fold,
     Answer(Answer),
+    TakeBack(QuestionId),
+    OpenPlan,
+    OpenHelper(HelperId),
     Copy,
     CopyText {
         key: SharedString,
@@ -15,6 +29,8 @@ pub(crate) enum Act {
     },
     Retry,
     Edit,
+    Proof(ProofAct),
+    Review(ReviewAct),
 }
 
 pub(crate) fn copy_key(entry: usize) -> SharedString {
@@ -23,32 +39,38 @@ pub(crate) fn copy_key(entry: usize) -> SharedString {
 
 pub(crate) type OnAct = Rc<dyn Fn(usize, Act, &mut Window, &mut App)>;
 
-pub(crate) fn turn(turn: &Turn, entry: usize, last: bool, scope: &Scope) -> impl IntoElement {
-    let (shown, status) = turn.progress();
-    let moving = status == Status::Working;
+pub(crate) struct Position {
+    pub(crate) entry: usize,
+    pub(crate) is_last: bool,
+    pub(crate) prompt: Prompt,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Prompt {
+    YourMessage,
+    NoMessage,
+}
+
+pub(crate) fn turn(
+    turn: &Turn,
+    Position {
+        entry,
+        is_last,
+        prompt,
+    }: Position,
+    proof: Option<AnyElement>,
+    scope: &Scope,
+) -> impl IntoElement {
+    let (shown, status) = turn.progress(scope.thread.folder);
     let group: SharedString = format!("turn-{entry}").into();
-    let runs = runs(shown);
-    let last_run = runs.len().saturating_sub(1);
-    let parts: Vec<AnyElement> = runs
-        .into_iter()
-        .enumerate()
-        .flat_map(|(index, (start, run))| {
-            if run.iter().any(|step| matches!(step, Shown::Call { .. })) {
-                let pace = match (moving, index == last_run) {
-                    (false, _) => Pace::Resting,
-                    (true, false) => Pace::Moving,
-                    (true, true) => Pace::Live,
-                };
-                vec![steps(start, run, turn, entry, pace, scope)]
-            } else {
-                run.into_iter()
-                    .enumerate()
-                    .map(|(offset, step)| part(step, start + offset, turn, entry, moving, scope))
-                    .collect()
-            }
-        })
-        .collect();
+    let parts = steps::rows(turn, shown, entry, scope);
     let over = matches!(status, Status::Done | Status::Stopped);
+    let only_compacted = turn.live.only_compacted();
+    let copy_and_retry = [(Icon::COPY, Act::Copy), (Icon::RETRY, Act::Retry)];
+    let offered = match prompt {
+        Prompt::YourMessage => &copy_and_retry[..],
+        Prompt::NoMessage => &copy_and_retry[..1],
+    };
     div()
         .id(("turn", entry))
         .group(group.clone())
@@ -56,185 +78,137 @@ pub(crate) fn turn(turn: &Turn, entry: usize, last: bool, scope: &Scope) -> impl
         .flex_col()
         .gap(px(6.))
         .children(parts)
-        .when(status == Status::Stopped, |turn| {
-            turn.child(
-                status_row(Icon::STOP.render(11., theme::text_faint()))
-                    .text_color(theme::text_faint())
-                    .child("Stopped"),
-            )
-        })
-        .when(over, |turn| {
-            turn.child(actions(
-                entry,
-                &[(Icon::COPY, Act::Copy), (Icon::RETRY, Act::Retry)],
-                last,
-                group,
-                scope,
-            ))
+        .children(steps::work_on_now(turn, entry, scope))
+        .when(status == Status::Stopped, |turn| turn.child(stopped()))
+        .children(proof)
+        .when(over && !only_compacted, |turn| {
+            turn.child(actions(entry, offered, is_last, group, scope))
         })
 }
 
-fn part(
+pub(crate) fn helpers_side(turn: &Turn, entry: usize, scope: &Scope) -> Vec<AnyElement> {
+    let (shown, status) = turn.progress(scope.thread.folder);
+    let shown = shown
+        .into_iter()
+        .filter(|shown| !matches!(shown, Shown::Thinking { .. }))
+        .collect();
+    let mut rows = steps::rows(turn, shown, entry, scope);
+    rows.extend(steps::work_on_now(turn, entry, scope));
+    rows.extend((status == Status::Stopped).then(|| stopped().into_any_element()));
+    rows
+}
+
+fn stopped() -> Div {
+    status_row(Icon::STOP.render(11., theme::text_faint()))
+        .text_color(theme::text_faint())
+        .child("Stopped")
+}
+
+pub(super) fn part(
     shown: Shown,
     index: usize,
     turn: &Turn,
     entry: usize,
-    moving: bool,
     scope: &Scope,
 ) -> AnyElement {
     match shown {
-        Shown::Thinking { seconds, done } => {
-            thinking(seconds, done || !moving, scope.agent_color).into_any_element()
-        }
-        Shown::Call {
+        Shown::Thinking { seconds, .. } => thought(seconds).into_any_element(),
+        Shown::Answered { summary, answer } => answered(summary, answer),
+        Shown::Decided {
             step,
-            tool,
-            target,
-            done,
-            output,
-        } => {
-            let state = if done {
-                CallState::Done {
-                    output,
-                    open: turn.is_step_open(step),
-                }
-            } else {
-                CallState::Running {
-                    moving,
-                    color: scope.agent_color,
-                }
-            };
-            call(tool, target, state, (entry, step), scope.act).into_any_element()
-        }
-        Shown::Ask {
-            command,
-            reason,
-            answer,
-        } => ask(command, reason, answer, (entry, index), scope.act),
+            question,
+            decisions,
+            undo,
+        } => decided(
+            &decisions,
+            (question, undo),
+            turn.is_step_open(step),
+            (entry, step),
+            scope.act,
+        ),
+        Shown::Unanswered => status_row(Icon::X.render(12., theme::text_muted()))
+            .text_color(theme::text_muted())
+            .child("The question closed without an answer")
+            .into_any_element(),
+        Shown::Said { part, note } => crate::thread_view::note(&note, (entry, part), index, scope),
+        Shown::Plan { plan, stage } => plan_row(&plan, stage, entry, scope),
         Shown::Text(text) => div()
             .py(px(4.))
             .child(markdown::render(&text, (entry, index), scope))
             .into_any_element(),
+        shown => can_open(shown, index, turn, entry, scope),
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Pace {
-    Resting,
-    Moving,
-    Live,
+fn can_open(shown: Shown, index: usize, turn: &Turn, entry: usize, scope: &Scope) -> AnyElement {
+    match shown {
+        Shown::Talk { step, talk } => {
+            let fold = turn.fold_of(step);
+            talk_line(&talk, fold, (entry, index, step), scope)
+        }
+        Shown::Trouble { step, trouble } => {
+            let fold = turn.fold_of(step);
+            trouble_pill(&trouble, fold, (entry, index, step), scope).into_any_element()
+        }
+        Shown::Compacted { step, end } => {
+            let fold = Fold::of(turn.is_step_open(step));
+            let at = LineAt {
+                entry,
+                shown: index,
+                step,
+            };
+            compacted_line(&end, fold, at, scope)
+        }
+        _ => div().into_any_element(),
+    }
 }
 
-fn steps(
-    start: usize,
-    run: Vec<Shown>,
-    turn: &Turn,
-    entry: usize,
-    pace: Pace,
-    scope: &Scope,
-) -> AnyElement {
-    let moving = pace != Pace::Resting;
-    let live = pace == Pace::Live;
-    let open = turn.run_is_open(start, live);
-    let count = run.len();
-    let (title, detail) = run_summary(&run);
-    let heading = if live {
-        shimmer(title, scope.agent_color).into_any_element()
-    } else {
-        div()
-            .text_color(theme::text_soft())
-            .child(title)
-            .into_any_element()
-    };
-    let act = scope.act.clone();
-    let to = if open { 0.25 } else { 0. };
-    let summary = status_row(
-        Icon::CHEVRON_RIGHT
-            .render(12., theme::text_muted())
-            .with_animation(
-                SharedString::from(format!("steps-turn-{entry}-{start}-{open}")),
-                motion::appear(motion::QUICK_DURATION),
-                move |chevron, turned| {
-                    chevron.with_transformation(Transformation::rotate(percentage(to * turned)))
-                },
-            ),
+pub(super) fn worked_for(worked: Duration) -> String {
+    format!(
+        "Worked for {}",
+        steps::in_two_units(worked.as_secs().max(1))
     )
-    .id((SharedString::from(format!("steps-{entry}")), start))
-    .text_color(theme::text_muted())
-    .cursor_pointer()
-    .hover(|style| style.text_color(theme::text_soft()))
-    .on_click(move |_, window, cx| act(entry, Act::Fold(start, !open), window, cx))
-    .child(heading)
-    .when(!detail.is_empty(), |row| {
-        row.child(
-            div()
-                .min_w_0()
-                .truncate()
-                .text_color(theme::text_faint())
-                .child(format!("· {detail}")),
-        )
-    });
-    let rows: Vec<AnyElement> = run
-        .into_iter()
-        .enumerate()
-        .map(|(offset, step)| {
-            let row = part(step, start + offset, turn, entry, moving, scope);
-            motion::rise_in(
-                branch(row, offset + 1 == count),
-                (SharedString::from(format!("step-{entry}-{start}")), offset),
-                offset,
-            )
-            .into_any_element()
-        })
-        .collect();
-    div()
-        .flex()
-        .flex_col()
-        .child(summary)
-        .when(open, |run| {
-            run.child(
-                div()
-                    .ml(px(TREE_INSET))
-                    .pl(px(BRANCH_REACH))
-                    .pb(px(6.))
-                    .flex()
-                    .flex_col()
-                    .children(rows),
-            )
-        })
-        .into_any_element()
 }
 
 const TREE_INSET: f32 = ICON_COLUMN / 2. - 0.5;
 const BRANCH_REACH: f32 = 22.;
-const ELBOW_TOP: f32 = 4.;
+pub(crate) fn copy_note(
+    (entry, part): (usize, usize),
+    text: SharedString,
+    group: SharedString,
+    scope: &Scope,
+) -> impl IntoElement {
+    let key: SharedString = format!("note-{entry}-{part}").into();
+    let copied = scope.copied == Some(&key);
+    let icon = if copied { Icon::CHECK } else { Icon::COPY };
+    let act = scope.act.clone();
+    action_button(SharedString::from(format!("copy-{key}")), icon)
+        .debug_selector(|| format!("copy-{key}"))
+        .when(!copied, |button| {
+            button
+                .invisible()
+                .group_hover(group, |style| style.visible())
+        })
+        .on_click(move |_, window, cx| {
+            let copy = Act::CopyText {
+                key: key.clone(),
+                text: text.clone(),
+            };
+            act(entry, copy, window, cx);
+        })
+}
 
-fn branch(row: AnyElement, last: bool) -> Div {
-    let line = theme::rule();
-    let stem = div()
-        .absolute()
-        .left(px(-BRANCH_REACH))
-        .top_0()
-        .w(px(1.))
-        .bg(line)
-        .map(|stem| {
-            if last {
-                stem.h(px(ELBOW_TOP))
-            } else {
-                stem.bottom_0()
-            }
-        });
-    let elbow = div()
-        .absolute()
-        .left(px(-BRANCH_REACH))
-        .top(px(ELBOW_TOP))
-        .w(px(BRANCH_REACH - 7.))
-        .h(px(ROW_HEIGHT / 2. - ELBOW_TOP))
-        .border_l_1()
-        .border_b_1()
-        .border_color(line)
-        .rounded_bl(px(7.));
-    div().relative().child(stem).child(elbow).child(row)
+fn action_button(id: impl Into<ElementId>, icon: Icon) -> Stateful<Div> {
+    div()
+        .id(id)
+        .size(px(26.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.))
+        .cursor_pointer()
+        .hover(|style| style.bg(theme::hover()))
+        .child(icon.render(13., theme::text_muted()))
 }
 
 pub(crate) fn actions(
@@ -263,31 +237,24 @@ pub(crate) fn actions(
                     } else {
                         icon
                     };
-                    div()
-                        .id((SharedString::from(format!("action-{entry}")), index))
-                        .size(px(26.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .hover(|style| style.bg(theme::hover()))
+                    action_button((SharedString::from(format!("action-{entry}")), index), icon)
+                        .debug_selector(|| format!("action-{entry}-{index}"))
                         .on_click(move |_, window, cx| act(entry, what.clone(), window, cx))
-                        .child(icon.render(13., theme::text_muted()))
                 }),
         )
 }
 
-fn status_row(icon: impl IntoElement) -> Div {
+pub(crate) fn status_row(icon: impl IntoElement) -> Div {
     div()
         .h(px(ROW_HEIGHT))
         .flex()
         .items_center()
-        .gap(px(8.))
-        .text_size(px(13.))
+        .gap(px(ICON_GAP))
+        .text_size(px(scaled(14.5)))
         .child(
             div()
                 .w(px(ICON_COLUMN))
+                .flex_none()
                 .flex()
                 .justify_center()
                 .items_center()
@@ -295,259 +262,294 @@ fn status_row(icon: impl IntoElement) -> Div {
         )
 }
 
-const ROW_HEIGHT: f32 = 26.;
-const ICON_COLUMN: f32 = 24.;
-const ORB_SIDE: f32 = 32.;
-const ICON_SIDE: f32 = 13.;
+pub(crate) const ROW_HEIGHT: f32 = 28.;
+pub(crate) const ICON_COLUMN: f32 = 16.;
+pub(crate) const ICON_GAP: f32 = 10.;
+pub(crate) const ICON_SIDE: f32 = 14.;
 
-fn thinking(seconds: u32, done: bool, color: Rgba) -> impl IntoElement {
-    if done {
-        status_row(Icon::THOUGHT.render(ICON_SIDE, theme::text_muted()))
-            .text_color(theme::text_muted())
-            .child(format!("Thought for {seconds}s"))
-    } else {
-        status_row(orb(Look::Reasoning, ORB_SIDE)).child(shimmer("Thinking", color))
-    }
-}
-
-enum CallState {
-    Running { moving: bool, color: Rgba },
-    Done { output: SharedString, open: bool },
-}
-
-fn call(
-    tool: Tool,
-    target: SharedString,
-    state: CallState,
-    (entry, step): (usize, usize),
-    act: &OnAct,
-) -> impl IntoElement {
-    let (running, finished) = tool.verbs();
-    let icon = tool.icon().render(ICON_SIDE, theme::text_muted());
-    let row = match state {
-        CallState::Done { .. } => status_row(icon).child(finished),
-        CallState::Running {
-            moving: true,
-            color,
-        } => {
-            let look = match tool {
-                Tool::Search | Tool::Read => Look::Searching,
-                Tool::Changed | Tool::Run => Look::Working,
-            };
-            status_row(orb(look, ORB_SIDE)).child(shimmer(running, color))
-        }
-        CallState::Running { moving: false, .. } => status_row(icon).child(running),
-    };
-    let name = div()
-        .id((SharedString::from(format!("target-{entry}")), step))
-        .debug_selector(|| format!("target-{entry}-{step}"))
+fn step_name(target: SharedString) -> Div {
+    div()
         .min_w_0()
         .truncate()
-        .font_family(theme::MONO_FONT)
-        .text_size(px(12.5))
         .text_color(theme::text_soft())
-        .child(target.clone())
-        .when(tool == Tool::Read, |name| {
-            let act = act.clone();
-            name.cursor_pointer()
-                .hover(|style| style.text_color(theme::text()).underline())
-                .on_click(move |_, window, cx| {
-                    cx.stop_propagation();
-                    act(entry, Act::Open(target.clone()), window, cx);
-                })
-        });
-    let toggle_output = match state {
-        CallState::Done { output, open } if !output.is_empty() => Some((output, open)),
-        CallState::Done { .. } | CallState::Running { .. } => None,
+        .child(target)
+}
+
+fn thought(seconds: u32) -> impl IntoElement {
+    status_row(Icon::THOUGHT.render(ICON_SIDE, theme::text_muted()))
+        .text_color(theme::text_muted())
+        .child(format!("Thought for {seconds}s"))
+}
+
+fn answered(summary: SharedString, answer: Answer) -> AnyElement {
+    let icon = match answer {
+        Answer::Allow | Answer::AlwaysAllow => Icon::CHECK,
+        Answer::Deny => Icon::X,
     };
-    let toggle = act.clone();
-    let expanded = toggle_output
-        .as_ref()
-        .and_then(|(output, open)| open.then_some(output.clone()));
+    status_row(icon.render(12., theme::text_muted()))
+        .text_color(theme::text_muted())
+        .child(div().flex_none().child(answer.said()))
+        .child(step_name(summary).debug_selector(|| "answered".to_owned()))
+        .into_any_element()
+}
+
+fn plan_row(plan: &Proposal, stage: PlanStage, entry: usize, scope: &Scope) -> AnyElement {
+    let line = plan_line(plan, entry, scope);
+    if stage != PlanStage::Started(StartedBy::ThreadPermission) {
+        return line;
+    }
+    let started = status_row(Icon::PLAN.render(12., theme::text_muted()))
+        .id(("plan-started", entry))
+        .text_color(theme::text_muted())
+        .tooltip(ui::hint(
+            "This thread's permission lets the agent go ahead without asking you first",
+        ))
+        .child("Started building the plan");
     div()
         .flex()
         .flex_col()
-        .gap(px(4.))
+        .child(line)
+        .child(started)
+        .into_any_element()
+}
+
+fn plan_line(plan: &Proposal, entry: usize, scope: &Scope) -> AnyElement {
+    let act = scope.act.clone();
+    let explained = plan.size().map_or_else(
+        || "Open the plan".into(),
+        |size| SharedString::from(format!("Open the plan · {size}")),
+    );
+    let link = div()
+        .id(("plan-link", entry))
+        .debug_selector(|| "plan-link".to_owned())
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .rounded(px(4.))
+        .cursor_pointer()
+        .hover(|style| style.bg(theme::hover()))
+        .tooltip(ui::hint(explained))
+        .on_click(move |_, window, cx| act(entry, Act::OpenPlan, window, cx))
+        .child(FileIcon::file("plan.md").render(scope.text_size * 0.9))
         .child(
-            row.id((SharedString::from(format!("call-{entry}")), step))
-                .text_color(theme::text_muted())
-                .child(name)
-                .when_some(toggle_output, |row, (_, open)| {
-                    row.cursor_pointer()
-                        .hover(|style| style.text_color(theme::text_soft()))
-                        .on_click(move |_, window, cx| toggle(entry, Act::Toggle(step), window, cx))
-                        .child(
-                            if open {
-                                Icon::CHEVRON_DOWN
-                            } else {
-                                Icon::CHEVRON_RIGHT
-                            }
-                            .render(11., theme::text_faint()),
-                        )
-                }),
-        )
-        .when_some(expanded, |call, output| {
-            call.child(output_block(output, (entry, step)))
-        })
+            div()
+                .min_w_0()
+                .truncate()
+                .underline()
+                .text_decoration_color(theme::ink(0.3))
+                .child(plan.title.clone()),
+        );
+    div()
+        .py(px(4.))
+        .flex()
+        .text_size(px(scope.text_size))
+        .line_height(px(scaled(23.)))
+        .child(link)
+        .into_any_element()
 }
 
-fn output_block(output: SharedString, (entry, step): (usize, usize)) -> impl IntoElement {
-    div().pl(px(ICON_COLUMN + 4.)).child(
-        div()
-            .id((SharedString::from(format!("output-{entry}")), step))
-            .max_h(px(OUTPUT_HEIGHT))
-            .overflow_scroll()
-            .flex()
-            .flex_col()
-            .items_start()
-            .px(px(12.))
-            .py(px(10.))
-            .rounded(px(8.))
-            .border_1()
-            .border_color(theme::ink(0.05))
-            .bg(theme::well(0.6))
-            .font_family(theme::MONO_FONT)
-            .text_size(px(12.))
-            .line_height(px(18.))
-            .text_color(theme::text_soft())
-            .children(
-                output
-                    .lines()
-                    .map(|line| div().whitespace_nowrap().child(line.to_owned())),
-            ),
-    )
+fn one_line(text: &str) -> SharedString {
+    text.lines().next().unwrap_or_default().to_owned().into()
 }
 
-fn ask(
-    command: SharedString,
-    reason: SharedString,
-    answer: Option<Answer>,
-    (entry, index): (usize, usize),
+fn decided(
+    decisions: &[Decision],
+    (question, undo): (QuestionId, Undo),
+    open: bool,
+    (entry, step): (usize, usize),
     act: &OnAct,
 ) -> AnyElement {
-    if let Some(answer) = answer {
-        let (icon, said) = match answer {
-            Answer::Allow => (Icon::CHECK, "Allowed"),
-            Answer::AlwaysAllow => (Icon::CHECK, "Always allowed"),
-            Answer::Deny => (Icon::X, "Denied"),
-        };
-        return status_row(icon.render(12., theme::text_muted()))
-            .text_color(theme::text_muted())
-            .child(said)
+    let answers: Vec<SharedString> = decisions
+        .iter()
+        .filter(|decision| decision.answer != DecidedAnswer::NotKept)
+        .map(|decision| without_backticks(&decision.answer.label()))
+        .collect();
+    let gist = if answers.is_empty() {
+        match decisions.len() {
+            1 => "1 question".to_owned(),
+            count => format!("{count} questions"),
+        }
+    } else {
+        answers.join(", ")
+    };
+    let chevron = if open {
+        Icon::CHEVRON_DOWN
+    } else {
+        Icon::CHEVRON_RIGHT
+    };
+    let toggle = act.clone();
+    let take_back = act.clone();
+    let line = status_row(chevron.render(12., theme::text_muted()))
+        .id((SharedString::from(format!("decided-{entry}")), step))
+        .debug_selector(|| "decided".to_owned())
+        .cursor_pointer()
+        .text_color(theme::text_muted())
+        .hover(|style| style.text_color(theme::text_soft()))
+        .on_click(move |_, window, cx| toggle(entry, Act::Toggle(step), window, cx))
+        .child(
+            div()
+                .flex_none()
+                .text_color(theme::text_soft())
+                .child("Decided"),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .child(format!("· {}", one_line(&gist))),
+        )
+        .when(undo == Undo::Offered, |line| {
+            line.child(
+                ui::text_button(("undo-answer", entry), "Undo")
+                    .debug_selector(|| "undo-answer".to_owned())
+                    .h(px(22.))
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        take_back(entry, Act::TakeBack(question.clone()), window, cx);
+                    }),
+            )
+        });
+    let rows = decisions.iter().map(|decision| {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .text_size(px(13.))
+            .line_height(px(19.))
             .child(
                 div()
-                    .font_family(theme::MONO_FONT)
-                    .text_size(px(12.5))
-                    .text_color(theme::text_soft())
-                    .child(command),
+                    .text_color(theme::text_muted())
+                    .child(without_backticks(&decision.item.question)),
             )
-            .into_any_element();
-    }
-    let button = |label: &'static str, answer: Answer, primary: bool| {
-        let act = act.clone();
-        div()
-            .id((
-                SharedString::from(format!("answer-{entry}-{index}")),
-                answer as usize,
-            ))
-            .h(px(30.))
-            .px(px(12.))
-            .flex()
-            .items_center()
-            .rounded(px(8.))
-            .cursor_pointer()
-            .text_size(px(12.5))
-            .map(|button| {
-                if primary {
-                    button
-                        .bg(theme::text())
-                        .text_color(theme::window())
-                        .hover(|style| style.bg(theme::text_soft()))
-                } else {
-                    button
-                        .bg(theme::on_glass())
-                        .text_color(theme::text_soft())
-                        .hover(|style| style.bg(theme::hover()).text_color(theme::text()))
-                }
-            })
-            .on_click(move |_, window, cx| act(entry, Act::Answer(answer), window, cx))
-            .child(label)
-    };
+            .child(without_backticks(&decision.answer.label()))
+    });
     div()
-        .my(px(4.))
-        .p(px(14.))
         .flex()
         .flex_col()
-        .gap(px(10.))
-        .rounded(px(12.))
-        .border_1()
-        .border_color(theme::ink(0.12))
-        .bg(theme::card())
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .text_size(px(13.))
-                .child(Icon::SHIELD.render(14., theme::text_soft()))
-                .child(div().text_color(theme::text()).child("Run this command?"))
-                .child(div().text_color(theme::text_muted()).child(reason)),
-        )
-        .child(
-            div()
-                .px(px(12.))
-                .py(px(9.))
-                .rounded(px(8.))
-                .bg(theme::well(0.7))
-                .font_family(theme::MONO_FONT)
-                .text_size(px(12.5))
-                .text_color(theme::text())
-                .child(format!("$ {command}")),
-        )
-        .child(
-            div()
-                .flex()
-                .gap(px(6.))
-                .child(button("Allow", Answer::Allow, true))
-                .child(button(
-                    "Always allow in this thread",
-                    Answer::AlwaysAllow,
-                    false,
-                ))
-                .child(div().flex_1())
-                .child(button("Deny", Answer::Deny, false)),
-        )
+        .child(line)
+        .when(open, |shown| {
+            shown.child(
+                div()
+                    .ml(px(TREE_INSET))
+                    .pl(px(BRANCH_REACH))
+                    .py(px(4.))
+                    .border_l_1()
+                    .border_color(theme::rule())
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .children(rows),
+            )
+        })
         .into_any_element()
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::file_link::ProjectFileLinks;
     use gpui::{Context, Render, TestAppContext};
 
     use super::*;
 
-    struct NarrowCall;
+    fn narrow(command: &str) -> Turn {
+        let mut turn = Turn::live();
+        turn.live.parts = vec![ran("c1", command)];
+        turn
+    }
 
-    impl Render for NarrowCall {
+    fn ran(id: &str, command: &str) -> Part {
+        Part::Command {
+            id: id.into(),
+            command: command.into(),
+            purpose: CommandPurpose::Run,
+            output: SharedString::default(),
+            state: StepState::Done,
+        }
+    }
+
+    struct TurnView(Turn, f32);
+
+    impl Render for TurnView {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             let act: OnAct = Rc::new(|_: usize, _: Act, _: &mut Window, _: &mut App| {});
-            let row = call(
-                Tool::Run,
-                "cargo test -p kratos-app --all-targets -- --nocapture settings_page".into(),
-                CallState::Done {
-                    output: SharedString::default(),
-                    open: false,
+            let style = crate::zed::code_style(theme::Appearance::Dark);
+            let scope = Scope {
+                style: &style,
+                act: &act,
+                copied: None,
+                code: markdown::InlineCode::Plain,
+                text_size: markdown::TEXT_SIZE,
+                files: &ProjectFileLinks::nowhere(),
+                thread: approval_box::ThreadRules::nowhere(),
+                selection: None,
+            };
+            div().w(px(self.1)).child(turn(
+                &self.0,
+                Position {
+                    entry: 0,
+                    is_last: true,
+                    prompt: Prompt::YourMessage,
                 },
-                (0, 0),
-                &act,
-            );
-            div().w(px(320.)).child(row)
+                None,
+                &scope,
+            ))
+        }
+    }
+
+    fn command(done: bool) -> Part {
+        Part::Command {
+            id: "c1".into(),
+            command: "cargo test".into(),
+            purpose: CommandPurpose::Run,
+            output: SharedString::default(),
+            state: if done {
+                StepState::Done
+            } else {
+                StepState::Running
+            },
         }
     }
 
     #[gpui::test]
+    fn the_step_going_on_is_one_line_that_opens_and_closes(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut turn = Turn::live();
+            turn.live.parts.push(command(false));
+            TurnView(turn, 600.)
+        });
+        assert!(cx.debug_bounds("target-0-0").is_none(), "it is said once");
+        let closed = cx.debug_bounds("work-on-now").expect("the command shows");
+        assert!(closed.size.height <= px(ROW_HEIGHT), "one quiet line");
+        for is_open in [true, false] {
+            view.update(cx, |view, cx| {
+                view.0.toggle(0);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            assert_eq!(cx.debug_bounds("close-work").is_some(), is_open);
+            assert_eq!(cx.debug_bounds("open-work").is_some(), !is_open);
+            assert_eq!(cx.debug_bounds("box-foot").is_some(), is_open);
+        }
+        view.update(cx, |view, cx| {
+            view.0.live.parts = vec![command(true)];
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("work-on-now").is_none());
+        assert!(
+            cx.debug_bounds("target-0-0").is_some(),
+            "the finished command is still on screen"
+        );
+    }
+
+    #[gpui::test]
     fn a_long_command_stays_on_its_row_and_is_cut_short(cx: &mut TestAppContext) {
-        let (_, cx) = cx.add_window_view(|_, _| NarrowCall);
+        let (_, cx) = cx.add_window_view(|_, _| {
+            let command =
+                "cargo test -p kratos-app --all-targets -- --nocapture settings_page live_line";
+            TurnView(narrow(command), 320.)
+        });
         let name = cx.debug_bounds("target-0-0").expect("the command is drawn");
         assert!(
             name.size.height <= px(ROW_HEIGHT),
@@ -559,5 +561,106 @@ mod tests {
             "the command ends at {:?}",
             name.right()
         );
+    }
+
+    #[gpui::test]
+    fn older_steps_fold_while_the_agent_works_and_all_of_them_once_it_is_done(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut turn = Turn::live();
+            for step in 0..7 {
+                let id = format!("c{step}");
+                turn.live.parts.push(ran(&id, "cargo test"));
+                let facts = StepFacts {
+                    reason: format!("Reason {step}").into(),
+                    ..StepFacts::default()
+                };
+                turn.live.steps.insert(id, facts);
+            }
+            TurnView(turn, 600.)
+        });
+        let shown = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            ["call-0-0", "call-0-2", "call-0-3", "call-0-6"]
+                .map(|step| cx.debug_bounds(step).is_some())
+        };
+        assert_eq!(shown(cx), [false, false, true, true]);
+        let change = |cx: &mut gpui::VisualTestContext, change: fn(&mut Turn)| {
+            view.update(cx, |view, cx| {
+                change(&mut view.0);
+                cx.notify();
+            });
+        };
+        change(cx, |turn| turn.live.end = Some(End::Done));
+        assert_eq!(shown(cx), [false; 4]);
+        change(cx, Turn::fold_or_unfold);
+        assert_eq!(shown(cx), [true; 4]);
+    }
+
+    #[gpui::test]
+    fn a_step_opens_to_its_whole_command(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut turn = Turn::live();
+            turn.live.parts = vec![command(true)];
+            turn.live.end = Some(End::Done);
+            turn.fold_or_unfold();
+            TurnView(turn, 600.)
+        });
+        assert!(cx.debug_bounds("opened-0-0").is_none());
+        view.update(cx, |view, cx| {
+            view.0.toggle(0);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("opened-0-0").is_some());
+    }
+
+    #[gpui::test]
+    fn a_long_command_starts_where_a_short_one_does(cx: &mut TestAppContext) {
+        let mut left = |command: &'static str| {
+            let (_, cx) = cx.add_window_view(|_, _| TurnView(narrow(command), 320.));
+            let name = cx.debug_bounds("target-0-0");
+            name.expect("the command is drawn").left()
+        };
+        assert_eq!(
+            left("ls"),
+            left("cargo test -p kratos-app --all-targets -- --nocapture")
+        );
+    }
+
+    #[test]
+    fn step_names_are_in_the_same_font_as_the_words_around_them() {
+        assert_eq!(step_name("a.rs".into()).style().text.font_family, None);
+    }
+
+    #[test]
+    fn worked_time_is_said_in_its_two_largest_units() {
+        for (seconds, said) in [
+            (0, "Worked for 1s"),
+            (12, "Worked for 12s"),
+            (60, "Worked for 1m"),
+            (95, "Worked for 1m 35s"),
+            (7_500, "Worked for 2h 5m"),
+        ] {
+            assert_eq!(worked_for(Duration::from_secs(seconds)), said);
+        }
+    }
+
+    #[gpui::test]
+    fn a_plan_is_linked_by_its_own_title(cx: &mut TestAppContext) {
+        let mut width = |title: &str| {
+            let plan = Part::Plan {
+                id: "p".into(),
+                plan: Box::new(Proposal::read(format!("# {title}\n\n1. Do it"))),
+                stage: PlanStage::Proposed,
+            };
+            let mut turn = Turn::live();
+            turn.live.parts = vec![plan];
+            turn.live.end = Some(End::Done);
+            let (_, cx) = cx.add_window_view(|_, _| TurnView(turn, 600.));
+            cx.debug_bounds("plan-link").expect("a link").size.width
+        };
+        assert!(width("Keep each pane's width apart") > width("Panes") * 2.);
     }
 }

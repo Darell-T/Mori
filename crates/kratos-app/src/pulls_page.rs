@@ -4,15 +4,14 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, AppContext as _, ClickEvent, ClipboardItem, Context, Div, Entity, EventEmitter,
     FontWeight, InteractiveElement, IntoElement, ParentElement, Pixels, Point, Render, Rgba,
-    ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, Subscription, Task,
-    Window, div, px,
+    ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, Task, Window, div,
+    px,
 };
 use gpui_base::input::{InputEvent, TextareaState};
 
 use crate::{
     assets::Icon,
     cli::CommandError,
-    composer,
     frost::frosted,
     github::{self, Account, Gh, SignIn},
     menu,
@@ -45,12 +44,16 @@ struct Listed {
 
 enum Shown {
     Unread,
-    Loading(&'static str),
+    Loading {
+        what: &'static str,
+        work: Task<()>,
+    },
     SignedOut(&'static str),
     SigningIn {
         code: SharedString,
         url: String,
         gh: Gh,
+        _work: Task<()>,
     },
     Failed(SharedString),
     Listed(Vec<Listed>),
@@ -186,8 +189,6 @@ pub(crate) struct PullsPage {
     menu: ContextMenu,
     table_scroll: ScrollHandle,
     search: Entity<TextareaState>,
-    _search_changed: Subscription,
-    work: Option<Task<()>>,
 }
 
 enum Read {
@@ -234,17 +235,16 @@ fn matches(pull: &PullRequest, query: &str) -> bool {
 impl PullsPage {
     pub(crate) fn new(folder: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| {
-            let mut state = TextareaState::new(window, cx)
+            TextareaState::new(window, cx)
                 .auto_grow(1, 1)
-                .placeholder("Search pull requests");
-            state.set_editor_style(composer::editor_style());
-            state
+                .placeholder("Search pull requests")
         });
-        let search_changed = cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
+        cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 cx.notify();
             }
-        });
+        })
+        .detach();
         Self {
             folder,
             shown: Shown::Unread,
@@ -253,8 +253,6 @@ impl PullsPage {
             menu: ContextMenu::Closed,
             table_scroll: ScrollHandle::new(),
             search,
-            _search_changed: search_changed,
-            work: None,
         }
     }
 
@@ -317,18 +315,13 @@ impl PullsPage {
         self.cancel_sign_in();
         self.folder = folder;
         self.shown = Shown::Unread;
-        self.work = None;
     }
 
     fn load(&mut self, cx: &mut Context<Self>) {
         self.cancel_sign_in();
-        self.shown = Shown::Loading("Reading pull requests…");
         let folder = self.folder.clone();
-        self.work = Some(cx.spawn(async move |page, cx| {
-            let found = cx
-                .background_executor()
-                .spawn(async move { read(&folder) })
-                .await;
+        let work = cx.spawn(async move |page, cx| {
+            let found = cx.background_spawn(async move { read(&folder) }).await;
             page.update(cx, |page, cx| {
                 page.shown = match found {
                     Ok(Read::SignedOut(why)) => Shown::SignedOut(why),
@@ -338,17 +331,17 @@ impl PullsPage {
                 cx.notify();
             })
             .ok();
-        }));
+        });
+        self.shown = Shown::Loading {
+            what: "Reading pull requests…",
+            work,
+        };
         cx.notify();
     }
 
     fn sign_in(&mut self, cx: &mut Context<Self>) {
-        self.shown = Shown::Loading("Asking GitHub for a code…");
-        self.work = Some(cx.spawn(async move |page, cx| {
-            let started = cx
-                .background_executor()
-                .spawn(async { SignIn::start() })
-                .await;
+        let work = cx.spawn(async move |page, cx| {
+            let started = cx.background_spawn(async { SignIn::start() }).await;
             let sign_in = match started {
                 Ok(sign_in) => sign_in,
                 Err(error) => {
@@ -356,25 +349,32 @@ impl PullsPage {
                     return;
                 }
             };
-            page.update(cx, |page, cx| {
-                page.shown = Shown::SigningIn {
-                    code: sign_in.code.clone().into(),
-                    url: sign_in.url.clone(),
-                    gh: sign_in.gh(),
-                };
-                cx.notify();
-            })
-            .ok();
-            let finished = cx
-                .background_executor()
-                .spawn(async move { sign_in.finish() })
-                .await;
+            page.update(cx, |page, cx| page.show_code(&sign_in, cx))
+                .ok();
+            let finished = cx.background_spawn(async move { sign_in.finish() }).await;
             page.update(cx, |page, cx| match finished {
                 Ok(()) => page.load(cx),
                 Err(error) => page.fail(&error, cx),
             })
             .ok();
-        }));
+        });
+        self.shown = Shown::Loading {
+            what: "Asking GitHub for a code…",
+            work,
+        };
+        cx.notify();
+    }
+
+    fn show_code(&mut self, sign_in: &SignIn, cx: &mut Context<Self>) {
+        self.shown = match std::mem::replace(&mut self.shown, Shown::Unread) {
+            Shown::Loading { work, .. } => Shown::SigningIn {
+                code: sign_in.code.clone().into(),
+                url: sign_in.url.clone(),
+                gh: sign_in.gh(),
+                _work: work,
+            },
+            other => other,
+        };
         cx.notify();
     }
 
@@ -391,7 +391,6 @@ impl PullsPage {
 
     fn stop_signing_in(&mut self, cx: &mut Context<Self>) {
         self.cancel_sign_in();
-        self.work = None;
         self.shown = Shown::SignedOut(SIGNED_OUT);
         cx.notify();
     }
@@ -424,7 +423,7 @@ impl PullsPage {
     fn body(&self, cx: &mut Context<Self>) -> AnyElement {
         match &self.shown {
             Shown::Unread => div().into_any_element(),
-            Shown::Loading(what) => notice(*what).into_any_element(),
+            Shown::Loading { what, .. } => notice(*what).into_any_element(),
             Shown::SignedOut(why) => notice(*why)
                 .child(
                     button("sign-in", None, "Sign in to GitHub")
@@ -705,6 +704,11 @@ mod tests {
             note_of(pull(State::Merged, &[], Review::Approved), false),
             None,
             "its merged mark already says it"
+        );
+        assert_eq!(
+            note_of(pull(State::Open, &[], Review::None), false),
+            None,
+            "the checks column already says it"
         );
         assert_eq!(
             listing(&["Lint", "macOS", "Docs", "Linux"]),

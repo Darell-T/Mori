@@ -6,16 +6,17 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::Response;
 use kratos_protocol::{
-    HandOffThread, MessageId, Place, Provider, RequiredText, Seq, ThreadEventBody, ThreadId,
-    ThreadSettings,
+    HandOffThread, MessageId, MessageInput, Place, RequiredText, Seq, ThreadEventBody, ThreadId,
 };
 use kratos_store::ProviderThread;
 use uuid::Uuid;
 
+use super::helper_threads::helper_threads;
 use super::json::read_json;
 use super::threads::details;
 use super::{ApiError, ServerState, ThreadPath, path};
-use crate::handoff::{AgentWork, Patch, Scope, inside, packet};
+use crate::handoff::{AgentWork, Patch, Reader, Scope, inside, packet};
+use crate::helper_threads::WorkGiver;
 use crate::providers::Agent;
 
 pub(super) async fn hand_off(
@@ -24,63 +25,36 @@ pub(super) async fn hand_off(
     body: Body,
 ) -> Result<Response, ApiError> {
     let thread_id = path(id)?;
-    let HandOffThread { provider, model } = read_json(body).await?;
-    let crew_member = match crate::crews::thread_kind(&state.store, &thread_id).await? {
-        crate::crews::ThreadKind::Crew(member) => Some(member),
-        crate::crews::ThreadKind::Normal => None,
-    };
-    if crew_member.is_some() && model.is_none() {
-        return Err(ApiError::conflict("Crew threads must specify a model."));
-    }
-    let checked = CheckedHandoff::check(&state, &thread_id, provider, model.clone()).await?;
-    if let Some(member) = crew_member {
-        return hand_off_crew_role(&state, thread_id, checked, member, provider, model).await;
-    }
-    hand_off_with_packet(&state, thread_id, checked, provider, model).await
-}
-
-async fn hand_off_crew_role(
-    state: &ServerState,
-    thread_id: ThreadId,
-    checked: CheckedHandoff<'_>,
-    member: kratos_store::CrewMemberRecord,
-    provider: Provider,
-    model: Option<RequiredText>,
-) -> Result<Response, ApiError> {
-    let codex_warning = (provider == Provider::Codex).then(|| kratos_store::NewFeedEntry {
-        slot_id: member.slot_id,
-        role: member.role,
-        kind: kratos_protocol::crews::CrewFeedKind::McpIsolationWarning,
-        summary: crate::crews::runner::CODEX_MCP_WARNING.to_owned(),
-    });
-    let run_id = member.run_id;
-    state
-        .hub
-        .write(thread_id.clone(), move |write| {
-            write.hand_off_between_turns(provider, model)?;
-            if let Some(entry) = &codex_warning {
-                write.append_crew_feed(&run_id, entry)?;
-            }
-            Ok(())
-        })
-        .await?;
-    close(checked.source.as_ref(), &thread_id).await?;
-    details(state, thread_id, None).await
+    let request: HandOffThread = read_json(body).await?;
+    hand_off_with_packet(&state, thread_id, request).await
 }
 
 async fn hand_off_with_packet(
     state: &ServerState,
     thread_id: ThreadId,
-    checked: CheckedHandoff<'_>,
-    provider: Provider,
-    model: Option<RequiredText>,
+    request: HandOffThread,
 ) -> Result<Response, ApiError> {
-    let text = handoff_text(state, &checked.stored).await?;
+    let stored = state.active_provider_thread(&thread_id).await?;
+    let checked = CheckedHandoff::check(state, stored, &request).await?;
+    let HandOffThread {
+        provider,
+        model,
+        effort,
+        input: asked,
+    } = request;
+    let reader = Reader::NextAgent {
+        from: checked.stored.thread.provider,
+    };
+    let text = packet_for(state, &checked.stored, &reader).await?;
+    let mut input = vec![MessageInput::Text { text }];
+    input.extend(asked);
+    let helpers = helper_threads(state);
+    let before = helpers.last_seq(&thread_id).await?;
     let message = state
         .hub
         .write(thread_id.clone(), move |write| {
             let message_id = MessageId::new(Uuid::new_v4().to_string());
-            write.hand_off(provider, model, &message_id, text)
+            write.hand_off(provider, model, effort, &message_id, input)
         })
         .await?
         .value;
@@ -88,6 +62,9 @@ async fn hand_off_with_packet(
     checked
         .destination
         .send(thread_id.clone(), message.id, message.input, message.origin)
+        .await?;
+    helpers
+        .follow_if_helper_works(&thread_id, before, WorkGiver::User)
         .await?;
     details(state, thread_id, None).await
 }
@@ -101,20 +78,20 @@ struct CheckedHandoff<'a> {
 impl<'a> CheckedHandoff<'a> {
     async fn check(
         state: &'a ServerState,
-        thread_id: &ThreadId,
-        provider: Provider,
-        model: Option<RequiredText>,
+        stored: ProviderThread,
+        request: &HandOffThread,
     ) -> Result<CheckedHandoff<'a>, ApiError> {
-        let stored = state.active_provider_thread(thread_id).await?;
-        let destination = state.agent_of(provider)?;
+        let destination = state.agent_of(request.provider)?;
         destination
-            .check_settings(ThreadSettings {
-                model,
-                ..stored.settings.clone()
-            })
+            .check_settings(
+                stored
+                    .settings
+                    .clone()
+                    .handed_to(request.model.clone(), request.effort),
+            )
             .await?;
         let source = state.providers.agent(stored.thread.provider).ok();
-        refuse_while_running(source.as_ref(), thread_id).await?;
+        refuse_while_running(source.as_ref(), &stored.thread.id).await?;
         Ok(CheckedHandoff {
             stored,
             destination,
@@ -140,9 +117,10 @@ async fn close(source: Option<&Agent<'_>>, thread_id: &ThreadId) -> Result<(), A
     }
 }
 
-async fn handoff_text(
+pub(super) async fn packet_for(
     state: &ServerState,
     stored: &ProviderThread,
+    reader: &Reader<'_>,
 ) -> Result<RequiredText, ApiError> {
     let thread_id = stored.thread.id.clone();
     let events = state
@@ -181,7 +159,7 @@ async fn handoff_text(
         },
     );
     let bodies: Vec<ThreadEventBody> = events.into_iter().map(|event| event.event).collect();
-    let text = packet(&bodies, &patch, stored.thread.provider);
+    let text = packet(&bodies, &patch, reader);
     RequiredText::new(&text).ok_or_else(|| {
         ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,

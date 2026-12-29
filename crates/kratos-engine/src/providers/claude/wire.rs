@@ -1,9 +1,12 @@
 use kratos_claude_client::{Assistant, Initialized, SessionId, StreamEvent};
 use kratos_protocol::{
-    AgentItem, Message, MessageId, MessageInput, SlashCommand, ThreadId, TurnId,
+    AgentItem, CappedText, Message, MessageId, MessageInput, SlashCommand, ThreadId, TurnId,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
+
+const TARGET_BYTES: usize = 2 * 1024;
+const REASON_BYTES: usize = 400;
 
 const MESSAGE_NAMESPACE: Uuid = Uuid::from_u128(0x6b72_6174_6f73_4d73_6749_6400_0000_0001);
 
@@ -40,7 +43,7 @@ pub(super) fn user_content(message: &Message) -> Value {
     Value::Array(label.into_iter().chain(parts).collect())
 }
 
-pub(super) fn assistant_items(assistant: &Assistant) -> Vec<AgentItem> {
+pub(super) fn assistant_items(assistant: &Assistant) -> Vec<(AgentItem, Option<String>)> {
     let message = &assistant.message;
     let message_id = message["id"].as_str().unwrap_or(&assistant.uuid);
     let Some(blocks) = message["content"].as_array() else {
@@ -54,18 +57,44 @@ pub(super) fn assistant_items(assistant: &Assistant) -> Vec<AgentItem> {
                 let id = reply_id(message_id, replies);
                 replies += 1;
                 let text = block["text"].as_str().unwrap_or_default().to_owned();
-                items.push(AgentItem::Message { id, text });
+                items.push((AgentItem::Message { id, text }, None));
             }
-            Some("tool_use") => items.push(AgentItem::Other {
-                id: block["id"]
-                    .as_str()
-                    .map_or_else(|| format!("{message_id}:{index}"), str::to_owned),
-                provider_type: format!("tool_use:{}", block["name"].as_str().unwrap_or("unknown")),
-            }),
+            Some("tool_use") => {
+                let name = block["name"].as_str().unwrap_or("unknown");
+                let announced = AgentItem::Other {
+                    id: block["id"]
+                        .as_str()
+                        .map_or_else(|| format!("{message_id}:{index}"), str::to_owned),
+                    provider_type: format!("tool_use:{name}"),
+                    target: tool_target(&block["input"]),
+                };
+                items.push((announced, step_reason(&block["input"])));
+            }
             _ => {}
         }
     }
     items
+}
+
+pub(super) fn step_reason(input: &Value) -> Option<String> {
+    input["command"].as_str()?;
+    let reason = input["description"].as_str()?.trim();
+    (!reason.is_empty()).then(|| CappedText::new(reason, REASON_BYTES).text)
+}
+
+fn tool_target(input: &Value) -> Option<String> {
+    const NAMES: [&str; 7] = [
+        "file_path",
+        "notebook_path",
+        "command",
+        "pattern",
+        "query",
+        "url",
+        "skill",
+    ];
+    let named = NAMES.iter().find_map(|name| input[*name].as_str())?;
+    let target = CappedText::new(named.trim(), TARGET_BYTES).text;
+    (!target.is_empty()).then_some(target)
 }
 
 fn reply_id(message_id: &str, nth: usize) -> String {

@@ -8,7 +8,6 @@ use kratos_engine::clock::Clock;
 use kratos_engine::hub::Hub;
 use kratos_engine::mcp::McpServer;
 use kratos_engine::providers::Providers;
-use kratos_engine::providers::Sent;
 use kratos_engine::providers::claude::{self, ClaudeProvider, ClaudeSettings};
 use kratos_engine::providers::codex::ProtectedFolders;
 use kratos_engine::scheduler::SchedulerHandle;
@@ -18,6 +17,7 @@ use kratos_protocol::{
     Continuation, Message, MessageOrigin, Seq, ThreadDetails, ThreadEvent, ThreadEventBody,
     ThreadId, ThreadSettings,
 };
+use kratos_store::Enqueued;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::io::AsyncWriteExt;
@@ -28,24 +28,26 @@ use super::common::{
     EventFeed, SchedulerState, TestEnv, another_thread as create_another_thread, fake_rpc,
     poll_until, stored_message, thread_details, wait_store_stopped,
 };
-pub use super::common::{WAIT, message_id, text_input};
+pub(crate) use super::common::{WAIT, message_id, text_input};
 
-pub const A: &str = "00000000-0000-4000-8000-00000000000a";
-pub const B: &str = "00000000-0000-4000-8000-00000000000b";
-pub const C: &str = "00000000-0000-4000-8000-00000000000c";
-pub const D: &str = "00000000-0000-4000-8000-00000000000d";
-pub const E: &str = "00000000-0000-4000-8000-00000000000e";
+pub(crate) const A: &str = "00000000-0000-4000-8000-00000000000a";
+pub(crate) const B: &str = "00000000-0000-4000-8000-00000000000b";
+pub(crate) const C: &str = "00000000-0000-4000-8000-00000000000c";
+pub(crate) const D: &str = "00000000-0000-4000-8000-00000000000d";
+pub(crate) const E: &str = "00000000-0000-4000-8000-00000000000e";
 
-pub fn initialize() -> Value {
+pub(crate) fn initialize() -> Value {
     let hook = |id: &str| json!([{ "hookCallbackIds": [id] }]);
     json!({ "subtype": "initialize", "hooks": {
         "PreToolUse": hook("kratos-pre"),
         "PostToolUse": hook("kratos-post"),
         "PostToolUseFailure": hook("kratos-failed"),
+        "PostCompact": hook("kratos-compacted"),
+        "SubagentStop": hook("kratos-helper-stopped"),
     } })
 }
 
-pub fn interrupted() -> Value {
+pub(crate) fn interrupted() -> Value {
     json!({
         "subtype": "error_during_execution",
         "is_error": true,
@@ -55,13 +57,13 @@ pub fn interrupted() -> Value {
 }
 
 #[derive(Default)]
-pub enum TestMcp {
+pub(crate) enum TestMcp {
     #[default]
     Disabled,
     Enabled(McpServer),
 }
 
-pub struct Options {
+pub(crate) struct Options {
     pub stop_timeout: Duration,
     pub idle_close: Duration,
     pub control_timeout: Duration,
@@ -107,7 +109,7 @@ fn release_feed(root: &std::path::Path) -> String {
 }
 
 #[derive(Clone, Debug)]
-pub struct Launch {
+pub(crate) struct Launch {
     pub pid: u32,
     pub port: u16,
     pub arguments: Vec<String>,
@@ -115,25 +117,25 @@ pub struct Launch {
 }
 
 impl Launch {
-    pub fn has(&self, argument: &str) -> bool {
+    pub(crate) fn has(&self, argument: &str) -> bool {
         self.arguments.iter().any(|given| given == argument)
     }
 
-    pub fn value(&self, name: &str) -> Option<&str> {
+    pub(crate) fn value(&self, name: &str) -> Option<&str> {
         let prefix = format!("{name}=");
         self.arguments
             .iter()
             .find_map(|given| given.strip_prefix(&prefix))
     }
 
-    pub fn flag_arg(&self, flag: &str) -> Option<&str> {
+    pub(crate) fn flag_arg(&self, flag: &str) -> Option<&str> {
         self.arguments
             .windows(2)
             .find(|pair| pair[0] == flag)
             .map(|pair| pair[1].as_str())
     }
 
-    pub fn session(&self) -> SessionId {
+    pub(crate) fn session(&self) -> SessionId {
         let id = self
             .value("--session-id")
             .or_else(|| self.value("--resume"))
@@ -142,7 +144,7 @@ impl Launch {
     }
 }
 
-pub struct Harness {
+pub(crate) struct Harness {
     pub root: TempDir,
     pub hub: Hub,
     pub store: StoreThread,
@@ -157,12 +159,16 @@ pub struct Harness {
 }
 
 impl Harness {
-    pub async fn start(options: Options) -> Harness {
+    pub(crate) async fn start(options: Options) -> Harness {
         let root = tempfile::tempdir().unwrap();
         Self::start_in(root, options, None).await
     }
 
-    pub async fn start_in(root: TempDir, options: Options, thread_id: Option<ThreadId>) -> Harness {
+    pub(crate) async fn start_in(
+        root: TempDir,
+        options: Options,
+        thread_id: Option<ThreadId>,
+    ) -> Harness {
         let env = TestEnv::open(root, thread_id, "claude", options.settings.clone());
         let log = env.root.path().join("fake-claude.log");
         let fail_start = env.root.path().join("fail-start");
@@ -244,15 +250,16 @@ impl Harness {
         }
     }
 
-    pub async fn start_scheduler(&mut self) -> SchedulerHandle {
-        let providers = Providers {
-            codex: Err("Codex is not running in this test".to_owned()),
-            claude: Ok(self.provider.clone()),
-        };
+    pub(crate) async fn start_scheduler(&mut self) -> SchedulerHandle {
+        let providers = Providers::new(
+            Err("Codex is not running in this test".to_owned()),
+            Ok(self.provider.clone()),
+            Err("Antigravity is not running in this test".to_owned()),
+        );
         self.start_scheduler_with(providers).await
     }
 
-    pub async fn start_scheduler_with(&mut self, providers: Providers) -> SchedulerHandle {
+    pub(crate) async fn start_scheduler_with(&mut self, providers: Providers) -> SchedulerHandle {
         self.scheduler
             .start(
                 self.hub.clone(),
@@ -263,7 +270,7 @@ impl Harness {
             .await
     }
 
-    pub async fn stop(self) -> (TempDir, ThreadId) {
+    pub(crate) async fn stop(self) -> (TempDir, ThreadId) {
         self.provider.shutdown().await;
         let Harness {
             root,
@@ -281,31 +288,31 @@ impl Harness {
         (root, thread_id)
     }
 
-    pub fn folder(&self) -> PathBuf {
+    pub(crate) fn folder(&self) -> PathBuf {
         self.root.path().join("project")
     }
 
-    pub fn claude_home(&self) -> PathBuf {
+    pub(crate) fn claude_home(&self) -> PathBuf {
         self.root.path().join("home")
     }
 
-    pub fn set_plan(&self, plan: &str) {
+    pub(crate) fn set_plan(&self, plan: &str) {
         std::fs::write(self.root.path().join("plan"), plan).unwrap();
     }
 
-    pub async fn another_thread(&self, name: &str) -> ThreadId {
+    pub(crate) async fn another_thread(&self, name: &str) -> ThreadId {
         create_another_thread(&self.store, self.root.path(), "claude", name).await
     }
 
-    pub fn start_failing(&self, code: i32) {
+    pub(crate) fn start_failing(&self, code: i32) {
         std::fs::write(&self.fail_start, code.to_string()).unwrap();
     }
 
-    pub fn start_working(&self) {
+    pub(crate) fn start_working(&self) {
         std::fs::remove_file(&self.fail_start).unwrap();
     }
 
-    pub async fn send(&self, id: &str, text: &str) -> Sent {
+    pub(crate) async fn send(&self, id: &str, text: &str) -> Enqueued {
         self.provider
             .send(
                 self.thread_id.clone(),
@@ -317,7 +324,7 @@ impl Harness {
             .unwrap()
     }
 
-    pub fn launches(&self) -> Vec<Launch> {
+    pub(crate) fn launches(&self) -> Vec<Launch> {
         let Ok(log) = std::fs::read_to_string(&self.log) else {
             return Vec::new();
         };
@@ -334,7 +341,7 @@ impl Harness {
             .collect()
     }
 
-    pub async fn launch(&self, n: usize) -> Launch {
+    pub(crate) async fn launch(&self, n: usize) -> Launch {
         poll_until(|| async {
             self.launches()
                 .get(n - 1)
@@ -344,13 +351,13 @@ impl Harness {
         .await
     }
 
-    pub async fn call(&self, launch: &Launch, method: &str, params: Value) -> Value {
+    pub(crate) async fn call(&self, launch: &Launch, method: &str, params: Value) -> Value {
         fake_rpc(launch.port, method, params)
             .await
             .expect("the fake answers its control requests")
     }
 
-    pub async fn received(&self, launch: &Launch) -> Vec<Value> {
+    pub(crate) async fn received(&self, launch: &Launch) -> Vec<Value> {
         self.call(launch, "test/received", json!({}))
             .await
             .as_array()
@@ -358,7 +365,7 @@ impl Harness {
             .clone()
     }
 
-    pub async fn written(&self, launch: &Launch) -> Vec<String> {
+    pub(crate) async fn written(&self, launch: &Launch) -> Vec<String> {
         self.received(launch)
             .await
             .iter()
@@ -367,7 +374,7 @@ impl Harness {
             .collect()
     }
 
-    pub async fn controls(&self, launch: &Launch, subtype: &str) -> usize {
+    pub(crate) async fn controls(&self, launch: &Launch, subtype: &str) -> usize {
         self.received(launch)
             .await
             .iter()
@@ -375,7 +382,7 @@ impl Harness {
             .count()
     }
 
-    pub async fn wait_written(&self, launch: &Launch, expected: &[&str]) {
+    pub(crate) async fn wait_written(&self, launch: &Launch, expected: &[&str]) {
         poll_until(|| async {
             let written = self.written(launch).await;
             if written == expected {
@@ -387,23 +394,23 @@ impl Harness {
         .await;
     }
 
-    pub async fn assert_written(&self, launch: &Launch, expected: &[&str]) {
+    pub(crate) async fn assert_written(&self, launch: &Launch, expected: &[&str]) {
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(self.written(launch).await, expected);
     }
 
-    pub async fn emit(&self, launch: &Launch, message: Value) {
+    pub(crate) async fn emit(&self, launch: &Launch, message: Value) {
         self.call(launch, "test/emit", json!({ "message": message }))
             .await;
     }
 
-    pub async fn emit_what_makes_kratos_close_claude(&self, launch: &Launch, message: Value) {
-        let _answer_unless_closed_first =
+    pub(crate) async fn emit_until_claude_is_closed(&self, launch: &Launch, message: Value) {
+        let _closed_before_or_after_it_answered =
             fake_rpc(launch.port, "test/emit", json!({ "message": message })).await;
         self.wait_ended(launch).await;
     }
 
-    pub async fn init(&self, launch: &Launch) {
+    pub(crate) async fn init(&self, launch: &Launch) {
         let session = launch.session().to_string();
         self.emit(
             launch,
@@ -413,19 +420,19 @@ impl Harness {
         .await;
     }
 
-    pub async fn accept(&self, launch: &Launch, id: &str) {
+    pub(crate) async fn accept(&self, launch: &Launch, id: &str) {
         let acceptance = self.acceptance(launch, id);
         self.emit(launch, acceptance).await;
     }
 
-    pub fn acceptance(&self, launch: &Launch, id: &str) -> Value {
+    pub(crate) fn acceptance(&self, launch: &Launch, id: &str) -> Value {
         self.record(launch, id);
         let session = launch.session().to_string();
         json!({ "type": "user", "isReplay": true, "uuid": id, "session_id": session,
                 "message": { "role": "user", "content": [] }, "parent_tool_use_id": null })
     }
 
-    pub fn record(&self, launch: &Launch, id: &str) {
+    pub(crate) fn record(&self, launch: &Launch, id: &str) {
         let path = transcript_path(&self.claude_home(), &self.folder(), launch.session());
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let row = format!("{}\n", json!({ "type": "user", "uuid": id }));
@@ -434,11 +441,11 @@ impl Harness {
         std::fs::write(path, text).unwrap();
     }
 
-    pub async fn finish(&self, launch: &Launch, ids: &[&str], outcome: Value) {
+    pub(crate) async fn finish(&self, launch: &Launch, ids: &[&str], outcome: Value) {
         self.emit(launch, turn_result(ids, outcome)).await;
     }
 
-    pub async fn begin(&self, id: &str, n: usize) -> Launch {
+    pub(crate) async fn begin(&self, id: &str, n: usize) -> Launch {
         self.send(id, id).await;
         let launch = self.launch(n).await;
         self.wait_written(&launch, &[id]).await;
@@ -447,12 +454,12 @@ impl Harness {
         launch
     }
 
-    pub async fn interrupts(&self, launch: &Launch, mode: &str) {
+    pub(crate) async fn interrupts(&self, launch: &Launch, mode: &str) {
         self.call(launch, "test/interrupts", json!({ "mode": mode }))
             .await;
     }
 
-    pub async fn exit(&self, launch: &Launch, code: i32) {
+    pub(crate) async fn exit(&self, launch: &Launch, code: i32) {
         let stream = TcpStream::connect(("127.0.0.1", launch.port))
             .await
             .unwrap();
@@ -471,7 +478,7 @@ impl Harness {
         self.wait_ended(launch).await;
     }
 
-    pub async fn wait_ended(&self, launch: &Launch) {
+    pub(crate) async fn wait_ended(&self, launch: &Launch) {
         poll_until(|| async {
             if !fake_agents::process_is_running(launch.pid) {
                 Ok(())
@@ -482,26 +489,26 @@ impl Harness {
         .await;
     }
 
-    pub fn is_running(&self, launch: &Launch) -> bool {
+    pub(crate) fn is_running(&self, launch: &Launch) -> bool {
         fake_agents::process_is_running(launch.pid)
     }
 
-    pub async fn next_event(&mut self) -> ThreadEvent {
+    pub(crate) async fn next_event(&mut self) -> ThreadEvent {
         self.events.next_event().await
     }
 
-    pub async fn wait_for(
+    pub(crate) async fn wait_for(
         &mut self,
         wanted: impl FnMut(&ThreadEventBody) -> bool,
     ) -> ThreadEventBody {
         self.events.wait_for(wanted).await
     }
 
-    pub async fn next_continuation(&mut self) -> Continuation {
+    pub(crate) async fn next_continuation(&mut self) -> Continuation {
         self.events.next_continuation().await
     }
 
-    pub async fn log(&self) -> Vec<ThreadEventBody> {
+    pub(crate) async fn log(&self) -> Vec<ThreadEventBody> {
         let thread_id = self.thread_id.clone();
         self.store
             .call(move |store| store.events_after(&thread_id, Seq::BEFORE_FIRST, usize::MAX))
@@ -512,15 +519,15 @@ impl Harness {
             .collect()
     }
 
-    pub async fn details(&self) -> ThreadDetails {
+    pub(crate) async fn details(&self) -> ThreadDetails {
         thread_details(&self.store, &self.thread_id).await
     }
 
-    pub async fn message(&self, id: &str) -> Message {
+    pub(crate) async fn message(&self, id: &str) -> Message {
         stored_message(&self.store, &self.thread_id, id).await
     }
 
-    pub async fn message_becomes(
+    pub(crate) async fn message_becomes(
         &self,
         id: &str,
         wanted: impl Fn(&kratos_protocol::MessageStatus) -> bool,
@@ -536,7 +543,7 @@ impl Harness {
         .await
     }
 
-    pub async fn paused_for(
+    pub(crate) async fn paused_for(
         &self,
         wanted: impl Fn(&kratos_protocol::PauseReason) -> bool,
     ) -> kratos_protocol::PauseReason {
@@ -550,7 +557,7 @@ impl Harness {
     }
 }
 
-pub fn turn_result(ids: &[&str], outcome: Value) -> Value {
+pub(crate) fn turn_result(ids: &[&str], outcome: Value) -> Value {
     let mut result = json!({
         "type": "result", "subtype": "success", "is_error": false, "result": "Done",
         "user_message_uuids": ids,

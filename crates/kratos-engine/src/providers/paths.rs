@@ -43,15 +43,9 @@ impl ProtectedFolders {
         Ok(None)
     }
 
-    pub(crate) fn overlaps_kratos_home(&self, path: &Path) -> io::Result<bool> {
+    pub(crate) fn overlaps(&self, path: &Path) -> io::Result<bool> {
         let path = resolve_destination(path)?;
-        let folder = resolve_destination(&self.kratos_home)?;
-        Ok(is_within(&path, &folder) || is_within(&folder, &path))
-    }
-
-    pub(crate) fn overlaps_read_only(&self, path: &Path) -> io::Result<bool> {
-        let path = resolve_destination(path)?;
-        for folder in &self.read_only {
+        for folder in self.read_only.iter().chain([&self.kratos_home]) {
             let folder = resolve_destination(folder)?;
             if is_within(&path, &folder) || is_within(&folder, &path) {
                 return Ok(true);
@@ -160,7 +154,7 @@ pub(crate) fn resolve_destination(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
-pub(crate) fn is_within(path: &Path, folder: &Path) -> bool {
+fn is_within(path: &Path, folder: &Path) -> bool {
     let lower = |path: &Path| path.to_string_lossy().to_lowercase().replace('/', "\\");
     let (path, folder) = (lower(path), lower(folder));
     let folder = folder.trim_end_matches('\\');

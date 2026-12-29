@@ -1,10 +1,8 @@
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use kratos_claude_client::{
-    BuiltInTools, Launch, McpConfig, SessionId, SessionStart, SettingSource, connect,
-};
-use kratos_protocol::crews::CrewRole;
+use kratos_claude_client::{Launch, McpConfig, SessionId, SessionStart, SettingSource, connect};
 use kratos_protocol::{Provider, ThreadId};
 use tokio::sync::{mpsc, oneshot};
 
@@ -13,9 +11,7 @@ use super::threads::{
     NativeSession, OpenSession, OpeningSession, Session, SessionConfig, Start, TakenProcess,
     TakenSession, ThreadState, Waiter,
 };
-use super::{ClaudeSettings, ProviderError, hooks, permissions, release, wire};
-
-use crate::crews::{ThreadKind, builder_build_dir, thread_kind};
+use super::{ClaudeSettings, ProviderError, hooks, permissions, wire};
 
 use crate::providers::commands::forward_frames;
 use crate::providers::load_stored_thread;
@@ -23,15 +19,6 @@ use crate::providers::queue::QueueHost;
 use crate::providers::stops::answer_stops;
 
 const DISALLOWED_TOOLS: [&str; 2] = ["Monitor", "ReportFindings"];
-const CREW_TOOLS: [&str; 7] = [
-    "Bash",
-    "Read",
-    "Edit",
-    "Write",
-    "Glob",
-    "Grep",
-    "AskUserQuestion",
-];
 
 impl Actor {
     pub(super) async fn load(&mut self, thread_id: &ThreadId) -> Result<(), ProviderError> {
@@ -51,10 +38,9 @@ impl Actor {
             Some(stored) => NativeSession::Recorded(stored),
             None => NativeSession::Unrecorded(wire::new_session(thread_id, stored.ended_sessions)),
         };
-        let kind = thread_kind(&self.store, thread_id).await?;
         self.threads.insert(
             thread_id.clone(),
-            ThreadState::new(stored.folder, stored.settings, kind, session),
+            ThreadState::new(stored.folder, stored.settings, session),
         );
         Ok(())
     }
@@ -102,8 +88,9 @@ impl Actor {
         let program = self.settings.program.clone();
         let env_set = self.settings.env_set.clone();
         let done = self.done.clone();
+        let support = self.support.clone();
         tokio::spawn(async move {
-            let result = match release::supported(&program, &env_set).await {
+            let result = match support.supported(&program, &env_set).await {
                 Err(why) => Err(why),
                 Ok(()) => connect(
                     launch,
@@ -177,6 +164,7 @@ impl Actor {
     fn serve(&self, thread_id: &ThreadId, waiter: Waiter) {
         match waiter {
             Waiter::Usage(reply) => self.read_usage(thread_id, Some(reply)),
+            Waiter::Context(reply) => self.read_context(thread_id, reply),
             Waiter::Commands(reply) => {
                 let open = self.threads.get(thread_id).and_then(|thread| thread.open());
                 let _ = reply.send(match open {
@@ -193,12 +181,9 @@ impl Actor {
             return;
         }
         let (done, thread_id) = (self.done.clone(), thread_id.clone());
-        let timer = tokio::spawn({
-            let thread_id = thread_id.clone();
-            async move {
-                tokio::time::sleep(wait).await;
-                let _ = done.send(Done::RestartDue { thread_id });
-            }
+        let timer = tokio::spawn(async move {
+            tokio::time::sleep(wait).await;
+            let _ = done.send(Done::RestartDue { thread_id });
         });
         thread.restarts.wait_with(timer.abort_handle());
     }
@@ -303,7 +288,7 @@ impl Actor {
         answer_stops(nothing_to_stop);
     }
 
-    pub(super) fn retire_session(&mut self, thread_id: &ThreadId) {
+    pub(super) async fn retire_session(&mut self, thread_id: &ThreadId) {
         if self
             .threads
             .get(thread_id)
@@ -311,6 +296,7 @@ impl Actor {
         {
             return;
         }
+        self.stop_helpers_of_open_session(thread_id).await;
         if let Some(process) =
             self.take_session(thread_id, "Claude's session closed before it started")
         {
@@ -318,7 +304,8 @@ impl Actor {
         }
     }
 
-    pub(super) fn close_archived(&mut self, thread_id: &ThreadId, reply: Reply<()>) {
+    pub(super) async fn close_archived(&mut self, thread_id: &ThreadId, reply: Reply<()>) {
+        self.stop_helpers_of_open_session(thread_id).await;
         let taken = self.take_session(thread_id, "The thread is archived");
         self.retiring.spawn(async move {
             if let Some(process) = taken {
@@ -381,7 +368,7 @@ impl Actor {
         }
         self.lifecycle = ProviderLifecycle::ClosingForUpdate { waiter: reply };
         for thread_id in self.threads.keys().cloned().collect::<Vec<_>>() {
-            self.retire_session(&thread_id);
+            self.retire_session(&thread_id).await;
         }
         self.release_updater_when_idle().await;
     }
@@ -430,7 +417,7 @@ impl Actor {
         }
     }
 
-    pub(super) fn close_sessions_idle_for(&mut self, idle_for: Duration) {
+    pub(super) async fn close_sessions_idle_for(&mut self, idle_for: Duration) {
         let now = Instant::now();
         let idle: Vec<ThreadId> = self
             .threads
@@ -443,7 +430,7 @@ impl Actor {
             .map(|(thread_id, _)| thread_id.clone())
             .collect();
         for thread_id in idle {
-            self.retire_session(&thread_id);
+            self.retire_session(&thread_id).await;
         }
     }
 
@@ -464,6 +451,13 @@ pub(super) fn fail_all(waiters: Vec<Waiter>, why: &str) {
     for waiter in waiters {
         waiter.fail(why);
     }
+}
+
+const COMPACT_WINDOW_VAR: &str = "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
+
+fn compact_window(config: &SessionConfig) -> Option<(OsString, OsString)> {
+    let limit = config.compacts_within?;
+    Some((COMPACT_WINDOW_VAR.into(), limit.get().to_string().into()))
 }
 
 fn launch(
@@ -492,29 +486,11 @@ fn launch(
     launch.env_set = settings.env_set.clone();
     if let Some(mcp) = &settings.mcp {
         launch.env_set.push(mcp.claude_env(thread_id));
-        launch.mcp_config = match thread.kind {
-            ThreadKind::Normal => McpConfig::Add(mcp.claude_config(thread_id)),
-            ThreadKind::Crew(_) => McpConfig::Only(mcp.claude_crew_config(thread_id)),
-        };
+        launch.mcp_config = McpConfig::Add(mcp.claude_config(thread_id));
     }
-    launch.built_in_tools = match thread.kind {
-        ThreadKind::Normal => BuiltInTools::All,
-        ThreadKind::Crew(_) => BuiltInTools::Only(CREW_TOOLS.map(str::to_owned).to_vec()),
-    };
+    launch.added_instructions = Some(crate::providers::plans::INTRODUCE_PLANS.to_owned());
     launch.disallowed_tools = DISALLOWED_TOOLS.map(str::to_owned).to_vec();
-    if let ThreadKind::Crew(member) = &thread.kind
-        && member.role == CrewRole::Builder
-    {
-        let target = builder_build_dir(
-            settings.protected.kratos_home(),
-            &member.run_id,
-            &member.slot_id,
-        );
-        launch.env_set.push((
-            std::ffi::OsString::from("CARGO_TARGET_DIR"),
-            target.into_os_string(),
-        ));
-    }
+    launch.env_set.extend(compact_window(config));
     launch.control_timeout = settings.control_timeout;
     launch.max_line_bytes = settings.max_line_bytes;
     Ok(launch)
@@ -526,9 +502,7 @@ mod tests {
     use crate::mcp::McpServer;
     use crate::providers::ProtectedFolders;
     use crate::server::ClientToken;
-    use kratos_protocol::crews::{CrewRunId, RosterSlotId};
-    use kratos_protocol::{ThreadSettings, Timestamp};
-    use kratos_store::CrewMemberRecord;
+    use kratos_protocol::ThreadSettings;
 
     fn test_settings(kratos_home: PathBuf, claude_home: PathBuf) -> ClaudeSettings {
         ClaudeSettings {
@@ -548,42 +522,35 @@ mod tests {
         }
     }
 
-    fn member(role: CrewRole) -> ThreadKind {
-        ThreadKind::Crew(CrewMemberRecord {
-            run_id: CrewRunId::new("run-1".to_owned()),
-            slot_id: RosterSlotId::new("slot-1".to_owned()),
-            role,
-            thread_id: ThreadId::new("t-1".to_owned()),
-            created_at: Timestamp::try_from("2026-12-20T00:00:00.000Z".to_owned()).unwrap(),
-        })
-    }
-
     #[test]
-    fn crew_threads_load_only_the_tools_a_crew_uses() {
+    fn a_chat_with_its_own_compact_mark_starts_claude_with_it() {
         let root = tempfile::tempdir().unwrap();
         let settings = test_settings(root.path().join("kratos"), root.path().join("claude"));
-        let thread_settings = ThreadSettings::default();
-        let config = SessionConfig::of(&thread_settings);
         let thread_id = ThreadId::new("t-1".to_owned());
-        let tools_for = |kind| {
+        let window_of = |context_limit_tokens| {
+            let thread_settings = ThreadSettings {
+                context_limit_tokens,
+                ..ThreadSettings::default()
+            };
+            let config = SessionConfig::of(&thread_settings);
             let mut state = ThreadState::new(
                 root.path().to_string_lossy().into_owned(),
-                thread_settings.clone(),
-                kind,
+                thread_settings,
                 NativeSession::Unrecorded(wire::new_session(&thread_id, 0)),
             );
             launch(&settings, &thread_id, &mut state, &config)
                 .unwrap()
-                .built_in_tools
+                .env_set
+                .into_iter()
+                .find(|(name, _)| name == COMPACT_WINDOW_VAR)
+                .map(|(_, tokens)| tokens.into_string().unwrap())
         };
 
-        assert_eq!(tools_for(ThreadKind::Normal), BuiltInTools::All);
-        for role in CrewRole::ALL {
-            assert_eq!(
-                tools_for(member(role)),
-                BuiltInTools::Only(CREW_TOOLS.map(str::to_owned).to_vec())
-            );
-        }
+        assert_eq!(window_of(None), None);
+        assert_eq!(
+            window_of(kratos_protocol::ContextLimit::new(400_000)).as_deref(),
+            Some("400000")
+        );
     }
 
     #[test]
@@ -601,72 +568,20 @@ mod tests {
         let thread_id = ThreadId::new("t-1".to_owned());
         let key = token.agent_key(&thread_id);
 
-        for kind in [ThreadKind::Normal, member(CrewRole::Builder)] {
-            let mut state = ThreadState::new(
-                root.path().to_string_lossy().into_owned(),
-                thread_settings.clone(),
-                kind,
-                NativeSession::Unrecorded(wire::new_session(&thread_id, 0)),
-            );
-            let launched = launch(&settings, &thread_id, &mut state, &config).unwrap();
-            assert!(
-                launched
-                    .env_set
-                    .contains(&("KRATOS_AGENT_KEY".into(), key.clone().into()))
-            );
-            let (McpConfig::Add(shown) | McpConfig::Only(shown)) = launched.mcp_config else {
-                panic!("Claude was started without Kratos's tools");
-            };
-            assert!(!shown.contains(&key), "{shown}");
-        }
-    }
-
-    #[test]
-    fn only_builder_claude_threads_get_cargo_target_dir() {
-        let root = tempfile::tempdir().unwrap();
-        let home = root.path().join("kratos");
-        let claude_home = root.path().join("claude");
-        let work = root.path().join("work");
-        std::fs::create_dir_all(&work).unwrap();
-        let settings = test_settings(home.clone(), claude_home);
-        let thread_settings = ThreadSettings::default();
-        let config = SessionConfig::of(&thread_settings);
-        let thread_id = ThreadId::new("t-1".to_owned());
-
-        let mut builder_state = ThreadState::new(
-            work.to_string_lossy().into_owned(),
-            thread_settings.clone(),
-            member(CrewRole::Builder),
+        let mut state = ThreadState::new(
+            root.path().to_string_lossy().into_owned(),
+            thread_settings,
             NativeSession::Unrecorded(wire::new_session(&thread_id, 0)),
         );
-        let launched = launch(&settings, &thread_id, &mut builder_state, &config).unwrap();
-        let expected = builder_build_dir(
-            &home,
-            &CrewRunId::new("run-1".to_owned()),
-            &RosterSlotId::new("slot-1".to_owned()),
+        let launched = launch(&settings, &thread_id, &mut state, &config).unwrap();
+        assert!(
+            launched
+                .env_set
+                .contains(&("KRATOS_AGENT_KEY".into(), key.clone().into()))
         );
-        assert!(launched.env_set.iter().any(|(key, value)| {
-            key == "CARGO_TARGET_DIR" && Path::new(value) == expected.as_path()
-        }));
-
-        for kind in [
-            ThreadKind::Normal,
-            member(CrewRole::Orchestrator),
-            member(CrewRole::Reviewer),
-        ] {
-            let mut state = ThreadState::new(
-                work.to_string_lossy().into_owned(),
-                thread_settings.clone(),
-                kind,
-                NativeSession::Unrecorded(wire::new_session(&thread_id, 0)),
-            );
-            let launched = launch(&settings, &thread_id, &mut state, &config).unwrap();
-            assert!(
-                launched
-                    .env_set
-                    .iter()
-                    .all(|(key, _)| key != "CARGO_TARGET_DIR")
-            );
-        }
+        let McpConfig::Add(shown) = launched.mcp_config else {
+            panic!("Claude was started without Kratos's tools");
+        };
+        assert!(!shown.contains(&key), "{shown}");
     }
 }

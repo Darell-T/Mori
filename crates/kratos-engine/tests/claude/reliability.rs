@@ -1,8 +1,9 @@
-use kratos_engine::providers::{ProviderError, Sent};
+use kratos_engine::providers::ProviderError;
 use kratos_protocol::{
     MessageOrigin, MessageStatus, PauseReason, Permission, ThreadEventBody, ThreadSettings,
     TurnOutcome,
 };
+use kratos_store::Enqueued;
 use serde_json::json;
 
 use crate::harness::{A, B, C, D, E, Harness, Options, message_id, text_input};
@@ -326,8 +327,8 @@ async fn rejects_unknown_threads_shares_duplicate_sends_and_closes_every_thread_
 
     let first = harness.send(A, "A").await;
     let duplicate = harness.send(A, "A").await;
-    assert!(matches!(first, Sent::Queued(_)));
-    assert!(matches!(duplicate, Sent::Existing(_)));
+    assert!(matches!(first, Enqueued::Added(_)));
+    assert!(matches!(duplicate, Enqueued::Existing(_)));
     let different = harness
         .provider
         .send(
@@ -412,8 +413,7 @@ async fn a_line_kratos_cannot_read_ends_the_turn_instead_of_leaving_claude_waiti
         .await;
         let launch = harness.begin(A, 1).await;
 
-        harness.emit(&launch, line).await;
-        harness.wait_ended(&launch).await;
+        harness.emit_until_claude_is_closed(&launch, line).await;
 
         let ended = harness
             .wait_for(|event| matches!(event, ThreadEventBody::TurnCompleted { .. }))

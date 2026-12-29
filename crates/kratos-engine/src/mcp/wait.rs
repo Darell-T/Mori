@@ -18,7 +18,7 @@ const CANCEL_CHECK: Duration = Duration::from_secs(1);
     rename_all = "camelCase",
     rename_all_fields = "camelCase"
 )]
-pub(crate) enum WaitOutcome {
+pub(super) enum WaitOutcome {
     Idle,
     Archived,
     WaitingForInput {
@@ -93,19 +93,26 @@ fn apply_event(reply: &mut Option<String>, event: ThreadEventBody) -> Option<Wai
         ThreadEventBody::UserMessage { .. }
         | ThreadEventBody::MessageQueued { .. }
         | ThreadEventBody::HandedOff { .. }
+        | ThreadEventBody::ContextCompacted { .. }
+        | ThreadEventBody::CompactFailed { .. }
+        | ThreadEventBody::HelperStarted { .. }
+        | ThreadEventBody::HelperModelKnown { .. }
+        | ThreadEventBody::HelperMessaged { .. }
+        | ThreadEventBody::HelperStep { .. }
+        | ThreadEventBody::HelperEnded { .. }
+        | ThreadEventBody::WorkProven { .. }
+        | ThreadEventBody::ReviewChanged { .. }
+        | ThreadEventBody::ReviewChoiceChanged { .. }
+        | ThreadEventBody::AdvisorChanged { .. }
         | ThreadEventBody::MessageStatusChanged { .. }
         | ThreadEventBody::TurnStarted { .. }
         | ThreadEventBody::ItemCompleted { .. }
         | ThreadEventBody::ApprovalDecided { .. }
         | ThreadEventBody::ApprovalClosed { .. }
-        | ThreadEventBody::CrewApprovalRequested { .. }
-        | ThreadEventBody::CrewApprovalResolved { .. }
-        | ThreadEventBody::CrewQuestionAsked { .. }
-        | ThreadEventBody::CrewQuestionResolved { .. }
-        | ThreadEventBody::CrewContinuationChanged { .. }
         | ThreadEventBody::QuestionAnswered { .. }
         | ThreadEventBody::QuestionClosed { .. }
         | ThreadEventBody::ThreadResumed
+        | ThreadEventBody::ThreadRestored
         | ThreadEventBody::SettingsChanged { .. }
         | ThreadEventBody::ProviderError { .. }
         | ThreadEventBody::ContinuationChanged { .. }

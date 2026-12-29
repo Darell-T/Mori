@@ -66,7 +66,7 @@ fn a_claude_thread_takes_messages_through_the_agent_routes_and_a_stop_reaches_it
         .put(
             &format!("/api/threads/{}/settings", claude.id),
             &json!({ "model": null, "permission": "askMe", "planMode": false,
-                     "contextLimitTokens": 100_000 }),
+                     "contextLimitTokens": 99_999 }),
         )
         .unwrap();
 

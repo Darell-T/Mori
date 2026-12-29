@@ -1,5 +1,7 @@
+use std::ffi::OsString;
 use std::io;
 use std::mem::size_of;
+use std::os::windows::ffi::OsStringExt;
 use std::process::ExitStatus;
 use std::sync::Mutex;
 
@@ -13,10 +15,53 @@ use windows_sys::Win32::System::JobObjects::{
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
     SetInformationJobObject, TerminateJobObject,
 };
+use windows_sys::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW,
+};
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, GetCurrentProcess, OpenThread, ResumeThread,
     THREAD_SUSPEND_RESUME,
 };
+
+pub(crate) fn without_window(mut command: Command) -> Command {
+    command.creation_flags(CREATE_NO_WINDOW);
+    command
+}
+
+const MACHINE_ENVIRONMENT: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
+const USER_ENVIRONMENT: &str = "Environment";
+const LONGEST_ENVIRONMENT_VALUE: usize = 32_767;
+
+pub(crate) fn saved_paths() -> Vec<OsString> {
+    [
+        saved_path(HKEY_LOCAL_MACHINE, MACHINE_ENVIRONMENT),
+        saved_path(HKEY_CURRENT_USER, USER_ENVIRONMENT),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+#[allow(unsafe_code, reason = "RegGetValueW has no safe wrapper in std")]
+fn saved_path(root: HKEY, folder: &str) -> Option<OsString> {
+    let wide = |text: &str| -> Vec<u16> { text.encode_utf16().chain([0]).collect() };
+    let (folder, name) = (wide(folder), wide("Path"));
+    let mut value = vec![0_u16; LONGEST_ENVIRONMENT_VALUE];
+    let mut bytes = u32::try_from(value.len() * size_of::<u16>()).ok()?;
+    let read = unsafe {
+        RegGetValueW(
+            root,
+            folder.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            value.as_mut_ptr().cast(),
+            &raw mut bytes,
+        )
+    };
+    let text = value.split(|unit| *unit == 0).next()?;
+    (read == 0).then(|| OsString::from_wide(text))
+}
 
 const ENDED_BY_OWNER: u32 = 1;
 

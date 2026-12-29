@@ -161,6 +161,79 @@ async fn a_stop_sent_before_codex_names_the_turn_stops_it_once_named() {
     stop.await.unwrap().unwrap();
 }
 
+fn background_terminal(item: &str, process: &str) -> Value {
+    json!({ "command": "python slow.py", "cwd": "/project", "itemId": item, "processId": process })
+}
+
+async fn run_dev_server_and_slow_command(harness: &mut Harness, dev_server: &Value) {
+    let slow_command = background_terminal("cmd-1", "process-2");
+    harness
+        .control(
+            "test/backgroundTerminals",
+            json!({ "terminals": [dev_server, slow_command] }),
+        )
+        .await;
+}
+
+async fn say_slow_command_started(harness: &mut Harness) {
+    harness
+        .emit(
+            "item/started",
+            json!({ "threadId": THREAD, "turnId": "turn-1", "startedAtMs": 0,
+                    "item": { "type": "commandExecution", "id": "cmd-1", "command": "python slow.py",
+                              "cwd": "/project", "status": "inProgress", "commandActions": [] } }),
+        )
+        .await;
+}
+
+async fn still_running(harness: &mut Harness) -> Value {
+    harness
+        .control("thread/backgroundTerminals/list", json!({}))
+        .await
+}
+
+#[tokio::test]
+async fn a_stop_ends_the_commands_its_turn_started_and_leaves_older_ones() {
+    let mut harness = Harness::start(Options::default()).await;
+    harness.running_turn("a", "turn-1").await;
+    let dev_server = background_terminal("from-an-earlier-turn", "process-1");
+    run_dev_server_and_slow_command(&mut harness, &dev_server).await;
+    say_slow_command_started(&mut harness).await;
+
+    let provider = harness.provider.clone();
+    let thread_id = harness.thread_id.clone();
+    let stop = tokio::spawn(async move { provider.stop(thread_id).await });
+    harness.held("turn/interrupt", 1).await;
+    harness.settle("turn/interrupt", json!({})).await;
+    stop.await.unwrap().unwrap();
+
+    assert_eq!(
+        still_running(&mut harness).await,
+        json!({ "data": [dev_server] })
+    );
+}
+
+#[tokio::test]
+async fn a_stop_ends_a_command_that_starts_before_codex_has_stopped() {
+    let mut harness = Harness::start(Options::default()).await;
+    harness.running_turn("a", "turn-1").await;
+    let dev_server = background_terminal("from-an-earlier-turn", "process-1");
+    run_dev_server_and_slow_command(&mut harness, &dev_server).await;
+
+    let provider = harness.provider.clone();
+    let thread_id = harness.thread_id.clone();
+    let stop = tokio::spawn(async move { provider.stop(thread_id).await });
+    harness.held("turn/interrupt", 1).await;
+    say_slow_command_started(&mut harness).await;
+    harness.settle("turn/interrupt", json!({})).await;
+    stop.await.unwrap().unwrap();
+
+    assert_eq!(
+        still_running(&mut harness).await,
+        json!({ "data": [dev_server] })
+    );
+}
+
 #[tokio::test]
 async fn a_stop_before_codex_refuses_the_start_sends_no_retry() {
     let mut harness = Harness::start(Options::default()).await;

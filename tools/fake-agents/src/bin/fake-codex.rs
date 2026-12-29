@@ -43,6 +43,12 @@ fn main() {
     }
     let exit_delay = flag_or_variable(&arguments, "--exit-delay-ms", "FAKE_CODEX_EXIT_DELAY_MS")
         .map(|millis| Duration::from_millis(millis.parse().expect("the exit delay is a number")));
+    if let Some(delay) =
+        flag_or_variable(&arguments, "--start-delay-ms", "FAKE_CODEX_START_DELAY_MS")
+    {
+        let delay = delay.parse().expect("the start delay is a number");
+        std::thread::sleep(Duration::from_millis(delay));
+    }
     let stdin = std::io::stdin();
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
@@ -169,6 +175,13 @@ impl ResumeBehavior {
 }
 
 #[derive(Default)]
+enum AccountReads {
+    #[default]
+    Answered,
+    Ignored,
+}
+
+#[derive(Default)]
 struct Fake {
     turn_observer: Option<TcpStream>,
     init: InitState,
@@ -187,6 +200,7 @@ struct Fake {
     sandbox_setup: Value,
     sandbox_log: Vec<Value>,
     pending_sandbox_mode: Option<Value>,
+    account_reads: AccountReads,
     answers: Vec<Value>,
     outbox: Vec<Out>,
     control_file: Option<PathBuf>,
@@ -199,7 +213,13 @@ struct Held {
     received_at: String,
 }
 
-const HELD_METHODS: [&str; 4] = ["turn/start", "turn/steer", "turn/interrupt", "command/exec"];
+const HELD_METHODS: [&str; 5] = [
+    "turn/start",
+    "turn/steer",
+    "turn/interrupt",
+    "command/exec",
+    "thread/compact/start",
+];
 
 impl Fake {
     fn receive(&mut self, message: Value) -> Vec<Out> {
@@ -300,6 +320,13 @@ impl Fake {
                 let data = Value::Array(self.background_terminals.clone());
                 self.reply(id, json!({ "data": data }));
             }
+            "thread/backgroundTerminals/terminate" => {
+                let before = self.background_terminals.len();
+                self.background_terminals
+                    .retain(|terminal| terminal["processId"] != params["processId"]);
+                let terminated = self.background_terminals.len() < before;
+                self.reply(id, json!({ "terminated": terminated }));
+            }
             _ => self.fail(id, -32601, &format!("Method not found: {method}")),
         }
     }
@@ -331,8 +358,7 @@ impl Fake {
                 self.held_log
                     .push(json!({ "method": method, "params": params }));
                 if let Some(index) = self.held.iter().position(|held| {
-                    held.method == "command/exec"
-                        && held.params["processId"] == params["processId"]
+                    held.method == "command/exec" && held.params["processId"] == params["processId"]
                 }) {
                     let held = self.held.remove(index);
                     self.reply(
@@ -351,12 +377,19 @@ impl Fake {
                 let plugins = plugins(params);
                 self.reply(id, plugins);
             }
-            "account/read" => self.reply(
+            "account/read" => self.account_reply(id),
+            "account/rateLimits/read" => self.rate_limits_reply(id),
+            _ => self.fail(id, -32601, &format!("Method not found: {method}")),
+        }
+    }
+
+    fn account_reply(&mut self, id: &Value) {
+        match self.account_reads {
+            AccountReads::Ignored => {}
+            AccountReads::Answered => self.reply(
                 id,
                 json!({ "account": { "type": "chatgpt", "email": "fake@example.invalid", "planType": "plus" }, "requiresOpenaiAuth": true }),
             ),
-            "account/rateLimits/read" => self.rate_limits_reply(id),
-            _ => self.fail(id, -32601, &format!("Method not found: {method}")),
         }
     }
 
@@ -598,6 +631,10 @@ impl Fake {
             }
             "test/spawnChild" => self.reply(id, json!(spawn_sleeper())),
             "test/exit" => self.exit(params["code"].as_i64().unwrap_or(0) as i32),
+            "test/ignoreAccountReads" => {
+                self.account_reads = AccountReads::Ignored;
+                self.reply(id, json!({}));
+            }
             "test/hang" => {}
             method => self.fail(id, -32601, &format!("Method not found: {method}")),
         }

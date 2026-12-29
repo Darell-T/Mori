@@ -1,40 +1,212 @@
-use std::time::Instant;
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant, SystemTime},
+};
 
 use gpui::SharedString;
 use kratos_api_client::Followed;
 use kratos_protocol::{
-    AgentItem, ApprovalDecision, ApprovalId, ApprovalRequest, ItemStatus, LiveUpdate,
-    MessageStatus, PauseReason, ThreadEventBody, TurnOutcome,
+    AgentItem, Approval, ApprovalDecision, ApprovalId, AskedIn, CommandPurpose, FileChange,
+    HelperId, ItemStatus, LiveUpdate, MessageStatus, PauseReason, QuestionId, ThreadEvent,
+    ThreadEventBody, Todo, TurnId, TurnOutcome,
+};
+
+pub(crate) use crate::trouble::Trouble;
+use crate::{
+    answers::{AnswerSheet, AnsweredBy, Decision},
+    as_shown,
+    compacted::{CompactEnd, ContextSize},
+    diff::{Diff, Line},
+    helpers::{Talk, TalkKind},
+    plan::{PlanStage, Proposal},
+    provider::Provider,
+    test_runs::{AgentsTests, Counts, RunningTest, StartedBy},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum QuestionStage {
+    Asking(AnswerSheet),
+    SendingSoon(AnswerSheet),
+    Answered(Vec<Decision>),
+    AnsweredInMessage(Vec<Decision>),
+    Withdrawn,
+    Replaced(AnswerSheet),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StepState {
+    Running,
+    Done,
+    Failed,
+    Refused,
+}
+
+impl From<ItemStatus> for StepState {
+    fn from(status: ItemStatus) -> Self {
+        match status {
+            ItemStatus::InProgress => Self::Running,
+            ItemStatus::Completed => Self::Done,
+            ItemStatus::Failed => Self::Failed,
+            ItemStatus::Declined => Self::Refused,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Moment {
+    Starting,
+    Thinking { heading: Option<SharedString> },
+    Compacting,
+    OnStep { id: String },
+    Replying,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Note {
+    pub(crate) text: SharedString,
+    pub(crate) files: Vec<SharedString>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Lines {
+    #[default]
+    Unknown,
+    Counted {
+        added: usize,
+        removed: usize,
+    },
+}
+
+impl Lines {
+    pub(crate) fn and(self, more: Self) -> Self {
+        match (self, more) {
+            (
+                Self::Counted { added, removed },
+                Self::Counted {
+                    added: more_added,
+                    removed: more_removed,
+                },
+            ) => Self::Counted {
+                added: added + more_added,
+                removed: removed + more_removed,
+            },
+            _ => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Edits {
+    pub(crate) files: Vec<String>,
+    pub(crate) diff: SharedString,
+    pub(crate) lines: Lines,
+}
+
+impl Edits {
+    fn read(changes: &[FileChange]) -> Self {
+        let diffs: Vec<Diff> = changes.iter().map(Diff::of).collect();
+        let is_whole = |change: &FileChange| {
+            change.diff.omitted_bytes == 0 && !change.diff.text.trim().is_empty()
+        };
+        let (added, removed) = diffs.iter().map(Diff::counts).fold(
+            (0, 0),
+            |(added, removed), (more_added, more_removed)| {
+                (added + more_added, removed + more_removed)
+            },
+        );
+        Self {
+            files: changes.iter().map(|change| change.path.clone()).collect(),
+            diff: diffs
+                .iter()
+                .map(shown_diff)
+                .collect::<Vec<_>>()
+                .join("\n…\n")
+                .into(),
+            lines: if changes.iter().all(is_whole) {
+                Lines::Counted { added, removed }
+            } else {
+                Lines::Unknown
+            },
+        }
+    }
+}
+
+fn shown_diff(diff: &Diff) -> String {
+    let hunks = diff.hunks.iter().map(|hunk| {
+        let lines = hunk.lines.iter().map(|line| match line {
+            Line::Same(text) => format!(" {text}"),
+            Line::Removed(text) => format!("-{text}"),
+            Line::Added(text) => format!("+{text}"),
+        });
+        lines.collect::<Vec<_>>().join("\n")
+    });
+    hunks.collect::<Vec<_>>().join("\n…\n")
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum StepTime {
+    #[default]
+    Unknown,
+    Since(SystemTime),
+    Took(Duration),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StepFacts {
+    pub(crate) reason: SharedString,
+    pub(crate) time: StepTime,
+}
+
+impl StepFacts {
+    pub(crate) fn took(&self) -> Option<Duration> {
+        match self.time {
+            StepTime::Took(took) => Some(took),
+            StepTime::Unknown | StepTime::Since(_) => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Part {
+    Said(Note),
     Reply {
         id: String,
         text: String,
     },
     Command {
         id: String,
-        command: SharedString,
+        command: String,
+        purpose: CommandPurpose,
         output: SharedString,
-        done: bool,
+        state: StepState,
     },
     Changes {
         id: String,
-        files: SharedString,
-        done: bool,
+        edits: Edits,
+        state: StepState,
     },
     Ask {
-        approval: ApprovalId,
-        command: SharedString,
-        reason: SharedString,
+        approval: Approval,
         decided: Option<ApprovalDecision>,
+    },
+    Questions {
+        id: QuestionId,
+        stage: QuestionStage,
     },
     Used {
         id: String,
         tool: SharedString,
+        target: Option<String>,
     },
-    Trouble(SharedString),
+    Plan {
+        id: String,
+        plan: Box<Proposal>,
+        stage: PlanStage,
+    },
+    Trouble(Trouble),
+    Compacted(CompactEnd),
+    Talk(Talk),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,9 +214,10 @@ pub(crate) enum End {
     Done,
     Stopped,
     Failed,
+    NotSent,
 }
 
-pub(crate) fn context_used(followed: &Followed) -> Option<f32> {
+pub(crate) fn context_used(followed: &Followed) -> Option<ContextSize> {
     let usage = match followed {
         Followed::Live(LiveUpdate::Context { usage, .. }) => usage,
         Followed::Event(event) => match &event.event {
@@ -56,22 +229,90 @@ pub(crate) fn context_used(followed: &Followed) -> Option<f32> {
         },
         Followed::Live(_) => return None,
     };
-    let window = usage.context_window.filter(|window| *window > 0)?;
-    Some(usage.total_tokens as f32 / window as f32)
+    ContextSize::of(usage)
+}
+
+pub(crate) fn edited_file(followed: &Followed) -> Option<&str> {
+    let Followed::Event(event) = followed else {
+        return None;
+    };
+    match &event.event {
+        ThreadEventBody::ItemCompleted {
+            item:
+                AgentItem::FileChanges {
+                    changes,
+                    status: ItemStatus::Completed,
+                    ..
+                },
+            ..
+        } => changes.last().map(|change| change.path.as_str()),
+        _ => None,
+    }
+}
+
+pub(crate) fn finishes_a_plan(followed: &Followed) -> bool {
+    matches!(
+        followed,
+        Followed::Event(event) if matches!(
+            event.event,
+            ThreadEventBody::ItemCompleted {
+                item: AgentItem::Plan { .. },
+                ..
+            }
+        )
+    )
+}
+
+pub(crate) fn plan_as_reply(followed: Followed) -> Followed {
+    match followed {
+        Followed::Event(ThreadEvent {
+            event:
+                ThreadEventBody::ItemCompleted {
+                    turn_id,
+                    item: AgentItem::Plan { id, text },
+                    ..
+                },
+            thread_id,
+            seq,
+            at,
+        }) => Followed::Event(ThreadEvent {
+            event: ThreadEventBody::ItemCompleted {
+                turn_id,
+                item: AgentItem::Message { id, text },
+                reason: None,
+            },
+            thread_id,
+            seq,
+            at,
+        }),
+        other => other,
+    }
 }
 
 pub(crate) struct Live {
     pub(crate) started: Instant,
+    pub(crate) clock: WorkClock,
+    pub(crate) turn: Option<TurnId>,
+    pub(crate) moment: Moment,
     pub(crate) parts: Vec<Part>,
+    pub(crate) steps: HashMap<String, StepFacts>,
+    pub(crate) todos: Arc<[Todo]>,
     pub(crate) end: Option<End>,
+    tests: Box<AgentsTests>,
 }
 
 impl Live {
     pub(crate) fn new() -> Self {
         Self {
             started: Instant::now(),
+            clock: WorkClock::default(),
+            turn: None,
+            moment: Moment::Starting,
             parts: Vec::new(),
+            steps: HashMap::new(),
+            todos: Arc::default(),
             end: None,
+            tests: Box::default(),
         }
     }
 
@@ -86,26 +327,350 @@ impl Live {
             }
             return false;
         }
+        self.note_step(&followed);
         match followed {
             Followed::Live(update) => self.update(update),
-            Followed::Event(event) => self.event(event.event),
+            Followed::Event(event) => {
+                let at = event.at.instant();
+                let changed = self.event(event.event);
+                if self.waiting() {
+                    self.clock.pause(at);
+                } else {
+                    self.clock.go_on(at);
+                }
+                if self.end.is_some() {
+                    self.clock.stop(at);
+                }
+                changed
+            }
         }
     }
 
-    pub(crate) fn fail(&mut self, reason: SharedString) {
-        self.parts.push(Part::Trouble(reason));
+    fn note_step(&mut self, followed: &Followed) {
+        let (item, reason, finished, at) = match followed {
+            Followed::Live(LiveUpdate::ItemStarted { item, reason, .. }) => {
+                (item, reason, false, SystemTime::now())
+            }
+            Followed::Event(event) => match &event.event {
+                ThreadEventBody::ItemCompleted { item, reason, .. } => {
+                    (item, reason, true, event.at.instant())
+                }
+                ThreadEventBody::ApprovalDecided { approval_id, .. } => {
+                    self.time_step_from(approval_id, event.at.instant());
+                    return;
+                }
+                _ => return,
+            },
+            Followed::Live(_) => return,
+        };
+        self.time_step(item, reason.as_deref(), finished, at);
+    }
+
+    pub(crate) fn step(
+        &mut self,
+        item: AgentItem,
+        reason: Option<String>,
+        at: SystemTime,
+    ) -> Option<String> {
+        self.time_step(&item, reason.as_deref(), true, at);
+        let id = match moment_of(&item, true) {
+            Some(StepMove::Began(id) | StepMove::Ended(id)) => Some(id),
+            None => None,
+        };
+        self.item(item, true);
+        id
+    }
+
+    pub(crate) fn helper_runs_on(&mut self, id: &HelperId, agent: Provider) {
+        for part in &mut self.parts {
+            if let Part::Talk(talk) = part
+                && talk.helper == *id
+            {
+                talk.agent = agent;
+            }
+        }
+    }
+
+    pub(crate) fn talk(&mut self, talk: Talk) {
+        let unworded = self.parts.iter_mut().rev().find_map(|part| match part {
+            Part::Talk(asked)
+                if asked.helper == talk.helper
+                    && asked.kind == TalkKind::Asked
+                    && asked.text.is_empty() =>
+            {
+                Some(asked)
+            }
+            _ => None,
+        });
+        match unworded {
+            Some(asked) if talk.kind == TalkKind::Asked => asked.text = talk.text,
+            _ => self.parts.push(Part::Talk(talk)),
+        }
+    }
+
+    fn time_step(
+        &mut self,
+        item: &AgentItem,
+        reason: Option<&str>,
+        finished: bool,
+        at: SystemTime,
+    ) {
+        let (id, has_ended) = match moment_of(item, finished) {
+            Some(StepMove::Began(id)) => (id, false),
+            Some(StepMove::Ended(id)) => (id, true),
+            None => return,
+        };
+        let facts = self.steps.entry(id).or_default();
+        if let Some(reason) = reason {
+            facts.reason = reason.to_owned().into();
+        }
+        facts.time = match (facts.time, has_ended) {
+            (StepTime::Unknown, false) => StepTime::Since(at),
+            (StepTime::Since(began), true) => {
+                StepTime::Took(at.duration_since(began).unwrap_or_default())
+            }
+            (time, _) => time,
+        };
+    }
+
+    fn time_step_from(&mut self, answered: &ApprovalId, at: SystemTime) {
+        let step = self.parts.iter().find_map(|part| match part {
+            Part::Ask { approval, .. } if approval.id == *answered => approval.item_id.clone(),
+            _ => None,
+        });
+        if let Some(step) = step {
+            self.steps.entry(step).or_default().time = StepTime::Since(at);
+        }
+    }
+
+    fn output_grew(&mut self, step: &str, more: &str) -> bool {
+        let Some(Part::Command { output, .. }) =
+            self.parts.iter_mut().find(|part| part.id() == Some(step))
+        else {
+            return false;
+        };
+        let mut text = format!("{output}{more}");
+        if text.len() > KEPT_OUTPUT * 2 {
+            let from = text.ceil_char_boundary(text.len() - KEPT_OUTPUT);
+            text = text.split_off(from);
+        }
+        *output = text.into();
+        true
+    }
+
+    pub(crate) fn running_tests(&self) -> Vec<RunningTest> {
+        if self.end.is_some() || self.waiting() {
+            return Vec::new();
+        }
+        self.parts
+            .iter()
+            .filter_map(|part| self.running_test(part))
+            .collect()
+    }
+
+    pub(crate) fn running_test(&self, part: &Part) -> Option<RunningTest> {
+        let Part::Command {
+            id,
+            command,
+            output,
+            state: StepState::Running,
+            ..
+        } = part
+        else {
+            return None;
+        };
+        let since = match self.steps.get(id).map(|facts| facts.time) {
+            Some(StepTime::Since(since)) => since,
+            Some(StepTime::Unknown | StepTime::Took(_)) | None => SystemTime::now(),
+        };
+        let counter = self.tests.counter_of(id)?;
+        Some(RunningTest {
+            started_by: StartedBy::Agent { step: id.clone() },
+            command: as_shown::short_command(command),
+            since,
+            counts: Counts::of(counter),
+            failed_tests: counter.failed_tests().to_vec(),
+            output: output.clone(),
+            why_not_stopped: None,
+        })
+    }
+
+    pub(crate) fn step_on_now(&self) -> Option<usize> {
+        match &self.moment {
+            Moment::OnStep { id } => self
+                .parts
+                .iter()
+                .position(|part| part.id() == Some(id.as_str())),
+            Moment::Starting => self.parts.iter().rposition(Part::is_running),
+            Moment::Thinking { .. } | Moment::Compacting | Moment::Replying => None,
+        }
+    }
+
+    pub(crate) fn part_with_id(&self, wanted: &str) -> Option<&Part> {
+        self.parts.iter().find(|part| part.id() == Some(wanted))
+    }
+
+    fn step_began(&mut self, id: String) {
+        self.moment = Moment::OnStep { id };
+    }
+
+    fn step_ended(&mut self, ended: &str) {
+        if !matches!(&self.moment, Moment::OnStep { id } if id == ended) {
+            return;
+        }
+        let still_running = self
+            .parts
+            .iter()
+            .rev()
+            .find(|part| part.is_running())
+            .and_then(Part::step_id)
+            .map(str::to_owned);
+        self.moment = still_running.map_or(Moment::Thinking { heading: None }, |id| {
+            Moment::OnStep { id }
+        });
+    }
+
+    pub(crate) fn fail(&mut self, trouble: Trouble) {
+        self.report(trouble);
         self.end = Some(End::Failed);
+    }
+
+    pub(crate) fn not_sent(&mut self, trouble: Trouble) {
+        self.report(trouble);
+        self.end = Some(End::NotSent);
+    }
+
+    pub(crate) fn report(&mut self, trouble: Trouble) {
+        let is_known = self.parts.iter().any(|part| match part {
+            Part::Trouble(known) => *known == trouble,
+            Part::Compacted(CompactEnd::Failed(reason)) => {
+                !reason.is_empty() && *reason == trouble.said
+            }
+            _ => false,
+        });
+        if !is_known {
+            self.parts.push(Part::Trouble(trouble));
+        }
+    }
+
+    pub(crate) fn compact_ended(&mut self, end: CompactEnd) {
+        if let CompactEnd::Failed(reason) = &end {
+            self.parts
+                .retain(|part| !matches!(part, Part::Trouble(known) if known.said == *reason));
+        }
+        self.parts.push(Part::Compacted(end));
+        if matches!(self.moment, Moment::Compacting | Moment::Starting) {
+            self.moment = Moment::Thinking { heading: None };
+        }
+    }
+
+    pub(crate) fn failed_to_compact(&self, reason: &SharedString) -> bool {
+        self.end.is_some()
+            && self
+                .parts
+                .iter()
+                .all(|part| matches!(part, Part::Trouble(known) if known.said == *reason))
+    }
+
+    pub(crate) fn only_compacted(&self) -> bool {
+        !self.parts.is_empty()
+            && self
+                .parts
+                .iter()
+                .all(|part| matches!(part, Part::Compacted(_)))
     }
 
     pub(crate) fn waiting(&self) -> bool {
         self.parts
             .iter()
             .any(|part| matches!(part, Part::Ask { decided: None, .. }))
+            || self
+                .open_question()
+                .is_some_and(|(_, sheet)| !sheet.is_answered_by_message())
+    }
+
+    pub(crate) fn open_question(&self) -> Option<(&QuestionId, &AnswerSheet)> {
+        self.open_question_at().map(|(_, id, sheet)| (id, sheet))
+    }
+
+    fn open_question_at(&self) -> Option<(usize, &QuestionId, &AnswerSheet)> {
+        self.parts
+            .iter()
+            .enumerate()
+            .find_map(|(index, part)| match part {
+                Part::Questions {
+                    id,
+                    stage: QuestionStage::Asking(sheet),
+                } if self.end.is_none() || sheet.is_answered_by_message() => {
+                    Some((index, id, sheet))
+                }
+                _ => None,
+            })
+    }
+
+    pub(crate) fn last_reply(&self) -> Option<&str> {
+        self.parts.iter().rev().find_map(|part| match part {
+            Part::Reply { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn last_trouble(&self) -> Option<SharedString> {
+        self.parts.iter().rev().find_map(|part| match part {
+            Part::Trouble(trouble) => Some(trouble.in_short()),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn plan(&self) -> Option<(&Proposal, PlanStage)> {
+        self.parts.iter().rev().find_map(|part| match part {
+            Part::Plan { plan, stage, .. } => Some((plan.as_ref(), *stage)),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn settle_open_plan(&mut self, settled: PlanStage) {
+        for part in &mut self.parts {
+            if let Part::Plan { stage, .. } = part
+                && *stage == PlanStage::Proposed
+            {
+                *stage = settled;
+            }
+        }
+    }
+
+    pub(crate) fn open_sheet_mut(&mut self) -> Option<&mut AnswerSheet> {
+        let (index, _, _) = self.open_question_at()?;
+        match &mut self.parts[index] {
+            Part::Questions {
+                stage: QuestionStage::Asking(sheet),
+                ..
+            } => Some(sheet),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn question_stage_mut(&mut self, wanted: &QuestionId) -> Option<&mut QuestionStage> {
+        self.parts.iter_mut().find_map(|part| match part {
+            Part::Questions { id, stage } if id == wanted => Some(stage),
+            _ => None,
+        })
+    }
+
+    fn settle_question(&mut self, id: &QuestionId, settle: impl Fn(&AnswerSheet) -> QuestionStage) {
+        if let Some(stage) = self.question_stage_mut(id)
+            && let QuestionStage::Asking(sheet)
+            | QuestionStage::SendingSoon(sheet)
+            | QuestionStage::Replaced(sheet) = stage
+        {
+            *stage = settle(sheet);
+        }
     }
 
     fn update(&mut self, update: LiveUpdate) -> bool {
         match update {
             LiveUpdate::ReplyDelta { item_id, delta, .. } => {
+                self.moment = Moment::Replying;
                 self.push_reply_delta(item_id, &delta);
                 true
             }
@@ -115,8 +680,33 @@ impl Live {
                 }
                 true
             }
-            LiveUpdate::ItemStarted { item, .. } => self.item(item, false),
-            LiveUpdate::Context { .. } | LiveUpdate::Waiting { .. } => false,
+            LiveUpdate::ItemStarted { item, .. } => {
+                self.tests.step_began(&item);
+                self.item(item, false)
+            }
+            LiveUpdate::Thinking { heading, .. } => {
+                self.moment = Moment::Thinking {
+                    heading: heading.map(SharedString::from),
+                };
+                true
+            }
+            LiveUpdate::OutputDelta { item_id, delta, .. } => {
+                self.tests.output_grew(&item_id, &delta);
+                self.output_grew(&item_id, &delta)
+            }
+            LiveUpdate::Todos { todos, .. } => {
+                self.todos = todos.into();
+                true
+            }
+            LiveUpdate::Compacting { .. } => {
+                self.moment = Moment::Compacting;
+                true
+            }
+            LiveUpdate::Context { .. }
+            | LiveUpdate::Waiting { .. }
+            | LiveUpdate::TestsStarted { .. }
+            | LiveUpdate::TestOutput { .. }
+            | LiveUpdate::TestsEnded { .. } => false,
         }
     }
 
@@ -128,11 +718,8 @@ impl Live {
                 true
             }
             ThreadEventBody::ApprovalRequested { approval } => {
-                let (command, reason) = asked(approval.request);
                 self.parts.push(Part::Ask {
-                    approval: approval.id,
-                    command,
-                    reason,
+                    approval,
                     decided: None,
                 });
                 true
@@ -152,7 +739,7 @@ impl Live {
         match outcome {
             TurnOutcome::Completed => self.end = Some(End::Done),
             TurnOutcome::Interrupted => self.end = Some(End::Stopped),
-            TurnOutcome::Failed { error } => self.fail(error.into()),
+            TurnOutcome::Failed { error } => self.fail(Trouble::of_the_agent(error)),
         }
     }
 
@@ -162,19 +749,81 @@ impl Live {
                 message,
                 will_retry: false,
                 ..
-            } => self.parts.push(Part::Trouble(message.into())),
+            } => self.report(Trouble::of_the_agent(message)),
             ThreadEventBody::MessageStatusChanged {
                 status: MessageStatus::Failed { error } | MessageStatus::Unknown { error },
                 ..
-            } => self.fail(error.into()),
+            } => self.fail(Trouble::of_the_agent(error)),
             ThreadEventBody::ThreadPaused {
                 reason: reason @ PauseReason::UsageLimit { .. },
-            } => self.parts.push(Part::Trouble(paused(reason).into())),
-            ThreadEventBody::ThreadPaused { reason } => self.fail(paused(reason).into()),
+            } => self.report(paused(reason)),
+            ThreadEventBody::ThreadPaused { reason } => self.fail(paused(reason)),
             ThreadEventBody::ThreadResumed => self.end = None,
+            other => return self.question_event(other),
+        }
+        true
+    }
+
+    pub(crate) fn question_event(&mut self, event: ThreadEventBody) -> bool {
+        match event {
+            ThreadEventBody::QuestionAsked { question } => {
+                if let AskedIn::Reply { item_id } = &question.asked_in {
+                    self.parts
+                        .retain(|part| !matches!(part, Part::Reply { id, .. } if id == item_id));
+                    self.replace_untouched_questions();
+                }
+                let answered_by = AnsweredBy::from(&question.asked_in);
+                let sheet = AnswerSheet::new(question.items).answered_by(answered_by);
+                self.parts.push(Part::Questions {
+                    id: question.id,
+                    stage: QuestionStage::Asking(sheet),
+                });
+            }
+            ThreadEventBody::QuestionAnswered { question_id } => {
+                self.settle_question(&question_id, |sheet| {
+                    let decisions = sheet.decided_elsewhere();
+                    if sheet.is_answered_by_message() {
+                        QuestionStage::AnsweredInMessage(decisions)
+                    } else {
+                        QuestionStage::Answered(decisions)
+                    }
+                });
+            }
+            ThreadEventBody::QuestionClosed { question_id, .. } => {
+                self.parts.retain(|part| {
+                    !matches!(
+                        part,
+                        Part::Questions { id, stage: QuestionStage::Replaced(_) }
+                            if *id == question_id
+                    )
+                });
+                self.settle_question(&question_id, |_| QuestionStage::Withdrawn);
+            }
             _ => return false,
         }
         true
+    }
+
+    fn replace_untouched_questions(&mut self) {
+        for part in &mut self.parts {
+            if let Part::Questions { stage, .. } = part
+                && let QuestionStage::Asking(sheet) = stage
+                && sheet.is_answered_by_message()
+                && sheet.is_untouched()
+            {
+                *stage = QuestionStage::Replaced(sheet.clone());
+            }
+        }
+    }
+
+    pub(crate) fn replaced_questions(&self) -> impl Iterator<Item = &QuestionId> {
+        self.parts.iter().filter_map(|part| match part {
+            Part::Questions {
+                id,
+                stage: QuestionStage::Replaced(_),
+            } => Some(id),
+            _ => None,
+        })
     }
 
     fn push_reply_delta(&mut self, id: String, delta: &str) {
@@ -197,11 +846,9 @@ impl Live {
     }
 
     fn put(&mut self, part: Part) {
-        let id = part_id(&part).map(str::to_owned);
-        let same = self
-            .parts
-            .iter_mut()
-            .find(|old| id.is_some() && part_id(old) == id.as_deref());
+        let same = part
+            .id()
+            .and_then(|id| self.parts.iter_mut().find(|old| old.id() == Some(id)));
         match same {
             Some(old) => *old = part,
             None => self.parts.push(part),
@@ -209,10 +856,27 @@ impl Live {
     }
 
     fn item(&mut self, item: AgentItem, finished: bool) -> bool {
+        let moves_to = moment_of(&item, finished);
+        if !self.put_item(item, finished) {
+            return false;
+        }
+        match moves_to {
+            Some(StepMove::Began(id)) => self.step_began(id),
+            Some(StepMove::Ended(id)) => self.step_ended(&id),
+            None => {}
+        }
+        true
+    }
+
+    fn put_item(&mut self, item: AgentItem, finished: bool) -> bool {
         let part = match item {
-            AgentItem::Message { id, text } | AgentItem::Plan { id, text } => {
-                Part::Reply { id, text }
-            }
+            AgentItem::Message { id, text } => Part::Reply { id, text },
+            AgentItem::Plan { .. } if !finished => return false,
+            AgentItem::Plan { id, text } => Part::Plan {
+                id,
+                plan: Box::new(Proposal::read(text)),
+                stage: PlanStage::Proposed,
+            },
             AgentItem::Report { id, report } => Part::Reply {
                 id,
                 text: format!("```json\n{report:#}\n```"),
@@ -220,14 +884,16 @@ impl Live {
             AgentItem::Command {
                 id,
                 command,
+                purpose,
                 status,
                 output,
                 ..
             } => Part::Command {
                 id,
-                command: command.into(),
+                command,
+                purpose,
                 output: output.text.into(),
-                done: finished || status != ItemStatus::InProgress,
+                state: step_state(status, finished),
             },
             AgentItem::FileChanges {
                 id,
@@ -235,21 +901,21 @@ impl Live {
                 changes,
             } => Part::Changes {
                 id,
-                files: changes
-                    .iter()
-                    .map(|change| change.path.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-                    .into(),
-                done: finished || status != ItemStatus::InProgress,
+                edits: Edits::read(&changes),
+                state: step_state(status, finished),
             },
-            AgentItem::Other { id, provider_type } => Part::Used {
+            AgentItem::Other {
+                id,
+                provider_type,
+                target,
+            } => Part::Used {
                 id,
                 tool: provider_type
-                    .strip_prefix("tool_use:")
+                    .strip_prefix(ANNOUNCED)
                     .unwrap_or(&provider_type)
                     .to_owned()
                     .into(),
+                target,
             },
         };
         self.put(part);
@@ -257,63 +923,194 @@ impl Live {
     }
 
     fn decide(&mut self, id: &ApprovalId, decision: ApprovalDecision) -> bool {
-        let Some(Part::Ask { decided, .. }) = self
+        let Some(Part::Ask { decided, approval }) = self
             .parts
             .iter_mut()
-            .find(|part| matches!(part, Part::Ask { approval, .. } if approval == id))
+            .find(|part| matches!(part, Part::Ask { approval, .. } if approval.id == *id))
         else {
             return false;
         };
-        decided.get_or_insert(decision);
+        let item_id = approval.item_id.clone();
+        if decided.is_some() {
+            return true;
+        }
+        *decided = Some(decision);
+        let approved = match decision {
+            ApprovalDecision::Accept | ApprovalDecision::AcceptForSession => item_id,
+            ApprovalDecision::Decline | ApprovalDecision::Cancel => None,
+        };
+        self.moment = match approved {
+            Some(id) if self.part_with_id(&id).is_some() => Moment::OnStep { id },
+            Some(_) | None => Moment::Thinking { heading: None },
+        };
         true
     }
 }
 
-fn part_id(part: &Part) -> Option<&str> {
-    match part {
-        Part::Reply { id, .. }
-        | Part::Command { id, .. }
-        | Part::Changes { id, .. }
-        | Part::Used { id, .. } => Some(id),
-        Part::Ask { .. } | Part::Trouble(_) => None,
+fn step_state(status: ItemStatus, finished: bool) -> StepState {
+    match status {
+        ItemStatus::InProgress if finished => StepState::Done,
+        status => status.into(),
     }
 }
 
-fn asked(request: ApprovalRequest) -> (SharedString, SharedString) {
-    let (what, reason) = match request {
-        ApprovalRequest::Command {
-            command, reason, ..
-        } => (command, reason),
-        ApprovalRequest::FileChanges { changes, reason } => {
-            let paths: Vec<&str> = changes.iter().map(|change| change.path.as_str()).collect();
-            (format!("Change {}", paths.join(", ")), reason)
-        }
-        ApprovalRequest::Permissions { reason, .. } => {
-            ("More access for this turn".to_owned(), reason)
-        }
-    };
-    (what.into(), reason.unwrap_or_default().into())
+pub(crate) const KEPT_OUTPUT: usize = 16 * 1024;
+const ANNOUNCED: &str = "tool_use:";
+
+enum StepMove {
+    Began(String),
+    Ended(String),
 }
 
-fn paused(reason: PauseReason) -> String {
+fn moment_of(item: &AgentItem, finished: bool) -> Option<StepMove> {
+    let (id, is_over) = match item {
+        AgentItem::Command { id, .. } | AgentItem::FileChanges { id, .. } => (id, finished),
+        AgentItem::Other {
+            id, provider_type, ..
+        } => (id, finished && !provider_type.starts_with(ANNOUNCED)),
+        AgentItem::Message { .. } | AgentItem::Plan { .. } | AgentItem::Report { .. } => {
+            return None;
+        }
+    };
+    let moves = if is_over {
+        StepMove::Ended
+    } else {
+        StepMove::Began
+    };
+    Some(moves(id.clone()))
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum WorkClock {
+    #[default]
+    Unknown,
+    Running {
+        since: SystemTime,
+        before: Duration,
+    },
+    Paused {
+        worked: Duration,
+    },
+    Stopped {
+        worked: Duration,
+    },
+}
+
+impl WorkClock {
+    pub(crate) fn start(&mut self, at: SystemTime) {
+        *self = Self::Running {
+            since: at,
+            before: Duration::ZERO,
+        };
+    }
+
+    pub(crate) fn start_or_go_on(&mut self, at: SystemTime) {
+        match self {
+            Self::Unknown => self.start(at),
+            Self::Running { .. } | Self::Paused { .. } | Self::Stopped { .. } => self.go_on(at),
+        }
+    }
+
+    pub(crate) fn pause(&mut self, at: SystemTime) {
+        if let Self::Running { since, before } = *self {
+            *self = Self::Paused {
+                worked: before + at.duration_since(since).unwrap_or_default(),
+            };
+        }
+    }
+
+    fn go_on(&mut self, at: SystemTime) {
+        if let Self::Paused { worked } = *self {
+            *self = Self::Running {
+                since: at,
+                before: worked,
+            };
+        }
+    }
+
+    fn stop(&mut self, at: SystemTime) {
+        self.pause(at);
+        if let Self::Paused { worked } = *self {
+            *self = Self::Stopped { worked };
+        }
+    }
+
+    pub(crate) fn so_far(&self, now: SystemTime) -> Option<Duration> {
+        match *self {
+            Self::Running { since, before } => {
+                Some(before + now.duration_since(since).unwrap_or_default())
+            }
+            Self::Paused { worked } | Self::Stopped { worked } => Some(worked),
+            Self::Unknown => None,
+        }
+    }
+
+    pub(crate) fn worked(&self) -> Option<Duration> {
+        match *self {
+            Self::Stopped { worked } => Some(worked),
+            Self::Unknown | Self::Running { .. } | Self::Paused { .. } => None,
+        }
+    }
+}
+
+impl Part {
+    pub(crate) fn step_id(&self) -> Option<&str> {
+        match self {
+            Self::Command { id, .. } | Self::Changes { id, .. } | Self::Used { id, .. } => Some(id),
+            _ => None,
+        }
+    }
+
+    fn id(&self) -> Option<&str> {
+        match self {
+            Self::Reply { id, .. } | Self::Plan { id, .. } => Some(id),
+            _ => self.step_id(),
+        }
+    }
+
+    fn is_running(&self) -> bool {
+        matches!(
+            self,
+            Self::Command {
+                state: StepState::Running,
+                ..
+            } | Self::Changes {
+                state: StepState::Running,
+                ..
+            }
+        )
+    }
+}
+
+fn paused(reason: PauseReason) -> Trouble {
     match reason {
         PauseReason::TurnFailed { error, .. }
         | PauseReason::Refused { error, .. }
         | PauseReason::DeliveryUncertain { error, .. }
-        | PauseReason::Unavailable { error } => error,
+        | PauseReason::Unavailable { error } => Trouble::of_the_agent(error),
         PauseReason::TimedOut { .. } | PauseReason::Interrupted => {
-            "The turn ended before it finished.".to_owned()
+            Trouble::new("The turn ended before it finished", "")
         }
-        PauseReason::UsageLimit { .. } => {
-            "The account reached its usage limit. Kratos picks the turn up again once it resets."
-                .to_owned()
-        }
+        PauseReason::UsageLimit { .. } => Trouble::new(
+            "Paused until the usage limit resets",
+            "Kratos carries on by itself.",
+        ),
     }
 }
 
 #[cfg(test)]
+pub(crate) fn sample_event(body: ThreadEventBody) -> Followed {
+    Followed::Event(kratos_protocol::ThreadEvent {
+        thread_id: kratos_protocol::ThreadId::new("t".into()),
+        seq: kratos_protocol::Seq::new(1),
+        at: kratos_protocol::Timestamp::now().expect("the clock reads"),
+        event: body,
+    })
+}
+
+#[cfg(test)]
 mod tests {
-    use kratos_protocol::{ReplySoFar, TurnId};
+    use kratos_protocol::{ApprovalRequest, ReplySoFar, TurnId};
 
     use super::*;
 
@@ -321,13 +1118,16 @@ mod tests {
         TurnId::new("turn-1".into())
     }
 
-    fn event(body: ThreadEventBody) -> Followed {
-        Followed::Event(kratos_protocol::ThreadEvent {
-            thread_id: kratos_protocol::ThreadId::new("t".into()),
-            seq: kratos_protocol::Seq::new(1),
-            at: kratos_protocol::Timestamp::now().expect("the clock reads"),
-            event: body,
-        })
+    #[test]
+    fn a_pause_for_the_usage_limit_says_what_happens_next() {
+        let limit = paused(PauseReason::UsageLimit {
+            turn_id: turn(),
+            resets_at: None,
+        });
+        assert_eq!(limit.title, "Paused until the usage limit resets");
+        assert!(!limit.advice.is_empty());
+        let early = paused(PauseReason::Interrupted);
+        assert_eq!(early.in_full(), "The turn ended before it finished");
     }
 
     fn usage(total_tokens: i64, context_window: Option<i64>) -> kratos_protocol::ContextUsage {
@@ -347,7 +1147,7 @@ mod tests {
             turn_id: turn(),
             usage: usage(50_000, Some(200_000)),
         });
-        let after = event(ThreadEventBody::TurnCompleted {
+        let after = sample_event(ThreadEventBody::TurnCompleted {
             turn_id: turn(),
             outcome: TurnOutcome::Completed,
             changes: kratos_protocol::TurnChanges::default(),
@@ -358,7 +1158,8 @@ mod tests {
             usage: usage(50_000, None),
         });
         assert_eq!(
-            [during, after, no_window, delta("a", "hi")].map(|followed| context_used(&followed)),
+            [during, after, no_window, delta("a", "hi")]
+                .map(|followed| context_used(&followed).map(ContextSize::fraction)),
             [Some(0.25), Some(0.75), None, None]
         );
     }
@@ -387,12 +1188,13 @@ mod tests {
         assert!(live.apply(delta("m1", "The side")));
         assert!(live.apply(delta("m1", "bar shrinks")));
         assert_eq!(texts(&live), ["The sidebar shrinks"]);
-        live.apply(event(ThreadEventBody::ItemCompleted {
+        live.apply(sample_event(ThreadEventBody::ItemCompleted {
             turn_id: turn(),
             item: AgentItem::Message {
                 id: "m1".into(),
                 text: "The sidebar shrinks now.".into(),
             },
+            reason: None,
         }));
         assert_eq!(
             texts(&live),
@@ -424,10 +1226,11 @@ mod tests {
     #[test]
     fn a_request_waits_until_decided_and_the_turn_ends_once() {
         let mut live = Live::new();
-        live.apply(event(ThreadEventBody::ApprovalRequested {
+        live.apply(sample_event(ThreadEventBody::ApprovalRequested {
             approval: kratos_protocol::Approval {
                 id: ApprovalId::new("a1".into()),
                 turn_id: turn(),
+                item_id: None,
                 request: ApprovalRequest::Command {
                     command: "cargo test".into(),
                     cwd: None,
@@ -438,12 +1241,12 @@ mod tests {
             },
         }));
         assert!(live.waiting());
-        live.apply(event(ThreadEventBody::ApprovalDecided {
+        live.apply(sample_event(ThreadEventBody::ApprovalDecided {
             approval_id: ApprovalId::new("a1".into()),
             decision: ApprovalDecision::Accept,
         }));
         assert!(!live.waiting());
-        live.apply(event(ThreadEventBody::TurnCompleted {
+        live.apply(sample_event(ThreadEventBody::TurnCompleted {
             turn_id: turn(),
             outcome: TurnOutcome::Completed,
             changes: kratos_protocol::TurnChanges::default(),
@@ -459,22 +1262,38 @@ mod tests {
     #[test]
     fn usage_limit_pause_stays_resumable_and_thread_resumed_allows_continuation() {
         let mut live = Live::new();
-        assert!(live.apply(event(ThreadEventBody::ThreadPaused {
+        assert!(live.apply(sample_event(ThreadEventBody::ThreadPaused {
             reason: PauseReason::UsageLimit {
                 turn_id: turn(),
                 resets_at: None,
             },
         })));
         assert_eq!(live.end, None);
-        assert!(live.apply(event(ThreadEventBody::ThreadResumed)));
+        assert!(live.apply(sample_event(ThreadEventBody::ThreadResumed)));
         assert!(live.apply(delta("m1", "After reset")));
         assert_eq!(texts(&live), ["After reset"]);
-        assert!(live.apply(event(ThreadEventBody::TurnCompleted {
+        assert!(live.apply(sample_event(ThreadEventBody::TurnCompleted {
             turn_id: turn(),
             outcome: TurnOutcome::Completed,
             changes: kratos_protocol::TurnChanges::default(),
             context: None,
         })));
         assert_eq!(live.end, Some(End::Done));
+    }
+
+    #[test]
+    fn time_spent_waiting_for_you_is_not_work() {
+        let start = SystemTime::UNIX_EPOCH;
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut clock = WorkClock::default();
+        clock.stop(at(5));
+        assert_eq!(clock.worked(), None, "nobody saw it start");
+        clock.start(at(10));
+        clock.pause(at(14));
+        clock.pause(at(500));
+        clock.go_on(at(1_000));
+        assert_eq!(clock.worked(), None, "it still works");
+        clock.stop(at(1_008));
+        assert_eq!(clock.worked(), Some(Duration::from_secs(12)));
     }
 }

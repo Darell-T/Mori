@@ -1,23 +1,32 @@
 # Structs and enum variants with two or more bool, AtomicBool, or Option fields, and why each is allowed.
 # Format: path::Type: why the fields are independent
 
-crates/kratos-app/src/diff.rs::Hooks: UI render hooks pairing optional selected line range with optional undo callback
+crates/kratos-app/src/agent.rs::Turn: work you stopped may still have test results, and finished work may have none
+crates/kratos-app/src/composer.rs::AboveReply: running tests and an alert come and go on their own
+crates/kratos-app/src/diff/view.rs::Review: the picked lines and whether a change can be undone do not depend on each other
 crates/kratos-app/src/editors.rs::Places: independent PATH and LOCALAPPDATA environment variable lookups
-crates/kratos-app/src/ring.rs::ContextMeter: measured context fraction and popover visibility toggle independently
-crates/kratos-app/src/settings_page.rs::Settings: independent user preferences for plan mode and chosen wallpaper path
-crates/kratos-app/src/sheet.rs::Contents: independent UI sheet projections for changed count, opened file view, and full-width flag
-crates/kratos-app/src/sheet.rs::View::Diff: diff viewer pairs optional selected line range with independent undoability flag
-crates/kratos-app/src/sheet.rs::View::File: file viewer tracks independent search-match line and user line-range selection
-crates/kratos-app/src/sheet/open_in.rs::OpenIn: editor dropdown visibility toggles independently of the currently aimed file and line
+crates/kratos-app/src/helper_tiles.rs::Tile: the lines a helper changed and whether an advisor watches it do not depend on each other
+crates/kratos-app/src/live.rs::Live: how a turn ended and the name the provider gave it arrive in separate events
+crates/kratos-app/src/markdown.rs::Scope: which text was just copied and which text is selected do not depend on each other
+crates/kratos-app/src/proof_line.rs::ProofPlace: a project may have a saved test command, whether or not its last run gave a result
+crates/kratos-app/src/session_card.rs::Contents: a thread may have no project, no context reading and no usage limits, in any mix
+crates/kratos-app/src/sidebar.rs::SidebarProps: the card beside a chat you point at and the Undo card for one you deleted come and go on their own
 crates/kratos-app/src/terminal.rs::Places: independent PATH, SystemRoot, and SHELL environment variable lookups
 crates/kratos-app/src/terminal_panel.rs::TerminalPanel: shell menu, startup error, IME composition, hovered link, and search state toggle independently
-crates/kratos-app/src/updates.rs::UpdateBanner: startup version-check task and user-triggered install queue task run independently
+crates/kratos-app/src/threads.rs::Thread: a pin and news you have not been told are unrelated
+crates/kratos-app/src/title_bar.rs::TitleBarProps: a notice can show with or without an open chat, whose session card it does not depend on
 crates/kratos-claude-client/src/connection.rs::Exit: the OS exit code and the reason Kratos ended the session are separate facts, and every pair happens
 crates/kratos-claude-client/src/launch.rs::Launch: the model and the effort are separate CLI flags, and a launch may pass either, both, or neither
+crates/kratos-engine/src/providers/antigravity/threads.rs::SessionConfig: the model and the effort are separate agy options, and a chat may set either, both, or neither
+crates/kratos-engine/src/providers/antigravity/threads.rs::Turn: the reply being written and the last context report arrive separately, and either may be missing
 crates/kratos-engine/src/providers/claude/actor.rs::UsageDone::Read: the account's plan name and an optional manual refresh reply waiter arrive independently
 crates/kratos-engine/src/providers/claude/threads.rs::OpenSession: the account's plan and a due report are unrelated
 crates/kratos-engine/src/providers/claude/threads.rs::SessionConfig: the model and the report format are separate launch options
+crates/kratos-engine/src/providers/codex/actor.rs::Actor: a spare Codex may wait before or after the account's plan is known
 crates/kratos-engine/src/providers/codex/recovery.rs::EndingTurn: whether the user stopped the turn and its last context report are unrelated
 crates/kratos-engine/src/providers/codex/threads.rs::TurnWork: the context report and the last reply arrive separately, and either may be missing
+crates/kratos-engine/src/server/reviews/asking.rs::Asked: the review file is a setting and the note is for one review, so either may be missing
+crates/kratos-engine/src/server/reviews/running.rs::FinishedTask: git may fail to copy the tree while the test result is known, and the other way round
+crates/kratos-store/src/reviews.rs::TaskToReview: git may fail to copy the tree, whether or not a review has started
 crates/kratos-store/src/threads.rs::ActiveThreadState: a turn may run while the queue is paused, and the queue may pause with no turn
 tools/fake-agents/src/bin/fake-codex.rs::Fake: test double stubs combining independent protocol endpoint responses

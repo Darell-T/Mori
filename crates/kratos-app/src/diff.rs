@@ -1,20 +1,16 @@
-use std::{borrow::Cow, ops::Range, rc::Rc};
+use std::{borrow::Cow, ops::Range};
 
-use gpui::prelude::FluentBuilder as _;
-use gpui::{
-    App, Div, Hsla, InteractiveElement, MouseButton, ParentElement, Rgba,
-    StatefulInteractiveElement, Styled, Window, div, px, rgba,
+use kratos_protocol::{FileChange, FileChangeKind};
+
+mod more_lines;
+mod side_by_side;
+mod view;
+
+pub(crate) use more_lines::{Gap, MoreLines};
+pub(crate) use view::{
+    Inline, PickLine, Review, Shape, counts, line_counts, line_number, read_only, side_by_side,
+    unified,
 };
-
-use crate::{
-    code::{CodeStyle, Columns},
-    sheet::PickLine,
-    theme,
-};
-
-const NUMBER_WIDTH: f32 = 38.;
-const SIGN_WIDTH: f32 = 18.;
-const GUTTER: f32 = 2. + NUMBER_WIDTH * 2. + SIGN_WIDTH;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Diff {
@@ -121,6 +117,32 @@ impl Diff {
     }
 }
 
+impl Diff {
+    pub(crate) fn of(change: &FileChange) -> Self {
+        let text = &change.diff.text;
+        match change.kind {
+            FileChangeKind::Add => Self::added_file(&change.path, text),
+            FileChangeKind::Delete => Self {
+                path: Cow::Owned(change.path.clone()),
+                hunks: Cow::Owned(vec![Hunk {
+                    old_start: 1,
+                    new_start: 1,
+                    lines: text
+                        .lines()
+                        .map(|line| Line::Removed(Cow::Owned(line.to_owned())))
+                        .collect(),
+                }]),
+            },
+            FileChangeKind::Update { .. } => parse(&format!(
+                "diff --git a/{path} b/{path}\n{text}",
+                path = change.path
+            ))
+            .pop()
+            .unwrap_or_else(|| Self::added_file(&change.path, "")),
+        }
+    }
+}
+
 fn changed(old: &str, new: &str) -> (Range<usize>, Range<usize>) {
     let start: usize = old
         .chars()
@@ -164,216 +186,6 @@ fn emphasis(lines: &[Line]) -> Vec<Option<Range<usize>>> {
         index += (removed.len() + added.len()).max(1);
     }
     marks
-}
-
-struct Look {
-    wash: Rgba,
-    strong: Rgba,
-    bar: Rgba,
-    sign: &'static str,
-}
-
-fn look(line: &Line) -> Option<Look> {
-    match line {
-        Line::Same(_) => None,
-        Line::Removed(_) => Some(Look {
-            wash: rgba(0xE0705A1A),
-            strong: rgba(0xE0705A47),
-            bar: rgba(0xE0705ACC),
-            sign: "−",
-        }),
-        Line::Added(_) => Some(Look {
-            wash: rgba(0x7FC48A17),
-            strong: rgba(0x7FC48A40),
-            bar: rgba(0x7FC48ACC),
-            sign: "+",
-        }),
-    }
-}
-
-pub(crate) type UndoHunk = Rc<dyn Fn(usize, &mut Window, &mut App)>;
-
-pub(crate) struct Hooks {
-    pub(crate) picked: Option<(u32, u32)>,
-    pub(crate) pick: PickLine,
-    pub(crate) undo: Option<UndoHunk>,
-}
-
-pub(crate) fn body(diff: &Diff, style: &CodeStyle, hooks: Option<&Hooks>) -> Columns {
-    let mut columns = Columns::new(style);
-    let mut next_old = None;
-    let undo = hooks.and_then(|hooks| hooks.undo.as_ref());
-    for (index, hunk) in diff.hunks.iter().enumerate() {
-        let skipped = next_old
-            .filter(|&next| hunk.old_start > next)
-            .map(|next| hunk.old_start - next);
-        columns = match (undo, skipped) {
-            (Some(undo), _) => columns.row(undo_band(index, undo, style), note(skipped, style)),
-            (None, Some(_)) => columns.row(
-                band(style)
-                    .w(px(GUTTER))
-                    .justify_end()
-                    .pr(px(SIGN_WIDTH / 2.))
-                    .child("⋯"),
-                note(skipped, style),
-            ),
-            (None, None) => columns,
-        };
-        columns = rows(columns, hunk, style, hooks);
-        next_old = Some(hunk.old_start + hunk.old_length());
-    }
-    columns
-}
-
-fn band(style: &CodeStyle) -> Div {
-    div()
-        .h(px(30.))
-        .my(px(6.))
-        .flex()
-        .items_center()
-        .bg(theme::ink(0.02))
-        .font_family(theme::UI_FONT)
-        .text_size(px(11.5))
-        .text_color(style.line_number)
-}
-
-fn note(skipped: Option<u32>, style: &CodeStyle) -> Div {
-    band(style)
-        .pl(px(4.))
-        .pr(px(16.))
-        .whitespace_nowrap()
-        .children(skipped.map(|lines| format!("{lines} unchanged lines")))
-}
-
-fn undo_band(index: usize, undo: &UndoHunk, style: &CodeStyle) -> Div {
-    let undo = undo.clone();
-    band(style).w(px(GUTTER)).pl(px(8.)).child(
-        div()
-            .id(("undo-hunk", index))
-            .h(px(22.))
-            .px(px(8.))
-            .flex()
-            .items_center()
-            .rounded(px(6.))
-            .bg(theme::on_glass())
-            .text_color(theme::text_soft())
-            .cursor_pointer()
-            .hover(|style| style.bg(theme::hover()).text_color(theme::text()))
-            .on_click(move |_, window, cx| undo(index, window, cx))
-            .child("Undo"),
-    )
-}
-
-fn rows(mut columns: Columns, hunk: &Hunk, style: &CodeStyle, hooks: Option<&Hooks>) -> Columns {
-    let (mut old, mut new) = (hunk.old_start, hunk.new_start);
-    for (line, mark) in hunk.lines.iter().zip(emphasis(&hunk.lines)) {
-        let numbers = match line {
-            Line::Same(_) => (Some(old), Some(new)),
-            Line::Removed(_) => (Some(old), None),
-            Line::Added(_) => (None, Some(new)),
-        };
-        old += u32::from(numbers.0.is_some());
-        new += u32::from(numbers.1.is_some());
-        let (gutter, code) = row(line, numbers, mark, style);
-        let (gutter, code) = match (hooks, numbers.1) {
-            (Some(hooks), Some(number)) => pickable(gutter, code, number, hooks),
-            _ => (gutter, code),
-        };
-        columns = columns.row(gutter, code);
-    }
-    columns
-}
-
-fn pickable(gutter: Div, code: Div, number: u32, hooks: &Hooks) -> (Div, Div) {
-    let pick = hooks.pick.clone();
-    let wash = hooks
-        .picked
-        .is_some_and(|(first, last)| (first..=last).contains(&number))
-        .then(|| theme::with_alpha(theme::accent(), 0.16));
-    (
-        gutter
-            .cursor_pointer()
-            .when_some(wash, |gutter, wash| gutter.bg(wash))
-            .on_mouse_down(MouseButton::Left, move |event, window, cx| {
-                pick(number, event.modifiers.shift, window, cx);
-            }),
-        code.when_some(wash, |code, wash| code.bg(wash)),
-    )
-}
-
-fn row(
-    line: &Line,
-    numbers: (Option<u32>, Option<u32>),
-    mark: Option<Range<usize>>,
-    style: &CodeStyle,
-) -> (Div, Div) {
-    let (Line::Same(text) | Line::Removed(text) | Line::Added(text)) = line;
-    let look = look(line);
-    let mark = look
-        .as_ref()
-        .zip(mark)
-        .map(|(look, range)| (range, Hsla::from(look.strong)));
-    let part = || {
-        div()
-            .h(px(style.line_height()))
-            .flex()
-            .items_center()
-            .when_some(look.as_ref(), |part, look| part.bg(look.wash))
-    };
-    let gutter = part()
-        .w(px(GUTTER))
-        .child(
-            div()
-                .w(px(2.))
-                .h_full()
-                .flex_none()
-                .when_some(look.as_ref(), |bar, look| bar.bg(look.bar)),
-        )
-        .child(line_number(numbers.0, style))
-        .child(line_number(numbers.1, style))
-        .child(
-            div()
-                .w(px(SIGN_WIDTH))
-                .flex_none()
-                .flex()
-                .justify_center()
-                .when_some(look.as_ref(), |sign, look| {
-                    sign.text_color(look.bar).child(look.sign)
-                }),
-        );
-    let code = part()
-        .pl(px(4.))
-        .pr(px(16.))
-        .text_color(style.plain)
-        .whitespace_nowrap()
-        .child(style.line(text, mark));
-    (gutter, code)
-}
-
-pub(crate) fn line_number(number: Option<u32>, style: &CodeStyle) -> Div {
-    div()
-        .w(px(NUMBER_WIDTH))
-        .flex_none()
-        .flex()
-        .justify_end()
-        .pr(px(6.))
-        .text_color(style.line_number)
-        .children(number.map(|number| number.to_string()))
-}
-
-pub(crate) fn counts(diff: &Diff) -> Div {
-    let (added, removed) = diff.counts();
-    div()
-        .flex()
-        .gap(px(6.))
-        .font_family(theme::MONO_FONT)
-        .text_size(px(12.))
-        .child(div().text_color(theme::green()).child(format!("+{added}")))
-        .child(
-            div()
-                .text_color(theme::coral())
-                .child(format!("−{removed}")),
-        )
 }
 
 pub(crate) fn parse(text: &str) -> Vec<Diff> {
@@ -557,6 +369,28 @@ mod tests {
     fn the_counts_add_up_and_the_first_change_is_found() {
         assert_eq!(SAMPLE.counts(), (3, 2));
         assert_eq!(SAMPLE.first_change(), 43);
+    }
+
+    #[test]
+    fn an_agents_change_reads_as_a_diff_whether_it_adds_edits_or_deletes() {
+        let counts = |kind, text: &str| {
+            let diff = Diff::of(&FileChange {
+                path: "src/a.rs".into(),
+                kind,
+                diff: kratos_protocol::CappedText::new(text, 1000),
+            });
+            assert_eq!(diff.path, "src/a.rs");
+            diff.counts()
+        };
+        assert_eq!(counts(FileChangeKind::Add, "one\ntwo\n"), (2, 0));
+        assert_eq!(counts(FileChangeKind::Delete, "one\ntwo\n"), (0, 2));
+        assert_eq!(
+            counts(
+                FileChangeKind::Update { move_path: None },
+                "@@ -1,2 +1,1 @@\n-one\n-two\n+three\n"
+            ),
+            (1, 2)
+        );
     }
 
     #[test]

@@ -4,6 +4,7 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -124,3 +125,14 @@ jobs:
       # Fails when Rust code names an outside address or another tool's sign-in file that
       # tools/no-telemetry-check/allowed.txt does not list with a reason.
       - run: cargo run -p no-telemetry-check --locked
+      # Fails when an SVG in crates/kratos-app/assets/icons is not referenced in crates/kratos-app/src.
+      - run: cargo run -p unused-icons-check --locked
+      # Warns, and never fails, when a pull request adds a struct or enum that looks like an existing one.
+      - name: Warn about duplicate types
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          git fetch --no-tags --depth=1 origin "$BASE_REF"
+          python3 tools/duplicate-types-check.py --base FETCH_HEAD

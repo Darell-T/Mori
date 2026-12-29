@@ -1,5 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="1" skipped="1" tests="5" time="0.140" timestamp="2026-01-05T10:00:00Z" hostname="build-machine"><testcase classname="tests.test_cart" name="test_total[1]" file="tests\test_cart.py" line="2" time="0.001" /><testcase classname="tests.test_cart" name="test_total[2]" file="tests\test_cart.py" line="2" time="0.000" /><testcase classname="tests.test_cart" name="test_discount" file="tests\test_cart.py" line="6" time="0.001"><failure message="assert 90 == 100">def test_discount():
-&gt;       assert 90 == 100
-E       assert 90 == 100
-
-tests\test_cart.py:8: AssertionError</failure></testcase><testcase classname="tests.test_cart" name="test_payment" file="tests\test_cart.py" line="9" time="0.000"><skipped type="pytest.skip" message="needs a card reader">C:\work\shop\tests\test_cart.py:10: needs a card reader</skipped></testcase><testcase classname="tests.test_cart.TestEmptyCart" name="test_is_free" file="tests\test_cart.py" line="14" time="0.000" /></testsuite></testsuites>

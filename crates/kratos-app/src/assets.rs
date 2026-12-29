@@ -1,15 +1,15 @@
 use std::borrow::Cow;
 
-use gpui::{App, AssetSource, Result, Rgba, SharedString, Styled, Svg, px, svg};
+use gpui::{App, AssetSource, Img, Result, Rgba, SharedString, Styled, Svg, img, px, svg};
 
 use crate::file_icon::FileIcon;
 
 const FONTS: [&[u8]; 5] = [
-    include_bytes!("../assets/fonts/GoogleSansFlex-Regular.ttf"),
-    include_bytes!("../assets/fonts/GoogleSansFlex-Medium.ttf"),
-    include_bytes!("../assets/fonts/GoogleSansFlex-SemiBold.ttf"),
-    include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf"),
-    include_bytes!("../assets/fonts/JetBrainsMono-Medium.ttf"),
+    include_bytes!("../assets/fonts/Geist-Regular.ttf"),
+    include_bytes!("../assets/fonts/Geist-Medium.ttf"),
+    include_bytes!("../assets/fonts/Geist-SemiBold.ttf"),
+    include_bytes!("../assets/fonts/IoskeleyMonoTerm-Regular.ttf"),
+    include_bytes!("../assets/fonts/IoskeleyMonoTerm-Medium.ttf"),
 ];
 
 pub(crate) fn load_fonts(cx: &App) {
@@ -54,9 +54,13 @@ impl Icon {
         path: "icons/folder.svg",
         bytes: include_bytes!("../assets/icons/folder.svg"),
     };
-    pub(crate) const UNLOCK: Self = Self {
-        path: "icons/unlock.svg",
-        bytes: include_bytes!("../assets/icons/unlock.svg"),
+    pub(crate) const LOCK: Self = Self {
+        path: "icons/lock.svg",
+        bytes: include_bytes!("../assets/icons/lock.svg"),
+    };
+    pub(crate) const SHIELD_OFF: Self = Self {
+        path: "icons/shield-off.svg",
+        bytes: include_bytes!("../assets/icons/shield-off.svg"),
     };
     pub(crate) const THOUGHT: Self = Self {
         path: "icons/thought.svg",
@@ -65,10 +69,6 @@ impl Icon {
     pub(crate) const MIC: Self = Self {
         path: "icons/mic.svg",
         bytes: include_bytes!("../assets/icons/mic.svg"),
-    };
-    pub(crate) const MONITOR: Self = Self {
-        path: "icons/monitor.svg",
-        bytes: include_bytes!("../assets/icons/monitor.svg"),
     };
     pub(crate) const PANEL_LEFT: Self = Self {
         path: "icons/panel-left.svg",
@@ -151,10 +151,6 @@ impl Icon {
         path: "icons/hand.svg",
         bytes: include_bytes!("../assets/icons/hand.svg"),
     };
-    pub(crate) const PAPERCLIP: Self = Self {
-        path: "icons/paperclip.svg",
-        bytes: include_bytes!("../assets/icons/paperclip.svg"),
-    };
     pub(crate) const ARROW_DOWN: Self = Self {
         path: "icons/arrow-down.svg",
         bytes: include_bytes!("../assets/icons/arrow-down.svg"),
@@ -162,10 +158,6 @@ impl Icon {
     pub(crate) const CORNER: Self = Self {
         path: "icons/corner.svg",
         bytes: include_bytes!("../assets/icons/corner.svg"),
-    };
-    pub(crate) const KEYBOARD: Self = Self {
-        path: "icons/keyboard.svg",
-        bytes: include_bytes!("../assets/icons/keyboard.svg"),
     };
     pub(crate) const IMAGE: Self = Self {
         path: "icons/image.svg",
@@ -207,10 +199,6 @@ impl Icon {
     pub(crate) const PR_DRAFT: Self = Self {
         path: "icons/octicons/git-pull-request-draft.svg",
         bytes: include_bytes!("../assets/icons/octicons/git-pull-request-draft.svg"),
-    };
-    pub(crate) const COMMIT: Self = Self {
-        path: "icons/octicons/git-commit.svg",
-        bytes: include_bytes!("../assets/icons/octicons/git-commit.svg"),
     };
     pub(crate) const CHECK_PASSED: Self = Self {
         path: "icons/octicons/check-circle-fill.svg",
@@ -254,7 +242,18 @@ impl Icon {
         bytes: include_bytes!("../assets/icons/providers/openai.svg"),
     };
 
-    const ALL: [Self; 56] = [
+    pub(crate) const ALERT: Self = Self {
+        path: "icons/alert.svg",
+        bytes: include_bytes!("../assets/icons/alert.svg"),
+    };
+    pub(crate) const QUESTION: Self = Self {
+        path: "icons/question.svg",
+        bytes: include_bytes!("../assets/icons/question.svg"),
+    };
+
+    const ALL: [Self; 55] = [
+        Self::ALERT,
+        Self::QUESTION,
         Self::ARROW_UP,
         Self::BRANCH,
         Self::CHEVRON_DOWN,
@@ -262,10 +261,10 @@ impl Icon {
         Self::CHEVRON_RIGHT,
         Self::FILE,
         Self::FOLDER,
-        Self::UNLOCK,
+        Self::LOCK,
+        Self::SHIELD_OFF,
         Self::MIC,
         Self::THOUGHT,
-        Self::MONITOR,
         Self::PANEL_LEFT,
         Self::DETAILS,
         Self::PEN,
@@ -286,10 +285,8 @@ impl Icon {
         Self::SHIELD,
         Self::SHIELD_CHECK,
         Self::HAND,
-        Self::PAPERCLIP,
         Self::ARROW_DOWN,
         Self::CORNER,
-        Self::KEYBOARD,
         Self::IMAGE,
         Self::MAXIMIZE,
         Self::MINIMIZE,
@@ -307,7 +304,6 @@ impl Icon {
         Self::PR_MERGED,
         Self::PR_CLOSED,
         Self::PR_DRAFT,
-        Self::COMMIT,
         Self::CHECK_PASSED,
         Self::CHECK_FAILED,
         Self::CHECK_RUNNING,
@@ -322,6 +318,15 @@ impl Icon {
     }
 }
 
+const ANTIGRAVITY_LOGO: (&str, &[u8]) = (
+    "icons/providers/antigravity-color.svg",
+    include_bytes!("../assets/icons/providers/antigravity-color.svg"),
+);
+
+pub(crate) fn antigravity_logo(size: f32) -> Img {
+    img(ANTIGRAVITY_LOGO.0).size(px(size)).flex_none()
+}
+
 pub(crate) struct Assets;
 
 impl AssetSource for Assets {
@@ -332,6 +337,7 @@ impl AssetSource for Assets {
             .map(|icon| (icon.path, icon.bytes));
         Ok(icons
             .chain(files)
+            .chain([ANTIGRAVITY_LOGO])
             .find(|&(each, _)| each == path)
             .map(|(_, bytes)| Cow::Borrowed(bytes)))
     }
@@ -365,5 +371,15 @@ mod tests {
             assert!(bytes.starts_with(b"<svg"), "{icon:?} is not an SVG");
         }
         assert!(Assets.load("icons/missing.svg").unwrap().is_none());
+    }
+
+    #[test]
+    fn the_antigravity_logo_loads_in_color() {
+        let bytes = Assets
+            .load(ANTIGRAVITY_LOGO.0)
+            .unwrap()
+            .expect("it is served");
+        let logo = std::str::from_utf8(&bytes).unwrap();
+        assert!(logo.contains("radialGradient") && !logo.contains("currentColor"));
     }
 }

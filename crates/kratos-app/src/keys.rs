@@ -1,6 +1,6 @@
 use gpui::{App, KeyBinding, actions};
 
-use crate::{assets::Icon, palette};
+use crate::{assets::Icon, palette, text_size::SizeStep};
 
 actions!(
     kratos,
@@ -10,6 +10,8 @@ actions!(
         CloseTab,
         OpenPalette,
         ToggleSidebar,
+        BiggerText,
+        SmallerText,
         ToggleTerminal,
         ToggleDetails,
         GoBack,
@@ -19,14 +21,18 @@ actions!(
         FocusNext,
         FocusPrevious,
         ToggleFullscreen,
+        BackToTyping,
+        CopySelection,
+        FindInThread,
     ]
 );
 
-pub(crate) const SHORTCUTS: [(&str, &str, &str); 12] = [
+pub(crate) const SHORTCUTS: [(&str, &str, &str); 15] = [
     ("secondary-n", "Ctrl N", "New thread"),
     ("secondary-t", "Ctrl T", "New tab"),
     ("secondary-w", "Ctrl W", "Close tab"),
     ("secondary-k", "Ctrl K", "Search threads, files and actions"),
+    ("secondary-f", "Ctrl F", "Find in this thread"),
     ("secondary-b", "Ctrl B", "Show or hide the sidebar"),
     ("ctrl-`", "Ctrl `", "Show or hide the terminal"),
     (
@@ -43,10 +49,14 @@ pub(crate) const SHORTCUTS: [(&str, &str, &str); 12] = [
         "Review and commit changes",
     ),
     ("f11", "F11", "Full screen"),
+    ("secondary-=", "Ctrl +", "Make chat text bigger"),
+    ("secondary--", "Ctrl -", "Make chat text smaller"),
 ];
 
-pub(crate) const COMPOSER_SHORTCUTS: [(&str, &str); 1] =
-    [("Shift Tab", "Turn plan mode on or off, in the composer")];
+pub(crate) const COMPOSER_SHORTCUTS: [(&str, &str); 2] = [
+    ("Shift Tab", "Turn plan mode on or off, in the composer"),
+    ("↑", "Bring back your last message, in an empty composer"),
+];
 
 pub(crate) fn bind(cx: &mut App) {
     let [
@@ -54,6 +64,7 @@ pub(crate) fn bind(cx: &mut App) {
         new_tab,
         close_tab,
         open_palette,
+        find_in_thread,
         toggle_sidebar,
         toggle_terminal,
         toggle_details,
@@ -62,12 +73,19 @@ pub(crate) fn bind(cx: &mut App) {
         open_settings,
         view_changes,
         toggle_fullscreen,
+        bigger_text,
+        smaller_text,
     ] = SHORTCUTS.map(|(binding, ..)| binding);
     cx.bind_keys([
         KeyBinding::new(new_thread, NewThread, binding_context(new_thread)),
         KeyBinding::new(new_tab, NewTab, binding_context(new_tab)),
         KeyBinding::new(close_tab, CloseTab, binding_context(close_tab)),
         KeyBinding::new(open_palette, OpenPalette, binding_context(open_palette)),
+        KeyBinding::new(
+            find_in_thread,
+            FindInThread,
+            binding_context(find_in_thread),
+        ),
         KeyBinding::new(
             toggle_sidebar,
             ToggleSidebar,
@@ -84,6 +102,10 @@ pub(crate) fn bind(cx: &mut App) {
         KeyBinding::new(open_settings, OpenSettings, binding_context(open_settings)),
         KeyBinding::new(view_changes, ViewChanges, binding_context(view_changes)),
         KeyBinding::new(toggle_fullscreen, ToggleFullscreen, None),
+        KeyBinding::new(bigger_text, BiggerText, binding_context(bigger_text)),
+        KeyBinding::new("secondary-+", BiggerText, binding_context(bigger_text)),
+        KeyBinding::new(smaller_text, SmallerText, binding_context(smaller_text)),
+        KeyBinding::new("secondary-c", CopySelection, Some("!Terminal && !Input")),
         KeyBinding::new("tab", FocusNext, Some("!Terminal")),
         KeyBinding::new("shift-tab", FocusPrevious, Some("!Terminal")),
     ]);
@@ -120,11 +142,13 @@ pub(crate) enum PaneCommand {
 pub(crate) enum AppCommand {
     NewThread,
     OpenPalette,
+    Find,
     Settings,
     Fullscreen,
     Tab(TabCommand),
     History(HistoryStep),
     Pane(PaneCommand),
+    TextSize(SizeStep),
 }
 
 pub(crate) struct PaletteEntry {
@@ -162,13 +186,13 @@ pub(crate) fn palette_entries() -> [PaletteEntry; 8] {
         },
         PaletteEntry {
             icon: Icon::DETAILS,
-            label: "Show or hide the session card",
+            label: "Show or hide the side panel",
             run: palette::Run::ToggleDetails,
             command: AppCommand::Pane(PaneCommand::Details),
         },
         PaletteEntry {
             icon: Icon::FILE,
-            label: "View code",
+            label: "Look through files",
             run: palette::Run::ViewCode,
             command: AppCommand::Pane(PaneCommand::Code),
         },
@@ -195,13 +219,16 @@ pub(crate) fn app_command(run: &palette::Run) -> Option<AppCommand> {
 }
 
 pub(crate) fn label(description: &str) -> &'static str {
-    const MAC_LABELS: [(&str, &str); 6] = [
+    const MAC_LABELS: [(&str, &str); 9] = [
         ("Ctrl N", "⌘N"),
         ("Ctrl T", "⌘T"),
         ("Ctrl W", "⌘W"),
         ("Ctrl K", "⌘K"),
+        ("Ctrl F", "⌘F"),
         ("Ctrl B", "⌘B"),
         ("Ctrl ,", "⌘,"),
+        ("Ctrl +", "⌘+"),
+        ("Ctrl -", "⌘-"),
     ];
     let display = SHORTCUTS
         .iter()

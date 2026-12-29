@@ -1,18 +1,17 @@
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsString;
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
-use std::process::Stdio;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use kratos_process::output::Line;
-use kratos_process::{OwnedChild, StdoutReader, Transport, TransportLease, WriteQueue};
+use kratos_process::{
+    ChildLaunch, OwnedChild, StdoutReader, Transport, TransportLease, WriteQueue,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::locate::INSTALL_COMMAND;
@@ -23,11 +22,7 @@ const INCOMING_CAPACITY: usize = 256;
 
 #[derive(Clone, Debug)]
 pub struct Launch {
-    pub program: PathBuf,
-    pub args: Vec<OsString>,
-    pub cwd: PathBuf,
-    pub env_remove: Vec<OsString>,
-    pub env_set: Vec<(OsString, OsString)>,
+    pub child: ChildLaunch,
     pub client_info: types::ClientInfo,
     pub request_timeout: Duration,
     pub close_timeout: Duration,
@@ -267,7 +262,7 @@ pub async fn connect(
             },
         )
         .map_err(|source| ConnectError::Spawn {
-            program: launch.program.clone(),
+            program: launch.child.program.clone(),
             source,
         })?;
     tokio::spawn(read(
@@ -299,23 +294,10 @@ pub async fn connect(
 }
 
 fn spawn(launch: &Launch) -> Result<OwnedChild, ConnectError> {
-    let mut command = Command::new(&launch.program);
-    command
-        .args(&launch.args)
-        .current_dir(&launch.cwd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    for name in &launch.env_remove {
-        command.env_remove(name);
-    }
-    for (name, value) in &launch.env_set {
-        command.env(name, value);
-    }
-    OwnedChild::spawn(command).map_err(|source| match source.kind() {
-        io::ErrorKind::NotFound => ConnectError::NotFound(launch.program.clone()),
+    launch.child.spawn().map_err(|source| match source.kind() {
+        io::ErrorKind::NotFound => ConnectError::NotFound(launch.child.program.clone()),
         _ => ConnectError::Spawn {
-            program: launch.program.clone(),
+            program: launch.child.program.clone(),
             source,
         },
     })
@@ -382,6 +364,10 @@ impl Codex {
             stderr: Vec::new(),
         });
         RequestError::Exited(exit)
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.shared.state().ended.is_none()
     }
 
     pub async fn close(&self) {

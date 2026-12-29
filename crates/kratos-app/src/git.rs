@@ -54,7 +54,7 @@ pub(crate) struct Status {
     pub(crate) files: Vec<ChangedFile>,
 }
 
-pub(crate) fn status(folder: &Path) -> Result<Status, CommandError> {
+fn status(folder: &Path, history: &History) -> Result<Status, CommandError> {
     let porcelain = git(
         folder,
         &[
@@ -66,10 +66,9 @@ pub(crate) fn status(folder: &Path) -> Result<Status, CommandError> {
         ],
     )?;
     let (branch, mut files) = parse_status(&porcelain);
-    let numstat = if has_commits(folder) {
-        git(folder, &["diff", "HEAD", "--numstat", "-z"])?
-    } else {
-        String::new()
+    let numstat = match history {
+        History::Committed { .. } => git(folder, &["diff", "HEAD", "--numstat", "-z"])?,
+        History::Unborn => String::new(),
     };
     let counts = parse_numstat(&numstat);
     for file in &mut files {
@@ -83,8 +82,11 @@ pub(crate) fn status(folder: &Path) -> Result<Status, CommandError> {
     Ok(Status { branch, files })
 }
 
-fn has_commits(folder: &Path) -> bool {
-    git(folder, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_ok()
+fn history(folder: &Path) -> History {
+    match git(folder, &["rev-parse", "--verify", "--quiet", "HEAD"]) {
+        Ok(_) => History::Committed { base: base(folder) },
+        Err(_) => History::Unborn,
+    }
 }
 
 fn lines_in(path: &Path) -> u32 {
@@ -230,18 +232,14 @@ impl Snapshot {
         }
     }
 
-    pub(crate) fn is_committed(&self) -> bool {
+    pub(crate) fn has_commits(&self) -> bool {
         matches!(self.history, History::Committed { .. })
     }
 }
 
 pub(crate) fn snapshot(folder: &Path, scope: Scope) -> Result<Snapshot, CommandError> {
-    let status = status(folder)?;
-    let history = if has_commits(folder) {
-        History::Committed { base: base(folder) }
-    } else {
-        History::Unborn
-    };
+    let history = history(folder);
+    let status = status(folder, &history)?;
     let diffs = match (scope, &history) {
         (Scope::Uncommitted, _) => uncommitted(folder, &status.files, history != History::Unborn)?,
         (Scope::Branch, History::Committed { base: Some(base) }) => {
@@ -564,7 +562,7 @@ mod tests {
         let path = folder.path();
         fs::write(path.join("kept.txt"), "one\nTWO\nthree\n").unwrap();
         fs::write(path.join("new.txt"), "a\nb\nc\n").unwrap();
-        let status = status(path).expect("status");
+        let status = status(path, &history(path)).expect("status");
         assert_eq!(status.branch.head, Head::Branch("main".into()));
         assert_eq!(
             status.files,
@@ -585,7 +583,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            status(path).expect("status").files,
+            status(path, &history(path)).expect("status").files,
             [file("logo.png", Change::Untracked, 0, 0)]
         );
     }
@@ -619,7 +617,7 @@ mod tests {
         fs::write(path.join("kept.txt"), "changed\n").unwrap();
         fs::write(path.join("new.txt"), "new\n").unwrap();
         commit(path, &["new.txt"], "Add new").expect("commit");
-        let left: Vec<String> = status(path)
+        let left: Vec<String> = status(path, &history(path))
             .unwrap()
             .files
             .into_iter()
@@ -657,7 +655,7 @@ mod tests {
         assert_eq!(snapshot.diffs[0].counts(), (1, 1));
         assert_eq!(snapshot.diffs[1].counts(), (2, 0));
         assert_eq!(snapshot.base(), Some("main"));
-        assert!(snapshot.is_committed());
+        assert!(snapshot.has_commits());
     }
 
     #[test]
@@ -682,7 +680,7 @@ mod tests {
         let lines: Vec<String> = (1..=30).map(|n| format!("line {n}")).collect();
         fs::write(path.join("long.txt"), lines.join("\n") + "\n").unwrap();
         commit(path, &["long.txt"], "Add long").unwrap();
-        let mut edited = lines.clone();
+        let mut edited = lines;
         edited[1] = "line two".into();
         edited[27] = "line twenty-eight".into();
         fs::write(path.join("long.txt"), edited.join("\n") + "\n").unwrap();

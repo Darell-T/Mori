@@ -7,11 +7,16 @@ mod approvals;
 mod commands;
 #[path = "../common/mod.rs"]
 mod common;
+mod compacting;
 mod events;
 mod guards;
 mod harness;
+mod helpers;
+mod plans;
 mod queue;
+mod ready;
 mod recovery;
+mod reply_questions;
 #[cfg(windows)]
 mod sandbox;
 mod settings;

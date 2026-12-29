@@ -4,8 +4,8 @@ use gpui::{
     BoxShadow, Rgba, StyleRefinement, Styled as _, WindowBackgroundAppearance, point, px, rgb,
 };
 
-pub(crate) const UI_FONT: &str = "Google Sans Flex";
-pub(crate) const MONO_FONT: &str = "JetBrains Mono";
+pub(crate) const UI_FONT: &str = "Geist";
+pub(crate) const MONO_FONT: &str = "Ioskeley Mono Term";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Appearance {
@@ -89,6 +89,16 @@ impl Palette {
         accent: hex(0xB57A00),
     };
 
+    fn over_picture(self) -> Self {
+        let grey = mix(self.text, self.background, GREY_OVER_PICTURE);
+        Self {
+            text_soft: grey,
+            text_muted: grey,
+            text_faint: grey,
+            ..self
+        }
+    }
+
     fn ink(&self, alpha: f32) -> Rgba {
         let channel = match self.appearance {
             Appearance::Dark => 1.,
@@ -113,12 +123,14 @@ impl Palette {
     }
 }
 
+const GREY_OVER_PICTURE: f32 = 0.08;
 const CLEAR_DESKTOP_BLEND: f32 = 0.25;
 const CLEAR_WELL_MIN_ALPHA: f32 = 0.45;
 const CLEAR_TEXT_SURFACE_ALPHA: f32 = 0.9;
 
 thread_local! {
     static CURRENT: Cell<Palette> = const { Cell::new(Palette::KRATOS_DARK) };
+    static ON_CARDS: Cell<Option<Palette>> = const { Cell::new(None) };
     static GLASS: Cell<Glass> = const { Cell::new(Glass::SeeThrough) };
     static DESKTOP: Cell<Option<Rgba>> = const { Cell::new(None) };
 }
@@ -142,6 +154,36 @@ pub(crate) fn set(palette: Palette, glass: Glass) {
     GLASS.set(glass);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Backing {
+    Glass,
+    Picture,
+}
+
+pub(crate) fn drawn_over<T>(backing: Backing, draw: impl FnOnce() -> T) -> T {
+    match backing {
+        Backing::Glass => draw(),
+        Backing::Picture => {
+            let (palette, glass) = (current(), GLASS.replace(Glass::Solid));
+            CURRENT.set(palette.over_picture());
+            let around = ON_CARDS.replace(Some(palette));
+            let drawn = draw();
+            CURRENT.set(palette);
+            ON_CARDS.set(around);
+            GLASS.set(glass);
+            drawn
+        }
+    }
+}
+
+pub(crate) fn on_card<T>(draw: impl FnOnce() -> T) -> T {
+    let around = current();
+    CURRENT.set(ON_CARDS.get().unwrap_or(around));
+    let drawn = draw();
+    CURRENT.set(around);
+    drawn
+}
+
 pub(crate) fn current() -> Palette {
     CURRENT.get()
 }
@@ -154,6 +196,8 @@ const WINDOW_TINT_ALPHA: f32 = 0.8;
 const PANEL_TINT_ALPHA: f32 = 0.4;
 const FLOATING_TINT_ALPHA: f32 = 0.5;
 const CARD_TINT_ALPHA: f32 = 0.4;
+const MESSAGE_BOX_TINT_ALPHA: f32 = 0.85;
+const SHELF_TINT_ALPHA: f32 = 0.72;
 
 fn translucent(color: Rgba, alpha: f32) -> Rgba {
     match GLASS.get() {
@@ -220,6 +264,20 @@ pub(crate) fn composer_surface() -> Rgba {
     match GLASS.get() {
         Glass::Clear => floating(),
         Glass::SeeThrough | Glass::Solid => glass(),
+    }
+}
+
+pub(crate) fn message_box() -> Rgba {
+    match GLASS.get() {
+        Glass::Clear => floating(),
+        Glass::SeeThrough | Glass::Solid => readable_tint(current().panel, MESSAGE_BOX_TINT_ALPHA),
+    }
+}
+
+pub(crate) fn shelf() -> Rgba {
+    match GLASS.get() {
+        Glass::Clear => floating(),
+        Glass::SeeThrough | Glass::Solid => readable_tint(current().background, SHELF_TINT_ALPHA),
     }
 }
 
@@ -290,7 +348,8 @@ pub(crate) fn well(alpha: f32) -> Rgba {
     let color = mix(palette.panel, hex(0x000000), darken);
     match GLASS.get() {
         Glass::Clear => cover_for_contrast(color, alpha.min(CLEAR_WELL_MIN_ALPHA), desktop_shade()),
-        Glass::SeeThrough | Glass::Solid => with_alpha(color, alpha),
+        Glass::SeeThrough => with_alpha(color, alpha),
+        Glass::Solid => mix(palette.panel, color, alpha),
     }
 }
 
@@ -304,6 +363,10 @@ pub(crate) fn text_soft() -> Rgba {
 
 pub(crate) fn text_muted() -> Rgba {
     current().text_muted
+}
+
+pub(crate) fn text_hint() -> Rgba {
+    blend(text_muted(), text_soft(), 0.6)
 }
 
 pub(crate) fn text_faint() -> Rgba {
@@ -320,6 +383,22 @@ pub(crate) fn badge_border() -> Rgba {
     mix(palette.panel, palette.accent, 0.15)
 }
 
+pub(crate) fn selection() -> Rgba {
+    ink(0.2)
+}
+
+pub(crate) fn match_elsewhere() -> Rgba {
+    ink(0.18)
+}
+
+pub(crate) fn match_now() -> Rgba {
+    ink(0.36)
+}
+
+pub(crate) fn match_edge() -> Rgba {
+    ink(0.85)
+}
+
 pub(crate) fn accent() -> Rgba {
     current().accent
 }
@@ -330,7 +409,7 @@ pub(crate) fn focus_ring() -> StyleRefinement {
         offset: point(px(0.), px(0.)),
         blur_radius: px(0.),
         spread_radius: px(2.),
-        inset: false,
+        inset: true,
     }])
 }
 
@@ -365,6 +444,10 @@ pub(crate) fn green() -> Rgba {
     dark_or_light(0x7FD18B, 0x2E8540)
 }
 
+pub(crate) fn orange() -> Rgba {
+    dark_or_light(0xF0A030, 0xB86E00)
+}
+
 pub(crate) fn coral() -> Rgba {
     dark_or_light(0xF08A6C, 0xC2502F)
 }
@@ -397,19 +480,25 @@ fn lift_for_contrast(shade: Rgba, text: Rgba, backgrounds: &[Rgba], min_contrast
         .unwrap_or(text)
 }
 
+fn linear(channel: f32) -> f32 {
+    if channel <= 0.04045 {
+        channel / 12.92
+    } else {
+        ((channel + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn luminance(color: Rgba) -> f32 {
+    0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b)
+}
+
 fn contrast(first: Rgba, second: Rgba) -> f32 {
-    let luminance = |color: Rgba| {
-        let linear = |channel: f32| {
-            if channel <= 0.04045 {
-                channel / 12.92
-            } else {
-                ((channel + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b)
-    };
     let (first, second) = (luminance(first), luminance(second));
     (first.max(second) + 0.05) / (first.min(second) + 0.05)
+}
+
+pub(crate) fn tag() -> Rgba {
+    mix(surface(1.), text(), 0.1)
 }
 
 pub(crate) fn blend(from: Rgba, to: Rgba, amount: f32) -> Rgba {
@@ -423,13 +512,19 @@ pub(crate) fn blend(from: Rgba, to: Rgba, amount: f32) -> Rgba {
     }
 }
 
-fn mix(from: Rgba, to: Rgba, amount: f32) -> Rgba {
+pub(crate) fn mix(from: Rgba, to: Rgba, amount: f32) -> Rgba {
     opaque(blend(from, to, amount))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_keyboard_ring_stays_at_the_edge_of_a_see_through_button() {
+        let rings = focus_ring().box_shadow.expect("a ring");
+        assert!(rings.iter().all(|ring| ring.inset));
+    }
 
     #[test]
     fn clear_glass_over_a_dark_desktop_empties_every_surface_but_the_sidebar_and_menus() {
@@ -557,6 +652,41 @@ mod tests {
     }
 
     #[test]
+    fn surfaces_drawn_over_a_picture_let_none_of_it_through() {
+        for glass in Glass::ALL {
+            set(Palette::KRATOS_DARK, glass);
+            let surfaces = || [well(0.65), super::glass(), composer_surface(), floating()];
+            let over_picture = drawn_over(Backing::Picture, surfaces);
+            assert!(over_picture.iter().all(|surface| surface.a >= 1.));
+            assert_eq!(GLASS.get(), glass, "the chosen glass comes back");
+        }
+        set(Palette::KRATOS_DARK, Glass::SeeThrough);
+    }
+
+    #[test]
+    fn a_card_draws_the_same_colors_with_and_without_a_picture_behind_the_chat() {
+        for palette in [Palette::KRATOS_DARK, Palette::KRATOS_LIGHT] {
+            set(palette, Glass::Solid);
+            let colors = || (current(), green(), coral(), text_hint(), composer_surface());
+            let greys = drawn_over(Backing::Picture, current);
+            assert_eq!(
+                drawn_over(Backing::Picture, || on_card(colors)),
+                colors(),
+                "{:?}",
+                palette.appearance
+            );
+            assert_eq!(greys.text, palette.text, "main text stays as it is");
+            let (over, usual) = (
+                contrast(greys.text_muted, palette.panel),
+                contrast(palette.text_muted, palette.panel),
+            );
+            assert!(over > usual, "grey text straight on the picture is clearer");
+            assert_eq!(current(), palette, "the chosen colors come back");
+        }
+        set(Palette::KRATOS_DARK, Glass::SeeThrough);
+    }
+
+    #[test]
     fn contrast_runs_from_one_for_a_color_with_itself_to_twenty_one_for_black_on_white() {
         assert!((contrast(hex(0x777777), hex(0x777777)) - 1.).abs() < 1e-4);
         assert!((contrast(hex(0x000000), hex(0xFFFFFF)) - 21.).abs() < 1e-3);
@@ -599,7 +729,7 @@ mod tests {
 
     #[test]
     fn every_theme_keeps_its_quiet_text_and_accent_readable_on_its_window() {
-        for theme in crate::themes::all() {
+        for theme in crate::theme_catalog::all() {
             let palette = theme.palette;
             for under in [palette.background, palette.panel] {
                 let text = contrast(palette.text, under);

@@ -12,7 +12,13 @@ impl Actor {
         settings: ThreadSettings,
     ) -> Result<(), ProviderError> {
         self.load(thread_id).await?;
-        self.check_settings(&settings, self.threads[thread_id].model())?;
+        let thread = &self.threads[thread_id];
+        let is_new_limit = settings.context_limit_tokens != thread.settings.context_limit_tokens;
+        let to_check = ThreadSettings {
+            context_limit_tokens: settings.context_limit_tokens.filter(|_| is_new_limit),
+            ..settings.clone()
+        };
+        self.check_settings(&to_check, thread.model())?;
         let stored = settings.clone();
         self.write(thread_id, move |write| write.set_settings(stored))
             .await?;
@@ -57,11 +63,7 @@ impl Actor {
         let Some(thread) = self.threads.get(thread_id) else {
             return;
         };
-        let loaded_without_limit = thread
-            .attached()
-            .is_some_and(|attached| attached.context_limit.is_none());
-        if loaded_without_limit
-            && let (Some(window), Some(model)) = (reported, thread.model())
+        if let (Some(window), Some(model)) = (reported, thread.model())
             && let Ok(window) = u64::try_from(window)
         {
             self.windows.insert(model.to_owned(), window);

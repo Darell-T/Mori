@@ -6,10 +6,32 @@ use gpui::{
 use crate::theme;
 
 const BLUR_RADIUS: f32 = 16.;
+const THICK_GLASS_BLUR_RADIUS: f32 = 36.;
 
 pub(crate) fn frosted(corner_radius: f32, child: impl IntoElement) -> Frosted {
+    frosted_by(BLUR_RADIUS, corner_radius, child)
+}
+
+pub(crate) fn thick_glass(corner_radius: f32, child: impl IntoElement) -> Frosted {
+    frosted_by(THICK_GLASS_BLUR_RADIUS, corner_radius, child)
+}
+
+pub(crate) fn hanging_glass(corner_radius: f32, child: impl IntoElement) -> Frosted {
+    let round = px(corner_radius);
     Frosted {
-        corner_radius,
+        corners: Corners {
+            bottom_left: round,
+            bottom_right: round,
+            ..Corners::default()
+        },
+        ..thick_glass(corner_radius, child)
+    }
+}
+
+fn frosted_by(blur_radius: f32, corner_radius: f32, child: impl IntoElement) -> Frosted {
+    Frosted {
+        blur_radius,
+        corners: Corners::all(px(corner_radius)),
         child: child.into_any_element(),
     }
 }
@@ -41,7 +63,8 @@ pub(crate) fn floating_card(corner_radius: f32, shadow: BoxShadow, content: Div)
 }
 
 pub(crate) struct Frosted {
-    corner_radius: f32,
+    blur_radius: f32,
+    corners: Corners<Pixels>,
     child: AnyElement,
 }
 
@@ -91,11 +114,7 @@ impl Element for Frosted {
     ) {
         window.paint_layer(bounds, |window| {
             if theme::uses_backdrop_blur() {
-                window.paint_backdrop_blur(
-                    bounds,
-                    Corners::all(px(self.corner_radius)),
-                    px(BLUR_RADIUS),
-                );
+                window.paint_backdrop_blur(bounds, self.corners, px(self.blur_radius));
             }
             self.child.paint(window, cx);
         });

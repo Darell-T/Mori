@@ -282,6 +282,15 @@ fn an_agent_cannot_answer_an_approval_the_user_s_own_rule_asked_for() {
     assert_eq!(by_user.status, 200, "{}", by_user.body);
 }
 
+fn account_of<'a>(usage: &'a Value, provider: &str) -> &'a Value {
+    usage["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|account| account["provider"] == provider)
+        .unwrap_or_else(|| panic!("{provider} is not in {usage}"))
+}
+
 #[test]
 fn usage_reports_the_account_s_windows_with_their_resets() {
     let home = tempfile::tempdir().unwrap();
@@ -299,11 +308,9 @@ fn usage_reports_the_account_s_windows_with_their_resets() {
     let usage = client.get("/api/usage").unwrap();
 
     assert_eq!(usage.status, 200);
-    let bucket = &usage.body["accounts"][0]["buckets"][0];
-    assert_eq!(
-        usage.body["accounts"][0]["allowance"],
-        json!({ "state": "allowed" })
-    );
+    let codex = account_of(&usage.body, "codex");
+    let bucket = &codex["buckets"][0];
+    assert_eq!(codex["allowance"], json!({ "state": "allowed" }));
     assert_eq!(bucket["primary"]["windowMinutes"], 300);
     assert_eq!(bucket["secondary"]["windowMinutes"], 10080);
     assert!(
@@ -389,6 +396,31 @@ fn without_claude_a_claude_thread_answers_503_with_the_reason_and_stores_nothing
         refused.body
     );
     assert_eq!(events.body, json!([]), "nothing was stored");
+}
+
+#[test]
+fn a_cli_installed_after_the_start_works_without_a_restart() {
+    let home = tempfile::tempdir().unwrap();
+    let installed = home
+        .path()
+        .join(format!("claude-later{}", std::env::consts::EXE_SUFFIX));
+    let engine = RunningEngine::start_with_claude(home.path(), &installed);
+    let client = engine.client();
+    let claude = engine.create_thread_of(Provider::Claude);
+    let get_ready = || {
+        let new_chat = json!({ "for": "newChat", "provider": "claude" });
+        client.post("/api/agents/get-ready", &new_chat).unwrap()
+    };
+    assert_eq!(get_ready().status, 503);
+
+    std::fs::copy(fake_agents::executable("fake-claude"), &installed).unwrap();
+    let ready = get_ready();
+    let sent = client
+        .post(&messages_path(&claude), &json!({ "text": "hello" }))
+        .unwrap();
+
+    assert_eq!(ready.status, 200, "{}", ready.body);
+    assert_eq!(sent.status, 201, "{}", sent.body);
 }
 
 #[test]
@@ -596,7 +628,7 @@ fn usage_lists_the_claude_account_s_two_windows_beside_codex_s() {
             .iter()
             .map(|account| account["provider"].as_str().unwrap())
             .collect();
-        if providers == ["claude", "codex"] {
+        if providers == ["antigravity", "claude", "codex"] {
             break usage;
         }
         assert!(
@@ -606,7 +638,7 @@ fn usage_lists_the_claude_account_s_two_windows_beside_codex_s() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
 
-    let claude = &usage.body["accounts"][0];
+    let claude = account_of(&usage.body, "claude");
     assert_eq!(claude["allowance"], json!({ "state": "allowed" }));
     assert_eq!(claude["account"], Value::Null, "no account id and no email");
     assert_eq!(claude["plan"], "Claude Pro");
@@ -618,7 +650,7 @@ fn usage_lists_the_claude_account_s_two_windows_beside_codex_s() {
     assert_eq!(unified["secondary"]["windowMinutes"], 10080);
     assert_eq!(unified["primary"]["resetsAt"], "2030-01-01T05:00:00.123Z");
     assert_eq!(
-        usage.body["accounts"][1]["buckets"][0]["primary"]["usedPercent"],
+        account_of(&usage.body, "codex")["buckets"][0]["primary"]["usedPercent"],
         20
     );
 }
@@ -662,4 +694,28 @@ fn a_usage_watcher_gets_the_report_at_once_and_again_when_an_account_changes() {
             "the Claude account never reached the watcher"
         );
     }
+}
+
+#[test]
+fn compacting_and_its_breakdown_are_refused_or_left_out_when_there_is_nothing_to_tell() {
+    let home = tempfile::tempdir().unwrap();
+    let engine = RunningEngine::start(home.path());
+    let client = engine.client();
+    let thread = engine.create_thread_of(Provider::Codex);
+
+    let refused = client
+        .post(
+            &kratos_protocol::routes::thread_compact(&thread.id),
+            &json!({}),
+        )
+        .unwrap();
+    let context = client
+        .get(&kratos_protocol::routes::thread_context(&thread.id))
+        .unwrap();
+
+    assert_eq!(refused.status, 409, "{:?}", refused.body);
+    assert_eq!(
+        (context.status, context.body),
+        (200, json!({ "kind": "notReported" }))
+    );
 }

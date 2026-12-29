@@ -6,10 +6,11 @@ use std::task::{Context, Poll};
 
 use futures_util::stream::{self, Stream};
 use kratos_protocol::{
-    ContinuationId, LiveUpdate, ReplySoFar, Seq, ThreadEvent, ThreadEventBody, ThreadId, TurnId,
+    AskedIn, ContinuationId, LiveUpdate, ReplySoFar, Seq, ThreadEvent, ThreadEventBody, ThreadId,
+    TurnId,
 };
 use kratos_store::{Store, StoreError, ThreadWrite};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 
@@ -24,6 +25,24 @@ pub type EventPages = Pin<Box<dyn Stream<Item = Result<Vec<ThreadEvent>, StoreEr
 pub struct Hub {
     store: StoreThread,
     channels: Channels,
+    listeners: Listeners,
+}
+
+#[derive(Clone, Default)]
+struct Listeners(Arc<Mutex<Vec<mpsc::UnboundedSender<ThreadEvent>>>>);
+
+impl Listeners {
+    fn tell(&self, events: &[ThreadEvent]) {
+        self.lock().retain(|listener| {
+            events
+                .iter()
+                .all(|event| listener.send(event.clone()).is_ok())
+        });
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Vec<mpsc::UnboundedSender<ThreadEvent>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 #[derive(Debug)]
@@ -89,7 +108,14 @@ impl Hub {
         Hub {
             store,
             channels: Channels::default(),
+            listeners: Listeners::default(),
         }
+    }
+
+    pub(crate) fn listen_to_every_thread(&self) -> mpsc::UnboundedReceiver<ThreadEvent> {
+        let (listener, events) = mpsc::unbounded_channel();
+        self.listeners.lock().push(listener);
+        events
     }
 
     pub async fn write<T, F>(&self, thread_id: ThreadId, job: F) -> Result<Written<T>, StoreError>
@@ -97,9 +123,9 @@ impl Hub {
         F: FnOnce(&mut ThreadWrite<'_>) -> Result<T, StoreError> + Send + 'static,
         T: Send + 'static,
     {
-        let channels = self.channels.clone();
+        let hub = self.clone();
         self.store
-            .call(move |store| write_and_notify(&channels, store, &thread_id, job))
+            .call(move |store| write_and_notify(&hub, store, &thread_id, job))
             .await
     }
 
@@ -112,13 +138,13 @@ impl Hub {
         F: FnOnce(&mut ThreadWrite<'_>) -> Result<T, StoreError> + Send + 'static,
         T: Send + 'static,
     {
-        let channels = self.channels.clone();
+        let hub = self.clone();
         self.store
             .call(move |store| {
                 let Some((thread_id, _)) = store.continuation(&continuation_id)? else {
                     return Ok(None);
                 };
-                write_and_notify(&channels, store, &thread_id, job).map(Some)
+                write_and_notify(&hub, store, &thread_id, job).map(Some)
             })
             .await
     }
@@ -184,7 +210,7 @@ impl Hub {
     reason = "the engine's one call to Store::write_thread; clippy.toml bans every other"
 )]
 fn write_and_notify<T, F>(
-    channels: &Channels,
+    hub: &Hub,
     store: &mut Store,
     thread_id: &ThreadId,
     job: F,
@@ -195,7 +221,8 @@ where
     let mut write = store.write_thread(thread_id)?;
     let value = job(&mut write)?;
     let events = write.commit()?;
-    channels.after_commit(thread_id, &events);
+    hub.channels.after_commit(thread_id, &events);
+    hub.listeners.tell(&events);
     Ok(Written { value, events })
 }
 
@@ -283,8 +310,12 @@ impl Channels {
         };
         if let Some(live) = &mut channel.live {
             for event in events {
-                if let ThreadEventBody::TurnCompleted { turn_id, .. } = &event.event {
-                    live.end_turn(turn_id);
+                match &event.event {
+                    ThreadEventBody::TurnCompleted { turn_id, .. } => live.end_turn(turn_id),
+                    ThreadEventBody::QuestionAsked { question } => {
+                        live.drop_question_copy(&question.asked_in);
+                    }
+                    _ => {}
                 }
             }
             if !live.is_active() {
@@ -383,6 +414,12 @@ impl LiveState {
         }
     }
 
+    fn drop_question_copy(&mut self, asked_in: &AskedIn) {
+        if let (Some(running), AskedIn::Reply { item_id }) = (&mut self.running, asked_in) {
+            running.replies.retain(|reply| reply.item_id != *item_id);
+        }
+    }
+
     fn extend_reply(&mut self, turn_id: &TurnId, item_id: &str, delta: &str) {
         if self
             .running
@@ -472,7 +509,7 @@ mod tests {
             .create_thread(
                 &thread,
                 &NewPlace::ProjectFolder {
-                    folder: workspace.path.clone(),
+                    folder: workspace.path,
                 },
             )
             .unwrap();

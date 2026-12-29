@@ -159,7 +159,7 @@ mod tests {
 
         assert_eq!(
             token.holder_of(key.as_bytes()),
-            Some(KeyHolder::Agent(mine.clone()))
+            Some(KeyHolder::Agent(mine))
         );
         assert!(!key.contains(&*token.0));
         let (_, signature) = key.rsplit_once(':').unwrap();

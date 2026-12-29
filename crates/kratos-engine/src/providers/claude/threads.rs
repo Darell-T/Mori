@@ -1,13 +1,17 @@
 use std::time::{Duration, Instant};
 
 use kratos_claude_client::{Claude, PermissionMode, SessionId};
-use kratos_protocol::{MessageId, ReportFormat, SlashCommand, ThreadSettings, Timestamp, TurnId};
+use kratos_protocol::{
+    ContextLimit, ContextReport, MessageId, ReportFormat, SlashCommand, ThreadSettings, Timestamp,
+    TurnId,
+};
 use tokio::sync::oneshot;
 use tokio::task::AbortHandle;
 
 use super::actor::Reply;
+use super::context::Compacting;
 use super::requests::WaitingRequests;
-use crate::crews::ThreadKind;
+use super::todos::TodoList;
 use crate::providers::changes::ChangesRecorder;
 use crate::providers::restarts::backoff_wait;
 pub(super) use crate::providers::stops::StopId;
@@ -20,6 +24,7 @@ pub(super) struct SessionConfig {
     pub effort: Option<String>,
     pub mode: PermissionMode,
     pub report_format: Option<ReportFormat>,
+    pub compacts_within: Option<ContextLimit>,
 }
 
 impl SessionConfig {
@@ -36,6 +41,7 @@ impl SessionConfig {
                 PermissionMode::Default
             },
             report_format: settings.turn_report_format().cloned(),
+            compacts_within: settings.context_limit_tokens,
         }
     }
 }
@@ -75,6 +81,7 @@ impl NativeSession {
 pub(super) enum Waiter {
     Usage(Reply<()>),
     Commands(Reply<Vec<SlashCommand>>),
+    Context(Reply<ContextReport>),
 }
 
 impl Waiter {
@@ -86,6 +93,7 @@ impl Waiter {
         match self {
             Waiter::Usage(reply) => drop(reply.send(Err(error))),
             Waiter::Commands(reply) => drop(reply.send(Err(error))),
+            Waiter::Context(reply) => drop(reply.send(Err(error))),
         }
     }
 }
@@ -120,6 +128,7 @@ pub(super) struct SessionWork {
     in_flight: Vec<InFlight>,
     turn: Option<RunningTurn>,
     stop: StopState,
+    pub compacting: Compacting,
 }
 
 pub(super) enum StopAtTurnEnd {
@@ -164,6 +173,13 @@ impl SessionWork {
         self.in_flight.push(flight);
     }
 
+    pub(super) fn compact_message(&self) -> Option<MessageId> {
+        let first = self.in_flight.first()?;
+        self.compacting
+            .was_asked()
+            .then(|| first.message_id.clone())
+    }
+
     pub(super) fn unsent(&mut self, message_id: &MessageId) -> Vec<Reply<()>> {
         self.in_flight
             .retain(|flight| &flight.message_id != message_id);
@@ -174,7 +190,7 @@ impl SessionWork {
         }
     }
 
-    pub(super) fn in_flight_named(&self, natives: &[String]) -> Vec<MessageId> {
+    fn in_flight_named(&self, natives: &[String]) -> Vec<MessageId> {
         self.in_flight
             .iter()
             .filter(|flight| natives.contains(&flight.native))
@@ -193,7 +209,7 @@ impl SessionWork {
         self.turn.as_ref().map(|turn| &turn.id)
     }
 
-    pub(super) fn runs_background_turn(&self) -> bool {
+    fn runs_background_turn(&self) -> bool {
         self.turn
             .as_ref()
             .is_some_and(|turn| turn.kind == TurnKind::BackgroundReport)
@@ -241,6 +257,7 @@ impl SessionWork {
     pub(super) fn end_turn(&mut self, reported: &[MessageId]) -> StopAtTurnEnd {
         let was_stopping = self.is_stopping();
         self.turn = None;
+        self.compacting = Compacting::default();
         self.in_flight
             .retain(|flight| !reported.contains(&flight.message_id));
         let waiters = self.finish_stop();
@@ -364,6 +381,8 @@ pub(super) struct OpenSession {
     pub last_active: Instant,
     pub background_tasks: usize,
     pub report: Option<DueReport>,
+    pub todos: TodoList,
+    pub helpers: super::helpers::Helpers,
     pub work: SessionWork,
 }
 
@@ -396,6 +415,8 @@ impl OpenSession {
             last_active: Instant::now(),
             background_tasks: 0,
             report: None,
+            todos: TodoList::default(),
+            helpers: super::helpers::Helpers::default(),
             work: SessionWork::default(),
         }
     }
@@ -422,14 +443,18 @@ impl OpenSession {
                 self.background_tasks = running;
                 None
             }
-            kratos_claude_client::Background::Ended { summary } => {
+            kratos_claude_client::Background::HelperStarted(_)
+            | kratos_claude_client::Background::Updated(_) => None,
+            kratos_claude_client::Background::Ended(ended) => {
                 let id = ReportId(uuid::Uuid::new_v4());
                 let mut finished_tasks = self
                     .report
                     .take()
                     .map(|report| report.finished_tasks)
                     .unwrap_or_default();
-                finished_tasks.extend(summary);
+                if !ended.summary.is_empty() {
+                    finished_tasks.push(ended.summary);
+                };
                 self.report = Some(DueReport {
                     id,
                     finished_tasks,
@@ -608,7 +633,6 @@ enum TurnKind {
 pub(super) struct ThreadState {
     pub folder: String,
     pub settings: ThreadSettings,
-    pub kind: ThreadKind,
     pub session_record: NativeSession,
     pub session: Session,
     pub epoch: u64,
@@ -620,13 +644,11 @@ impl ThreadState {
     pub(super) fn new(
         folder: String,
         settings: ThreadSettings,
-        kind: ThreadKind,
         session_record: NativeSession,
     ) -> ThreadState {
         ThreadState {
             folder,
             settings,
-            kind,
             session_record,
             session: Session::Closed,
             epoch: 0,
@@ -651,6 +673,7 @@ impl ThreadState {
         self.open().is_some_and(|open| open.work.has_in_flight())
             && !self.is_stopping()
             && !self.is_closing()
+            && self.compact_message().is_none()
     }
 
     pub(super) fn begin_closing(&mut self, reason: &str) -> Option<Claude> {
@@ -685,7 +708,7 @@ impl ThreadState {
             .unwrap_or_default()
     }
 
-    pub fn running_id(&self) -> Option<&TurnId> {
+    pub(super) fn running_id(&self) -> Option<&TurnId> {
         self.open()?.work.turn_id()
     }
 

@@ -10,6 +10,7 @@ use crate::{fail, initialize_response, reply, send, usage_answer};
 #[derive(Clone, Copy, PartialEq)]
 enum Interrupts {
     Acknowledge,
+    EndTurn,
     Hang,
     Reject,
 }
@@ -22,6 +23,17 @@ enum Usage {
 enum UsageMode {
     Immediate(Usage),
     Holding { reply: Usage, held: Vec<Value> },
+}
+
+impl Interrupts {
+    fn named(mode: Option<&str>) -> Self {
+        match mode {
+            Some("endTurn") => Self::EndTurn,
+            Some("hang") => Self::Hang,
+            Some("reject") => Self::Reject,
+            _ => Self::Acknowledge,
+        }
+    }
 }
 
 impl UsageMode {
@@ -39,6 +51,7 @@ struct Script {
     received_at: Vec<u128>,
     interrupts: Interrupts,
     usage: UsageMode,
+    context: Value,
 }
 
 type Shared = Arc<Mutex<Script>>;
@@ -47,7 +60,7 @@ fn lock(script: &Shared) -> MutexGuard<'_, Script> {
     script.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-pub fn run(log: &Path) {
+pub(crate) fn run(log: &Path) {
     if let Some(code) = failing_start() {
         eprintln!("Not logged in");
         std::process::exit(code);
@@ -56,8 +69,9 @@ pub fn run(log: &Path) {
         initializing: None,
         received: Vec::new(),
         received_at: Vec::new(),
-        interrupts: Interrupts::Acknowledge,
+        interrupts: Interrupts::named(std::env::var("FAKE_CLAUDE_INTERRUPTS").ok().as_deref()),
         usage: UsageMode::Immediate(Usage::Answer(json!({}))),
+        context: Value::Null,
     }));
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("a localhost port is free");
     let port = listener.local_addr().expect("a bound port").port();
@@ -146,7 +160,18 @@ fn answer(script: &Shared, message: Value) {
         Some("initialize") => reply(&message, initialize_response()),
         Some("interrupt") => interrupt(script, &message),
         Some("get_usage") => handle_usage(script, &message),
+        Some("get_context_usage") => answer_context(script, &message),
         _ => fail(&message, "unsupported fake control"),
+    }
+}
+
+fn answer_context(script: &Shared, message: &Value) {
+    match lock(script).context.clone() {
+        Value::Null => fail(
+            message,
+            "Unsupported control request subtype: get_context_usage",
+        ),
+        context => reply(message, context),
     }
 }
 
@@ -169,9 +194,30 @@ fn interrupt(script: &Shared, message: &Value) {
     let mode = lock(script).interrupts;
     match mode {
         Interrupts::Acknowledge => reply(message, json!({"still_queued": []})),
+        Interrupts::EndTurn => {
+            reply(message, json!({"still_queued": []}));
+            end_interrupted_turn(script);
+        }
         Interrupts::Hang => {}
         Interrupts::Reject => fail(message, "Interrupt rejected"),
     }
+}
+
+fn end_interrupted_turn(script: &Shared) {
+    let sent: Vec<Value> = lock(script)
+        .received
+        .iter()
+        .filter(|message| message["type"] == "user")
+        .map(|message| message["uuid"].clone())
+        .collect();
+    send(&json!({
+        "type": "result",
+        "subtype": "error_during_execution",
+        "is_error": true,
+        "errors": ["Interrupted by user"],
+        "terminal_reason": "aborted_streaming",
+        "user_message_uuids": sent,
+    }));
 }
 
 fn serve_controls(listener: &TcpListener, script: &Shared) {
@@ -208,6 +254,10 @@ fn control(script: &Shared, method: &Value, params: &Value) -> Value {
             );
             json!({})
         }
+        Some("test/context") => {
+            lock(script).context = params.clone();
+            json!({})
+        }
         Some("test/interrupts") => set_interrupts(script, params),
         Some(name) if name.starts_with("test/usage") => usage_control(script, name, params),
         Some("test/exit") => std::process::exit(params["code"].as_i64().unwrap_or(1) as i32),
@@ -216,11 +266,7 @@ fn control(script: &Shared, method: &Value, params: &Value) -> Value {
 }
 
 fn set_interrupts(script: &Shared, params: &Value) -> Value {
-    lock(script).interrupts = match params["mode"].as_str() {
-        Some("hang") => Interrupts::Hang,
-        Some("reject") => Interrupts::Reject,
-        _ => Interrupts::Acknowledge,
-    };
+    lock(script).interrupts = Interrupts::named(params["mode"].as_str());
     json!({})
 }
 

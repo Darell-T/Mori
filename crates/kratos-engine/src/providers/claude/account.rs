@@ -1,8 +1,9 @@
 use kratos_claude_client::{
-    Initialize, Launch, RateLimitEvent, RateLimitStatus, RequestError, SessionId, SessionStart,
-    UsageRead, connect,
+    Claude, Incoming, Initialize, Initialized, Launch, Model, RateLimitEvent, RateLimitStatus,
+    RequestError, SessionId, SessionStart, UsageRead, connect,
 };
-use kratos_protocol::{Provider, ThreadId, Timestamp};
+use kratos_protocol::{Effort, OfferedModel, Provider, ThreadId, Timestamp};
+use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use super::actor::{Actor, Reply, UsageDone};
@@ -200,19 +201,24 @@ impl Actor {
     }
 }
 
+pub(super) async fn read_models(settings: ClaudeSettings) -> Result<Vec<OfferedModel>, String> {
+    let (claude, _incoming, initialized) = open_probe(settings).await?;
+    claude.close().await;
+    Ok(initialized.models.into_iter().map(offered_model).collect())
+}
+
+fn offered_model(model: Model) -> OfferedModel {
+    let levels = model.supported_effort_levels;
+    let efforts = levels.iter().filter_map(|level| Effort::named(level));
+    OfferedModel {
+        id: model.value,
+        name: model.display_name,
+        efforts: efforts.collect(),
+    }
+}
+
 async fn probe_usage(settings: ClaudeSettings) -> Result<(Option<String>, UsageRead), String> {
-    let mut launch = Launch::new(
-        settings.program,
-        std::env::temp_dir(),
-        SessionStart::New(SessionId::from(Uuid::new_v4())),
-    );
-    launch.env_set = settings.env_set;
-    launch.control_timeout = settings.control_timeout;
-    launch.max_line_bytes = settings.max_line_bytes;
-    let (claude, _incoming, initialized) =
-        connect(launch, Initialize::default(), permissions::startup)
-            .await
-            .map_err(|error| error.to_string())?;
+    let (claude, _incoming, initialized) = open_probe(settings).await?;
     let plan = wire::plan(&initialized);
     let usage = claude
         .usage()
@@ -221,4 +227,20 @@ async fn probe_usage(settings: ClaudeSettings) -> Result<(Option<String>, UsageR
     claude.close().await;
     let read = usage?;
     Ok((plan.or_else(|| read.subscription_type.clone()), read))
+}
+
+async fn open_probe(
+    settings: ClaudeSettings,
+) -> Result<(Claude, mpsc::Receiver<Incoming>, Initialized), String> {
+    let mut launch = Launch::new(
+        settings.program,
+        std::env::temp_dir(),
+        SessionStart::New(SessionId::from(Uuid::new_v4())),
+    );
+    launch.env_set = settings.env_set;
+    launch.control_timeout = settings.control_timeout;
+    launch.max_line_bytes = settings.max_line_bytes;
+    connect(launch, Initialize::default(), permissions::startup)
+        .await
+        .map_err(|error| error.to_string())
 }

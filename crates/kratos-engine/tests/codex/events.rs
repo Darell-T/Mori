@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use kratos_protocol::{
-    AgentItem, EditActivity, LiveUpdate, ReplySoFar, ThreadEventBody, TurnChanges,
+    AgentItem, CommandPurpose, EditActivity, LiveUpdate, ReplySoFar, ThreadEventBody, TurnChanges,
 };
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
@@ -197,4 +197,159 @@ async fn a_completion_repeated_for_a_finished_turn_changes_nothing() {
             .map(|turn| turn.as_str().to_owned()),
         Some("turn-2".to_owned())
     );
+}
+
+#[tokio::test]
+async fn the_heading_of_what_codex_thinks_about_is_live_once_it_is_whole() {
+    let mut harness = Harness::start(Options::default()).await;
+    harness.running_turn("a", "turn-1").await;
+    let (_, mut live) = harness.hub.watch_live(&harness.thread_id);
+    harness
+        .emit(
+            "item/started",
+            json!({ "threadId": THREAD, "turnId": "turn-1", "startedAtMs": 0,
+                    "item": { "type": "reasoning", "id": "think-1" } }),
+        )
+        .await;
+    for (index, text) in [
+        (0, "**Reading the"),
+        (0, " parser**"),
+        (0, "\n\nIt has **two** parts."),
+        (1, "**Planning the fix**"),
+    ] {
+        harness
+            .emit(
+                "item/reasoning/summaryTextDelta",
+                json!({ "threadId": THREAD, "turnId": "turn-1", "itemId": "think-1",
+                        "summaryIndex": index, "delta": text }),
+            )
+            .await;
+    }
+    for expected in [None, Some("Reading the parser"), Some("Planning the fix")] {
+        let update = next_live(&mut live).await;
+        assert!(
+            matches!(&update, LiveUpdate::Thinking { heading, .. } if heading.as_deref() == expected),
+            "{update:?} is not {expected:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_command_codex_calls_a_read_or_a_search_says_so() {
+    let mut harness = Harness::start(Options::default()).await;
+    harness.running_turn("a", "turn-1").await;
+    let mut purposes = Vec::new();
+    for (id, actions) in [
+        (
+            "read",
+            json!([{ "type": "read", "command": "cat a.rs", "name": "a.rs", "path": "src/a.rs" }]),
+        ),
+        (
+            "search",
+            json!([{ "type": "search", "command": "rg spin", "query": "spin", "path": null }]),
+        ),
+        (
+            "both",
+            json!([{ "type": "read", "command": "cat a.rs", "name": "a.rs", "path": "src/a.rs" },
+                   { "type": "unknown", "command": "make" }]),
+        ),
+    ] {
+        let mut item = command_item(id);
+        item["commandActions"] = actions;
+        harness.emit("item/completed", completed(item)).await;
+        let event = harness
+            .wait_for(|event| matches!(event, ThreadEventBody::ItemCompleted { .. }))
+            .await;
+        if let ThreadEventBody::ItemCompleted {
+            item: AgentItem::Command { purpose, .. },
+            ..
+        } = event
+        {
+            purposes.push(purpose);
+        }
+    }
+    assert_eq!(
+        purposes,
+        [
+            CommandPurpose::Read {
+                path: "src/a.rs".into()
+            },
+            CommandPurpose::Search {
+                query: "spin".into()
+            },
+            CommandPurpose::Run,
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_step_keeps_the_thought_that_came_right_before_it() {
+    let mut harness = Harness::start(Options::default()).await;
+    harness.running_turn("a", "turn-1").await;
+    let (_, mut live) = harness.hub.watch_live(&harness.thread_id);
+    let thought = json!({ "threadId": THREAD, "turnId": "turn-1", "itemId": "think-1",
+                          "summaryIndex": 0, "delta": "**Testing the change**" });
+    harness
+        .emit("item/reasoning/summaryTextDelta", thought)
+        .await;
+    for id in ["cmd-1", "cmd-2"] {
+        let mut started = completed(command_item(id));
+        started["startedAtMs"] = json!(0);
+        harness.emit("item/started", started).await;
+        harness
+            .emit("item/completed", completed(command_item(id)))
+            .await;
+    }
+    let mut kept = Vec::new();
+    while kept.len() < 2 {
+        if let ThreadEventBody::ItemCompleted { reason, .. } = harness.next_event().await.event {
+            kept.push(reason);
+        }
+    }
+    assert_eq!(kept, [Some("Testing the change".to_owned()), None]);
+    next_live(&mut live).await;
+    assert!(matches!(
+        next_live(&mut live).await,
+        LiveUpdate::ItemStarted { reason: Some(reason), .. } if reason == "Testing the change"
+    ));
+}
+
+#[tokio::test]
+async fn a_running_command_and_the_to_do_list_are_followed_live() {
+    let mut harness = Harness::start(Options::default()).await;
+    harness.running_turn("a", "turn-1").await;
+    let (_, mut live) = harness.hub.watch_live(&harness.thread_id);
+    harness
+        .emit(
+            "item/commandExecution/outputDelta",
+            json!({ "threadId": THREAD, "turnId": "turn-1", "itemId": "cmd-1", "delta": "ok\n" }),
+        )
+        .await;
+    harness
+        .emit(
+            "turn/plan/updated",
+            json!({ "threadId": THREAD, "turnId": "turn-1", "plan": [
+                { "step": "Read it", "status": "completed" },
+                { "step": "Fix it", "status": "inProgress" },
+            ] }),
+        )
+        .await;
+    assert!(matches!(
+        next_live(&mut live).await,
+        LiveUpdate::OutputDelta { item_id, delta, .. } if item_id == "cmd-1" && delta == "ok\n"
+    ));
+    let LiveUpdate::Todos { todos, .. } = next_live(&mut live).await else {
+        panic!("the list comes next");
+    };
+    assert_eq!(todos.len(), 2);
+    assert_eq!(todos[1].text, "Fix it");
+    assert_eq!(todos[1].status, kratos_protocol::TodoStatus::InProgress);
+}
+
+#[tokio::test]
+async fn every_turn_asks_codex_for_its_thought_headings() {
+    let mut harness = Harness::start(Options::default()).await;
+    harness.running_turn("a", "turn-1").await;
+    let starts = harness.held("turn/start", 1).await;
+    assert_eq!(starts[0]["params"]["summary"], "auto");
 }

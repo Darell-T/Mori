@@ -1,7 +1,10 @@
 use serde::de::{Deserializer, Error};
 use serde::{Deserialize, Serialize};
 
-use crate::{AccessLimit, ContinuationId, Provider, RequiredText, ThreadId, Timestamp, TurnId};
+use crate::{
+    AccessLimit, AdviceWeight, ContinuationId, Provider, RequiredText, ReviewId, ThreadId,
+    Timestamp, TurnId,
+};
 
 string_id! {
     #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
@@ -48,6 +51,21 @@ pub enum MessageOrigin {
     Handoff {
         from: Provider,
     },
+    FinishedPlan,
+    Compact,
+    SideChat {
+        parent: ThreadId,
+    },
+    HelperReport {
+        helper: ThreadId,
+    },
+    Review {
+        review_id: ReviewId,
+    },
+    Advisor {
+        advisor: ThreadId,
+        weight: AdviceWeight,
+    },
 }
 
 impl MessageOrigin {
@@ -55,7 +73,13 @@ impl MessageOrigin {
         match self {
             MessageOrigin::User
             | MessageOrigin::Continuation { .. }
-            | MessageOrigin::Handoff { .. } => None,
+            | MessageOrigin::Handoff { .. }
+            | MessageOrigin::FinishedPlan
+            | MessageOrigin::Compact
+            | MessageOrigin::SideChat { .. }
+            | MessageOrigin::HelperReport { .. }
+            | MessageOrigin::Review { .. }
+            | MessageOrigin::Advisor { .. } => None,
             MessageOrigin::Thread { limit, .. } => Some(*limit),
         }
     }

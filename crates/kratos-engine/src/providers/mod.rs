@@ -1,12 +1,17 @@
 mod agent;
+pub mod antigravity;
 mod changes;
 pub mod claude;
 pub mod codex;
 mod commands;
 mod danger;
+pub(crate) mod helper_news;
+mod hunks;
 mod paths;
+mod plans;
 pub(crate) mod queue;
 mod recovery;
+mod reply_questions;
 mod requests;
 mod restarts;
 mod stops;
@@ -14,12 +19,12 @@ mod tool_rules;
 pub(crate) mod writes;
 
 pub(crate) use agent::Agent;
-pub use agent::Providers;
+pub use agent::{AgentSearch, FindSettings, Providers};
 pub use paths::ProtectedFolders;
 
 use kratos_protocol::{
-    AgentItem, ApprovalId, ContextUsage, LiveUpdate, Message, MessageId, MessageOrigin, Permission,
-    Place, Provider, QuestionId, ThreadId, TurnId,
+    AccessLimit, AgentItem, ApprovalId, ContextUsage, LiveUpdate, MessageId, MessageOrigin,
+    Permission, Place, Provider, QuestionId, ThreadId, TurnId,
 };
 use kratos_store::{ProviderThread, StoreError};
 
@@ -75,22 +80,31 @@ pub(crate) fn report_item(turn_id: &TurnId, report: serde_json::Value) -> AgentI
 }
 
 pub(crate) fn sender_label(origin: &MessageOrigin) -> Option<String> {
-    let MessageOrigin::Thread { thread_id, limit } = origin else {
-        return None;
-    };
+    match origin {
+        MessageOrigin::Thread { thread_id, limit } => Some(thread_label(thread_id, *limit)),
+        MessageOrigin::Advisor { .. } => Some(ADVISOR_LABEL.to_owned()),
+        _ => None,
+    }
+}
+
+const ADVISOR_LABEL: &str = "[From your advisor, another agent that watches your work. The user \
+reads this too. Weigh it against what the user asked for, which always wins. Act on it if it is \
+right. If it is wrong, say why in one sentence and go on.]";
+
+fn thread_label(thread_id: &ThreadId, limit: AccessLimit) -> String {
     let access = match (limit.plan_mode, limit.permission) {
         (true, _) => "Plan mode, which changes nothing",
         (false, Permission::AskMe) => "Ask me",
         (false, Permission::ApproveForMe) => "Approve for me",
         (false, Permission::FullAccess) => "Yolo",
     };
-    Some(format!(
+    format!(
         "[Message from Kratos thread {}. From this turn on, this thread runs with no more than that \
          thread's permission, {access}, until the user raises it. If that stops you from doing \
          something, say so in your reply instead of working around it. Answer in your reply, which \
          that thread reads. Message it back only if it asks you to.]",
         thread_id.as_str()
-    ))
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -99,13 +113,6 @@ pub(crate) enum Continued {
     NotOpen,
     NotYet(String),
     NeedsUser(String),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Sent {
-    Queued(Message),
-    Existing(Message),
-    Full { pending: usize },
 }
 
 #[derive(Debug, thiserror::Error)]

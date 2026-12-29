@@ -1,12 +1,15 @@
 pub mod clock;
 pub mod config;
-pub mod crews;
 pub mod handoff;
+mod helper_threads;
 pub mod hub;
 pub mod mcp;
 pub mod providers;
 pub mod scheduler;
 pub mod server;
+mod shell;
 pub mod store_thread;
+pub mod test_runs;
 pub mod usage;
+mod work_proof;
 pub mod worktrees;

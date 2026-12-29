@@ -10,6 +10,7 @@ pub(super) const WAITING: &str = "Claude is running a background command, and th
 
 impl Actor {
     pub(super) async fn on_background(&mut self, thread_id: &ThreadId, background: Background) {
+        self.on_helper_task(thread_id, &background).await;
         let wait = self.settings.report_turn_wait;
         let Some(thread) = self.threads.get_mut(thread_id) else {
             return;

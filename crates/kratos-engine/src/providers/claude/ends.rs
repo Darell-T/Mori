@@ -13,14 +13,22 @@ pub(super) enum Stop {
     UsageLimit { resets_at: Option<Timestamp> },
 }
 
-pub(super) enum TurnEndKind {
+enum TurnEndKind {
     Completed { report: Option<serde_json::Value> },
     Interrupted,
     Failed { error: String, stop: Stop },
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum CompactEnd {
+    #[default]
+    NothingToTell,
+    Failed(String),
+}
+
 pub(super) struct TurnEnd {
-    pub kind: TurnEndKind,
+    kind: TurnEndKind,
+    compact: CompactEnd,
     pub context: Option<ContextUsage>,
 }
 
@@ -28,24 +36,54 @@ impl ThreadState {
     pub(super) fn reported_end(&self, result: &TurnResult) -> TurnEnd {
         let turn = self.running_turn();
         let model = turn.and_then(|turn| turn.answering_model.as_deref());
+        let compacting = self
+            .open()
+            .map(|open| &open.work.compacting)
+            .filter(|compacting| compacting.was_asked());
         if self.is_stopping() {
             return TurnEnd {
                 kind: TurnEndKind::Interrupted,
-                context: context_usage(&result.context, model),
+                compact: CompactEnd::default(),
+                context: match compacting {
+                    Some(_) => None,
+                    None => context_usage(&result.context, model),
+                },
             };
         }
         let rejection = turn.map(|turn| &turn.rejection).unwrap_or(&Rejection::None);
-        TurnEnd::of(result, rejection, model)
+        let end = TurnEnd::of(result, rejection, model);
+        match compacting {
+            Some(compacting) => end.of_compacting(compacting.is_unanswered(), result),
+            None => end,
+        }
     }
 }
 
 impl TurnEnd {
+    fn of_compacting(self, unanswered: bool, result: &TurnResult) -> TurnEnd {
+        let said = match &self.kind {
+            TurnEndKind::Failed { error, .. } => Some(error.as_str()),
+            TurnEndKind::Completed { .. } => result.raw["result"].as_str(),
+            TurnEndKind::Interrupted => None,
+        };
+        let compact = match said {
+            Some(said) if unanswered => CompactEnd::Failed(said.trim().to_owned()),
+            _ => CompactEnd::NothingToTell,
+        };
+        TurnEnd {
+            compact,
+            context: None,
+            ..self
+        }
+    }
+
     pub(super) fn failed(error: String) -> TurnEnd {
         TurnEnd {
             kind: TurnEndKind::Failed {
                 error,
                 stop: Stop::Ordinary,
             },
+            compact: CompactEnd::default(),
             context: None,
         }
     }
@@ -53,6 +91,7 @@ impl TurnEnd {
     pub(super) fn interrupted() -> TurnEnd {
         TurnEnd {
             kind: TurnEndKind::Interrupted,
+            compact: CompactEnd::default(),
             context: None,
         }
     }
@@ -86,6 +125,7 @@ impl TurnEnd {
         };
         TurnEnd {
             kind,
+            compact: CompactEnd::default(),
             context: context_usage(&result.context, answering),
         }
     }
@@ -147,7 +187,10 @@ pub(super) fn end_turn(
             None,
         ),
     };
-    let after = stop.into_pause(turn_id.clone(), failure);
+    let after = match (stop, end.compact) {
+        (Stop::Ordinary, CompactEnd::Failed(error)) => TurnPause::TellCompactFailed(error),
+        (stop, _) => stop.into_pause(turn_id.clone(), failure),
+    };
     write_completed_turn(write, turn_id, outcome, report, changes, end.context, after)
 }
 

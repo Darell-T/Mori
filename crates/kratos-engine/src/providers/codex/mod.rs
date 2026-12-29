@@ -2,7 +2,9 @@ mod account;
 mod actor;
 mod approvals;
 mod commands;
+mod compact;
 mod connection;
+mod helpers;
 mod incoming;
 pub mod policy;
 mod profiles;
@@ -13,6 +15,8 @@ mod room;
 mod sandbox;
 mod servers;
 mod settings;
+mod spare;
+mod started_commands;
 mod threads;
 mod turns;
 mod wire;
@@ -21,7 +25,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use kratos_command_safety::DangerousCommandPlatform;
-use kratos_protocol::{CommandResult, Message, MessageId, Skill, ThreadId};
+use kratos_protocol::{CommandResult, Message, MessageId, OfferedModel, Skill, ThreadId};
 use kratos_store::StoreError;
 use tokio::sync::mpsc;
 
@@ -128,6 +132,18 @@ impl CodexProvider {
                     reply,
                 })
             })
+            .await
+    }
+
+    pub async fn get_ready(&self, chat: Option<ThreadId>) -> Result<(), ProviderError> {
+        self.commands
+            .ask(|reply| actor::Command::GetReady { chat, reply })
+            .await
+    }
+
+    pub async fn models(&self) -> Result<Vec<OfferedModel>, ProviderError> {
+        self.commands
+            .ask(|reply| actor::Command::Deferrable(actor::DeferrableCommand::Models { reply }))
             .await
     }
 

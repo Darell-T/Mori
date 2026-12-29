@@ -140,6 +140,15 @@ impl ThreadWrite<'_> {
         self.append(event)?;
         Ok(outcome)
     }
+
+    pub fn close_questions_asked_in_replies(&mut self, reason: &str) -> Result<(), StoreError> {
+        for question in waiting_questions(&self.transaction, self.thread_id())? {
+            if !question.asked_in.is_request() {
+                self.settle_question(&question.id, Settle::Close(reason.to_owned()))?;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Store {
@@ -167,12 +176,7 @@ impl Store {
     }
 
     pub fn waiting_questions(&self, thread_id: &ThreadId) -> Result<Vec<Question>, StoreError> {
-        let mut statement = self.connection.prepare_cached(
-            "SELECT question FROM questions WHERE thread_id = ?1 AND settled_at IS NULL
-             ORDER BY asked_at, rowid",
-        )?;
-        let questions = statement.query_map([thread_id.as_str()], |row| required_column(row, 0))?;
-        Ok(questions.collect::<Result<_, _>>()?)
+        waiting_questions(&self.connection, thread_id)
     }
 
     pub fn threads_with_waiting_requests(&self) -> Result<Vec<ThreadId>, StoreError> {
@@ -219,6 +223,18 @@ fn approval_from_row(row: &Row<'_>) -> rusqlite::Result<StoredRequest<ApprovalOu
         thread_id: ThreadId::new(row.get(0)?),
         outcome,
     })
+}
+
+fn waiting_questions(
+    connection: &Connection,
+    thread_id: &ThreadId,
+) -> Result<Vec<Question>, StoreError> {
+    let mut statement = connection.prepare_cached(
+        "SELECT question FROM questions WHERE thread_id = ?1 AND settled_at IS NULL
+         ORDER BY asked_at, rowid",
+    )?;
+    let questions = statement.query_map([thread_id.as_str()], |row| required_column(row, 0))?;
+    Ok(questions.collect::<Result<_, _>>()?)
 }
 
 fn stored_question(

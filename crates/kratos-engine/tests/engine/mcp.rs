@@ -148,6 +148,9 @@ fn the_server_lists_kratos_tools_and_speaks_for_its_thread() {
             "get_thread",
             "read_thread",
             "create_thread",
+            "start_helper",
+            "request_review",
+            "list_models",
             "send_message",
             "wait_for_turn",
             "stop_thread",
@@ -428,6 +431,12 @@ fn an_agent_s_key_reaches_only_the_routes_kratos_s_tools_call() {
             "/api/tool-rules".to_owned(),
             json!({ "tool": "commands", "rule": "allow" }),
         ),
+        ("GET", "/api/helper-models".to_owned(), json!(null)),
+        (
+            "PUT",
+            "/api/helper-models".to_owned(),
+            json!({ "kind": "reader", "model": { "use": "sameAsChat" } }),
+        ),
     ]
     .into_iter()
     .filter_map(|(method, path, body)| {
@@ -647,12 +656,12 @@ fn a_next_turn_upgrade_does_not_widen_mcp_child_permissions() {
         let deadline = Instant::now() + WAIT;
         while engine.client().get(&path).unwrap().body["runningTurn"].is_null() {
             assert!(Instant::now() < deadline, "the turn never started");
-            std::thread::yield_now();
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
         engine.fake_codex_request(codex_control::complete("thread-A", "turn-1", "completed"));
         while !engine.client().get(&path).unwrap().body["runningTurn"].is_null() {
             assert!(Instant::now() < deadline, "the turn never ended");
-            std::thread::yield_now();
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
         let (child, refused) = mcp.tool(
             "create_thread",
@@ -749,7 +758,7 @@ fn a_next_turn_upgrade_does_not_authorize_peer_approval_decisions() {
             Instant::now() < deadline,
             "the peer did not ask for approval"
         );
-        std::thread::yield_now();
+        std::thread::sleep(std::time::Duration::from_millis(5));
     };
     let path = format!("/api/threads/{}", me.id);
     engine
@@ -844,12 +853,12 @@ fn an_old_mcp_connection_cannot_gain_future_permission_after_an_engine_restart()
     let deadline = Instant::now() + WAIT;
     while engine.client().get(&path).unwrap().body["runningTurn"].is_null() {
         assert!(Instant::now() < deadline, "the turn never started");
-        std::thread::yield_now();
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
     engine.fake_codex_request(codex_control::complete("thread-A", "turn-1", "completed"));
     while !engine.client().get(&path).unwrap().body["runningTurn"].is_null() {
         assert!(Instant::now() < deadline, "the turn never ended");
-        std::thread::yield_now();
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
     let full = ThreadSettings {
         permission: Permission::FullAccess,
@@ -954,7 +963,7 @@ fn a_question_answer_cannot_exceed_the_senders_or_the_receivers_turn_permission(
                 break id.to_owned();
             }
             assert!(Instant::now() < deadline, "the question did not arrive");
-            std::thread::yield_now();
+            std::thread::sleep(std::time::Duration::from_millis(5));
         };
 
         let (answer, was_refused) = Mcp::start(&engine, &sender).tool(
@@ -1092,7 +1101,7 @@ fn a_thread_below_full_access_stops_and_answers_threads_only_in_its_own_workspac
             break id.to_owned();
         }
         assert!(Instant::now() < deadline, "the question did not arrive");
-        std::thread::yield_now();
+        std::thread::sleep(std::time::Duration::from_millis(5));
     };
     let mut mcp = Mcp::start(&engine, &sender);
 
@@ -1138,7 +1147,7 @@ fn a_thread_below_full_access_stops_and_answers_threads_only_in_its_own_workspac
             Instant::now() < deadline,
             "the interrupted turn did not close"
         );
-        std::thread::yield_now();
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
 }
 
@@ -1202,7 +1211,7 @@ fn an_archived_thread_cannot_act_through_kratos_thread_header() {
             Instant::now() < deadline,
             "requests did not arrive: {details}"
         );
-        std::thread::yield_now();
+        std::thread::sleep(std::time::Duration::from_millis(5));
     };
 
     let create_body = json!({
@@ -1343,7 +1352,7 @@ fn unknown_approval_or_question_answers_404_without_falling_back_to_codex_and_se
             Instant::now() < deadline,
             "question did not arrive: {details}"
         );
-        std::thread::yield_now();
+        std::thread::sleep(std::time::Duration::from_millis(5));
     };
     let (self_answer, refused) = Mcp::start(&codex_engine, &owner).tool(
         "answer_question",

@@ -1,4 +1,24 @@
-use kratos_protocol::{AgentItem, EditActivity, FileChangeKind, ItemStatus, TurnChanges};
+use kratos_protocol::{
+    AgentItem, CappedText, EditActivity, FileChangeKind, ItemStatus, TestReport, TurnChanges,
+};
+use kratos_test_runs::{CommandKind, read_command, read_report};
+
+pub(crate) const OUTPUT_BYTES: usize = 16 * 1024;
+pub(super) const DIFF_BYTES: usize = 32 * 1024;
+
+pub(super) fn kept_output(output: &str) -> CappedText {
+    CappedText::keeping_both_ends(output, OUTPUT_BYTES)
+}
+
+pub(super) fn tests_in(command: &str, output: &str) -> Option<TestReport> {
+    match read_command(command) {
+        CommandKind::NotATest => None,
+        CommandKind::RunsTests
+        | CommandKind::ShowsResultOnlyInOutput
+        | CommandKind::HidesTestResult
+        | CommandKind::MayRunTests => read_report(output),
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ChangesRecorder {
@@ -60,7 +80,7 @@ impl ChangesRecorder {
 
 #[cfg(test)]
 mod tests {
-    use kratos_protocol::{CappedText, FileChange};
+    use kratos_protocol::FileChange;
 
     use super::*;
 
@@ -86,10 +106,12 @@ mod tests {
         changes.record(&AgentItem::Command {
             id: "c".into(),
             command: "cargo test".into(),
+            purpose: kratos_protocol::CommandPurpose::Run,
             cwd: Some("/w".into()),
             status: ItemStatus::Failed,
             exit_code: None,
             output: CappedText::new("", 0),
+            tests: None,
         });
 
         let finished = changes.finish();

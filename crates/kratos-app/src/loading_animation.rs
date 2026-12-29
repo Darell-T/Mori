@@ -1,0 +1,268 @@
+use std::f32::consts::PI;
+
+use gpui::{
+    AnyElement, App, Bounds, Div, Font, IntoElement, ParentElement, Pixels, RenderOnce, Rgba,
+    SharedString, Styled, TextAlign, TextRun, Window, canvas, div, fill, point, px, size,
+    transparent_black,
+};
+
+use crate::{motion, theme};
+
+const SHEEN: f32 = 1.8;
+const SHEEN_SWEEP: f32 = 0.6;
+const SHEEN_DIM: f32 = 0.5;
+const SHEEN_LAYERS: [(f32, f32); 4] = [(0.34, 0.2), (0.24, 0.35), (0.15, 0.6), (0.07, 1.)];
+const SWEEP: f32 = 2.;
+const BAND: f32 = 3.;
+
+type DrawIcon = Box<dyn Fn() -> AnyElement>;
+
+#[derive(IntoElement)]
+struct Sheen {
+    icon: DrawIcon,
+    side: f32,
+}
+
+pub(crate) fn sheen(icon: impl Fn() -> AnyElement + 'static, side: f32) -> impl IntoElement {
+    Sheen {
+        icon: Box::new(icon),
+        side,
+    }
+}
+
+impl RenderOnce for Sheen {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Self { icon, side } = self;
+        let cycle = (motion::beat(window, cx) / SHEEN).fract();
+        let reach = 1. + SHEEN_LAYERS[0].0 * 2.;
+        let middle = (ease(cycle / SHEEN_SWEEP) * reach - SHEEN_LAYERS[0].0) * side;
+        div()
+            .relative()
+            .size(px(side))
+            .flex_none()
+            .child(div().absolute().opacity(SHEEN_DIM).child(icon()))
+            .children(SHEEN_LAYERS.iter().map(|&(half, strength)| {
+                let left = middle - half * side;
+                div()
+                    .absolute()
+                    .top_0()
+                    .left(px(left))
+                    .w(px(half * side * 2.))
+                    .h(px(side))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left(px(-left))
+                            .opacity(strength)
+                            .child(icon()),
+                    )
+            }))
+    }
+}
+
+const GRID_LAP: f32 = 0.8;
+const GRID_TRAIL: f32 = 4.8;
+const GRID_FLOOR: f32 = 0.2;
+const GRID_DOT: f32 = 0.42;
+const GRID_RING: [(usize, usize); 8] = [
+    (0, 0),
+    (1, 0),
+    (2, 0),
+    (2, 1),
+    (2, 2),
+    (1, 2),
+    (0, 2),
+    (0, 1),
+];
+
+pub(crate) fn grid(color: Rgba, side: f32) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, (), window, cx| {
+            let time = motion::beat(window, cx);
+            paint_grid((color, time), bounds, window);
+        },
+    )
+    .size(px(side))
+    .flex_none()
+}
+
+fn grid_glow(time: f32, index: usize) -> f32 {
+    let laps = GRID_RING.len() as f32;
+    let head = (time / GRID_LAP).rem_euclid(1.) * laps;
+    let behind = (head - index as f32).rem_euclid(laps);
+    GRID_FLOOR + (1. - GRID_FLOOR) * (1. - behind / GRID_TRAIL).max(0.)
+}
+
+fn paint_grid((color, time): (Rgba, f32), bounds: Bounds<Pixels>, window: &mut Window) {
+    let cell = f32::from(bounds.size.width) / 3.;
+    let dot = cell * GRID_DOT;
+    let mut paint = |(column, row): (usize, usize), glow: f32| {
+        let corner = point(
+            px(cell * (column as f32 + 0.5) - dot / 2.),
+            px(cell * (row as f32 + 0.5) - dot / 2.),
+        );
+        let tint = Rgba {
+            a: color.a * glow,
+            ..color
+        };
+        window.paint_quad(
+            fill(
+                Bounds::new(bounds.origin + corner, size(px(dot), px(dot))),
+                tint,
+            )
+            .corner_radii(px(dot * 0.25)),
+        );
+    };
+    paint((1, 1), GRID_FLOOR);
+    for (index, &at) in GRID_RING.iter().enumerate() {
+        paint(at, grid_glow(time, index));
+    }
+}
+
+fn ease(share: f32) -> f32 {
+    0.5 - 0.5 * (PI * share.clamp(0., 1.)).cos()
+}
+
+pub(crate) fn shimmer(words: impl Into<SharedString>, color: Rgba) -> Div {
+    swept(words, color, motion::frame)
+}
+
+pub(crate) fn swept(
+    words: impl Into<SharedString>,
+    color: Rgba,
+    clock: fn(&mut Window) -> f32,
+) -> Div {
+    let words = words.into();
+    let painted = words.clone();
+    let colors = (theme::text_muted(), color);
+    div()
+        .relative()
+        .min_w_0()
+        .truncate()
+        .text_color(transparent_black())
+        .child(words)
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, (), window, cx| {
+                    let time = clock(window);
+                    paint_shimmer(&painted, (colors, time), bounds, window, cx);
+                },
+            )
+            .absolute()
+            .inset_0(),
+        )
+}
+
+fn paint_shimmer(
+    words: &SharedString,
+    ((muted, color), time): ((Rgba, Rgba), f32),
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let style = window.text_style();
+    let size = style.font_size.to_pixels(window.rem_size());
+    let words = fitted(words, (style.font(), size), bounds.size.width, window);
+    let letters = words.chars().count();
+    let runs: Vec<TextRun> = words
+        .chars()
+        .enumerate()
+        .map(|(index, letter)| TextRun {
+            len: letter.len_utf8(),
+            font: style.font(),
+            color: theme::blend(muted, color, glow(index, letters, time)).into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        })
+        .collect();
+    let line = window.text_system().shape_line(words, size, &runs, None);
+    line.paint(
+        bounds.origin,
+        bounds.size.height,
+        TextAlign::Left,
+        None,
+        window,
+        cx,
+    )
+    .ok();
+}
+
+fn fitted(
+    words: &SharedString,
+    (font, size): (Font, Pixels),
+    width: Pixels,
+    window: &Window,
+) -> SharedString {
+    let shape = |words: SharedString| {
+        let run = TextRun {
+            len: words.len(),
+            font: font.clone(),
+            color: transparent_black(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        window.text_system().shape_line(words, size, &[run], None)
+    };
+    let whole = shape(words.clone());
+    if whole.width <= width + px(1.) {
+        return words.clone();
+    }
+    let room = width - shape("…".into()).width;
+    let cut = whole.index_for_x(room).unwrap_or_default();
+    format!("{}…", words[..cut].trim_end()).into()
+}
+
+fn glow(index: usize, letters: usize, time: f32) -> f32 {
+    let travel = letters as f32 + BAND * 2.;
+    let middle = time.rem_euclid(SWEEP) / SWEEP * travel - BAND;
+    let away = (index as f32 - middle) / BAND;
+    (-away * away).exp()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_grid_lights_one_dot_fully_and_fades_the_trail_behind_it() {
+        let time = GRID_LAP * 3. / 8.;
+        let glows: Vec<f32> = (0..GRID_RING.len()).map(|at| grid_glow(time, at)).collect();
+        assert!(
+            (glows[3] - 1.).abs() < 1e-4,
+            "the head dot is fully lit: {glows:?}"
+        );
+        assert!(
+            glows[2] < glows[3] && glows[1] < glows[2],
+            "the trail fades: {glows:?}"
+        );
+        assert!(
+            (glows[4] - GRID_FLOOR).abs() < 1e-4,
+            "the dot ahead rests: {glows:?}"
+        );
+    }
+
+    use super::*;
+
+    #[test]
+    fn the_band_lights_the_letter_it_is_over_and_leaves_the_far_ones_muted() {
+        let letters = 8;
+        let travel = letters as f32 + BAND * 2.;
+        let over_fourth = (4. + BAND) / travel * SWEEP;
+        assert!(
+            glow(4, letters, over_fourth) > 0.99,
+            "the letter under the band glows"
+        );
+        assert!(
+            glow(0, letters, over_fourth) < 0.2,
+            "a letter four away barely does"
+        );
+        assert!(
+            glow(0, letters, 0.) < 0.4 && glow(letters - 1, letters, 0.) < 0.01,
+            "the band starts before the first letter"
+        );
+    }
+}

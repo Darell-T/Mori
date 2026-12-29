@@ -1,0 +1,498 @@
+use std::{path::Path, rc::Rc};
+
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    AnyElement, App, Div, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, px,
+};
+use kratos_protocol::AdviceWeight;
+
+use crate::{
+    agent::{self, Act, Turn},
+    assets::Icon,
+    attached,
+    file_link::ProjectFileLinks,
+    frost::{floating_shadow, frosted},
+    helpers::{Helper, Talk, TalkKind},
+    live::Note,
+    markdown::{self, Passage, Scope},
+    motion,
+    nearby::{ABOVE_EACH, ABOVE_FIRST, BESIDE},
+    picture,
+    proof_line::{Offers, ProofPlace, proof_line},
+    review_line::{Newest, ReviewPlace, review_line},
+    skills,
+    takeover::takeover_line,
+    text_size::scaled,
+    theme,
+    threads::{Entry, Thread},
+    turn_marks::turn_marks,
+    ui::WindowAction,
+    viewer::Pictures,
+};
+
+const SENT_PICTURE: (f32, f32) = (176., 98.);
+const WIDTH: f32 = 720.;
+const BUBBLE_WIDTH: f32 = 520.;
+const BUBBLE_RADIUS: f32 = 16.;
+const BUBBLE_TEXT: f32 = 14.;
+const JUMP_BUTTON: f32 = 32.;
+const TITLE_LENGTH: usize = 40;
+
+pub(crate) fn title_from(message: &str) -> SharedString {
+    let line = message.lines().next().unwrap_or_default().trim();
+    if line.chars().count() <= TITLE_LENGTH {
+        return line.to_owned().into();
+    }
+    let cut: String = line.chars().take(TITLE_LENGTH).collect();
+    let words = cut.rsplit_once(' ').map_or(cut.as_str(), |(head, _)| head);
+    format!("{}…", words.trim_end()).into()
+}
+
+type JumpToTurn = Rc<dyn Fn(usize, &mut Window, &mut App)>;
+
+pub(crate) struct Jumps {
+    pub(crate) to_newest: WindowAction,
+    pub(crate) to_turn: JumpToTurn,
+}
+
+pub(crate) fn thread(
+    thread: &Thread,
+    scope: &Scope,
+    jumps: &Jumps,
+    left_of_chat: f32,
+    (find_bar, composer): (Option<AnyElement>, AnyElement),
+) -> impl IntoElement {
+    let entries = &thread.entries;
+    let transcript = &thread.transcript;
+    let first_unseen = thread.first_unseen();
+    let last_turn = entries
+        .iter()
+        .rposition(|entry| matches!(entry, Entry::Agent(_)));
+    let unsent = thread.unsent().map(|(entry, _)| entry);
+    let nearby = &thread.nearby;
+    let message = |index: usize| {
+        let entry = &entries[index];
+        let shown = match entry {
+            Entry::You { text, files } => {
+                bubble(text.clone(), files, index, scope).into_any_element()
+            }
+            Entry::Agent(_) if unsent == Some(index) => div().into_any_element(),
+            Entry::Agent(turn) => {
+                let prompt = match index.checked_sub(1).map(|before| &entries[before]) {
+                    Some(Entry::You { .. }) => agent::Prompt::YourMessage,
+                    Some(Entry::Agent(_) | Entry::TookOver(_)) | None => agent::Prompt::NoMessage,
+                };
+                let position = agent::Position {
+                    entry: index,
+                    is_last: last_turn == Some(index),
+                    prompt,
+                };
+                let proof = proof_under(thread, turn, index, last_turn, scope);
+                let review = review_under(thread, turn, index, scope);
+                let below = below_answer([proof, review]);
+                agent::turn(turn, position, below, scope).into_any_element()
+            }
+            Entry::TookOver(takeover) => takeover_line(takeover).into_any_element(),
+        };
+        let arrived = nearby.arrived(index);
+        let message = div()
+            .id(("entry", index))
+            .debug_selector(|| format!("entry-{index}"))
+            .w_full()
+            .max_w(px(WIDTH))
+            .when(arrived < 1., |message| {
+                message
+                    .opacity(arrived)
+                    .top(px(motion::RISE_OFFSET_Y * (1. - arrived)))
+            })
+            .when(first_unseen == Some(index), |message| {
+                message.child(new_since_line())
+            })
+            .child(shown);
+        div()
+            .flex_none()
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .pt(px(ABOVE_EACH))
+            .child(message)
+            .into_any_element()
+    };
+    let stretch = nearby.lay_out(entries.len());
+    let measured = stretch
+        .to_measure
+        .into_iter()
+        .map(|index| (index, message(index)))
+        .collect();
+    let skipped = |height: f32| div().flex_none().h(px(height));
+    let transcript_view = transcript
+        .over(
+            div()
+                .id("transcript")
+                .track_scroll(&transcript.handle)
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .pt(px(ABOVE_FIRST))
+                .pb(px(12.))
+                .px(px(BESIDE))
+                .child(skipped(stretch.above))
+                .children(stretch.drawn.map(message))
+                .child(skipped(stretch.below)),
+        )
+        .child(nearby.measure(measured, WIDTH))
+        .child(thread.selection.mouse(transcript))
+        .when(!transcript.is_at_end(), |view| {
+            view.child(theme::on_card(|| jump_button(jumps.to_newest.clone())))
+        })
+        .children(turn_marks(
+            entries,
+            thread,
+            (left_of_chat, WIDTH),
+            |entry| {
+                let to_turn = jumps.to_turn.clone();
+                Rc::new(move |window: &mut Window, cx: &mut App| to_turn(entry, window, cx))
+            },
+        ));
+    div()
+        .relative()
+        .size_full()
+        .flex()
+        .flex_col()
+        .children(find_bar.map(above_chat))
+        .child(transcript_view)
+        .child(composer_place(composer))
+}
+
+fn proof_under(
+    thread: &Thread,
+    turn: &Turn,
+    entry: usize,
+    last_turn: Option<usize>,
+    scope: &Scope,
+) -> Option<AnyElement> {
+    let work = turn.checked.as_deref()?;
+    let is_last = last_turn == Some(entry);
+    let offers = if is_last && thread.tests.can_start() {
+        Offers::Shown
+    } else {
+        Offers::Hidden
+    };
+    let place = ProofPlace {
+        entry,
+        offers,
+        projects_command: thread.projects_test_command.as_deref(),
+        problem: thread.tests.why_no_result().filter(|_| is_last),
+    };
+    proof_line(work, work.rows(&turn.live.parts), &place, scope)
+}
+
+fn review_under(thread: &Thread, turn: &Turn, entry: usize, scope: &Scope) -> Option<AnyElement> {
+    let review = turn.review.as_deref()?;
+    let newest = thread.newest_review().map(|(at, _)| at);
+    let reviewer = review.reviewer().and_then(|id| thread.helpers.get(&id));
+    let place = ReviewPlace {
+        entry,
+        newest: if newest == Some(entry) {
+            Newest::Yes
+        } else {
+            Newest::No
+        },
+        runs_on: reviewer.map(Helper::agent),
+        act: scope.act,
+    };
+    review_line(review, &place)
+}
+
+fn below_answer(lines: [Option<AnyElement>; 2]) -> Option<AnyElement> {
+    let lines: Vec<AnyElement> = lines.into_iter().flatten().collect();
+    (!lines.is_empty()).then(|| div().children(lines).into_any_element())
+}
+
+fn above_chat(find_bar: AnyElement) -> impl IntoElement {
+    div()
+        .flex_none()
+        .flex()
+        .justify_center()
+        .pt(px(10.))
+        .px(px(BESIDE))
+        .child(
+            div()
+                .w_full()
+                .max_w(px(WIDTH))
+                .flex()
+                .justify_end()
+                .child(find_bar),
+        )
+}
+
+pub(crate) fn passages(thread: &Thread, files: &ProjectFileLinks, folder: &Path) -> Vec<Passage> {
+    thread
+        .entries
+        .iter()
+        .enumerate()
+        .flat_map(|(index, entry)| match entry {
+            Entry::You { text, .. } => markdown::typed_words(text, (index, 0), files),
+            Entry::Agent(turn) => turn.passages(index, files, folder),
+            Entry::TookOver(_) => Vec::new(),
+        })
+        .collect()
+}
+
+pub(crate) fn composer_place(composer: AnyElement) -> impl IntoElement {
+    div()
+        .flex()
+        .justify_center()
+        .pt(px(12.))
+        .pb(px(20.))
+        .px(px(24.))
+        .child(div().w_full().max_w(px(WIDTH)).child(composer))
+}
+
+fn new_since_line() -> impl IntoElement {
+    let rule = || div().flex_1().h(px(1.)).bg(theme::divider());
+    div()
+        .debug_selector(|| "new-since".to_owned())
+        .pb(px(18.))
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .text_size(px(12.))
+        .text_color(theme::text_muted())
+        .child(rule())
+        .child("New since your last visit")
+        .child(rule())
+}
+
+fn jump_button(jump_to_newest: WindowAction) -> impl IntoElement {
+    div()
+        .absolute()
+        .bottom(px(6.))
+        .left_0()
+        .w_full()
+        .flex()
+        .justify_center()
+        .child(
+            div()
+                .id("jump-to-newest")
+                .debug_selector(|| "jump-to-newest".to_owned())
+                .occlude()
+                .size(px(JUMP_BUTTON))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .border_1()
+                .border_color(theme::glass_rim())
+                .bg(theme::surface(1.))
+                .shadow(vec![floating_shadow()])
+                .cursor_pointer()
+                .hover(|style| style.bg(theme::blend(theme::surface(1.), theme::text(), 0.08)))
+                .on_click(move |_, window, cx| jump_to_newest(window, cx))
+                .child(Icon::ARROW_DOWN.render(15., theme::text_soft())),
+        )
+}
+
+fn bubble(
+    text: SharedString,
+    files: &[SharedString],
+    entry: usize,
+    scope: &Scope,
+) -> impl IntoElement {
+    let group: SharedString = format!("you-{entry}").into();
+    your_words(text, files, (entry, 0), scope)
+        .id(("you", entry))
+        .group(group.clone())
+        .child(agent::actions(
+            entry,
+            &[(Icon::COPY, Act::Copy), (Icon::PEN, Act::Edit)],
+            false,
+            group,
+            scope,
+        ))
+}
+
+pub(crate) fn note(
+    note: &Note,
+    at: (usize, usize),
+    shown_index: usize,
+    scope: &Scope,
+) -> AnyElement {
+    let name = format!("note-{}-{}", at.0, at.1);
+    let group = SharedString::from(name.clone());
+    your_words(note.text.clone(), &note.files, (at.0, shown_index), scope)
+        .id(group.clone())
+        .debug_selector(|| name)
+        .group(group.clone())
+        .pt(px(10.))
+        .child(agent::copy_note(at, note.text.clone(), group, scope))
+        .into_any_element()
+}
+
+pub(crate) fn heard(talk: &Talk, at: (usize, usize), scope: &Scope) -> impl IntoElement {
+    let from = div()
+        .flex()
+        .items_center()
+        .gap(px(7.))
+        .text_size(px(scaled(13.)))
+        .text_color(theme::text_muted())
+        .child(talk.agent.logo(13.))
+        .child(sender(talk.name.clone()))
+        .when(talk.kind == TalkKind::Advised(AdviceWeight::Stop), |from| {
+            from.child(
+                div()
+                    .debug_selector(|| "stopped-the-agent".to_owned())
+                    .text_color(theme::coral())
+                    .child("stopped the agent"),
+            )
+        });
+    div()
+        .when(matches!(talk.kind, TalkKind::Advised(_)), |bubble| {
+            bubble.debug_selector(|| "advisor-bubble".to_owned())
+        })
+        .py(px(8.))
+        .flex()
+        .flex_col()
+        .items_end()
+        .gap(px(6.))
+        .child(from)
+        .child(your_words(talk.text.clone(), &[], at, scope))
+}
+
+fn sender(name: SharedString) -> Div {
+    let selector = format!("sent-by-{name}");
+    div().debug_selector(|| selector).child(name)
+}
+
+fn your_words(
+    text: SharedString,
+    files: &[SharedString],
+    at: (usize, usize),
+    scope: &Scope,
+) -> Div {
+    let sent: Vec<AnyElement> = files
+        .iter()
+        .enumerate()
+        .filter(|(_, file)| !skills::is_skill(file))
+        .map(|(index, file)| {
+            if !picture::is_picture(file) {
+                return sent_file(file);
+            }
+            let act = scope.act.clone();
+            let pictures = Pictures::opened_at(index, files);
+            sent_picture(file, (at, index), move |window, cx| {
+                act(at.0, Act::SeePictures(pictures.clone()), window, cx);
+            })
+        })
+        .collect();
+    let words = (!text.trim().is_empty()).then(|| {
+        frosted(
+            BUBBLE_RADIUS,
+            div()
+                .debug_selector(move || format!("words-{}-{}", at.0, at.1))
+                .max_w(px(BUBBLE_WIDTH))
+                .px(px(14.))
+                .py(px(10.))
+                .rounded(px(BUBBLE_RADIUS))
+                .border_1()
+                .border_color(theme::ink(0.1))
+                .bg(theme::glass())
+                .text_size(px(scaled(BUBBLE_TEXT)))
+                .line_height(px(scaled(21.)))
+                .child(theme::on_card(|| {
+                    markdown::as_typed(text, scaled(BUBBLE_TEXT), at, scope)
+                })),
+        )
+    });
+    div()
+        .flex()
+        .flex_col()
+        .items_end()
+        .gap(px(6.))
+        .when(!sent.is_empty(), |bubble| {
+            bubble.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .justify_end()
+                    .gap(px(6.))
+                    .children(sent),
+            )
+        })
+        .children(words)
+}
+
+fn sent_picture(
+    file: &SharedString,
+    ((entry, part), index): ((usize, usize), usize),
+    see: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    div()
+        .id(SharedString::from(format!("sent-{entry}-{part}-{index}")))
+        .debug_selector(move || format!("sent-picture-{index}"))
+        .tab_index(0)
+        .rounded(px(12.))
+        .cursor_pointer()
+        .on_click(move |_, window, cx| see(window, cx))
+        .child(
+            picture::preview(file)
+                .w(px(SENT_PICTURE.0))
+                .h(px(SENT_PICTURE.1))
+                .rounded(px(12.))
+                .border_1()
+                .border_color(theme::ink(0.1)),
+        )
+        .into_any_element()
+}
+
+fn sent_file(name: &SharedString) -> AnyElement {
+    div()
+        .h(px(26.))
+        .px(px(8.))
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .rounded(px(8.))
+        .bg(theme::on_glass())
+        .text_size(px(12.))
+        .text_color(theme::text_soft())
+        .child(attached::icon(&attached::label(name)).render(13.))
+        .child(attached::label(name))
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_short_first_line_is_the_title() {
+        assert_eq!(
+            title_from("Fix the sidebar\nand the tray"),
+            "Fix the sidebar"
+        );
+    }
+
+    #[test]
+    fn a_title_never_shows_backticks() {
+        let title = title_from("Fix `main.rs` and `lib.rs`");
+        assert_eq!(
+            Thread::new(0, title, crate::provider::Model::default())
+                .title
+                .as_ref(),
+            "Fix main.rs and lib.rs"
+        );
+    }
+
+    #[test]
+    fn a_long_first_line_is_cut_at_a_word() {
+        let title =
+            title_from("Refactor the sidebar into its own crate and move the usage panel too");
+        assert_eq!(title, "Refactor the sidebar into its own crate…");
+        assert!(title.chars().count() <= TITLE_LENGTH + 1);
+    }
+}

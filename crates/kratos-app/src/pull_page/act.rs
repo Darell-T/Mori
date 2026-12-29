@@ -1,20 +1,22 @@
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Anchor, Context, Div, Focusable as _, InteractiveElement as _, IntoElement, ParentElement,
-    SharedString, Stateful, StatefulInteractiveElement, Styled, Task, Window, div, point, px,
+    Anchor, AppContext as _, Context, Div, Focusable as _, InteractiveElement as _, IntoElement,
+    ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled, Task, Window, div,
+    point, px,
 };
-use gpui_base::Textarea;
 
 use std::rc::Rc;
 
 use super::{Prompt, PullPage};
 use crate::{
     assets::Icon,
+    cli::CommandError,
     composer::{self, SendButton},
     frost::{floating_shadow, frosted},
     menu,
     pulls::{self, MergeMethod, Reply, State},
     pulls_page::button,
+    text_box::TextBox,
     theme,
     ui::WindowAction,
 };
@@ -40,14 +42,14 @@ impl PullPage {
         if matches!(self.sending, Sending::Busy { .. }) {
             return;
         }
-        let body = self.reply.read(cx).value().to_string();
+        let submitted = self.reply.read(cx).value();
+        let body = submitted.to_string();
         self.prompt = Prompt::None;
         let (folder, number) = (self.folder.clone(), self.pull.number);
         let request = send.clone();
         let task = cx.spawn_in(window, async move |page, cx| {
             let sent = cx
-                .background_executor()
-                .spawn(async move {
+                .background_spawn(async move {
                     match request {
                         Send::Reply(reply) => pulls::reply(&folder, number, reply, &body),
                         Send::Merge(method) => pulls::merge(&folder, number, method),
@@ -56,24 +58,34 @@ impl PullPage {
                 })
                 .await;
             page.update_in(cx, |page, window, cx| {
-                match sent {
-                    Ok(()) => {
-                        page.sending = Sending::Idle;
-                        if let Send::Reply(_) = send {
-                            page.reply
-                                .update(cx, |reply, cx| reply.set_value("", window, cx));
-                        }
-                        page.load(cx);
-                    }
-                    Err(error) => {
-                        page.sending = Sending::Failed(send, pulls::explain(&error).into())
-                    }
-                }
-                cx.notify();
+                page.finish_sending(send, &submitted, sent, window, cx);
             })
             .ok();
         });
         self.sending = Sending::Busy { _task: task };
+        cx.notify();
+    }
+
+    pub(super) fn finish_sending(
+        &mut self,
+        send: Send,
+        submitted: &str,
+        sent: Result<(), CommandError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match sent {
+            Ok(()) => {
+                self.sending = Sending::Idle;
+                let is_unchanged = self.reply.read(cx).value() == submitted;
+                if matches!(send, Send::Reply(_)) && is_unchanged {
+                    self.reply
+                        .update(cx, |reply, cx| reply.set_value("", window, cx));
+                }
+                self.load(cx);
+            }
+            Err(error) => self.sending = Sending::Failed(send, pulls::explain(&error).into()),
+        }
         cx.notify();
     }
 
@@ -196,7 +208,7 @@ impl PullPage {
                         .flex()
                         .items_center()
                         .child(composer::send_button(
-                            SEND,
+                            composer::SendLook::reply(SEND),
                             button,
                             comment.clone(),
                             comment,
@@ -208,7 +220,7 @@ impl PullPage {
     fn reply_field(&self, focused: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let field = div().id("reply-field");
         if focused || !self.reply.read(cx).value().is_empty() {
-            return field.child(Textarea::new(&self.reply));
+            return field.child(TextBox::new(&self.reply));
         }
         field
             .cursor_text()

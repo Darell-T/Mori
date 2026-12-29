@@ -72,6 +72,7 @@ pub struct Launch {
     pub mcp_config: McpConfig,
     pub built_in_tools: BuiltInTools,
     pub disallowed_tools: Vec<String>,
+    pub added_instructions: Option<String>,
     pub env_set: Vec<(OsString, OsString)>,
     pub control_timeout: Duration,
     pub close_timeout: Duration,
@@ -92,6 +93,7 @@ impl Launch {
             mcp_config: McpConfig::None,
             built_in_tools: BuiltInTools::All,
             disallowed_tools: Vec::new(),
+            added_instructions: None,
             env_set: Vec::new(),
             control_timeout: Duration::from_secs(30),
             close_timeout: Duration::from_secs(5),
@@ -142,6 +144,9 @@ pub(crate) fn command_args(launch: &Launch) -> Vec<OsString> {
     if !launch.disallowed_tools.is_empty() {
         args.push("--disallowedTools".into());
         args.push(launch.disallowed_tools.join(",").into());
+    }
+    if let Some(instructions) = &launch.added_instructions {
+        args.push(format!("--append-system-prompt={instructions}").into());
     }
     match &launch.mcp_config {
         McpConfig::None => {}
@@ -220,6 +225,22 @@ mod tests {
         args.windows(2)
             .find(|pair| pair[0] == flag)
             .map(|pair| pair[1].as_str())
+    }
+
+    #[test]
+    fn added_instructions_come_after_claudes_own() {
+        let mut launch = new_launch();
+        let added = |launch: &Launch| {
+            let args = text_args(launch);
+            args.into_iter()
+                .find(|arg| arg.starts_with("--append-system-prompt"))
+        };
+        assert_eq!(added(&launch), None);
+        launch.added_instructions = Some("Say hello.".to_owned());
+        assert_eq!(
+            added(&launch).as_deref(),
+            Some("--append-system-prompt=Say hello.")
+        );
     }
 
     #[test]

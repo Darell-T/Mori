@@ -13,10 +13,12 @@ use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
 use crate::clock::Clock;
+use crate::helper_threads::{HelperThreads, WorkGiver};
 use crate::hub::Hub;
 use crate::providers::{Agent, Continued, ProviderError, Providers};
 use crate::store_thread::StoreThread;
 use crate::usage::{LimitStop, UsageTracker};
+use crate::worktrees::Worktrees;
 
 const AUTOMATIC_WINDOW_MINUTES: i64 = 300;
 const RECHECK_AFTER: Duration = Duration::from_secs(5 * 60);
@@ -38,6 +40,7 @@ fn provider_display_name(provider: Provider) -> &'static str {
     match provider {
         Provider::Codex => "Codex",
         Provider::Claude => "Claude",
+        Provider::Antigravity => "Antigravity",
     }
 }
 
@@ -146,7 +149,7 @@ fn spent_window(bucket: &UsageBucket) -> Option<UsageWindow> {
     }
 }
 
-pub(crate) fn may_continue(waits_on: &UsageWait, account: Option<&AccountUsage>) -> Readiness {
+fn may_continue(waits_on: &UsageWait, account: Option<&AccountUsage>) -> Readiness {
     let Some(account) = account else {
         return Readiness::Unanswered;
     };
@@ -169,7 +172,7 @@ pub(crate) fn may_continue(waits_on: &UsageWait, account: Option<&AccountUsage>)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Readiness {
+enum Readiness {
     Ready,
     StillSpent,
     Unanswered,
@@ -231,6 +234,7 @@ struct Scheduler {
     store: StoreThread,
     usage: UsageTracker,
     providers: Providers,
+    worktrees: Arc<Worktrees>,
     clock: Arc<dyn Clock>,
     pending: HashMap<ContinuationId, PendingWake>,
 }
@@ -245,6 +249,7 @@ pub async fn start(
     store: StoreThread,
     usage: UsageTracker,
     providers: Providers,
+    worktrees: Arc<Worktrees>,
     mut stops: mpsc::UnboundedReceiver<LimitStop>,
 ) -> Result<SchedulerHandle, StoreError> {
     let mut scheduler = Scheduler {
@@ -253,6 +258,7 @@ pub async fn start(
         clock: usage.clock(),
         usage,
         providers,
+        worktrees,
         pending: HashMap::new(),
     };
     for (_, continuation) in store.call(|store| store.open_continuations()).await? {
@@ -288,7 +294,7 @@ pub async fn start(
 
 async fn collect_unplanned_stops(store: &StoreThread) -> Result<Vec<LimitStop>, StoreError> {
     let mut unplanned = Vec::new();
-    for provider in [Provider::Codex, Provider::Claude] {
+    for provider in Provider::ALL {
         let stops = store
             .call(move |store| store.unplanned_usage_stops(provider))
             .await?;
@@ -512,6 +518,13 @@ impl Scheduler {
         thread_id: &ThreadId,
         continuation: &Continuation,
     ) -> Result<(), StoreError> {
+        let helpers = HelperThreads {
+            hub: self.hub.clone(),
+            store: self.store.clone(),
+            providers: self.providers.clone(),
+            worktrees: self.worktrees.clone(),
+        };
+        let before = helpers.last_seq(thread_id).await?;
         let sent = match self.agent(continuation.waits_on.provider) {
             Ok(agent) => {
                 agent
@@ -521,7 +534,12 @@ impl Scheduler {
             Err(error) => Err(error),
         };
         match sent {
-            Ok(Continued::Queued | Continued::NotOpen) => Ok(()),
+            Ok(Continued::Queued) => {
+                helpers
+                    .follow_if_helper_works(thread_id, before, WorkGiver::User)
+                    .await
+            }
+            Ok(Continued::NotOpen) => Ok(()),
             Ok(Continued::NeedsUser(why)) => self.hand_to_user(thread_id, continuation, &why).await,
             Ok(Continued::NotYet(why)) => {
                 self.check_again_later(thread_id, continuation, &why);
@@ -699,10 +717,7 @@ mod tests {
 
         assert_eq!(continuation_reset(None, false, pause.clone()), pause);
         assert_eq!(continuation_reset(None, true, pause.clone()), None);
-        assert_eq!(
-            continuation_reset(planned.clone(), true, pause.clone()),
-            planned
-        );
+        assert_eq!(continuation_reset(planned.clone(), true, pause), planned);
         assert_eq!(continuation_reset(None, false, None), None);
     }
 

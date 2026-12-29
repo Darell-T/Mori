@@ -1,20 +1,103 @@
 use std::{
     cell::Cell,
+    mem::take,
     rc::Rc,
     sync::OnceLock,
     time::{Duration, Instant},
 };
 
 use gpui::{
-    Animation, AnimationElement, AnimationExt as _, DispatchPhase, Div, ElementId, HitboxBehavior,
-    IntoElement, ParentElement, ScrollHandle, ScrollWheelEvent, Styled, Window, canvas, div,
-    ease_in_out, ease_out_quint, point, px,
+    Animation, AnimationElement, AnimationExt as _, App, DispatchPhase, Div, ElementId, EntityId,
+    Global, HitboxBehavior, IntoElement, ParentElement, Pixels, ScrollHandle, ScrollWheelEvent,
+    Styled, Window, canvas, div, ease_in_out, ease_out_quint, point, px,
 };
 
 pub(crate) fn frame(window: &mut Window) -> f32 {
-    static START: OnceLock<Instant> = OnceLock::new();
     window.request_animation_frame();
-    START.get_or_init(Instant::now).elapsed().as_secs_f32()
+    now()
+}
+
+pub(crate) const EACH_BEAT: Duration = Duration::from_millis(33);
+
+#[derive(Default)]
+struct Beat {
+    waiting: Vec<EntityId>,
+}
+
+impl Global for Beat {}
+
+pub(crate) fn beat(window: &Window, cx: &mut App) -> f32 {
+    if cx.reduce_motion() {
+        return 0.;
+    }
+    let view = window.current_view();
+    let waiting = &mut cx.default_global::<Beat>().waiting;
+    let is_first = waiting.is_empty();
+    if !waiting.contains(&view) {
+        waiting.push(view);
+    }
+    if is_first {
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(EACH_BEAT).await;
+            cx.update(|cx| {
+                for view in take(&mut cx.default_global::<Beat>().waiting) {
+                    cx.notify(view);
+                }
+            });
+        })
+        .detach();
+    }
+    now()
+}
+
+#[cfg(test)]
+pub(crate) fn is_beating(cx: &mut App) -> bool {
+    !cx.default_global::<Beat>().waiting.is_empty()
+}
+
+#[cfg(not(test))]
+pub(crate) fn instant() -> Instant {
+    Instant::now()
+}
+
+#[cfg(test)]
+thread_local! {
+    static OFFSET: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+    static MOVING: Cell<bool> = const { Cell::new(false) };
+}
+
+#[cfg(not(test))]
+pub(crate) fn mark_moving() {}
+
+#[cfg(test)]
+pub(crate) fn mark_moving() {
+    MOVING.with(|moving| moving.set(true));
+}
+
+#[cfg(test)]
+pub(crate) fn clear_moving() {
+    MOVING.with(|moving| moving.set(false));
+}
+
+#[cfg(test)]
+pub(crate) fn was_moving() -> bool {
+    MOVING.with(Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn instant() -> Instant {
+    Instant::now() + OFFSET.with(Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn advance(delta: Duration) {
+    OFFSET.with(|offset| offset.set(offset.get() + delta));
+}
+
+pub(crate) fn now() -> f32 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    let start = *START.get_or_init(Instant::now);
+    instant().saturating_duration_since(start).as_secs_f32()
 }
 
 const PANEL_DURATION: Duration = Duration::from_millis(200);
@@ -27,9 +110,20 @@ pub(crate) fn appear(duration: Duration) -> Animation {
     Animation::new(duration).with_easing(ease_out_quint())
 }
 
+pub(crate) const FADE_OUT: Duration = Duration::from_millis(190);
+
+pub(crate) fn fade_out<E: IntoElement + Styled + 'static>(
+    element: E,
+    id: impl Into<ElementId>,
+) -> AnimationElement<E> {
+    element.with_animation(id, appear(FADE_OUT), |element, gone| {
+        element.opacity(1. - gone)
+    })
+}
+
 const RISE_DURATION: Duration = Duration::from_millis(240);
 const RISE_STAGGER: Duration = Duration::from_millis(28);
-const RISE_OFFSET_Y: f32 = 6.;
+pub(crate) const RISE_OFFSET_Y: f32 = 6.;
 const RISE_MAX_ORDER: u32 = 8;
 
 pub(crate) fn rise_in<E: IntoElement + Styled + 'static>(
@@ -41,7 +135,11 @@ pub(crate) fn rise_in<E: IntoElement + Styled + 'static>(
     let total = RISE_DURATION + delay;
     let lead = delay.as_secs_f32() / total.as_secs_f32();
     element.with_animation(id, Animation::new(total), move |element, elapsed| {
-        let shown = ease_out_quint()(((elapsed - lead) / (1. - lead)).clamp(0., 1.));
+        let shown = if cfg!(test) {
+            1.
+        } else {
+            ease_out_quint()(((elapsed - lead) / (1. - lead)).clamp(0., 1.))
+        };
         element.opacity(shown).top(px(RISE_OFFSET_Y * (1. - shown)))
     })
 }
@@ -54,7 +152,7 @@ pub(crate) struct Presence {
 
 impl Presence {
     pub(crate) fn new(visible: bool) -> Self {
-        let now = Instant::now();
+        let now = instant();
         Self {
             visible,
             started_at: now.checked_sub(PANEL_DURATION).unwrap_or(now),
@@ -69,7 +167,7 @@ impl Presence {
         if visible == self.visible {
             return;
         }
-        let now = Instant::now();
+        let now = instant();
         let elapsed_ratio = self.elapsed_ratio(now);
         self.visible = visible;
         let offset = PANEL_DURATION.mul_f32(1. - elapsed_ratio);
@@ -81,8 +179,9 @@ impl Presence {
     }
 
     pub(crate) fn progress(self, window: &mut Window) -> f32 {
-        let ratio = self.elapsed_ratio(Instant::now());
+        let ratio = self.elapsed_ratio(instant());
         if ratio < 1. {
+            mark_moving();
             window.request_animation_frame();
         }
         let eased = ease_in_out(ratio);
@@ -91,12 +190,23 @@ impl Presence {
 }
 
 const SCROLL_DECAY_RATE: f32 = 18.;
+const READING_LINE: f32 = 0.35;
+const ITEM_MARGIN: f32 = 20.;
 
 #[derive(Clone)]
 pub(crate) struct Glide {
     pub(crate) handle: ScrollHandle,
     target_y: Rc<Cell<Option<f32>>>,
     last_frame: Rc<Cell<Option<Instant>>>,
+    resting: Rc<Cell<Resting>>,
+    viewport_height: Rc<Cell<Pixels>>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Resting {
+    #[default]
+    AtEnd,
+    Elsewhere,
 }
 
 impl Glide {
@@ -105,17 +215,49 @@ impl Glide {
             handle: ScrollHandle::new(),
             target_y: Rc::default(),
             last_frame: Rc::default(),
+            resting: Rc::default(),
+            viewport_height: Rc::default(),
         }
     }
 
     pub(crate) fn scroll_to_bottom(&self) {
         self.target_y.set(None);
+        self.resting.set(Resting::AtEnd);
         self.handle.scroll_to_bottom();
+    }
+
+    pub(crate) fn is_at_end(&self) -> bool {
+        self.resting.get() == Resting::AtEnd
+    }
+
+    pub(crate) fn glide_to_end(&self) {
+        self.set_target_y(f32::NEG_INFINITY);
     }
 
     pub(crate) fn jump_to(&self, y: f32) {
         self.target_y.set(None);
+        self.resting.set(Resting::Elsewhere);
         self.handle.set_offset(point(px(0.), px(-y)));
+    }
+
+    pub(crate) fn is_resting_at_end(&self) -> bool {
+        self.is_at_end() && self.target_y.get().is_none()
+    }
+
+    pub(crate) fn reading_line(&self) -> f32 {
+        let into_view = self.handle.bounds().size.height * READING_LINE;
+        f32::from(into_view - self.handle.offset().y)
+    }
+
+    pub(crate) fn glide_to(&self, top: f32) {
+        self.set_target_y(ITEM_MARGIN - top);
+    }
+
+    pub(crate) fn content_above_grew(&self, by: f32) {
+        let offset = self.handle.offset();
+        self.handle.set_offset(point(offset.x, offset.y - px(by)));
+        self.target_y
+            .set(self.target_y.get().map(|target_y| target_y - by));
     }
 
     pub(crate) fn over(&self, list: impl IntoElement) -> Div {
@@ -125,11 +267,11 @@ impl Glide {
             .min_h_0()
             .flex()
             .flex_col()
-            .child(list)
             .child(self.wheel())
+            .child(list)
     }
 
-    fn scroll_by(&self, delta_y: f32) {
+    pub(crate) fn scroll_by(&self, delta_y: f32) {
         let current = self
             .target_y
             .get()
@@ -138,9 +280,14 @@ impl Glide {
     }
 
     fn set_target_y(&self, target_y: f32) {
-        let min_offset = -f32::from(self.handle.max_offset().y);
-        self.target_y
-            .set(Some(target_y.clamp(min_offset.min(0.), 0.)));
+        let end = (-f32::from(self.handle.max_offset().y)).min(0.);
+        let target_y = target_y.clamp(end, 0.);
+        self.resting.set(if target_y == end {
+            Resting::AtEnd
+        } else {
+            Resting::Elsewhere
+        });
+        self.target_y.set(Some(target_y));
     }
 
     pub(crate) fn reveal(&self, top: f32, bottom: f32) {
@@ -154,11 +301,19 @@ impl Glide {
         }
     }
 
+    fn keep_end_in_view(&self, viewport_height: Pixels) {
+        let resized = self.viewport_height.replace(viewport_height) != viewport_height;
+        let is_drawn_at_end = -self.handle.offset().y >= self.handle.max_offset().y - px(1.);
+        if resized && self.is_at_end() && is_drawn_at_end {
+            self.scroll_to_bottom();
+        }
+    }
+
     fn step(&self, window: &mut Window) {
         let Some(target_y) = self.target_y.get() else {
             return;
         };
-        let now = Instant::now();
+        let now = instant();
         let dt_secs = self.last_frame.get().map_or(1. / 60., |last| {
             now.duration_since(last).as_secs_f32().min(0.05)
         });
@@ -169,6 +324,7 @@ impl Glide {
             self.last_frame.set(None);
         } else {
             self.last_frame.set(Some(now));
+            mark_moving();
             window.request_animation_frame();
         }
         self.handle.set_offset(point(offset.x, px(next_y)));
@@ -176,8 +332,12 @@ impl Glide {
 
     pub(crate) fn wheel(&self) -> impl IntoElement + use<> {
         let glide = self.clone();
+        let resized = self.clone();
         canvas(
-            |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+            move |bounds, window, _| {
+                resized.keep_end_in_view(bounds.size.height);
+                window.insert_hitbox(bounds, HitboxBehavior::Normal)
+            },
             move |_, hitbox, window, _| {
                 glide.step(window);
                 let line_height = window.line_height();
@@ -249,13 +409,13 @@ mod tests {
     #[test]
     fn presence_settles_and_reverses_without_jumping() {
         let mut presence = Presence::new(true);
-        assert_eq!(presence.elapsed_ratio(Instant::now()), 1.);
-        let now = Instant::now();
+        assert_eq!(presence.elapsed_ratio(instant()), 1.);
+        let now = instant();
         presence.started_at = now - PANEL_DURATION.mul_f32(0.3);
         presence.visible = true;
         let before = ease_in_out(presence.elapsed_ratio(now));
         presence.set_visible(false);
-        let after = 1. - ease_in_out(presence.elapsed_ratio(Instant::now()));
+        let after = 1. - ease_in_out(presence.elapsed_ratio(instant()));
         assert!((before - after).abs() < 0.05, "{before} then {after}");
         presence.set_visible(false);
         assert!(!presence.visible);

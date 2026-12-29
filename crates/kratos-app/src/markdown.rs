@@ -2,30 +2,48 @@ use std::ops::Range;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, Div, FontStyle, FontWeight, Hsla, InteractiveElement, InteractiveText, IntoElement,
-    ParentElement, Rgba, SharedString, StatefulInteractiveElement, StrikethroughStyle, Styled,
-    StyledText, TextRun, UnderlineStyle, div, font, px,
+    AnyElement, ClickEvent, CursorStyle, Div, FontStyle, FontWeight, HitboxBehavior, Hsla,
+    InteractiveElement, InteractiveText, IntoElement, ParentElement, Pixels, Point, SharedString,
+    StatefulInteractiveElement, StrikethroughStyle, Styled, StyledText, TextLayout, TextRun,
+    UnderlineStyle, canvas, div, font, point, px, size,
 };
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
 use crate::{
     agent::{Act, OnAct},
+    approval_box::ThreadRules,
     assets::Icon,
     code::{self, CodeStyle},
+    file_icon::FileIcon,
+    file_link::{FileLink, ProjectFileLinks},
+    language::{Carry, Language},
+    selection::{TextId, TextSelection},
     theme,
+    ui::hint,
 };
+
+mod links;
+mod passages;
+mod typed;
+use links::with_file_links;
+pub(crate) use passages::{Passage, replied, typed_words};
 
 pub(crate) const TEXT_SIZE: f32 = 14.5;
 const LINE_HEIGHT: f32 = 23.;
 const TABLE_COLUMN: f32 = 120.;
+const ICON_TO_TEXT: f32 = 0.9;
+const ICON_GAP_TO_TEXT: f32 = 0.25;
+const DRAG_DISTANCE: f64 = 4.;
 
 pub(crate) struct Scope<'a> {
     pub(crate) style: &'a CodeStyle,
     pub(crate) act: &'a OnAct,
     pub(crate) copied: Option<&'a SharedString>,
-    pub(crate) agent_color: Rgba,
     pub(crate) code: InlineCode,
     pub(crate) text_size: f32,
+    pub(crate) files: &'a ProjectFileLinks,
+    pub(crate) thread: ThreadRules<'a>,
+    pub(crate) selection: Option<&'a TextSelection>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,7 +69,17 @@ enum Block {
     Rule,
 }
 
-#[derive(Debug, Default, PartialEq)]
+impl Block {
+    fn has_code(&self) -> bool {
+        match self {
+            Self::Code { .. } => true,
+            Self::Paragraph(inline) => !inline.marks.is_empty(),
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 struct Inline {
     text: String,
     marks: Vec<(Range<usize>, Mark)>,
@@ -64,6 +92,8 @@ enum Mark {
     Strike,
     Code,
     Link(String),
+    File(FileLink),
+    FileIconSpace,
 }
 
 impl Mark {
@@ -227,9 +257,63 @@ fn inline(events: &mut Events, until: Option<TagEnd>) -> Inline {
     inline
 }
 
+pub(crate) fn without_backticks(text: &str) -> SharedString {
+    text.replace('`', "").into()
+}
+
 pub(crate) fn render(text: &str, at: (usize, usize), scope: &Scope) -> Div {
     let mut counter = 0;
     column(&parse(text), at, &mut counter, scope)
+}
+
+pub(crate) fn as_typed(
+    text: SharedString,
+    text_size: f32,
+    at: (usize, usize),
+    scope: &Scope,
+) -> AnyElement {
+    let blocks = typed::blocks(&text);
+    let id_of = |block| TextId {
+        entry: at.0,
+        part: at.1,
+        block,
+        line: 0,
+    };
+    if !blocks.iter().any(Block::has_code) {
+        return selectable(text, id_of(0), scope).into_any_element();
+    }
+    let shown = blocks.iter().enumerate().map(|(index, block)| {
+        let id = format!("typed-{}-{}-{index}", at.0, at.1);
+        let place = (id_of(index + 1), id);
+        match block {
+            Block::Paragraph(inline) => {
+                paragraph(inline, place, text_size, FontWeight::NORMAL, scope)
+            }
+            Block::Code { language, text } => {
+                theme::on_card(|| code(language, text, place, scope).into_any_element())
+            }
+            _ => div().into_any_element(),
+        }
+    });
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        .children(shown)
+        .into_any_element()
+}
+
+pub(crate) fn selectable(text: SharedString, id: TextId, scope: &Scope) -> Div {
+    let styled = StyledText::new(text.clone());
+    let layout = styled.layout().clone();
+    div()
+        .relative()
+        .children(
+            scope
+                .selection
+                .map(|selection| selection.behind(id, text, layout)),
+        )
+        .child(styled)
 }
 
 fn column(blocks: &[Block], at: (usize, usize), counter: &mut usize, scope: &Scope) -> Div {
@@ -248,10 +332,20 @@ fn block_element(
 ) -> AnyElement {
     *counter += 1;
     let id = format!("md-{}-{}-{}", at.0, at.1, counter);
+    let text_id = TextId {
+        entry: at.0,
+        part: at.1,
+        block: *counter,
+        line: 0,
+    };
     match block {
-        Block::Paragraph(inline) => {
-            paragraph(inline, id, scope.text_size, FontWeight::NORMAL, scope.code)
-        }
+        Block::Paragraph(inline) => paragraph(
+            inline,
+            (text_id, id),
+            scope.text_size,
+            FontWeight::NORMAL,
+            scope,
+        ),
         Block::Heading(level, inline) => {
             let bump = [(HeadingLevel::H1, 3.5), (HeadingLevel::H2, 2.)]
                 .into_iter()
@@ -261,14 +355,16 @@ fn block_element(
                 .pt(px(4.))
                 .child(paragraph(
                     inline,
-                    id,
+                    (text_id, id),
                     scope.text_size + bump,
                     FontWeight::SEMIBOLD,
-                    scope.code,
+                    scope,
                 ))
                 .into_any_element()
         }
-        Block::Code { language, text } => code(language, text, id.into(), scope).into_any_element(),
+        Block::Code { language, text } => {
+            theme::on_card(|| code(language, text, (text_id, id), scope).into_any_element())
+        }
         Block::List { start, items } => list_element(*start, items, at, counter, scope),
         Block::Quote(inner) => div()
             .pl(px(12.))
@@ -277,7 +373,7 @@ fn block_element(
             .text_color(theme::text_soft())
             .child(column(inner, at, counter, scope))
             .into_any_element(),
-        Block::Table(rows) => table_element(rows, &id, scope),
+        Block::Table(rows) => table_element(rows, (text_id, &id), scope),
         Block::Rule => div()
             .h(px(1.))
             .my(px(4.))
@@ -327,8 +423,9 @@ fn list_element(
         .into_any_element()
 }
 
-fn table_element(rows: &[Vec<Inline>], id: &str, scope: &Scope) -> AnyElement {
+fn table_element(rows: &[Vec<Inline>], (text_id, id): (TextId, &str), scope: &Scope) -> AnyElement {
     let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let mut cells = 0..;
     div()
         .id(SharedString::from(format!("{id}-table")))
         .overflow_x_scroll()
@@ -356,14 +453,20 @@ fn table_element(rows: &[Vec<Inline>], id: &str, scope: &Scope) -> AnyElement {
                                 .py(px(7.))
                                 .child(paragraph(
                                     cell,
-                                    format!("{id}-{at}-{column}"),
+                                    (
+                                        TextId {
+                                            line: cells.next().unwrap_or(usize::MAX),
+                                            ..text_id
+                                        },
+                                        format!("{id}-{at}-{column}"),
+                                    ),
                                     scope.text_size - 1.,
                                     if head {
                                         FontWeight::MEDIUM
                                     } else {
                                         FontWeight::NORMAL
                                     },
-                                    scope.code,
+                                    scope,
                                 ))
                         }))
                 })),
@@ -373,35 +476,162 @@ fn table_element(rows: &[Vec<Inline>], id: &str, scope: &Scope) -> AnyElement {
 
 fn paragraph(
     inline: &Inline,
-    id: String,
-    size: f32,
+    (text_id, id): (TextId, String),
+    text_size: f32,
     weight: FontWeight,
-    code: InlineCode,
+    scope: &Scope,
 ) -> AnyElement {
+    let inline = with_file_links(inline, scope.files);
     let base = font(theme::UI_FONT);
-    let runs = runs(inline, &base, weight, code);
-    let links: Vec<(Range<usize>, String)> = inline
+    let styled =
+        StyledText::new(inline.text.clone()).with_runs(runs(&inline, &base, weight, scope.code));
+    let line_height = text_size * LINE_HEIGHT / TEXT_SIZE;
+    let text = div()
+        .relative()
+        .text_size(px(text_size))
+        .line_height(px(line_height))
+        .text_color(theme::text())
+        .children(scope.selection.map(|selection| {
+            selection.behind(text_id, inline.text.clone().into(), styled.layout().clone())
+        }));
+    let links: Vec<(Range<usize>, Target)> = inline
         .marks
         .iter()
-        .filter_map(|(range, mark)| match mark {
-            Mark::Link(url) => Some((range.clone(), url.clone())),
-            _ => None,
-        })
+        .filter_map(|(range, mark)| Some((range.clone(), Target::of(mark)?)))
         .collect();
-    let styled = StyledText::new(inline.text.clone()).with_runs(runs);
-    let text = div()
-        .text_size(px(size))
-        .line_height(px(size * LINE_HEIGHT / TEXT_SIZE))
-        .text_color(theme::text());
     if links.is_empty() {
         return text.child(styled).into_any_element();
     }
-    let (ranges, urls): (Vec<_>, Vec<_>) = links.into_iter().unzip();
-    text.child(
-        InteractiveText::new(SharedString::from(id), styled)
-            .on_click(ranges, move |index, _, cx| cx.open_url(&urls[index])),
+    let layout = styled.layout().clone();
+    let icons = file_icons(&links, layout.clone(), text_size, line_height);
+    let hand = hand_over_links(&links, layout.clone());
+    let explained = links.clone();
+    let act = scope.act.clone();
+    let id = SharedString::from(id);
+    text.id(id.clone())
+        .debug_selector(|| "links".to_owned())
+        .on_click(move |event, window, cx| {
+            let ClickEvent::Mouse(mouse) = event else {
+                return;
+            };
+            if is_drag(mouse.down.position, mouse.up.position) {
+                return;
+            }
+            let pressed = link_at(&links, &layout, mouse.down.position);
+            let released = link_at(&links, &layout, mouse.up.position);
+            match released.filter(|_| released.map(|(at, _)| at) == pressed.map(|(at, _)| at)) {
+                Some((_, Target::Web(url))) => cx.open_url(url),
+                Some((_, Target::File(link))) => act(0, Act::OpenLink(link.clone()), window, cx),
+                None => {}
+            }
+        })
+        .child(
+            InteractiveText::new(id, styled).tooltip(move |index, window, cx| {
+                let (_, target) = explained.iter().find(|(range, _)| range.contains(&index))?;
+                Some(hint(target.explained())(window, cx))
+            }),
+        )
+        .child(hand)
+        .child(icons)
+        .into_any_element()
+}
+
+fn is_drag(from: Point<Pixels>, to: Point<Pixels>) -> bool {
+    (to - from).magnitude() > DRAG_DISTANCE
+}
+
+fn link_at<'a>(
+    links: &'a [(Range<usize>, Target)],
+    layout: &TextLayout,
+    position: Point<Pixels>,
+) -> Option<(usize, &'a Target)> {
+    let index = layout.index_for_position(position).ok()?;
+    links
+        .iter()
+        .find(|(range, _)| range.contains(&index))
+        .map(|(range, target)| (range.start, target))
+}
+
+fn hand_over_links(
+    links: &[(Range<usize>, Target)],
+    layout: TextLayout,
+) -> impl IntoElement + use<> {
+    let links = links.to_vec();
+    canvas(
+        |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+        move |_, hitbox, window, _| {
+            if link_at(&links, &layout, window.mouse_position()).is_some() {
+                window.set_cursor_style(CursorStyle::PointingHand, &hitbox);
+            }
+        },
     )
-    .into_any_element()
+    .absolute()
+    .size_full()
+}
+
+#[derive(Clone)]
+enum Target {
+    Web(String),
+    File(FileLink),
+}
+
+impl Target {
+    fn of(mark: &Mark) -> Option<Self> {
+        match mark {
+            Mark::Link(url) => Some(Self::Web(url.clone())),
+            Mark::File(link) => Some(Self::File(link.clone())),
+            _ => None,
+        }
+    }
+
+    fn explained(&self) -> SharedString {
+        match self {
+            Self::Web(url) => url.clone().into(),
+            Self::File(FileLink {
+                path,
+                line: Some(line),
+            }) => format!("{path}, line {line}").into(),
+            Self::File(FileLink { path, line: None }) => path.clone(),
+        }
+    }
+}
+
+fn file_icons(
+    links: &[(Range<usize>, Target)],
+    layout: TextLayout,
+    text_size: f32,
+    line_height: f32,
+) -> impl IntoElement + use<> {
+    let icons: Vec<(usize, FileIcon)> = links
+        .iter()
+        .filter_map(|(range, target)| match target {
+            Target::File(link) => Some((range.start, FileIcon::file(&link.path))),
+            Target::Web(_) => None,
+        })
+        .collect();
+    let side = text_size * ICON_TO_TEXT;
+    let gap = text_size * ICON_GAP_TO_TEXT;
+    canvas(
+        move |_, window, cx| {
+            icons
+                .into_iter()
+                .filter_map(|(link_start, icon)| {
+                    let beside = layout.position_for_index(link_start)?;
+                    let corner = beside + point(px(-side - gap), px((line_height - side) / 2.));
+                    let mut icon = icon.render(side).into_any_element();
+                    icon.prepaint_as_root(corner, size(px(side), px(side)).into(), window, cx);
+                    Some(icon)
+                })
+                .collect::<Vec<_>>()
+        },
+        |_, icons, window, cx| {
+            for mut icon in icons {
+                icon.paint(window, cx);
+            }
+        },
+    )
+    .absolute()
+    .size_full()
 }
 
 fn runs(inline: &Inline, base: &gpui::Font, weight: FontWeight, code: InlineCode) -> Vec<TextRun> {
@@ -442,6 +672,16 @@ fn apply(run: &mut TextRun, mark: &Mark, code: InlineCode) {
                 run.color = theme::blend(theme::text(), theme::accent(), 0.25).into();
             }
         }
+        Mark::FileIconSpace => run.font = font(theme::MONO_FONT),
+        Mark::File(_) => {
+            run.font = font(theme::MONO_FONT);
+            run.background_color = None;
+            run.underline = Some(UnderlineStyle {
+                thickness: px(1.),
+                color: Some(Hsla::from(theme::ink(0.3))),
+                wavy: false,
+            });
+        }
         Mark::Link(_) => {
             run.underline = Some(UnderlineStyle {
                 thickness: px(1.),
@@ -452,31 +692,37 @@ fn apply(run: &mut TextRun, mark: &Mark, code: InlineCode) {
     }
 }
 
-fn is_rust(language: &str) -> bool {
-    matches!(language.to_ascii_lowercase().as_str(), "rust" | "rs")
-}
-
-fn code(language: &str, text: &str, id: SharedString, scope: &Scope) -> impl IntoElement {
-    let style = scope.style;
-    let colored = is_rust(language);
+fn code(
+    language: &str,
+    text: &str,
+    (text_id, id): (TextId, String),
+    scope: &Scope,
+) -> impl IntoElement {
+    let id = SharedString::from(id);
+    let style = scope.style.reading(Language::named(language));
+    let mut carry = Carry::Nothing;
     let copied = scope.copied == Some(&id);
     let act = scope.act.clone();
     let copy = Act::CopyText {
         key: id.clone(),
         text: text.to_owned().into(),
     };
-    let lines = text.lines().map(|line| {
+    let lines = text.lines().enumerate().map(|(number, line)| {
         let line = if line.is_empty() { " " } else { line };
+        let words = style.next_line(line, None, &mut carry);
+        let id = TextId {
+            line: number,
+            ..text_id
+        };
         div()
+            .relative()
             .h(px(style.line_height()))
             .whitespace_nowrap()
-            .map(|row| {
-                if colored {
-                    row.child(style.line(line, None))
-                } else {
-                    row.text_color(style.plain).child(line.to_owned())
-                }
-            })
+            .text_color(style.plain)
+            .children(scope.selection.map(|selection| {
+                selection.behind(id, line.to_owned().into(), words.layout().clone())
+            }))
+            .child(words)
     });
     div()
         .rounded(px(10.))
@@ -624,6 +870,8 @@ mod tests {
 
     #[test]
     fn only_rust_fences_use_the_rust_highlighter() {
+        let rust = Language::named("rust").expect("Rust");
+        let is_rust = |fence| Language::named(fence) == Some(rust);
         assert!(is_rust("rust"));
         assert!(is_rust("rs"));
         assert!(is_rust("Rust"));

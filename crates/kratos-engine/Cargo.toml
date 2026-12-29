@@ -13,14 +13,15 @@ chrono.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
 hmac.workspace = true
+kratos-acp-client.workspace = true
 kratos-api-client.workspace = true
 kratos-claude-client.workspace = true
 kratos-codex-client.workspace = true
 kratos-command-safety.workspace = true
-kratos-crews.workspace = true
 kratos-process.workspace = true
 kratos-protocol.workspace = true
 kratos-store.workspace = true
+kratos-test-runs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
@@ -28,7 +29,6 @@ sha2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "process", "time"] }
 tokio-stream = { workspace = true, features = ["sync"] }
-toml.workspace = true
 uuid = { workspace = true, features = ["v5"] }
 
 [target.'cfg(windows)'.dependencies]

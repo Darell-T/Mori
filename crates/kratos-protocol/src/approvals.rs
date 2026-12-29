@@ -14,6 +14,8 @@ string_id! {
 pub struct Approval {
     pub id: ApprovalId,
     pub turn_id: TurnId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<String>,
     pub request: ApprovalRequest,
     pub why: AskReason,
 }
@@ -146,6 +148,28 @@ pub struct Question {
     pub turn_id: TurnId,
     pub items: Vec<QuestionItem>,
     pub blocking: bool,
+    #[serde(default, skip_serializing_if = "AskedIn::is_request")]
+    pub asked_in: AskedIn,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum AskedIn {
+    #[default]
+    Request,
+    Reply {
+        item_id: String,
+    },
+}
+
+impl AskedIn {
+    pub fn is_request(&self) -> bool {
+        *self == Self::Request
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

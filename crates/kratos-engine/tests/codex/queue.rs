@@ -1,6 +1,7 @@
+use kratos_store::Enqueued;
 use std::time::Duration;
 
-use kratos_engine::providers::{ProviderError, Sent};
+use kratos_engine::providers::ProviderError;
 use kratos_protocol::{MessageStatus, PauseReason, ThreadEventBody, TurnId, TurnOutcome};
 use serde_json::json;
 
@@ -197,9 +198,9 @@ async fn sending_an_id_again_returns_the_first_message_and_queues_nothing() {
     let again = harness.send("a", "same text").await;
     let other = harness.send("b", "same text").await;
 
-    assert!(matches!(first, Sent::Queued(_)));
-    assert!(matches!(again, Sent::Existing(ref message) if message.id == message_id("a")));
-    assert!(matches!(other, Sent::Queued(_)));
+    assert!(matches!(first, Enqueued::Added(_)));
+    assert!(matches!(again, Enqueued::Existing(ref message) if message.id == message_id("a")));
+    assert!(matches!(other, Enqueued::Added(_)));
 }
 
 #[tokio::test]
@@ -213,7 +214,7 @@ async fn an_eleventh_waiting_message_is_refused_without_being_stored() {
 
     let full = harness.send("m10", "one too many").await;
 
-    assert_eq!(full, Sent::Full { pending: 10 });
+    assert_eq!(full, Enqueued::Full { pending: 10 });
 }
 
 #[tokio::test]

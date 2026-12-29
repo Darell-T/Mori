@@ -1,5 +1,5 @@
-use kratos_protocol::{Seq, ThreadEvent, ThreadId, Timestamp};
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use kratos_protocol::{Seq, ThreadEvent, ThreadEventBody, ThreadId, Timestamp, TurnId, WorkProof};
+use rusqlite::{Connection, OptionalExtension, Row, ToSql, params};
 
 use crate::columns::timestamp_column;
 use crate::{Store, StoreError};
@@ -11,17 +11,104 @@ impl Store {
             .ok_or_else(|| StoreError::UnknownThread(thread_id.clone()))
     }
 
+    pub fn last_context_tokens(&self, thread_id: &ThreadId) -> Result<Option<i64>, StoreError> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT seq, at, event FROM thread_events
+             WHERE thread_id = ?1
+               AND json_extract(event, '$.kind') IN
+                 ('turn.completed', 'context.compacted', 'thread.handedOff')
+             ORDER BY seq DESC",
+        )?;
+        let mut rows = statement.query([thread_id.as_str()])?;
+        while let Some(row) = rows.next()? {
+            match StoredEvent::from_row(row)?.parse(thread_id)?.event {
+                ThreadEventBody::TurnCompleted { context: None, .. } => {}
+                ThreadEventBody::TurnCompleted {
+                    context: Some(context),
+                    ..
+                } => return Ok(Some(context.total_tokens)),
+                _ => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn work_proof(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+    ) -> Result<Option<(Seq, WorkProof)>, StoreError> {
+        let latest = self.latest_event(
+            thread_id,
+            "json_extract(event, '$.kind') = 'work.proof'
+             AND json_extract(event, '$.proof.turnId') = ?2",
+            params![thread_id.as_str(), turn_id.as_str()],
+        )?;
+        Ok(latest.and_then(|event| match event.event {
+            ThreadEventBody::WorkProven { proof } => Some((event.seq, proof)),
+            _ => None,
+        }))
+    }
+
+    pub fn latest_completed_turn(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Result<Option<TurnId>, StoreError> {
+        let latest = self.latest_event(
+            thread_id,
+            "json_extract(event, '$.kind') = 'turn.completed'",
+            params![thread_id.as_str()],
+        )?;
+        Ok(latest.and_then(|event| match event.event {
+            ThreadEventBody::TurnCompleted { turn_id, .. } => Some(turn_id),
+            _ => None,
+        }))
+    }
+
+    pub(crate) fn latest_event(
+        &self,
+        thread_id: &ThreadId,
+        wanted: &str,
+        values: &[&dyn ToSql],
+    ) -> Result<Option<ThreadEvent>, StoreError> {
+        let mut statement = self.connection.prepare_cached(&format!(
+            "SELECT seq, at, event FROM thread_events
+             WHERE thread_id = ?1 AND {wanted}
+             ORDER BY seq DESC LIMIT 1"
+        ))?;
+        let stored = statement
+            .query_row(values, StoredEvent::from_row)
+            .optional()?;
+        stored.map(|stored| stored.parse(thread_id)).transpose()
+    }
+
+    pub fn user_wrote_after(&self, thread_id: &ThreadId, after: Seq) -> Result<bool, StoreError> {
+        let wrote = self.connection.query_row(
+            "SELECT EXISTS (
+               SELECT 1 FROM thread_events AS events
+               JOIN thread_messages AS messages
+                 ON messages.thread_id = events.thread_id
+                AND messages.id = json_extract(events.event, '$.messageId')
+               WHERE events.thread_id = ?1 AND events.seq > ?2
+                 AND json_extract(events.event, '$.kind') = 'message.queued'
+                 AND json_extract(messages.origin, '$.by') = 'user'
+                 AND messages.status <> 'cancelled')",
+            params![thread_id.as_str(), sql_seq(after)],
+            |row| row.get(0),
+        )?;
+        Ok(wrote)
+    }
+
     pub fn events_after(
         &self,
         thread_id: &ThreadId,
         after: Seq,
         max_bytes: usize,
     ) -> Result<Vec<ThreadEvent>, StoreError> {
-        let after = i64::try_from(after.get()).unwrap_or(i64::MAX);
         let mut statement = self.connection.prepare_cached(
             "SELECT seq, at, event FROM thread_events WHERE thread_id = ?1 AND seq > ?2 ORDER BY seq",
         )?;
-        let mut rows = statement.query(params![thread_id.as_str(), after])?;
+        let mut rows = statement.query(params![thread_id.as_str(), sql_seq(after)])?;
         let mut events = Vec::new();
         let mut page_bytes = 0usize;
         while let Some(row) = rows.next()? {
@@ -34,6 +121,10 @@ impl Store {
         }
         Ok(events)
     }
+}
+
+pub(crate) fn sql_seq(seq: Seq) -> i64 {
+    i64::try_from(seq.get()).unwrap_or(i64::MAX)
 }
 
 pub(crate) fn last_seq_of(

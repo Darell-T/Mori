@@ -2,26 +2,17 @@ use gpui::{
     AnyElement, Div, Entity, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, div, px,
 };
-use gpui_base::{Textarea, input::TextareaState};
+use gpui_base::input::TextareaState;
 use kratos_protocol::{RequiredText, SavedToolRule, SetToolRule, ToolKind, ToolRule};
 
 use crate::{
-    settings_page::{Change, OnChange, on_pick, option_button, section, segmented},
+    kept::Kept,
+    settings_page::{Change, OnChange, on_pick, option_button, row as row_of, section, segmented},
+    text_box::TextBox,
     theme, ui,
 };
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ToolRuleList {
-    Unavailable,
-    NotLoaded {
-        problem: SharedString,
-    },
-    Loaded(Vec<SavedToolRule>),
-    NotSaved {
-        saved: Vec<SavedToolRule>,
-        problem: SharedString,
-    },
-}
+pub(crate) type ToolRuleList = Kept<Vec<SavedToolRule>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ToolRuleChange {
@@ -38,34 +29,16 @@ struct ToolRow {
 }
 
 impl ToolRuleList {
-    pub(crate) fn fail(&mut self, problem: &str) {
-        let problem = SharedString::from(problem.to_owned());
-        *self = match self.saved() {
-            Some(saved) => Self::NotSaved {
-                saved: saved.to_vec(),
-                problem,
-            },
-            None => Self::NotLoaded { problem },
-        };
-    }
-
-    fn saved(&self) -> Option<&[SavedToolRule]> {
-        match self {
-            Self::Loaded(saved) | Self::NotSaved { saved, .. } => Some(saved),
-            Self::Unavailable | Self::NotLoaded { .. } => None,
-        }
-    }
-
     fn message(&self) -> Option<SharedString> {
         match self {
-            Self::Unavailable => {
+            Self::NotRead => {
                 Some("Kratos's engine isn't connected, so rules can't be shown.".into())
             }
-            Self::NotLoaded { problem } => Some(format!("Rules didn't load: {problem}").into()),
+            Self::CouldNotRead(problem) => Some(format!("Rules didn't load: {problem}").into()),
             Self::NotSaved { problem, .. } => {
                 Some(format!("That rule wasn't saved: {problem}").into())
             }
-            Self::Loaded(_) => None,
+            Self::Read(_) => None,
         }
     }
 
@@ -119,15 +92,15 @@ fn described(kind: ToolKind) -> (&'static str, &'static str) {
         ),
         ToolKind::Edits => (
             "Edit files",
-            "Covers the edit tools, except Claude's own plan file. A command can still change files.",
+            "Covers the edit tools, except Claude's own plan file. Antigravity edits files in the folder without checking this. A command can still change files.",
         ),
         ToolKind::Reads => (
             "Read files",
-            "Claude only. A command can still read files, and that is how Codex reads them.",
+            "Claude checks this. Antigravity checks it only outside the folder. A command can still read files, and that is how Codex reads them.",
         ),
         ToolKind::Web => (
             "Use the web",
-            "Claude only. A command can still use the web, and Codex searches it without checking this.",
+            "Claude and Antigravity check this. A command can still use the web, and Codex searches it without checking this.",
         ),
     }
 }
@@ -139,7 +112,7 @@ fn described_by_name(tool: &str) -> &'static str {
     if is_codex_tool {
         "Codex only."
     } else {
-        "Claude only. Codex checks rules by name only for shell and apply_patch."
+        "Claude and Antigravity each have their own tool names. Codex checks rules by name only for shell and apply_patch."
     }
 }
 
@@ -165,7 +138,7 @@ pub(crate) fn tool_rules_section(
     }
     section(
         "Tool rules",
-        "Your rules apply in every permission, even Yolo, but a Yolo agent that can run commands could still get around them. Default follows the thread's permission.",
+        "Your rules apply in every permission, but a Yolo agent that can run commands could still get around them. Default follows the thread's permission.",
         content,
     )
 }
@@ -188,32 +161,13 @@ fn tool_row(index: usize, row: ToolRow, on_change: &OnChange) -> AnyElement {
             ))
             .into_any_element()
     });
-    div()
-        .flex()
-        .items_center()
-        .gap(px(12.))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .child(div().truncate().child(row.title))
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(theme::text_muted())
-                        .child(row.detail),
-                ),
-        )
-        .child(
-            div()
-                .flex_none()
-                .debug_selector(move || format!("tool-rule-{index}"))
-                .child(segmented(buttons)),
-        )
-        .into_any_element()
+    row_of(
+        row.title,
+        row.detail,
+        div()
+            .debug_selector(move || format!("tool-rule-{index}"))
+            .child(segmented(buttons)),
+    )
 }
 
 fn add_row(tool_name: &Entity<TextareaState>, on_change: &OnChange) -> AnyElement {
@@ -242,7 +196,7 @@ fn add_row(tool_name: &Entity<TextareaState>, on_change: &OnChange) -> AnyElemen
                 .items_center()
                 .rounded(px(7.))
                 .bg(theme::on_glass())
-                .child(div().flex_1().child(Textarea::new(tool_name))),
+                .child(div().flex_1().child(TextBox::new(tool_name))),
         )
         .children(buttons)
         .into_any_element()
@@ -274,7 +228,7 @@ mod tests {
     #[gpui::test]
     fn the_choices_of_every_row_stay_on_one_line_inside_the_page(cx: &mut TestAppContext) {
         let (_, cx) = cx.add_window_view(|window, cx| RulesPreview {
-            list: ToolRuleList::Loaded(vec![saved(
+            list: ToolRuleList::Read(vec![saved(
                 "mcp__a_server_with_a_long_name__a_tool_with_an_even_longer_name",
                 ToolRule::Ask,
             )]),
@@ -327,8 +281,8 @@ mod tests {
         for (tool, agent) in [
             ("Shell", "Codex only."),
             ("apply_patch", "Codex only."),
-            ("Bash", "Claude only."),
-            ("mcp__github__create_issue", "Claude only."),
+            ("Bash", "Claude and Antigravity"),
+            ("mcp__github__create_issue", "Claude and Antigravity"),
         ] {
             let named = rows(&[saved(tool, ToolRule::Block)]).pop().unwrap();
             assert!(named.detail.starts_with(agent), "{tool}: {}", named.detail);
@@ -337,7 +291,7 @@ mod tests {
 
     #[test]
     fn a_click_names_the_tool_of_its_row_and_a_blank_name_saves_nothing() {
-        let list = ToolRuleList::Loaded(vec![saved("Agent", ToolRule::Ask)]);
+        let list = ToolRuleList::Read(vec![saved("Agent", ToolRule::Ask)]);
         let clear = ToolRuleChange::Set { row: 4, rule: None };
         let request = list.request(clear, "").unwrap();
         assert_eq!((request.tool.as_str(), request.rule), ("Agent", None));
@@ -349,18 +303,44 @@ mod tests {
             ("WebSearch", Some(ToolRule::Block))
         );
         assert_eq!(list.request(add, "  "), None);
-        assert_eq!(ToolRuleList::Unavailable.request(add, "WebSearch"), None);
+        assert_eq!(ToolRuleList::NotRead.request(add, "WebSearch"), None);
     }
 
     #[test]
     fn a_rule_that_did_not_save_keeps_the_saved_ones_on_the_page() {
-        let mut list = ToolRuleList::Loaded(vec![saved("web", ToolRule::Block)]);
-        list.fail("timed out");
-        assert_eq!(list.saved(), Some(&[saved("web", ToolRule::Block)][..]));
+        let mut list = ToolRuleList::Read(vec![saved("web", ToolRule::Block)]);
+        list.fail("timed out".into());
+        assert_eq!(
+            list.saved().map(Vec::as_slice),
+            Some(&[saved("web", ToolRule::Block)][..])
+        );
         assert!(list.message().unwrap().contains("timed out"));
 
-        let mut unloaded = ToolRuleList::Unavailable;
-        unloaded.fail("timed out");
+        let mut unloaded = ToolRuleList::NotRead;
+        unloaded.fail("timed out".into());
         assert_eq!(unloaded.saved(), None);
+    }
+
+    #[test]
+    fn tool_rule_descriptions_are_true_for_antigravity() {
+        let rows = rows(&[saved("Bash", ToolRule::Block)]);
+        let detail = |tool: &str| {
+            rows.iter()
+                .find(|row| row.tool.as_ref() == tool)
+                .expect("row exists")
+                .detail
+        };
+        assert!(
+            detail("edits").contains("Antigravity"),
+            "Edit files rule does not warn that Antigravity edits folder files without asking: {:?}",
+            detail("edits"),
+        );
+        for tool in ["reads", "web", "Bash"] {
+            assert!(
+                !detail(tool).starts_with("Claude only."),
+                "{tool} rule claims Claude only even though Antigravity checks it: {:?}",
+                detail(tool),
+            );
+        }
     }
 }

@@ -60,7 +60,7 @@ async fn a_failed_event_write_closes_claude_and_refuses_new_work() {
 
     let acceptance = harness.acceptance(&launch, A);
     harness
-        .emit_what_makes_kratos_close_claude(&launch, acceptance)
+        .emit_until_claude_is_closed(&launch, acceptance)
         .await;
     let refused = harness
         .provider
@@ -425,14 +425,15 @@ async fn each_completed_assistant_message_is_saved_whole_and_its_text_streams_li
             },
             AgentItem::Other {
                 id: "toolu_1".into(),
-                provider_type: "tool_use:Read".into()
+                provider_type: "tool_use:Read".into(),
+                target: None,
             },
         ]
     );
 }
 
 #[tokio::test]
-async fn a_context_limit_is_refused_because_the_cli_cannot_set_its_window() {
+async fn a_context_limit_smaller_than_the_cli_takes_is_refused() {
     let harness = Harness::start(Options::default()).await;
     let settings: ThreadSettings = serde_json::from_value(json!({
         "model": null, "permission": "askMe", "planMode": false, "contextLimitTokens": 50_000,

@@ -2,19 +2,18 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, Div, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, Window,
-    WindowControlArea, div, px,
+    AnyElement, App, Div, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, Svg, Transformation,
+    Window, WindowControlArea, div, percentage, px,
 };
 
 use crate::{
     assets::Icon,
+    loading_animation::sheen,
     provider::Provider,
     pulls_page::DraggedPull,
-    sidebar, theme,
-    ui::WindowAction,
-    usage::UsageStack,
-    working::{breathing, sheen},
+    theme,
+    ui::{WindowAction, hint},
 };
 
 pub(crate) const HEIGHT: f32 = 40.;
@@ -49,7 +48,7 @@ pub(crate) enum TabAction {
     Close,
 }
 
-pub(crate) type OnTabAction = Rc<dyn Fn(usize, TabAction, &mut Window, &mut App)>;
+type OnTabAction = Rc<dyn Fn(usize, TabAction, &mut Window, &mut App)>;
 pub(crate) type OnDropPull = Rc<dyn Fn(&DraggedPull, &mut Window, &mut App)>;
 
 pub(crate) struct Toggle {
@@ -60,6 +59,11 @@ pub(crate) struct Toggle {
 pub(crate) enum NavButton {
     Disabled,
     Enabled(WindowAction),
+}
+
+pub(crate) enum Waiting {
+    Nothing,
+    Threads { count: usize, jump: WindowAction },
 }
 
 pub(crate) enum PullDrop {
@@ -80,9 +84,12 @@ pub(crate) struct TitleBarProps {
     pub(crate) back: NavButton,
     pub(crate) forward: NavButton,
     pub(crate) sidebar: Toggle,
-    pub(crate) session: Option<Toggle>,
+    pub(crate) sidebar_width: f32,
+    pub(crate) notice: Option<AnyElement>,
+    pub(crate) waiting: Waiting,
+    pub(crate) panel: Toggle,
+    pub(crate) session_card: Option<Toggle>,
     pub(crate) terminal: Toggle,
-    pub(crate) usage: Entity<UsageStack>,
     pub(crate) drop_pull: PullDrop,
     pub(crate) chrome: WindowChrome,
     pub(crate) tab_scroll: ScrollHandle,
@@ -96,9 +103,12 @@ pub(crate) fn title_bar(props: TitleBarProps) -> impl IntoElement {
         back,
         forward,
         sidebar,
-        session,
+        sidebar_width,
+        notice,
+        waiting,
+        panel,
+        session_card,
         terminal,
-        usage,
         drop_pull,
         chrome,
         tab_scroll,
@@ -133,7 +143,7 @@ pub(crate) fn title_bar(props: TitleBarProps) -> impl IntoElement {
         .flex_none()
         .items_center()
         .when(sidebar.active, |controls| {
-            controls.w(px(sidebar::WIDTH - left_padding))
+            controls.w(px(sidebar_width - left_padding))
         })
         .mr(px(10.))
         .child(nav_pill);
@@ -192,14 +202,43 @@ pub(crate) fn title_bar(props: TitleBarProps) -> impl IntoElement {
                 )
                 .child(div().flex_1().min_w(px(24.))),
         )
-        .child(pane_toggle_button(
-            "terminal-toggle",
-            Icon::TERMINAL,
-            terminal,
-        ))
-        .children(session.map(|toggle| pane_toggle_button("session-toggle", Icon::DETAILS, toggle)))
-        .child(div().w(px(6.)))
-        .child(usage);
+        .children(notice)
+        .children(waiting_button(waiting))
+        .children(session_card.map(|toggle| {
+            let (id, explained) = if toggle.active {
+                ("hide-session-card", "Hide the session card")
+            } else {
+                ("show-session-card", "Show the session card")
+            };
+            pane_toggle_button(
+                "session-card-toggle",
+                Icon::DETAILS.render(16., theme::text_muted()),
+                toggle,
+            )
+            .debug_selector(|| "session-card-toggle".to_owned())
+            .relative()
+            .child(div().id(id).absolute().inset_0().tooltip(hint(explained)))
+        }))
+        .child(
+            pane_toggle_button(
+                "terminal-toggle",
+                Icon::TERMINAL.render(16., theme::text_muted()),
+                terminal,
+            )
+            .tooltip(hint("Terminal")),
+        )
+        .child(
+            pane_toggle_button(
+                "panel-toggle",
+                Icon::PANEL_LEFT
+                    .render(16., theme::text_muted())
+                    .with_transformation(Transformation::rotate(percentage(0.5))),
+                panel,
+            )
+            .debug_selector(|| "panel-toggle".to_owned())
+            .tooltip(hint("Side panel")),
+        )
+        .child(div().w(px(6.)));
     let bar = if cfg!(target_os = "windows") {
         bar.window_control_area(WindowControlArea::Drag)
     } else {
@@ -247,42 +286,59 @@ fn nav_button(id: &'static str, icon: Icon, button: NavButton) -> impl IntoEleme
         ))
 }
 
-fn pane_toggle_button(id: &'static str, icon: Icon, toggle: Toggle) -> Stateful<Div> {
+fn waiting_button(waiting: Waiting) -> Option<impl IntoElement> {
+    let Waiting::Threads { count, jump } = waiting else {
+        return None;
+    };
+    Some(
+        div()
+            .id("waiting")
+            .debug_selector(|| "waiting".to_owned())
+            .occlude()
+            .h(px(26.))
+            .px(px(9.))
+            .mr(px(4.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .rounded(px(7.))
+            .text_size(px(12.5))
+            .text_color(theme::text_soft())
+            .hover(|style| style.bg(theme::hover()).text_color(theme::text()))
+            .tooltip(hint("Go to the next thread that needs you"))
+            .on_click(move |_, window, cx| jump(window, cx))
+            .child(format!("{count} waiting")),
+    )
+}
+
+fn pane_toggle_button(id: &'static str, icon: Svg, toggle: Toggle) -> Stateful<Div> {
     let Toggle { active, action } = toggle;
     bar_icon_button(id)
         .when(active, |button| button.bg(theme::on_glass()))
         .hover(|style| style.bg(theme::hover()))
         .on_click(move |_, window, cx| action(window, cx))
-        .child(icon.render(
-            16.,
-            if active {
-                theme::text()
-            } else {
-                theme::text_muted()
-            },
-        ))
+        .child(icon.text_color(if active {
+            theme::text()
+        } else {
+            theme::text_muted()
+        }))
 }
 
 fn tab_element(index: usize, item: TabItem, on_tab: &OnTabAction) -> impl IntoElement {
     let group: SharedString = format!("tab-{index}").into();
     let select = on_tab.clone();
     let close_middle = on_tab.clone();
+    let title_color = match item.icon {
+        TabIcon::Provider(_, ThreadActivity::NeedsYou) => theme::text(),
+        TabIcon::Provider(..) | TabIcon::Icon(_) => theme::text_muted(),
+    };
     let icon = match item.icon {
-        TabIcon::Provider(provider, ThreadActivity::Idle) => provider
-            .mark()
-            .render(TAB_ICON_SIZE, provider.tint())
-            .into_any_element(),
-        TabIcon::Provider(provider, ThreadActivity::Working) => sheen(
-            move || provider.mark().render(TAB_ICON_SIZE, provider.tint()),
-            TAB_ICON_SIZE,
-            ("tab-working", index),
-        )
-        .into_any_element(),
-        TabIcon::Provider(provider, ThreadActivity::NeedsYou) => breathing(
-            provider.mark().render(TAB_ICON_SIZE, provider.tint()),
-            ("tab-needs-you", index),
-        )
-        .into_any_element(),
+        TabIcon::Provider(provider, ThreadActivity::Idle | ThreadActivity::NeedsYou) => {
+            provider.logo(TAB_ICON_SIZE).into_any_element()
+        }
+        TabIcon::Provider(provider, ThreadActivity::Working) => {
+            sheen(move || provider.logo(TAB_ICON_SIZE), TAB_ICON_SIZE).into_any_element()
+        }
         TabIcon::Icon(icon) => icon
             .render(TAB_ICON_SIZE, theme::text_muted())
             .into_any_element(),
@@ -312,8 +368,8 @@ fn tab_element(index: usize, item: TabItem, on_tab: &OnTabAction) -> impl IntoEl
             } else {
                 tab.border_color(gpui::transparent_black())
                     .when(!theme::uses_backdrop_blur(), |tab| tab.bg(theme::ink(0.04)))
-                    .text_color(theme::text_muted())
-                    .hover(|style| style.bg(theme::hover()).text_color(theme::text_soft()))
+                    .text_color(title_color)
+                    .hover(|style| style.bg(theme::hover()))
             }
         })
         .on_mouse_down(MouseButton::Middle, move |_, window, cx| {

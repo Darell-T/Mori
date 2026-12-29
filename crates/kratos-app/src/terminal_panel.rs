@@ -5,12 +5,12 @@ use std::{
 };
 
 use alacritty_terminal::{
-    event::Event,
+    event::{Event, EventListener},
     grid::{Dimensions as _, Scroll},
     index::{Column, Line, Point as GridPoint, Side},
     selection::SelectionRange,
     selection::{Selection, SelectionType},
-    term::{TermMode, cell::Flags, search::Match},
+    term::{Term, TermMode, cell::Flags, search::Match},
     vte::ansi::{Color, CursorShape, NamedColor},
 };
 use gpui::prelude::FluentBuilder as _;
@@ -25,41 +25,44 @@ use gpui::{
 
 mod find;
 mod ime;
+mod set_up;
 #[cfg(test)]
 mod tests;
 
 use crate::{
     assets::Icon,
     code::CodeStyle,
-    frost::frosted,
+    connect::SetUp,
+    file_link::FileLink,
     menu,
     terminal::{self, GridSize, Press, Session, ShellKind},
-    terminal_panel::find::Search,
-    theme,
+    terminal_panel::{find::Search, set_up::Work},
+    theme, ui,
 };
 
-const HEADER: f32 = 40.;
-const RADIUS: f32 = 14.;
+const HEADER: f32 = 36.;
 const FONT_SIZE: f32 = 13.;
-const LINE_HEIGHT: f32 = 18.;
+const LINE_HEIGHT: f32 = 17.;
 const INSET: f32 = 12.;
-pub(crate) const HEIGHT: f32 = 300.;
-pub(crate) const LOWEST: f32 = 140.;
-pub(crate) const WIDTH: f32 = 560.;
-pub(crate) const NARROWEST: f32 = 360.;
+pub(crate) const HEIGHT: f32 = 240.;
+pub(crate) const LOWEST: f32 = 120.;
+const LINES_TO_SEND: usize = 60;
+const NARROWEST_TAB: f32 = 90.;
 
 pub(crate) enum TerminalEvent {
     Empty,
-    Open {
-        path: SharedString,
-        line: Option<u32>,
-    },
+    Open(FileLink),
+    SendToChat(String),
+    SetUpEnded(SetUp),
+    Close,
 }
 
 struct Tab {
     id: u32,
     shell: &'static str,
+    folder: PathBuf,
     session: Rc<RefCell<Session>>,
+    work: Work,
     _events: Task<()>,
 }
 
@@ -115,7 +118,7 @@ impl TerminalPanel {
     }
 
     pub(crate) fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tabs.is_empty()
+        if self.session().is_none()
             && let Some(shell) = self.shells.get(self.default).cloned()
         {
             self.start(&shell, cx);
@@ -142,8 +145,22 @@ impl TerminalPanel {
         }
     }
 
-    pub(crate) fn set_folder(&mut self, folder: PathBuf) {
+    pub(crate) fn set_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
         self.folder = folder;
+        self.failed = None;
+        self.search = None;
+        self.link = None;
+        if let Some(index) = self.nearest_tab(0) {
+            self.active = index;
+        }
+        cx.notify();
+    }
+
+    fn nearest_tab(&self, index: usize) -> Option<usize> {
+        let index = index.min(self.tabs.len());
+        (index..self.tabs.len())
+            .chain((0..index).rev())
+            .find(|&index| self.tabs[index].folder == self.folder)
     }
 
     fn start(&mut self, shell: &ShellKind, cx: &mut Context<Self>) {
@@ -179,7 +196,9 @@ impl TerminalPanel {
         self.tabs.push(Tab {
             id,
             shell: shell.name,
+            folder: self.folder.clone(),
             session: Rc::new(RefCell::new(session)),
+            work: Work::Yours,
             _events: listen,
         });
         self.active = self.tabs.len() - 1;
@@ -210,6 +229,7 @@ impl TerminalPanel {
                 other => session.borrow().answer(&other, &self.ansi),
             }
         }
+        self.follow_set_up(index, cx);
         cx.notify();
     }
 
@@ -217,16 +237,37 @@ impl TerminalPanel {
         if index >= self.tabs.len() {
             return;
         }
-        self.tabs.remove(index);
-        self.active = self.active.min(self.tabs.len().saturating_sub(1));
-        if self.tabs.is_empty() {
-            cx.emit(TerminalEvent::Empty);
+        let closed = self.tabs.remove(index);
+        if let Work::Running { set_up, .. } = closed.work {
+            cx.emit(TerminalEvent::SetUpEnded(set_up));
+        }
+        if self.active > index {
+            self.active -= 1;
+        }
+        if closed.folder == self.folder {
+            match self.nearest_tab(self.active) {
+                Some(index) => self.active = index,
+                None => cx.emit(TerminalEvent::Empty),
+            }
         }
         cx.notify();
     }
 
     fn session(&self) -> Option<Rc<RefCell<Session>>> {
-        self.tabs.get(self.active).map(|tab| tab.session.clone())
+        self.tabs
+            .get(self.active)
+            .filter(|tab| tab.folder == self.folder)
+            .map(|tab| tab.session.clone())
+    }
+
+    fn send_to_chat(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.session() else {
+            return;
+        };
+        let text = text_to_send(&session.borrow().term.lock());
+        if !text.is_empty() {
+            cx.emit(TerminalEvent::SendToChat(text));
+        }
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
@@ -236,6 +277,9 @@ impl TerminalPanel {
         let Some(session) = self.session() else {
             return;
         };
+        if event.keystroke.key == "enter" {
+            self.run_set_up();
+        }
         if !self.handle_key(&event.keystroke, &session.borrow(), cx) {
             return;
         }
@@ -397,80 +441,81 @@ impl TerminalPanel {
 impl Render for TerminalPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus.is_focused(window);
-        frosted(
-            RADIUS,
-            div()
-                .occlude()
-                .size_full()
-                .flex()
-                .flex_col()
-                .rounded(px(RADIUS))
-                .border_1()
-                .border_color(theme::glass_rim())
-                .bg(theme::well(0.93))
-                .overflow_hidden()
-                .child(self.header(cx))
-                .when_some(self.search.as_ref(), |panel, search| {
-                    panel.child(self.search_bar(search, cx))
-                })
-                .child(match self.session() {
-                    Some(session) => self.grid(session, focused, cx).into_any_element(),
-                    None => self.empty(cx).into_any_element(),
-                }),
-        )
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(self.header(cx))
+            .when_some(self.search.as_ref(), |panel, search| {
+                panel.child(self.search_bar(search, cx))
+            })
+            .child(match self.session() {
+                Some(session) => self.grid(session, focused, cx).into_any_element(),
+                None => self.empty(cx).into_any_element(),
+            })
     }
 }
 
 impl TerminalPanel {
     fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let tabs = self.tabs.iter().enumerate().map(|(index, tab)| {
-            let active = index == self.active;
-            let group: SharedString = format!("terminal-tab-{}", tab.id).into();
-            div()
-                .id(("terminal-tab", tab.id as usize))
-                .group(group.clone())
-                .h(px(28.))
-                .pl(px(10.))
-                .pr(px(4.))
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(px(7.))
-                .rounded(px(7.))
-                .cursor_pointer()
-                .text_color(if active {
-                    theme::text()
-                } else {
-                    theme::text_muted()
-                })
-                .when(active, |tab| tab.bg(theme::on_glass()))
-                .hover(|style| style.bg(theme::hover()))
-                .on_click(cx.listener(move |panel, _, window, cx| {
-                    panel.active = index;
-                    panel.focus.focus(window, cx);
-                    cx.notify();
-                }))
-                .child(Icon::TERMINAL.render(13., theme::text_muted()))
-                .child(tab.shell)
-                .child(
-                    div()
-                        .id(("close-terminal", tab.id as usize))
-                        .size(px(20.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(5.))
-                        .invisible()
-                        .when(active, |close| close.visible())
-                        .group_hover(group, |style| style.visible())
-                        .hover(|style| style.bg(theme::hover()))
-                        .on_click(cx.listener(move |panel, _, _, cx| {
-                            cx.stop_propagation();
-                            panel.close(index, cx);
-                        }))
-                        .child(Icon::X.render(11., theme::text_muted())),
-                )
-        });
+        let here = |(_, tab): &(usize, &Tab)| tab.folder == self.folder;
+        let tabs = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(here)
+            .map(|(index, tab)| {
+                let active = index == self.active;
+                let group: SharedString = format!("terminal-tab-{}", tab.id).into();
+                div()
+                    .id(("terminal-tab", tab.id as usize))
+                    .group(group.clone())
+                    .h(px(28.))
+                    .pl(px(10.))
+                    .pr(px(4.))
+                    .min_w(px(NARROWEST_TAB))
+                    .flex()
+                    .items_center()
+                    .gap(px(7.))
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .text_color(if active {
+                        theme::text()
+                    } else {
+                        theme::text_muted()
+                    })
+                    .when(active, |tab| tab.bg(theme::on_glass()))
+                    .hover(|style| style.bg(theme::hover()))
+                    .on_click(cx.listener(move |panel, _, window, cx| {
+                        panel.active = index;
+                        panel.focus.focus(window, cx);
+                        cx.notify();
+                    }))
+                    .debug_selector(|| "terminal-tab".to_owned())
+                    .tooltip(ui::hint(tab.shell))
+                    .child(Icon::TERMINAL.render(13., theme::text_muted()).flex_none())
+                    .child(div().min_w_0().truncate().child(tab.shell))
+                    .child(
+                        div()
+                            .id(("close-terminal", tab.id as usize))
+                            .size(px(20.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(5.))
+                            .invisible()
+                            .when(active, |close| close.visible())
+                            .group_hover(group, |style| style.visible())
+                            .hover(|style| style.bg(theme::hover()))
+                            .on_click(cx.listener(move |panel, _, _, cx| {
+                                cx.stop_propagation();
+                                panel.close(index, cx);
+                            }))
+                            .child(Icon::X.render(11., theme::text_muted())),
+                    )
+            });
         div()
             .h(px(HEADER))
             .flex_none()
@@ -492,8 +537,31 @@ impl TerminalPanel {
                     .overflow_x_scroll()
                     .children(tabs),
             )
+            .children(self.set_up_hint().map(|hint| {
+                div()
+                    .debug_selector(|| "terminal-hint".to_owned())
+                    .flex_none()
+                    .px(px(6.))
+                    .text_color(theme::text_muted())
+                    .child(hint)
+            }))
+            .children(self.session().map(|_| {
+                ui::text_button("send-terminal-to-chat", "Send to chat")
+                    .debug_selector(|| "send-terminal-to-chat".to_owned())
+                    .px(px(8.))
+                    .tooltip(ui::hint(
+                        "Put the selected text, or the last lines, in your message",
+                    ))
+                    .on_click(cx.listener(|panel, _, _, cx| panel.send_to_chat(cx)))
+            }))
             .child(self.search_button(cx))
             .child(self.new_tab(cx))
+            .child(
+                ui::icon_button("close-terminal-panel", 26., 6.)
+                    .tooltip(ui::hint("Hide the terminal. What it runs keeps running."))
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(TerminalEvent::Close)))
+                    .child(Icon::X.render(13., theme::text_muted())),
+            )
     }
 
     fn new_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -652,6 +720,23 @@ impl TerminalPanel {
                 .size_full(),
             )
     }
+}
+
+fn text_to_send<T: EventListener>(term: &Term<T>) -> String {
+    if let Some(selected) = term.selection_to_string()
+        && !selected.trim().is_empty()
+    {
+        return selected.trim_end().to_owned();
+    }
+    let all = term.bounds_to_string(
+        GridPoint::new(term.topmost_line(), Column(0)),
+        GridPoint::new(term.bottommost_line(), term.last_column()),
+    );
+    let lines: Vec<&str> = all.trim_end().lines().map(str::trim_end).collect();
+    lines[lines.len().saturating_sub(LINES_TO_SEND)..]
+        .join("\n")
+        .trim_matches('\n')
+        .to_owned()
 }
 
 #[derive(Clone)]

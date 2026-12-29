@@ -35,6 +35,8 @@ async fn launches_in_native_plan_mode_denies_exit_plan_mode_asks_before_tools_an
     .await;
     let first = harness.begin(A, 1).await;
     assert_eq!(first.value("--permission-mode"), Some("plan"));
+    let added = first.value("--append-system-prompt").unwrap();
+    assert!(added.contains("introduce"), "{added}");
     assert!(!first.has("--allow-dangerously-skip-permissions"));
     send(&harness, &first, "exit-plan", "ExitPlanMode", json!({})).await;
     assert_eq!(
@@ -702,53 +704,4 @@ async fn claude_auto_approves_kratos_mcp_tools_while_asking_for_other_mcp_tools(
         response(&harness, &first, "kratos-unknown").await["behavior"],
         "deny"
     );
-}
-
-#[tokio::test]
-async fn crew_claude_thread_uses_strict_mcp_config() {
-    let token_home = tempfile::tempdir().unwrap();
-    let mcp = kratos_engine::mcp::McpServer {
-        program: std::path::PathBuf::from("/bin/kratos-engine"),
-        port: 49152,
-        token: ClientToken::issue(token_home.path()).unwrap(),
-    };
-    let harness = Harness::start(Options {
-        mcp: TestMcp::Enabled(mcp),
-        ..Options::default()
-    })
-    .await;
-    let thread_id = harness.thread_id.clone();
-    harness
-        .store
-        .call(move |store| {
-            let thread = store.provider_thread(&thread_id)?.thread;
-            let run = store.create_crew_run(&kratos_store::NewCrewRun {
-                id: kratos_protocol::crews::CrewRunId::new("strict-mcp-run".to_owned()),
-                workspace_id: thread.workspace_id,
-                title: "Strict MCP test".to_owned(),
-                prompt: "Test strict MCP.".to_owned(),
-                crew_branch: "strict-mcp".to_owned(),
-                base_commit: "0000000000000000000000000000000000000000".to_owned(),
-                run_dir: "/tmp/strict-mcp".to_owned(),
-                run: kratos_protocol::crews::CrewRun::start(
-                    kratos_protocol::crews::CrewMembers::OrchestratorBuilderAndReviewer,
-                    std::num::NonZeroU8::MIN,
-                ),
-            })?;
-            store.add_crew_member(
-                &run.id,
-                &kratos_store::NewCrewMember {
-                    slot_id: kratos_protocol::crews::RosterSlotId::new("builder".to_owned()),
-                    role: kratos_protocol::crews::CrewRole::Builder,
-                    thread_id: thread.id,
-                },
-            )?;
-            Ok::<_, kratos_store::StoreError>(())
-        })
-        .await
-        .unwrap();
-
-    let first = harness.begin(A, 1).await;
-    assert!(first.flag_arg("--mcp-config").is_some());
-    assert!(first.has("--strict-mcp-config"));
 }

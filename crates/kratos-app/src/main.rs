@@ -1,63 +1,125 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod access;
+mod advisor;
+mod advisor_settings;
 mod agent;
+mod agent_check;
+mod alert;
+mod answers;
+mod antigravity_models;
 mod appearance;
+mod approval_box;
+mod as_shown;
 mod assets;
 mod attached;
+mod block_row;
+mod blocks;
+mod branch_pull;
+mod checklist;
 mod cli;
 mod code;
+mod compact_mark;
+mod compacted;
+mod compacting_blocks;
 mod composer;
+mod connect;
+mod context_panel;
+mod deleted;
 mod desktop;
 mod dictation;
 mod diff;
 mod editors;
 mod effort;
+mod empty_state;
 mod engine;
 mod environment;
+mod escape;
 mod file_icon;
+mod file_link;
+mod file_search;
+mod files_tab;
+mod find_in_chat;
 mod frost;
 mod git;
 mod git_tab;
 mod github;
+mod helper_line;
+mod helper_models;
+mod helper_panel;
+mod helper_tiles;
+mod helpers;
 mod home;
+mod kept;
 mod keys;
+mod language;
 mod live;
+mod live_line;
+mod loading_animation;
 mod markdown;
+mod mention;
 mod menu;
 mod motion;
-mod notice;
-mod orb;
+mod nearby;
+mod notifications;
+mod open_in;
 mod palette;
 mod picker;
+mod picture;
+mod plan;
+mod plan_tab;
+mod project_chip;
+mod project_search;
+mod projects;
+mod proof;
+mod proof_line;
 mod provider;
 mod pull_page;
 mod pull_side;
 mod pulls;
 mod pulls_page;
+mod question_box;
+mod refresh;
+mod review;
+mod review_line;
+mod review_menu;
+mod reviewer_settings;
 mod ring;
 mod saved;
-mod search;
-mod session;
+mod selection;
+mod session_card;
 mod settings_page;
-mod sheet;
 mod shell;
+mod side_panel;
 mod sidebar;
+mod skills;
 mod slider;
+mod tabs;
+mod takeover;
 mod terminal;
 mod terminal_panel;
+mod test_row;
+mod test_runs;
+mod text_box;
+mod text_match;
+mod text_size;
 mod theme;
-mod themes;
-mod thread;
+mod theme_catalog;
+mod thread_list;
+mod thread_view;
 mod threads;
 mod title_bar;
 mod tool_rules;
 mod tree;
+mod trouble;
+mod turn_marks;
 mod ui;
+mod unfolding_row;
 mod updates;
 mod usage;
+mod usage_alerts;
+mod viewer;
 mod wallpaper;
-mod working;
 mod zed;
 
 use std::{
@@ -82,9 +144,13 @@ fn main() {
         .with_http_client(Arc::new(ReqwestClient::new()))
         .run(|cx: &mut App| {
             gpui_base::init(cx);
+            if !cfg!(windows) {
+                cx.set_app_identity("dev.kratos.app", "Kratos");
+            }
             keys::bind(cx);
             assets::load_fonts(cx);
             cx.set_hover_fade(motion::HOVER);
+            cx.set_reduce_motion(desktop::keeps_still());
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit();
@@ -93,6 +159,9 @@ fn main() {
             .detach();
 
             let settings_path = saved::path();
+            if let Some(path) = &settings_path {
+                antigravity_models::load_cached(&antigravity_models::cache_path(path));
+            }
             let saved = settings_path
                 .as_deref()
                 .map(saved::load)
@@ -124,7 +193,16 @@ fn main() {
             let wallpaper = load_wallpaper(&args, saved.wallpaper.as_deref());
             let project = project_dir(&args);
             cx.open_window(options, |window, cx| {
-                cx.new(|cx| Shell::new(wallpaper, project, (saved, settings_path), window, cx))
+                cx.new(|cx| {
+                    Shell::new(
+                        shell::RunMode::Live,
+                        wallpaper,
+                        project,
+                        (saved, settings_path),
+                        window,
+                        cx,
+                    )
+                })
             })
             .expect("open the Kratos window");
             cx.activate(true);

@@ -1,6 +1,7 @@
 #[cfg(windows)]
 use std::io::Write;
 use std::io::{BufRead, BufReader, Read};
+use std::net::TcpStream;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -23,17 +24,19 @@ use serde_json::json;
 
 const ENGINE: &str = env!("CARGO_BIN_EXE_kratos-engine");
 
-pub const WAIT: Duration = Duration::from_secs(10);
+pub(crate) const WAIT: Duration = Duration::from_secs(10);
 
-pub const QUIET: Duration = Duration::from_millis(300);
+const WAIT_FOR_A_FAKE: Duration = Duration::from_secs(30);
+
+pub(crate) const QUIET: Duration = Duration::from_millis(300);
 
 #[cfg(windows)]
-pub enum ShutdownSignal {
+pub(crate) enum ShutdownSignal {
     CtrlC,
     CtrlBreak,
 }
 
-pub struct RunningEngine {
+pub(crate) struct RunningEngine {
     child: Child,
     port: u16,
     home: PathBuf,
@@ -43,10 +46,12 @@ const FAKE_CODEX_CONTROL: &str = "fake-codex-control";
 
 const FAKE_CLAUDE_LOG: &str = "fake-claude.log";
 
+const FAKE_ACP_LOG: &str = "fake-acp.log";
+
 const FAKE_GH_LOG: &str = "fake-gh.log";
 
 #[derive(Clone, Copy)]
-pub enum Gate {
+pub(crate) enum Gate {
     Gh,
     Git,
 }
@@ -61,15 +66,15 @@ impl Gate {
 }
 
 impl RunningEngine {
-    pub fn start(home: &Path) -> RunningEngine {
+    pub(crate) fn start(home: &Path) -> RunningEngine {
         RunningEngine::start_on(home, 0)
     }
 
-    pub fn start_on(home: &Path, port: u16) -> RunningEngine {
+    pub(crate) fn start_on(home: &Path, port: u16) -> RunningEngine {
         Self::from_child(home, spawn(home, port))
     }
 
-    pub fn start_holding_git(home: &Path, on: &str) -> RunningEngine {
+    pub(crate) fn start_holding_git(home: &Path, on: &str) -> RunningEngine {
         let shim = home.join("fake-git");
         std::fs::create_dir_all(&shim).unwrap();
         let git = format!("git{}", std::env::consts::EXE_SUFFIX);
@@ -89,25 +94,35 @@ impl RunningEngine {
         Self::from_child(home, command.spawn().unwrap())
     }
 
-    pub fn start_with_answering_claude(home: &Path) -> RunningEngine {
+    pub(crate) fn start_with_answering_claude(home: &Path) -> RunningEngine {
         let mut command = command(home, "0");
-        command.env_remove("FAKE_CLAUDE_SILENT");
+        command
+            .env_remove("FAKE_CLAUDE_SILENT")
+            .env("FAKE_CLAUDE_INTERRUPTS", "endTurn");
         Self::from_child(home, command.spawn().unwrap())
     }
 
-    pub fn start_with_claude(home: &Path, claude_exe: &Path) -> RunningEngine {
+    pub(crate) fn start_with_slow_codex(home: &Path, delay_ms: u64) -> RunningEngine {
+        let mut command = command(home, "0");
+        command
+            .env_remove("FAKE_CLAUDE_SILENT")
+            .env("FAKE_CODEX_START_DELAY_MS", delay_ms.to_string());
+        Self::from_child(home, command.spawn().unwrap())
+    }
+
+    pub(crate) fn start_with_claude(home: &Path, claude_exe: &Path) -> RunningEngine {
         let mut command = command(home, "0");
         command.env("CLAUDE_EXE", claude_exe);
         Self::from_child(home, command.spawn().unwrap())
     }
 
-    pub fn start_with_codex(home: &Path, codex_exe: &Path) -> RunningEngine {
+    pub(crate) fn start_with_codex(home: &Path, codex_exe: &Path) -> RunningEngine {
         let mut command = command(home, "0");
         command.env("CODEX_EXE", codex_exe);
         Self::from_child(home, command.spawn().unwrap())
     }
 
-    pub fn fake_gh_runs(&self) -> Vec<Vec<String>> {
+    pub(crate) fn fake_gh_runs(&self) -> Vec<Vec<String>> {
         std::fs::read_to_string(self.home.join(FAKE_GH_LOG))
             .unwrap_or_default()
             .lines()
@@ -115,12 +130,16 @@ impl RunningEngine {
             .collect()
     }
 
-    pub fn fake_claude_log(&self) -> PathBuf {
+    pub(crate) fn fake_acp_log(&self) -> PathBuf {
+        self.home.join(FAKE_ACP_LOG)
+    }
+
+    pub(crate) fn fake_claude_log(&self) -> PathBuf {
         self.home.join(FAKE_CLAUDE_LOG)
     }
 
     #[cfg(windows)]
-    pub fn start_for_shutdown(home: &Path, signal: ShutdownSignal) -> RunningEngine {
+    pub(crate) fn start_for_shutdown(home: &Path, signal: ShutdownSignal) -> RunningEngine {
         Self::from_child(
             home,
             Self::spawn_for_shutdown(home, include_str!("windows_shutdown.ps1"), signal),
@@ -150,6 +169,8 @@ impl RunningEngine {
             .env("CODEX_EXE", fake_agents::executable("fake-codex"))
             .env("FAKE_CODEX_CONTROL_FILE", home.join(FAKE_CODEX_CONTROL))
             .env("CLAUDE_EXE", fake_agents::executable("fake-claude"))
+            .env("AGY_EXE", fake_agents::executable("fake-acp"))
+            .env("FAKE_ACP_LOG", home.join(FAKE_ACP_LOG))
             .env("FAKE_CLAUDE_LOG", home.join(FAKE_CLAUDE_LOG))
             .env("FAKE_CLAUDE_SILENT", "1")
             .creation_flags(CREATE_NO_WINDOW)
@@ -206,21 +227,21 @@ impl RunningEngine {
         }
     }
 
-    pub fn port(&self) -> u16 {
+    pub(crate) fn port(&self) -> u16 {
         self.port
     }
 
-    pub fn token(&self) -> String {
+    pub(crate) fn token(&self) -> String {
         std::fs::read_to_string(self.home.join(CLIENT_TOKEN_FILE)).unwrap()
     }
 
-    pub fn fake_codex_control_file(&self) -> PathBuf {
+    pub(crate) fn fake_codex_control_file(&self) -> PathBuf {
         self.home.join(FAKE_CODEX_CONTROL)
     }
 
-    pub fn fake_codex(&self, method: &str, params: serde_json::Value) -> serde_json::Value {
+    pub(crate) fn fake_codex(&self, method: &str, params: serde_json::Value) -> serde_json::Value {
         let control = self.fake_codex_control_file();
-        let port = codex_control::wait_for_port(&control, WAIT)
+        let port = codex_control::wait_for_port(&control, WAIT_FOR_A_FAKE)
             .expect("the engine never started fake-codex");
         let answer = fake_codex_at(port, method, params).expect("the fake answers");
         assert!(answer.get("error").is_none(), "{method} failed: {answer}");
@@ -234,7 +255,7 @@ impl RunningEngine {
             .collect()
     }
 
-    pub fn fake_codex_thread_requests(&self) -> Vec<serde_json::Value> {
+    pub(crate) fn fake_codex_thread_requests(&self) -> Vec<serde_json::Value> {
         self.every_fake_codex("test/threadRequests")
             .into_iter()
             .filter_map(|answer| answer["result"].as_array().cloned())
@@ -242,12 +263,12 @@ impl RunningEngine {
             .collect()
     }
 
-    pub fn fake_codex_request(&self, request: ControlRequest) {
+    pub(crate) fn fake_codex_request(&self, request: ControlRequest) {
         self.fake_codex(request.method, request.params);
     }
 
-    pub fn fake_codex_held(&self, method: &str, count: usize) -> Vec<serde_json::Value> {
-        let deadline = Instant::now() + WAIT;
+    pub(crate) fn fake_codex_held(&self, method: &str, count: usize) -> Vec<serde_json::Value> {
+        let deadline = Instant::now() + WAIT_FOR_A_FAKE;
         loop {
             let held: Vec<serde_json::Value> = self
                 .every_fake_codex("test/turnRequests")
@@ -268,17 +289,29 @@ impl RunningEngine {
         }
     }
 
-    pub fn start_turn(&self) {
-        self.fake_codex_held("turn/start", 1);
-        let settle = codex_control::settle_start("turn-1", "inProgress", None);
-        let settled = codex_control::every_port(&self.fake_codex_control_file())
-            .into_iter()
-            .filter_map(|port| fake_codex_at(port, settle.method, settle.params.clone()))
-            .any(|answer| answer.get("error").is_none());
-        assert!(settled, "no fake held a turn/start to settle");
+    pub(crate) fn start_turn(&self) {
+        self.start_turn_named("turn-1");
     }
 
-    pub fn fake_codex_answers(&self, count: usize) -> Vec<serde_json::Value> {
+    pub(crate) fn start_turn_named(&self, turn: &str) {
+        let settle = codex_control::settle_start(turn, "inProgress", None);
+        let settles_a_waiting_start = || {
+            codex_control::every_port(&self.fake_codex_control_file())
+                .into_iter()
+                .filter_map(|port| fake_codex_at(port, settle.method, settle.params.clone()))
+                .any(|answer| answer.get("error").is_none())
+        };
+        let deadline = Instant::now() + WAIT_FOR_A_FAKE;
+        while !settles_a_waiting_start() {
+            assert!(
+                Instant::now() < deadline,
+                "no fake held a turn/start to settle"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    pub(crate) fn fake_codex_answers(&self, count: usize) -> Vec<serde_json::Value> {
         let deadline = Instant::now() + WAIT;
         loop {
             let answers = self.fake_codex("test/answers", json!({}));
@@ -295,7 +328,7 @@ impl RunningEngine {
         }
     }
 
-    pub fn create_workspace(&self) -> Workspace {
+    pub(crate) fn create_workspace(&self) -> Workspace {
         let request = CreateWorkspace {
             name: RequiredText::new("repo").unwrap(),
             path: RequiredText::new(&self.home.to_string_lossy()).unwrap(),
@@ -303,7 +336,7 @@ impl RunningEngine {
         self.client().create_workspace(&request).unwrap()
     }
 
-    pub fn create_thread_of(&self, provider: Provider) -> Thread {
+    pub(crate) fn create_thread_of(&self, provider: Provider) -> Thread {
         let request = CreateThread {
             workspace_id: self.create_workspace().id,
             title: RequiredText::new("chat").unwrap(),
@@ -314,17 +347,17 @@ impl RunningEngine {
         self.client().create_thread(&request).unwrap()
     }
 
-    pub fn home(&self) -> &Path {
+    pub(crate) fn home(&self) -> &Path {
         &self.home
     }
 
-    pub fn hold(&self, gate: Gate) {
+    pub(crate) fn hold(&self, gate: Gate) {
         let folder = self.home.join(gate.folder());
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("hold"), "").unwrap();
     }
 
-    pub fn wait_until_held(&self, gate: Gate) {
+    pub(crate) fn wait_until_held(&self, gate: Gate) {
         let held = self.home.join(gate.folder()).join("held");
         let deadline = Instant::now() + WAIT;
         while !held.exists() {
@@ -337,35 +370,41 @@ impl RunningEngine {
         }
     }
 
-    pub fn release(&self, gate: Gate) {
+    pub(crate) fn release(&self, gate: Gate) {
         std::fs::write(self.home.join(gate.folder()).join("open"), "").unwrap();
     }
 
-    pub fn client(&self) -> Client {
+    pub(crate) fn client(&self) -> Client {
         Client::new(&format!("http://127.0.0.1:{}", self.port))
             .unwrap()
             .with_token_from(&self.home)
     }
 
-    pub fn agent_key(&self, thread_id: &ThreadId) -> String {
+    pub(crate) fn connect(&self) -> TcpStream {
+        let stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        stream
+    }
+
+    pub(crate) fn agent_key(&self, thread_id: &ThreadId) -> String {
         ClientToken::read(&self.home).unwrap().agent_key(thread_id)
     }
 
-    pub fn agent(&self, thread_id: &ThreadId) -> Client {
+    pub(crate) fn agent(&self, thread_id: &ThreadId) -> Client {
         self.client().with_token(&self.agent_key(thread_id))
     }
 
-    pub fn create_thread(&self) -> Thread {
+    pub(crate) fn create_thread(&self) -> Thread {
         self.create_thread_of(Provider::Claude)
     }
 
-    pub fn kill(mut self) {
+    pub(crate) fn kill(mut self) {
         self.child.kill().unwrap();
         self.child.wait().unwrap();
     }
 
     #[cfg(unix)]
-    pub fn interrupt(mut self) -> ExitStatus {
+    pub(crate) fn interrupt(mut self) -> ExitStatus {
         let sent = Command::new("kill")
             .args(["-INT", &self.child.id().to_string()])
             .status()
@@ -385,7 +424,7 @@ impl RunningEngine {
     }
 
     #[cfg(windows)]
-    pub fn shutdown(&mut self) {
+    pub(crate) fn shutdown(&mut self) {
         let started = Instant::now();
         self.child
             .stdin
@@ -418,7 +457,7 @@ impl Drop for RunningEngine {
     }
 }
 
-pub fn run_until_exit(home: &Path, port: &str) -> (ExitStatus, String) {
+pub(crate) fn run_until_exit(home: &Path, port: &str) -> (ExitStatus, String) {
     let mut child = spawn_with_port(home, port);
     let mut pipe = child.stderr.take().expect("the engine's stderr is piped");
     let stderr = thread::spawn(move || {
@@ -455,6 +494,8 @@ fn command(home: &Path, port: &str) -> Command {
         .env("CODEX_EXE", fake_agents::executable("fake-codex"))
         .env("FAKE_CODEX_CONTROL_FILE", home.join(FAKE_CODEX_CONTROL))
         .env("CLAUDE_EXE", fake_agents::executable("fake-claude"))
+        .env("AGY_EXE", fake_agents::executable("fake-acp"))
+        .env("FAKE_ACP_LOG", home.join(FAKE_ACP_LOG))
         .env("FAKE_CLAUDE_LOG", home.join(FAKE_CLAUDE_LOG))
         .env("FAKE_CLAUDE_SILENT", "1")
         .env("GH_EXE", fake_agents::executable("fake-gh"))
@@ -470,14 +511,14 @@ fn listening_port_of(line: &str) -> Option<u16> {
     rest.split_once(' ')?.0.parse().ok()
 }
 
-pub fn post(client: &Client, thread: &Thread, text: &str) -> Message {
+pub(crate) fn post(client: &Client, thread: &Thread, text: &str) -> Message {
     let path = format!("/api/threads/{}/messages", thread.id);
     let reply = client.post(&path, &json!({ "text": text })).unwrap();
     assert_eq!(reply.status, 201, "{}", reply.body);
     reply.parse().unwrap()
 }
 
-pub fn post_event(client: &Client, thread: &Thread, text: &str) -> ThreadEvent {
+pub(crate) fn post_event(client: &Client, thread: &Thread, text: &str) -> ThreadEvent {
     let details = client.get(&format!("/api/threads/{}", thread.id)).unwrap();
     let last = details.body["lastSeq"].as_u64().unwrap();
     let message = post(client, thread, text);
@@ -494,7 +535,7 @@ pub fn post_event(client: &Client, thread: &Thread, text: &str) -> ThreadEvent {
         .expect("the message was recorded as queued")
 }
 
-pub fn change_model(client: &Client, thread: &Thread, model: &str) {
+pub(crate) fn change_model(client: &Client, thread: &Thread, model: &str) {
     let settings = json!({ "model": model, "permission": "askMe", "planMode": false,
                            "contextLimitTokens": null });
     let reply = client
@@ -503,7 +544,7 @@ pub fn change_model(client: &Client, thread: &Thread, model: &str) {
     assert_eq!(reply.status, 200, "{}", reply.body);
 }
 
-pub fn changed_model(event: &ThreadEventBody) -> String {
+pub(crate) fn changed_model(event: &ThreadEventBody) -> String {
     match event {
         ThreadEventBody::SettingsChanged { settings } => settings
             .model
@@ -515,20 +556,20 @@ pub fn changed_model(event: &ThreadEventBody) -> String {
     }
 }
 
-pub fn subscribed(engine: &RunningEngine, thread_id: &ThreadId, after: u64) -> EventSocket {
+pub(crate) fn subscribed(engine: &RunningEngine, thread_id: &ThreadId, after: u64) -> EventSocket {
     let mut socket = engine.client().connect_events(&[]).unwrap();
     socket.subscribe(thread_id, Seq::new(after)).unwrap();
     socket
 }
 
-pub fn next_text(socket: &mut EventSocket) -> String {
+pub(crate) fn next_text(socket: &mut EventSocket) -> String {
     match socket.next_incoming(WAIT).unwrap() {
         Some(Incoming::Text(text)) => text,
         other => panic!("expected a message, got {other:?}"),
     }
 }
 
-pub fn next_event(socket: &mut EventSocket) -> ThreadEvent {
+pub(crate) fn next_event(socket: &mut EventSocket) -> ThreadEvent {
     let text = next_text(socket);
     match serde_json::from_str(&text).unwrap() {
         ServerMessage::Event { event } => event,
@@ -536,11 +577,11 @@ pub fn next_event(socket: &mut EventSocket) -> ThreadEvent {
     }
 }
 
-pub fn next_seqs(socket: &mut EventSocket, count: usize) -> Vec<u64> {
+pub(crate) fn next_seqs(socket: &mut EventSocket, count: usize) -> Vec<u64> {
     (0..count).map(|_| next_event(socket).seq.get()).collect()
 }
 
-pub fn expect_silence(socket: &mut EventSocket) {
+pub(crate) fn expect_silence(socket: &mut EventSocket) {
     let incoming = socket.next_incoming(QUIET).unwrap();
     assert_eq!(incoming, None, "the socket should be quiet");
 }
@@ -560,7 +601,7 @@ fn console_helper_preparation_does_not_use_the_engine_startup_deadline() {
     engine.shutdown();
 }
 
-pub fn fake_codex_at(
+pub(crate) fn fake_codex_at(
     port: u16,
     method: &str,
     params: serde_json::Value,
@@ -574,7 +615,7 @@ pub fn fake_codex_at(
     serde_json::from_str(&answer).ok()
 }
 
-pub fn thread_details(client: &Client, thread: &Thread) -> kratos_protocol::ThreadDetails {
+pub(crate) fn thread_details(client: &Client, thread: &Thread) -> kratos_protocol::ThreadDetails {
     client
         .get(&kratos_protocol::routes::thread(&thread.id))
         .unwrap()
@@ -582,10 +623,10 @@ pub fn thread_details(client: &Client, thread: &Thread) -> kratos_protocol::Thre
         .unwrap()
 }
 
-pub fn wait_for_turn(client: &Client, thread: &Thread, running: bool) {
+pub(crate) fn wait_for_turn(client: &Client, thread: &Thread, running: bool) {
     let deadline = Instant::now() + WAIT;
     while thread_details(client, thread).running_turn.is_some() != running {
         assert!(Instant::now() < deadline, "running stayed {}", !running);
-        std::thread::yield_now();
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
 }

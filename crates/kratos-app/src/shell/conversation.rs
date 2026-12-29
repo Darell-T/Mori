@@ -1,56 +1,127 @@
 use std::{rc::Rc, time::Duration};
 
 use gpui::{
-    AnyElement, AppContext, ClipboardItem, Context, Div, ElementId, Entity, Focusable,
-    InteractiveElement, IntoElement, ParentElement, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    AnyElement, App, AppContext, ClipboardItem, Context, Div, ElementId, Entity, Focusable,
+    InteractiveElement, IntoElement, ParentElement, Rgba, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, Window, div, px, rgb,
 };
 use gpui_base::input::{InputEvent, TextareaState};
 
-use super::{CopyFeedback, Shell, live_link::Runner};
+use super::{CopyFeedback, Shell, connecting::ModelPick, live_link::Runner};
 use crate::{
     access::Access,
     agent::{self, Act, Answer, Turn},
     assets::Icon,
     attached,
-    composer::{ComposerControls, SendButton, attachment},
+    block_row::MessageBox,
+    composer::{Attaching, ComposerControls, SendButton, attachment},
+    live_line::WorkingIcon,
+    mention,
     picker::Choice,
+    side_panel::{PanelTab, PanelView},
     theme,
-    thread::title_from,
-    threads::{Entry, Place, QueuedMessage, ReplyMode, Thread, ThreadId},
+    thread_view::title_from,
+    threads::{Entry, Place, QueuedMessage, Thread, ThreadId, WorkspaceTarget},
     ui,
+    viewer::Pictures,
 };
 
+pub(super) const REPLY_HINT: &str = "Reply, or steer the agent while it works";
 const COPIED_FEEDBACK_DURATION: Duration = Duration::from_millis(1500);
 
 impl Shell {
-    fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let input = self.active_input().clone();
-        let text: SharedString = input.read(cx).value().trim().to_owned().into();
-        if text.is_empty() && self.attachments.is_empty() {
+    pub(super) fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(question) = self.asked_aside(cx) {
+            self.ask_from_composer(question, window, cx);
             return;
         }
-        input.update(cx, |state, cx| state.clean(window, cx));
-        let files = std::mem::take(&mut self.attachments);
-        match self.place() {
-            Place::Thread(id) => self.send_to_thread(id, text, files, cx),
-            Place::Home | Place::Settings | Place::PullRequests | Place::PullRequest(_) => {
-                self.start_new_thread(text, files, window, cx);
-            }
+        if self.switch_advisor_from_composer(window, cx) {
+            return;
         }
-        self.transcript.scroll_to_bottom();
+        if let Some(id) = self.current().map(|thread| thread.id)
+            && self.deny_with_message(id, window, cx)
+        {
+            return;
+        }
+        if self.current().is_none() {
+            self.send_new_thread(window, cx);
+            return;
+        }
+        let Some((text, files)) = self.take_message(window, cx) else {
+            return;
+        };
+        if let Some(id) = self.current().map(|thread| thread.id) {
+            if self.answer_with_message(id, &text, &files, cx) {
+                return;
+            }
+            self.send_to_thread(id, text, files, cx);
+            self.end_edit(id, window, cx);
+        }
+        self.show_newest();
         cx.notify();
+    }
+
+    pub(super) fn send_new_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let typed = self.new_thread.message.read(cx).value();
+        if let Some(command) = mention::command_in(&typed) {
+            self.new_thread.keep_command(command, cx);
+            cx.notify();
+            return;
+        }
+        let Some(workspace) = self.environment.read(cx).workspace_target() else {
+            if self.has_message(cx) {
+                self.new_thread.send_when_project_is_checked(cx);
+                cx.notify();
+            }
+            return;
+        };
+        let Some(message) = self.take_message(window, cx) else {
+            return;
+        };
+        self.start_new_thread(message, workspace, window, cx);
+        self.show_newest();
+        cx.notify();
+    }
+
+    fn has_message(&self, cx: &Context<Self>) -> bool {
+        let text = self.active_input().read(cx).value();
+        !text.trim().is_empty() || !self.attached_files().is_empty()
+    }
+
+    pub(super) fn send_after_check(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let is_unchanged = self.new_thread.is_waiting(cx);
+        self.new_thread.stop_waiting();
+        if is_unchanged {
+            self.send_new_thread(window, cx);
+        }
+    }
+
+    pub(super) fn take_message(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<QueuedMessage> {
+        let input = self.active_input().clone();
+        let text: SharedString = input.read(cx).value().trim().to_owned().into();
+        if !self.has_message(cx) {
+            return None;
+        }
+        input.update(cx, |state, cx| state.clean(window, cx));
+        let (text, skills) = self.point_at_mentions(&text);
+        let mut files = std::mem::take(self.attached_files_mut());
+        files.extend(skills);
+        self.keep_draft(cx);
+        Some((text, files))
     }
 
     fn start_new_thread(
         &mut self,
-        text: SharedString,
-        files: Vec<SharedString>,
+        (text, files): QueuedMessage,
+        workspace: WorkspaceTarget,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let id = self.next_id;
-        self.next_id += 1;
+        let id = self.threads.new_id();
         let title = if text.is_empty() {
             files
                 .first()
@@ -61,105 +132,100 @@ impl Shell {
         };
         let mut thread = Thread::new(id, title, self.defaults.model);
         thread.defaults = self.defaults;
-        thread.workspace = self.environment.read(cx).workspace_target();
+        thread.workspace = workspace;
         let runner = self.runner(&thread);
         let should_send = append_message(&mut thread, text, files, runner);
-        self.threads.insert(0, thread);
+        self.threads.add_first(thread);
         if should_send {
             self.send_live(id, cx);
         }
-        self.tabs[self.active].replace(Place::Thread(id));
+        let left = self.place();
+        if left == Place::Home {
+            self.blocks.update(cx, |blocks, cx| blocks.become_icon(cx));
+        }
+        self.tabs.front_mut().replace(Place::Thread(id));
+        self.arrive_from(left, window, cx);
         self.reply.update(cx, |state, cx| state.focus(window, cx));
     }
 
-    fn send_to_thread(
+    fn send_queued_now(&mut self, id: ThreadId, index: usize, cx: &mut Context<Self>) {
+        let Some((text, files)) = self
+            .thread_mut(id)
+            .and_then(|thread| thread.reply_mode.pop_queued(index))
+        else {
+            return;
+        };
+        self.stop_turn(id, cx);
+        self.send_to_thread(id, text, files, cx);
+        if let Some(thread) = self.thread(id) {
+            thread.transcript.scroll_to_bottom();
+        }
+    }
+
+    pub(super) fn act_in_thread(
         &mut self,
         id: ThreadId,
-        text: SharedString,
-        files: Vec<SharedString>,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(runner) = self.thread(id).map(|thread| self.runner(thread)) else {
-            return;
-        };
-        let should_send = self
-            .thread_mut(id)
-            .is_some_and(|thread| append_message(thread, text, files, runner));
-        if should_send {
-            self.send_live(id, cx);
-        }
-    }
-
-    fn stop_active_turn(&mut self, cx: &mut Context<Self>) {
-        if let Some(id) = self.current().map(|thread| thread.id) {
-            self.stop_live(id, cx);
-        }
-        if let Some(turn) = self.current_mut().and_then(Thread::last_turn) {
-            turn.stop();
-        }
-    }
-
-    fn send_queued_now(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(thread) = self.current_mut() else {
-            return;
-        };
-        let Some((text, files)) = thread.reply_mode.pop_queued(index) else {
-            return;
-        };
-        if let Some(turn) = thread.last_turn() {
-            turn.stop();
-        }
-        let id = thread.id;
-        self.stop_live(id, cx);
-        self.send_to_thread(id, text, files, cx);
-        self.transcript.scroll_to_bottom();
-    }
-
-    pub(super) fn handle_entry_action(
-        &mut self,
-        entry_index: usize,
-        action: Act,
+        (entry_index, action): (usize, Act),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match action {
-            Act::Open(path) => self.open_file(path, cx),
-            Act::CopyText { key, text } => self.copy_text(key, text.to_string(), cx),
-            Act::Copy => self.copy_entry(entry_index, cx),
-            Act::Edit => self.edit_message(entry_index, window, cx),
-            Act::Retry => self.retry_turn(entry_index, cx),
-            Act::Toggle(_) | Act::Fold(..) | Act::Answer(_) => {
-                if let Place::Thread(id) = self.place() {
-                    self.handle_turn_action(id, entry_index, action, cx);
-                }
-            }
+            Act::OpenLink(link) => self.open_link(link, cx),
+            Act::SeePictures(pictures) => self.see_pictures(pictures, window, cx),
+            Act::CopyText { key, text } => self.copy_text(id, key, text.to_string(), cx),
+            Act::Copy => self.copy_entry(id, entry_index, cx),
+            Act::Edit => self.edit_message(id, entry_index, window, cx),
+            Act::Retry => self.retry_turn(id, entry_index, cx),
+            Act::TakeBack(question) => self.take_back_answer(id, &question, cx),
+            Act::Answer(Answer::Deny) => self.deny_with_note(id, entry_index, window, cx),
+            Act::Proof(act) => self.act_on_proof(id, entry_index, act, window, cx),
+            Act::OpenPlan
+            | Act::OpenHelper(_)
+            | Act::Review(_)
+            | Act::Toggle(_)
+            | Act::Fold
+            | Act::Answer(_) => self.act_on_turn(id, entry_index, action, cx),
         }
         cx.notify();
     }
 
-    fn copy_entry(&mut self, entry_index: usize, cx: &mut Context<Self>) {
+    pub(super) fn copy_selection(&self, cx: &mut Context<Self>) -> bool {
+        let Some(thread) = [self.current(), self.chat_on_panel_screen()]
+            .into_iter()
+            .flatten()
+            .find(|thread| thread.selection.has_text())
+        else {
+            return false;
+        };
+        let passages =
+            crate::thread_view::passages(thread, &self.panes.file_links, &self.panes.folder);
+        let copied = thread.selection.copied_from(&passages);
+        cx.write_to_clipboard(ClipboardItem::new_string(copied));
+        true
+    }
+
+    fn copy_entry(&mut self, id: ThreadId, entry_index: usize, cx: &mut Context<Self>) {
         let text = match self
-            .current()
+            .thread(id)
             .and_then(|thread| thread.entries.get(entry_index))
         {
             Some(Entry::You { text, .. }) => text.to_string(),
             Some(Entry::Agent(turn)) => turn.text(),
-            None => return,
+            Some(Entry::TookOver(_)) | None => return,
         };
-        self.copy_text(agent::copy_key(entry_index), text, cx);
+        self.copy_text(id, agent::copy_key(entry_index), text, cx);
     }
 
-    fn retry_turn(&mut self, entry_index: usize, cx: &mut Context<Self>) {
-        let Some(id) = self.current().map(|thread| thread.id) else {
-            return;
-        };
+    pub(super) fn retry_turn(&mut self, id: ThreadId, entry_index: usize, cx: &mut Context<Self>) {
         let Some(runner) = self.thread(id).map(|thread| self.runner(thread)) else {
             return;
         };
         let Some(thread) = self.thread_mut(id) else {
             return;
         };
-        thread.reply_mode.clear_editing();
+        if !thread.can_go_again() {
+            return;
+        }
         let has_prompt = entry_index
             .checked_sub(1)
             .is_some_and(|prev| matches!(thread.entries.get(prev), Some(Entry::You { .. })));
@@ -174,34 +240,30 @@ impl Shell {
     }
 
     pub(super) fn answer_waiting(&mut self, id: ThreadId, answer: Answer, cx: &mut Context<Self>) {
-        let Some(entry_index) = self.thread(id).and_then(|thread| {
-            thread
-                .entries
-                .iter()
-                .rposition(|entry| matches!(entry, Entry::Agent(_)))
-        }) else {
-            return;
-        };
-        self.handle_turn_action(id, entry_index, Act::Answer(answer), cx);
+        let request = self
+            .thread(id)
+            .and_then(|thread| thread.turns().next_back())
+            .and_then(Turn::live_request);
+        self.answer_live(request, answer, cx);
     }
 
-    fn handle_turn_action(
+    fn act_on_turn(
         &mut self,
         id: ThreadId,
         entry_index: usize,
         action: Act,
         cx: &mut Context<Self>,
     ) {
-        let Some(thread) = self.thread_mut(id) else {
-            return;
-        };
-        let Some(Entry::Agent(turn)) = thread.entries.get_mut(entry_index) else {
-            return;
-        };
-        match action {
-            Act::Toggle(step) => turn.toggle(step),
-            Act::Fold(run, open) => turn.set_open(run, open),
-            Act::Answer(answer) => {
+        let turn = self
+            .thread_mut(id)
+            .and_then(|thread| thread.entries.get_mut(entry_index));
+        match (action, turn) {
+            (Act::OpenPlan, _) => self.show_tab(PanelTab::Plan),
+            (Act::Review(act), _) => self.act_on_review(id, entry_index, act, cx),
+            (Act::OpenHelper(helper), _) => self.show_helpers(PanelView::Helper(helper), cx),
+            (Act::Toggle(step), Some(Entry::Agent(turn))) => turn.toggle(step),
+            (Act::Fold, Some(Entry::Agent(turn))) => turn.fold_or_unfold(),
+            (Act::Answer(answer), Some(Entry::Agent(turn))) => {
                 let request = turn.live_request();
                 self.answer_live(request, answer, cx);
             }
@@ -209,7 +271,13 @@ impl Shell {
         }
     }
 
-    fn copy_text(&mut self, key: SharedString, text: String, cx: &mut Context<Self>) {
+    fn copy_text(
+        &mut self,
+        thread: ThreadId,
+        key: SharedString,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         let clear = cx.spawn(async move |shell, cx| {
             cx.background_executor()
@@ -222,43 +290,25 @@ impl Shell {
                 })
                 .ok();
         });
-        self.copied = CopyFeedback::Copied { key, _clear: clear };
-    }
-
-    fn edit_message(&mut self, entry_index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(thread) = self.current_mut() else {
-            return;
+        self.copied = CopyFeedback::Copied {
+            thread,
+            key,
+            _clear: clear,
         };
-        if thread.is_busy() || !thread.reply_mode.queued().is_empty() {
-            return;
-        }
-        let Some(Entry::You { text, .. }) = thread.entries.get(entry_index) else {
-            return;
-        };
-        let text = text.clone();
-        thread.reply_mode = ReplyMode::Editing(entry_index);
-        self.reply.update(cx, |state, cx| {
-            state.set_value(text, window, cx);
-            state.focus(window, cx);
-        });
-    }
-
-    fn cancel_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(thread) = self.current_mut() {
-            thread.reply_mode.clear_editing();
-        }
-        self.reply.update(cx, |state, cx| state.clean(window, cx));
     }
 
     pub(super) fn apply_model_choice(&mut self, choice: Choice, cx: &mut Context<Self>) {
         let defaults = match self.place() {
             Place::Thread(id) => {
-                let Some(thread) = self.threads.iter_mut().find(|thread| thread.id == id) else {
+                let Some(thread) = self.threads.get_mut(id) else {
                     return;
                 };
                 &mut thread.defaults
             }
             Place::Home | Place::Settings | Place::PullRequests | Place::PullRequest(_) => {
+                if matches!(choice, Choice::Model(_)) {
+                    self.model_pick = ModelPick::Yours;
+                }
                 &mut self.defaults
             }
         };
@@ -290,32 +340,60 @@ impl Shell {
         }
     }
 
+    fn picked_color(&self) -> Rgba {
+        let defaults = self.current().map_or(self.defaults, |chat| chat.defaults);
+        rgb(defaults.model.maker.color())
+    }
+
+    pub(super) fn sync_blocks(&self, cx: &mut Context<Self>) {
+        let message_box = match self.place() {
+            Place::Home if self.has_message(cx) => MessageBox::BeingFilled,
+            Place::Home => MessageBox::Empty,
+            Place::Thread(_) | Place::Settings | Place::PullRequests | Place::PullRequest(_) => {
+                MessageBox::OffScreen
+            }
+        };
+        let agent = self.picked_color();
+        self.blocks
+            .update(cx, |blocks, _| blocks.follow(message_box, agent));
+        let icon = if self.blocks.read(cx).is_becoming_icon() {
+            WorkingIcon::OnItsWay
+        } else {
+            WorkingIcon::Here
+        };
+        self.live_line
+            .update(cx, |line, _| line.wait_for_icon(icon));
+    }
+
     pub(super) fn composer_controls(
         &self,
         window: &Window,
         cx: &Context<Self>,
     ) -> ComposerControls {
         let input = self.active_input();
-        let has_text = !input.read(cx).value().trim().is_empty() || !self.attachments.is_empty();
-        let working = self.current().is_some_and(Thread::is_busy);
-        let button = if has_text {
-            SendButton::Send
-        } else if working {
-            SendButton::Stop
+        let has_text =
+            !input.read(cx).value().trim().is_empty() || !self.attached_files().is_empty();
+        let button = if self.new_thread.is_waiting(cx) {
+            SendButton::Waiting
         } else {
-            SendButton::Disabled
+            send_button(has_text, self.current())
         };
         let attachments = self
-            .attachments
+            .attached_files()
             .iter()
             .enumerate()
             .map(|(index, reference)| {
                 attachment(
-                    attached::label(reference),
+                    reference,
                     index,
+                    Self::action(cx, move |shell, window, cx| {
+                        let pictures = Pictures::opened_at(index, shell.attached_files());
+                        shell.see_pictures(pictures, window, cx);
+                    }),
                     Self::action(cx, move |shell, _, _| {
-                        if index < shell.attachments.len() {
-                            shell.attachments.remove(index);
+                        let files = shell.attached_files_mut();
+                        if index < files.len() {
+                            files.remove(index);
                         }
                     }),
                 )
@@ -327,12 +405,19 @@ impl Shell {
             focused: input.focus_handle(cx).is_focused(window),
             button,
             send: Self::action(cx, Self::send),
-            stop: Self::action(cx, |shell, _, cx| shell.stop_active_turn(cx)),
-            attach: Self::action(cx, |shell, _, cx| shell.attach(cx)),
+            agent: self.picked_color(),
+            stop: Self::action(cx, |shell, _, cx| {
+                if let Some(id) = shell.current().map(|thread| thread.id) {
+                    shell.stop_turn(id, cx);
+                }
+            }),
+            attaching: Attaching::Files(Self::action(cx, |shell, _, cx| shell.attach(cx))),
             picker: self.picker.clone(),
             access: self.access_picker.clone(),
             context: self.context_meter.clone(),
+            review: self.review_slot(),
             attachments,
+            mentions: self.shown_mentions(input, window, cx),
             drop: Rc::new(move |paths: &gpui::ExternalPaths, _, cx| {
                 drop_shell
                     .update(cx, |shell, cx| shell.take_paths(paths.paths(), cx))
@@ -346,33 +431,86 @@ impl Shell {
         }
     }
 
-    pub(super) fn composer_banner(thread: &Thread, cx: &Context<Self>) -> Option<AnyElement> {
-        match &thread.reply_mode {
-            ReplyMode::Editing(_) => Some(edit_banner(cx)),
-            ReplyMode::Queue(queued) if !queued.is_empty() => Some(queued_banner(queued, cx)),
-            ReplyMode::Normal | ReplyMode::Queue(_) => None,
-        }
+    pub(super) fn composer_banner(
+        &self,
+        thread: &Thread,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let queued = thread.reply_mode.queued();
+        let is_editing = thread.reply_mode.is_editing();
+        let line = if queued.is_empty() {
+            self.hidden_question_line(thread, cx)
+                .filter(|_| !is_editing)
+        } else {
+            Some(queued_banner(thread.id, queued, cx))
+        };
+        let rows: Vec<AnyElement> = [
+            is_editing.then(|| edit_banner(thread.id, cx)),
+            line,
+            self.takeover_pill(thread, cx),
+            self.alert_in(thread, cx),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        (!rows.is_empty()).then(|| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .children(rows)
+                .into_any_element()
+        })
     }
 }
 
-fn edit_banner(cx: &Context<Shell>) -> AnyElement {
+pub(super) fn send_button(has_text: bool, thread: Option<&Thread>) -> SendButton {
+    if has_text {
+        SendButton::Send
+    } else if thread.is_some_and(Thread::is_busy) {
+        SendButton::Stop
+    } else {
+        SendButton::Disabled
+    }
+}
+
+pub(super) fn note_line(
+    text: SharedString,
+    id: &'static str,
+    label: &'static str,
+    on_press: impl Fn(&mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    banner_row()
+        .child(div().flex_1().min_w_0().truncate().child(text))
+        .child(
+            banner_button(id, label)
+                .debug_selector(move || id.to_owned())
+                .on_click(move |_, window, cx| on_press(window, cx)),
+        )
+}
+
+fn edit_banner(id: ThreadId, cx: &Context<Shell>) -> AnyElement {
     banner_row()
         .child(Icon::PEN.render(13., theme::text_muted()))
         .child(
             div()
                 .flex_1()
-                .child("Editing a message. Sending replaces it and what came after."),
+                .min_w_0()
+                .truncate()
+                .child("Sends as a new message. The earlier one stays."),
         )
-        .child(banner_button("cancel-edit", "Cancel").on_click(cx.listener(
-            |shell, _, window, cx| {
-                shell.cancel_edit(window, cx);
-                cx.notify();
-            },
-        )))
+        .child(
+            banner_button("cancel-edit", "Cancel")
+                .debug_selector(|| "cancel-edit".to_owned())
+                .on_click(cx.listener(move |shell, _, window, cx| {
+                    shell.end_edit(id, window, cx);
+                    cx.notify();
+                })),
+        )
         .into_any_element()
 }
 
-fn queued_banner(queued: &[QueuedMessage], cx: &Context<Shell>) -> AnyElement {
+fn queued_banner(id: ThreadId, queued: &[QueuedMessage], cx: &Context<Shell>) -> AnyElement {
     let rows = queued.iter().enumerate().map(|(index, (text, _))| {
         banner_row()
             .child(Icon::CORNER.render(13., theme::text_muted()))
@@ -386,17 +524,15 @@ fn queued_banner(queued: &[QueuedMessage], cx: &Context<Shell>) -> AnyElement {
             )
             .child(
                 banner_button(("send-now", index), "Send now")
-                    .on_click(cx.listener(move |shell, _, _, cx| shell.send_queued_now(index, cx))),
+                    .debug_selector(|| "send-now".to_owned())
+                    .on_click(
+                        cx.listener(move |shell, _, _, cx| shell.send_queued_now(id, index, cx)),
+                    ),
             )
             .child(
                 banner_button(("unqueue", index), "")
                     .child(Icon::X.render(11., theme::text_muted()))
-                    .on_click(cx.listener(move |shell, _, _, cx| {
-                        if let Some(thread) = shell.current_mut() {
-                            thread.reply_mode.pop_queued(index);
-                        }
-                        cx.notify();
-                    })),
+                    .on_click(cx.listener(move |shell, _, _, cx| shell.drop_queued(id, index, cx))),
             )
     });
     div()
@@ -417,9 +553,18 @@ pub(super) fn composer_input(
     cx.subscribe_in(
         &input,
         window,
-        |shell, _, event: &InputEvent, window, cx| match event {
+        |shell, input, event: &InputEvent, window, cx| match event {
             InputEvent::PressEnter { shift: false, .. } => shell.send(window, cx),
-            InputEvent::Change | InputEvent::Focus | InputEvent::Blur => cx.notify(),
+            InputEvent::Change => {
+                shell.look_for_mention(input, cx);
+                shell.keep_draft(cx);
+                shell.get_agent_ready(cx);
+                if let Some(id) = shell.current().map(|thread| thread.id) {
+                    shell.write_own_answer(id, cx);
+                }
+                cx.notify();
+            }
+            InputEvent::Focus | InputEvent::Blur => cx.notify(),
             InputEvent::PressEnter { .. } => {}
         },
     )
@@ -433,13 +578,12 @@ pub(super) fn append_message(
     files: Vec<SharedString>,
     runner: Runner,
 ) -> bool {
-    if let Some(edit_index) = thread.reply_mode.take_editing() {
-        thread.entries.truncate(edit_index);
-    } else if thread.is_busy() {
+    if !thread.can_start_turn() {
         thread.reply_mode.enqueue((text, files));
         return false;
     }
     thread.when = "now";
+    thread.start_plan_outside_plan_mode();
     thread.entries.push(Entry::You { text, files });
     push_agent_turn(thread, runner)
 }
@@ -451,8 +595,8 @@ fn push_agent_turn(thread: &mut Thread, runner: Runner) -> bool {
             thread.entries.push(Entry::Agent(turn));
             true
         }
-        Runner::Missing(reason) => {
-            turn.live.fail(reason);
+        Runner::Missing(trouble) => {
+            turn.live.not_sent(trouble);
             thread.entries.push(Entry::Agent(turn));
             false
         }

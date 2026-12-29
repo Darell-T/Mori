@@ -50,6 +50,7 @@ async fn under_ask_me_every_command_reaches_the_user_and_the_first_decision_wins
     harness.ask("ask-1", COMMAND, command("item-1", "ls")).await;
     let approval = requested(&mut harness).await;
     assert_eq!(approval.why, AskReason::AskEveryAction);
+    assert_eq!(approval.item_id.as_deref(), Some("item-1"));
     assert!(
         harness.answers().await.is_empty(),
         "Codex waits for the user"

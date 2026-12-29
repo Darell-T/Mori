@@ -8,7 +8,7 @@ use kratos_protocol::{AccountUsage, Allowance, Provider, Timestamp, UsageBucket,
 
 use crate::usage::timestamp_of_unix;
 
-pub(super) const UNIFIED: &str = "unified";
+const UNIFIED: &str = "unified";
 const FIVE_HOUR_MINUTES: i64 = 300;
 const SEVEN_DAY_MINUTES: i64 = 10_080;
 const ROUNDING_SLACK: f64 = 1e-6;
@@ -20,22 +20,18 @@ fn whole_percent(percent: f64) -> Option<i32> {
     Some((percent + ROUNDING_SLACK).floor().min(100.0) as i32)
 }
 
-pub(super) fn percent_of_fraction(fraction: f64) -> Option<i32> {
+fn percent_of_fraction(fraction: f64) -> Option<i32> {
     whole_percent(fraction * 100.0)
 }
 
-pub(super) fn percent_of_percent(percent: f64) -> Option<i32> {
-    whole_percent(percent)
-}
-
-pub(super) fn timestamp_of_iso(text: &str) -> Option<Timestamp> {
+fn timestamp_of_iso(text: &str) -> Option<Timestamp> {
     let instant: SystemTime = chrono::DateTime::parse_from_rfc3339(text).ok()?.into();
     Timestamp::at(instant).ok()
 }
 
 fn window_of_read(window: &LimitWindow, minutes: i64) -> Option<UsageWindow> {
     Some(UsageWindow {
-        used_percent: percent_of_percent(window.utilization?)?,
+        used_percent: whole_percent(window.utilization?)?,
         window_minutes: Some(minutes),
         resets_at: window.resets_at.as_deref().and_then(timestamp_of_iso),
     })
@@ -93,6 +89,14 @@ pub(super) fn account_from_read(
     }
 }
 
+fn model_of(limit_id: &str) -> Option<&'static str> {
+    match limit_id {
+        "seven_day_opus" => Some("Opus"),
+        "seven_day_sonnet" => Some("Sonnet"),
+        _ => None,
+    }
+}
+
 fn bucket(
     limit_id: &str,
     primary: Option<UsageWindow>,
@@ -100,7 +104,7 @@ fn bucket(
 ) -> UsageBucket {
     UsageBucket {
         limit_id: limit_id.to_owned(),
-        name: None,
+        name: model_of(limit_id).map(str::to_owned),
         primary,
         secondary,
         reached: None,
@@ -312,13 +316,13 @@ mod tests {
 
     #[test]
     fn a_reads_percent_is_clamped_and_a_value_that_is_no_usage_is_missing_not_zero() {
-        assert_eq!(percent_of_percent(19.0), Some(19));
-        assert_eq!(percent_of_percent(99.9), Some(99));
-        assert_eq!(percent_of_percent(100.0), Some(100));
-        assert_eq!(percent_of_percent(250.0), Some(100));
-        assert_eq!(percent_of_percent(f64::NAN), None);
-        assert_eq!(percent_of_percent(-1.0), None);
-        assert_eq!(percent_of_percent(f64::INFINITY), None);
+        assert_eq!(whole_percent(19.0), Some(19));
+        assert_eq!(whole_percent(99.9), Some(99));
+        assert_eq!(whole_percent(100.0), Some(100));
+        assert_eq!(whole_percent(250.0), Some(100));
+        assert_eq!(whole_percent(f64::NAN), None);
+        assert_eq!(whole_percent(-1.0), None);
+        assert_eq!(whole_percent(f64::INFINITY), None);
         assert_eq!(percent_of_fraction(f64::NEG_INFINITY), None);
     }
 

@@ -15,7 +15,7 @@ pub(super) enum AgentCli {
 }
 
 impl AgentCli {
-    const ALL: [Self; 3] = [Self::ClaudeCode, Self::Codex, Self::Grok];
+    pub(super) const ALL: [Self; 3] = [Self::ClaudeCode, Self::Codex, Self::Grok];
 
     pub(super) fn name(self) -> &'static str {
         match self {

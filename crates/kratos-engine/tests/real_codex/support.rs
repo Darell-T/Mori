@@ -18,9 +18,9 @@ use serde_json::json;
 use tempfile::TempDir;
 use tokio::sync::oneshot;
 
-pub const WAIT: Duration = Duration::from_secs(180);
+pub(crate) const WAIT: Duration = Duration::from_secs(180);
 
-pub struct Harness {
+pub(crate) struct Harness {
     pub root: TempDir,
     pub model: Server,
     pub client: Client,
@@ -34,7 +34,7 @@ pub struct Harness {
 }
 
 impl Harness {
-    pub async fn start(settings: ThreadSettings, replies: Vec<Reply>) -> Self {
+    pub(crate) async fn start(settings: ThreadSettings, replies: Vec<Reply>) -> Self {
         #[cfg(windows)]
         kratos_process::contain_current_process().unwrap();
         let program = PathBuf::from(
@@ -119,29 +119,28 @@ impl Harness {
             .await
             .unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
-        let ctx = kratos_engine::crews::CrewRunContext {
-            kratos_home: home.clone(),
-            store: store.clone(),
-            hub: hub.clone(),
-            providers: kratos_engine::providers::Providers {
-                codex: Ok(provider.clone()),
-                claude: Err("this suite runs no Claude".to_owned()),
-            },
-            worktrees: std::sync::Arc::new(
-                kratos_engine::worktrees::Worktrees::open(&home, "gh".into()).unwrap(),
-            ),
-            crew_tools: std::sync::Arc::new(kratos_engine::crews::CrewToolRouter::new()),
-        };
+        let providers = kratos_engine::providers::Providers::new(
+            Ok(provider.clone()),
+            Err("this suite runs no Claude".to_owned()),
+            Err("Antigravity is not running in this test".to_owned()),
+        );
+        let worktrees = std::sync::Arc::new(
+            kratos_engine::worktrees::Worktrees::open(&home, "gh".into()).unwrap(),
+        );
         let state = ServerState {
+            test_runs: kratos_engine::test_runs::TestRuns::new(
+                hub.clone(),
+                store.clone(),
+                worktrees.clone(),
+            ),
             store,
             hub: hub.clone(),
-            providers: ctx.providers.clone(),
+            providers,
             scheduler: None,
             usage,
             token,
-            worktrees: ctx.worktrees.clone(),
-            crew_tools: ctx.crew_tools.clone(),
-            crew_runs: std::sync::Arc::new(kratos_engine::crews::CrewRuns::new(ctx)),
+            worktrees,
+            chat_stops: kratos_engine::server::ChatStops::default(),
         };
         let (shutdown, stopped) = oneshot::channel();
         let serving = tokio::spawn(server::serve(listener, state, async {
@@ -176,15 +175,15 @@ impl Harness {
         }
     }
 
-    pub fn folder(&self) -> PathBuf {
+    pub(crate) fn folder(&self) -> PathBuf {
         self.root.path().join("project")
     }
 
-    pub fn home(&self) -> PathBuf {
+    pub(crate) fn home(&self) -> PathBuf {
         self.root.path().join("kratos")
     }
 
-    pub fn send(&self, id: &str) {
+    pub(crate) fn send(&self, id: &str) {
         let sent = self
             .client
             .post(
@@ -195,7 +194,7 @@ impl Harness {
         assert_eq!(sent.status, 201, "{:?}", sent.body);
     }
 
-    pub async fn next_event(&mut self) -> ThreadEventBody {
+    pub(crate) async fn next_event(&mut self) -> ThreadEventBody {
         if self.pending_events.is_empty() {
             let page = tokio::time::timeout(WAIT, self.events.next())
                 .await
@@ -208,7 +207,7 @@ impl Harness {
         self.pending_events.pop_front().unwrap()
     }
 
-    pub async fn completed(&mut self) {
+    pub(crate) async fn completed(&mut self) {
         loop {
             let event = self.next_event().await;
             match event {
@@ -230,7 +229,7 @@ impl Harness {
         }
     }
 
-    pub async fn stop(mut self) {
+    pub(crate) async fn stop(mut self) {
         self.provider.shutdown().await;
         let _ = self.shutdown.take().unwrap().send(());
         self.serving.await.unwrap().unwrap();

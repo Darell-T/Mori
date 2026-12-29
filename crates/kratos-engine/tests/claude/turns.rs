@@ -1,10 +1,10 @@
 use std::time::Duration;
 
-use kratos_engine::providers::Sent;
 use kratos_protocol::{
     AccessLimit, MessageOrigin, MessageStatus, PauseReason, Permission, Provider, ThreadEventBody,
     TurnId, TurnOutcome,
 };
+use kratos_store::Enqueued;
 use serde_json::json;
 
 use crate::harness::{A, B, C, D, E, Harness, Options, interrupted, message_id, text_input};
@@ -41,7 +41,7 @@ async fn launches_claude_lazily_and_delivers_queued_messages_one_turn_at_a_time_
         "nothing starts before a message"
     );
 
-    let Sent::Queued(_) = harness.send(A, "Fix the test").await else {
+    let Enqueued::Added(_) = harness.send(A, "Fix the test").await else {
         panic!("the message is queued");
     };
     let launch = harness.launch(1).await;

@@ -101,7 +101,7 @@ async fn a_failed_read_leaves_the_allowance_unavailable() {
 }
 
 #[tokio::test]
-async fn a_rolling_update_merges_and_an_account_change_forgets_everything() {
+async fn a_rolling_update_merges_and_an_account_change_replaces_everything() {
     let mut harness = Harness::start(Options::default()).await;
     harness.running_turn("a", "turn-1").await;
     harness
@@ -125,12 +125,22 @@ async fn a_rolling_update_merges_and_an_account_change_forgets_everything() {
     assert_eq!(merged.allowance, Allowance::Allowed);
     assert_eq!(merged.buckets[0].primary.as_ref().unwrap().used_percent, 60);
 
+    let mut new_account = read(Some(true), 25);
+    new_account["accountId"] = json!("new-account");
+    harness.control("test/rateLimits", new_account).await;
     harness
         .emit("account/updated", json!({ "planType": "pro" }))
         .await;
-    tokio::time::timeout(WAIT, changes.changed())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(harness.usage.account(Provider::Codex), None);
+    let shown = tokio::time::timeout(WAIT, async {
+        loop {
+            changes.changed().await.unwrap();
+            if let Some(usage) = harness.usage.account(Provider::Codex) {
+                return usage;
+            }
+        }
+    })
+    .await
+    .expect("the new account's limits are read without a refresh");
+    assert_eq!(shown.account.as_deref(), Some("new-account"));
+    assert_eq!(shown.buckets[0].primary.as_ref().unwrap().used_percent, 25);
 }

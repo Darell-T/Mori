@@ -1,12 +1,18 @@
+mod advisor;
 mod backups;
 mod columns;
 mod continuations;
-mod crews;
 mod data_directory;
 mod events;
+mod helper_threads;
+mod helpers;
 mod messages;
 mod migrations;
+mod plans;
+mod project_tests;
 mod requests;
+mod reviews;
+mod side_chats;
 mod threads;
 mod tool_rules;
 mod workspaces;
@@ -15,7 +21,6 @@ mod write;
 
 use std::path::{Path, PathBuf};
 
-use kratos_protocol::crews::{CrewRunId, FindingId};
 use kratos_protocol::{
     ApprovalId, ContinuationId, MessageId, MessageStatus, QuestionId, Seq, ThreadId, TurnId,
     WorkspaceId, WorktreeId,
@@ -26,17 +31,14 @@ pub use backups::{
     Backup, BackupError, BackupId, InvalidBackupId, RestoreError, Restored, restore,
 };
 pub use continuations::{ContinuationNotSendable, ContinueCheckbox};
-pub use crews::{
-    ContractVersion, ContractWrite, CrewBoardItem, CrewCommitRecord, CrewFeedEntry,
-    CrewFindingRecord, CrewMemberRecord, NewBoardItem, NewCrewCommit, NewCrewFinding,
-    NewCrewMember, NewCrewRun, NewFeedEntry, PlanVersion, StoredCrewRun, StoredCrewStep,
-    UnreadableCrewRun,
-};
 pub use data_directory::DirectoryError;
+pub use helper_threads::{EndHelperThread, HelperThreadEnded, HelperThreadStarted};
 pub use messages::{Enqueued, QueuePlace};
 pub use migrations::SCHEMA_VERSION;
 pub use requests::{Settle, StoredRequest};
-pub use threads::{ActiveThreadState, ProviderThread, ThreadLifecycle};
+pub use reviews::TaskToReview;
+pub use side_chats::Promoted;
+pub use threads::{ActiveThreadState, NewThread, ProviderThread, ThreadLifecycle};
 pub use worktrees::{
     Checkout, KratosWorktree, NewPlace, Removal, RemovalEnd, WorktreeClaim, WorktreeReservation,
     WorktreeState,
@@ -132,8 +134,6 @@ pub enum StoreError {
     UnknownContinuation(ContinuationId),
     #[error("Unknown worktree {0}")]
     UnknownWorktree(WorktreeId),
-    #[error("Unknown crew run {0}")]
-    UnknownCrewRun(CrewRunId),
     #[error("Worktree {id} is {}, not a reservation a new thread can take", .state.as_sql_str())]
     NotAReservation {
         id: WorktreeId,
@@ -167,6 +167,11 @@ pub enum StoreError {
         thread_id: ThreadId,
         why: &'static str,
     },
+    #[error("Thread {thread_id} cannot be compacted while {why}")]
+    CompactRefused {
+        thread_id: ThreadId,
+        why: &'static str,
+    },
     #[error("Thread {0} already runs on that provider")]
     AlreadyOnProvider(ThreadId),
     #[error(
@@ -185,12 +190,6 @@ pub enum StoreError {
     UnreadableEvent {
         thread_id: ThreadId,
         seq: Seq,
-        #[source]
-        source: serde_json::Error,
-    },
-    #[error("finding {finding_id} is unreadable: {source}")]
-    UnreadableFinding {
-        finding_id: FindingId,
         #[source]
         source: serde_json::Error,
     },
@@ -217,8 +216,7 @@ impl StoreError {
             | StoreError::UnknownApproval(_)
             | StoreError::UnknownQuestion(_)
             | StoreError::UnknownContinuation(_)
-            | StoreError::UnknownWorktree(_)
-            | StoreError::UnknownCrewRun(_) => Some(Refusal::Unknown),
+            | StoreError::UnknownWorktree(_) => Some(Refusal::Unknown),
             StoreError::MessageTransition { .. }
             | StoreError::MessageIdTaken(_)
             | StoreError::NotAReservation { .. }
@@ -230,10 +228,9 @@ impl StoreError {
             | StoreError::TurnNotRunning { .. }
             | StoreError::ArchiveRefused { .. }
             | StoreError::HandoffRefused { .. }
+            | StoreError::CompactRefused { .. }
             | StoreError::AlreadyOnProvider(_) => Some(Refusal::Conflict),
-            StoreError::UnreadableEvent { .. }
-            | StoreError::UnreadableFinding { .. }
-            | StoreError::Sqlite(_) => None,
+            StoreError::UnreadableEvent { .. } | StoreError::Sqlite(_) => None,
         }
     }
 }

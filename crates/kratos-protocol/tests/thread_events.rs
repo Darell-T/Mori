@@ -1,11 +1,12 @@
 use kratos_protocol::{
     AccessLimit, AgentItem, Approval, ApprovalDecision, ApprovalId, ApprovalRequest, AskReason,
-    CappedText, ContextLimit, ContextUsage, Continuation, ContinuationId, ContinuationState,
-    EditActivity, ExtraAccess, FileChange, FileChangeKind, ItemStatus, LiveUpdate, Message,
-    MessageId, MessageInput, MessageOrigin, MessageStatus, NetworkAccess, PathAccess,
-    PathAccessMode, PauseReason, Permission, Provider, Question, QuestionId, QuestionItem,
-    QuestionOption, ReplySoFar, RequiredText, SendMessage, ServerMessage, ThreadEventBody,
-    ThreadId, ThreadSettings, Timestamp, TurnChanges, TurnId, TurnOrigin, TurnOutcome, UsageWait,
+    CappedText, CompactStart, CompactedSize, Compaction, ContextLimit, ContextUsage, Continuation,
+    ContinuationId, ContinuationState, EditActivity, Effort, ExtraAccess, FileChange,
+    FileChangeKind, ItemStatus, LiveUpdate, Message, MessageId, MessageInput, MessageOrigin,
+    MessageStatus, NetworkAccess, PathAccess, PathAccessMode, PauseReason, Permission, Provider,
+    Question, QuestionId, QuestionItem, QuestionOption, ReplySoFar, RequiredText, SendMessage,
+    ServerMessage, ThreadEventBody, ThreadId, ThreadSettings, Timestamp, TurnChanges, TurnId,
+    TurnOrigin, TurnOutcome, UsageWait,
 };
 use std::fmt::Debug;
 
@@ -126,11 +127,14 @@ fn turn_events_keep_their_stored_shape() {
             item: AgentItem::Command {
                 id: "i-1".into(),
                 command: "cargo test".into(),
+                purpose: kratos_protocol::CommandPurpose::Run,
                 cwd: Some("C:\\repo".into()),
                 status: ItemStatus::Failed,
                 exit_code: Some(101),
                 output: CappedText::new("error: boom", 5),
+                tests: None,
             },
+            reason: None,
         },
         r#"{"kind":"item.completed","turnId":"turn-1","item":{"type":"command","id":"i-1","command":"cargo test","cwd":"C:\\repo","status":"failed","exitCode":101,"output":{"text":"error","omittedBytes":6}}}"#,
     );
@@ -155,6 +159,7 @@ fn turn_events_keep_their_stored_shape() {
                     },
                 ],
             },
+            reason: None,
         },
         r#"{"kind":"item.completed","turnId":"turn-1","item":{"type":"fileChanges","id":"i-2","status":"completed","changes":[{"path":"a.rs","kind":"update","movePath":"b.rs","diff":{"text":"@@ -1 +1 @@","omittedBytes":0}},{"path":"c.rs","kind":"delete","diff":{"text":"","omittedBytes":0}}]}}"#,
     );
@@ -165,6 +170,7 @@ fn turn_events_keep_their_stored_shape() {
                 id: "i-3".into(),
                 text: "Done.".into(),
             },
+            reason: None,
         },
         r#"{"kind":"item.completed","turnId":"turn-1","item":{"type":"message","id":"i-3","text":"Done."}}"#,
     );
@@ -174,7 +180,9 @@ fn turn_events_keep_their_stored_shape() {
             item: AgentItem::Other {
                 id: "i-4".into(),
                 provider_type: "webSearch".into(),
+                target: None,
             },
+            reason: None,
         },
         r#"{"kind":"item.completed","turnId":"turn-1","item":{"type":"other","id":"i-4","providerType":"webSearch"}}"#,
     );
@@ -218,6 +226,7 @@ fn approval_and_question_events_keep_their_stored_shape() {
     let approval = Approval {
         id: ApprovalId::new("a-1".into()),
         turn_id: turn(),
+        item_id: None,
         request: ApprovalRequest::Command {
             command: "rm -rf target".into(),
             cwd: Some("/repo".into()),
@@ -239,6 +248,7 @@ fn approval_and_question_events_keep_their_stored_shape() {
     let permissions = Approval {
         id: ApprovalId::new("a-3".into()),
         turn_id: turn(),
+        item_id: None,
         request: ApprovalRequest::Permissions {
             reason: Some("run checks".into()),
             access: ExtraAccess {
@@ -260,6 +270,7 @@ fn approval_and_question_events_keep_their_stored_shape() {
     let protected = Approval {
         id: ApprovalId::new("a-2".into()),
         turn_id: turn(),
+        item_id: None,
         request: ApprovalRequest::FileChanges {
             changes: vec![FileChange {
                 path: "/home/u/.ssh/config".into(),
@@ -292,92 +303,6 @@ fn approval_and_question_events_keep_their_stored_shape() {
         },
         r#"{"kind":"approval.closed","approvalId":"a-1","reason":"The turn ended"}"#,
     );
-    assert_wire(
-        ThreadEventBody::CrewApprovalRequested {
-            run_id: kratos_protocol::crews::CrewRunId::new("run-1".into()),
-            role: kratos_protocol::crews::CrewRole::Builder,
-            slot_id: kratos_protocol::crews::RosterSlotId::new("builder".into()),
-            thread_id: kratos_protocol::ThreadId::new("t-1".into()),
-            approval: Box::new(Approval {
-                id: ApprovalId::new("a-9".into()),
-                turn_id: turn(),
-                request: ApprovalRequest::Permissions {
-                    reason: Some("Write app.txt".into()),
-                    access: ExtraAccess::default(),
-                },
-                why: AskReason::AskEveryAction,
-            }),
-        },
-        r#"{"kind":"crew.approvalRequested","runId":"run-1","role":"builder","slotId":"builder","threadId":"t-1","approval":{"id":"a-9","turnId":"turn-1","request":{"type":"permissions","reason":"Write app.txt","access":{"paths":[],"network":null}},"why":{"reason":"askEveryAction"}}}"#,
-    );
-    assert_wire(
-        ThreadEventBody::CrewApprovalResolved {
-            run_id: kratos_protocol::crews::CrewRunId::new("run-1".into()),
-            role: kratos_protocol::crews::CrewRole::Builder,
-            slot_id: kratos_protocol::crews::RosterSlotId::new("builder".into()),
-            thread_id: kratos_protocol::ThreadId::new("t-1".into()),
-            approval_id: ApprovalId::new("a-9".into()),
-        },
-        r#"{"kind":"crew.approvalResolved","runId":"run-1","role":"builder","slotId":"builder","threadId":"t-1","approvalId":"a-9"}"#,
-    );
-    let crew_question = Question {
-        id: QuestionId::new("q-9".into()),
-        turn_id: turn(),
-        items: vec![QuestionItem {
-            id: "db".into(),
-            header: "Database".into(),
-            question: "Which database?".into(),
-            options: vec![QuestionOption {
-                label: "SQLite".into(),
-                description: "One file".into(),
-            }],
-            allows_other: true,
-            secret: false,
-        }],
-        blocking: true,
-    };
-    assert_wire(
-        ThreadEventBody::CrewQuestionAsked {
-            run_id: kratos_protocol::crews::CrewRunId::new("run-1".into()),
-            role: kratos_protocol::crews::CrewRole::Builder,
-            slot_id: kratos_protocol::crews::RosterSlotId::new("builder".into()),
-            thread_id: kratos_protocol::ThreadId::new("t-1".into()),
-            question: Box::new(crew_question),
-        },
-        r#"{"kind":"crew.questionAsked","runId":"run-1","role":"builder","slotId":"builder","threadId":"t-1","question":{"id":"q-9","turnId":"turn-1","items":[{"id":"db","header":"Database","question":"Which database?","options":[{"label":"SQLite","description":"One file"}],"allowsOther":true,"secret":false}],"blocking":true}}"#,
-    );
-    assert_wire(
-        ThreadEventBody::CrewQuestionResolved {
-            run_id: kratos_protocol::crews::CrewRunId::new("run-1".into()),
-            role: kratos_protocol::crews::CrewRole::Builder,
-            slot_id: kratos_protocol::crews::RosterSlotId::new("builder".into()),
-            thread_id: kratos_protocol::ThreadId::new("t-1".into()),
-            question_id: QuestionId::new("q-9".into()),
-        },
-        r#"{"kind":"crew.questionResolved","runId":"run-1","role":"builder","slotId":"builder","threadId":"t-1","questionId":"q-9"}"#,
-    );
-    assert_wire(
-        ThreadEventBody::CrewContinuationChanged {
-            run_id: kratos_protocol::crews::CrewRunId::new("run-1".into()),
-            role: kratos_protocol::crews::CrewRole::Builder,
-            slot_id: kratos_protocol::crews::RosterSlotId::new("builder".into()),
-            thread_id: kratos_protocol::ThreadId::new("t-1".into()),
-            continuation: Box::new(Continuation {
-                id: ContinuationId::new("c-9".into()),
-                turn_id: turn(),
-                waits_on: UsageWait {
-                    provider: Provider::Codex,
-                    account: Some("acct".into()),
-                    limit_ids: vec!["codex".into()],
-                },
-                resets_at: None,
-                state: ContinuationState::AwaitingUser {
-                    why: "The wait is longer than the five-hour window".into(),
-                },
-            }),
-        },
-        r#"{"kind":"crew.continuationChanged","runId":"run-1","role":"builder","slotId":"builder","threadId":"t-1","continuation":{"id":"c-9","turnId":"turn-1","waitsOn":{"provider":"codex","account":"acct","limitIds":["codex"]},"resetsAt":null,"state":"awaitingUser","why":"The wait is longer than the five-hour window"}}"#,
-    );
     let question = Question {
         id: QuestionId::new("q-1".into()),
         turn_id: turn(),
@@ -393,6 +318,7 @@ fn approval_and_question_events_keep_their_stored_shape() {
             secret: false,
         }],
         blocking: true,
+        asked_in: kratos_protocol::AskedIn::Request,
     };
     assert_wire(
         ThreadEventBody::QuestionAsked { question },
@@ -467,6 +393,10 @@ fn thread_and_provider_events_keep_their_stored_shape() {
     assert_wire(
         ThreadEventBody::ThreadResumed,
         r#"{"kind":"thread.resumed"}"#,
+    );
+    assert_wire(
+        ThreadEventBody::ThreadRestored,
+        r#"{"kind":"thread.restored"}"#,
     );
     assert_wire(
         ThreadEventBody::SettingsChanged {
@@ -689,4 +619,94 @@ fn a_turn_started_by_messages_keeps_its_old_shape_and_one_after_a_background_tas
         serde_json::from_value::<ThreadEventBody>(wire).unwrap(),
         own
     );
+}
+
+#[test]
+fn steps_and_approvals_carry_what_they_are_about() {
+    assert_wire(
+        ThreadEventBody::ItemCompleted {
+            turn_id: turn(),
+            item: AgentItem::Other {
+                id: "i-5".into(),
+                provider_type: "tool_use:Read".into(),
+                target: Some("src/a.rs".into()),
+            },
+            reason: None,
+        },
+        r#"{"kind":"item.completed","turnId":"turn-1","item":{"type":"other","id":"i-5","providerType":"tool_use:Read","target":"src/a.rs"}}"#,
+    );
+    let purpose = kratos_protocol::CommandPurpose::Read {
+        path: "src/a.rs".into(),
+    };
+    assert_eq!(
+        serde_json::to_string(&purpose).unwrap(),
+        r#"{"kind":"read","path":"src/a.rs"}"#
+    );
+}
+
+#[test]
+fn the_next_agent_keeps_the_permission_but_not_the_context_limit_the_model_or_the_effort() {
+    let before = ThreadSettings {
+        model: RequiredText::new("gpt-5.4"),
+        permission: Permission::ApproveForMe,
+        plan_mode: true,
+        context_limit_tokens: ContextLimit::new(100_000),
+        effort: Some(Effort::High),
+        ..ThreadSettings::default()
+    };
+    let after = before.clone().handed_to(RequiredText::new("opus"), None);
+    assert_eq!(
+        after,
+        ThreadSettings {
+            model: RequiredText::new("opus"),
+            context_limit_tokens: None,
+            effort: None,
+            ..before
+        }
+    );
+    let back = after.handed_to(None, Some(Effort::Low));
+    assert_eq!(back.context_limit_tokens, None);
+    assert_eq!((back.model, back.effort), (None, Some(Effort::Low)));
+}
+
+#[test]
+fn compaction_events_keep_their_stored_shape_and_leave_out_what_nobody_reported() {
+    assert_wire(
+        ThreadEventBody::ContextCompacted {
+            compaction: Compaction {
+                started: CompactStart::Asked,
+                size: CompactedSize::BeforeAndAfter {
+                    before_tokens: 212_000,
+                    after_tokens: 54_000,
+                },
+                summary: Some("The login test is fixed.".into()),
+            },
+        },
+        r#"{"kind":"context.compacted","started":"asked","size":"beforeAndAfter","beforeTokens":212000,"afterTokens":54000,"summary":"The login test is fixed."}"#,
+    );
+    assert_wire(
+        ThreadEventBody::ContextCompacted {
+            compaction: Compaction {
+                started: CompactStart::Automatic,
+                size: CompactedSize::Unreported,
+                summary: None,
+            },
+        },
+        r#"{"kind":"context.compacted","started":"automatic","size":"unreported"}"#,
+    );
+    assert_wire(
+        ThreadEventBody::CompactFailed {
+            error: "Not enough messages to compact.".into(),
+        },
+        r#"{"kind":"context.compactFailed","error":"Not enough messages to compact."}"#,
+    );
+}
+
+#[test]
+fn a_size_after_that_is_not_smaller_is_not_believed() {
+    assert_eq!(
+        CompactedSize::of(Some(10), Some(10)),
+        CompactedSize::Before { before_tokens: 10 }
+    );
+    assert_eq!(CompactedSize::of(None, Some(5)), CompactedSize::Unreported);
 }

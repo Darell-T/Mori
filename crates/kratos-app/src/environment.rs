@@ -1,15 +1,16 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Anchor, AnyElement, AppContext as _, Context, Div, EventEmitter, InteractiveElement,
-    IntoElement, ParentElement, Render, Rgba, SharedString, Stateful, StatefulInteractiveElement,
-    Styled, Window, div, point, px,
+    Anchor, AnyElement, AppContext as _, Context, Div, EventEmitter, FocusHandle,
+    InteractiveElement, IntoElement, ParentElement, Render, Rgba, SharedString,
+    StatefulInteractiveElement, Styled, Task, Window, div, point, px,
 };
 
 use crate::{
     assets::Icon,
-    git::{self, RepoState},
+    escape::back_to_typing,
+    git::{self, RepoState, WorktreeEntry},
     menu,
     motion::Presence,
     theme,
@@ -17,45 +18,67 @@ use crate::{
     ui::{WindowAction, file_name},
 };
 
+const CONTROL_HEIGHT: f32 = 28.;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MenuSection {
-    Machine,
     Folder,
     Worktree,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum WorktreeChoice {
-    NewWorktree,
-    LocalCheckout,
-    Existing { path: PathBuf, label: String },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum EnvironmentEvent {
-    FolderChanged(PathBuf),
+    ProjectChanged,
+    ProjectChecked,
 }
 
 impl EventEmitter<EnvironmentEvent> for Environment {}
 
-pub(crate) fn machine_name() -> SharedString {
-    ["COMPUTERNAME", "HOSTNAME"]
-        .into_iter()
-        .find_map(|key| std::env::var(key).ok())
-        .map(|name| name.trim().to_owned())
-        .filter(|name| !name.is_empty())
-        .map(SharedString::from)
-        .unwrap_or_else(|| "This machine".into())
+enum Project {
+    None,
+    Checking {
+        folder: PathBuf,
+        _check: Task<()>,
+    },
+    WithoutGit {
+        folder: PathBuf,
+    },
+    Git {
+        folder: PathBuf,
+        branch: String,
+        worktrees: Vec<WorktreeEntry>,
+    },
+}
+
+impl Project {
+    fn checked(folder: PathBuf, repo: RepoState) -> Self {
+        match repo {
+            RepoState::NoRepo => Self::WithoutGit { folder },
+            RepoState::Git { branch, worktrees } => Self::Git {
+                folder,
+                branch,
+                worktrees,
+            },
+        }
+    }
+
+    fn folder(&self) -> Option<&Path> {
+        match self {
+            Self::None => None,
+            Self::Checking { folder, .. }
+            | Self::WithoutGit { folder }
+            | Self::Git { folder, .. } => Some(folder),
+        }
+    }
 }
 
 pub(crate) struct Environment {
-    pub(crate) folder: PathBuf,
-    pub(crate) choice: WorktreeChoice,
-    repo: RepoState,
-    repo_generation: u64,
+    project: Project,
+    pub(crate) choice: ProjectPlace,
     known_projects: Vec<PathBuf>,
     worktree_on: Presence,
     open_menu: Option<MenuSection>,
+    rows: FocusHandle,
     choose_folder: WindowAction,
 }
 
@@ -65,42 +88,36 @@ impl Environment {
         choose_folder: WindowAction,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut known_projects = Vec::new();
-        if !folder.as_os_str().is_empty() {
-            known_projects.push(folder.clone());
-        }
         let mut this = Self {
-            folder: folder.clone(),
-            choice: WorktreeChoice::NewWorktree,
-            repo: RepoState::NoRepo,
-            repo_generation: 0,
-            known_projects,
+            project: Project::None,
+            choice: ProjectPlace::NewWorktree,
+            known_projects: Vec::new(),
             worktree_on: Presence::new(false),
             open_menu: None,
+            rows: cx.focus_handle(),
             choose_folder,
         };
-        if !folder.as_os_str().is_empty() {
-            this.refresh_repo(folder, cx);
-        }
+        this.set_folder(folder, cx);
         this
     }
 
+    pub(crate) fn folder(&self) -> Option<&Path> {
+        self.project.folder()
+    }
+
     pub(crate) fn set_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
-        if !folder.as_os_str().is_empty() && !self.known_projects.contains(&folder) {
-            self.known_projects.push(folder.clone());
+        self.remember_projects([folder.clone()]);
+        if matches!(self.choice, ProjectPlace::ExistingWorktree { .. }) {
+            self.choice = ProjectPlace::NewWorktree;
         }
-        if matches!(self.choice, WorktreeChoice::Existing { .. }) {
-            self.choice = WorktreeChoice::NewWorktree;
-        }
-        self.folder = folder.clone();
-        if folder.as_os_str().is_empty() {
-            self.repo_generation += 1;
-            self.repo = RepoState::NoRepo;
-            self.sync_worktree_presence();
-            cx.notify();
+        self.project = if folder.as_os_str().is_empty() {
+            Project::None
         } else {
-            self.refresh_repo(folder, cx);
-        }
+            Self::check(folder, cx)
+        };
+        self.sync_worktree_presence();
+        cx.emit(EnvironmentEvent::ProjectChanged);
+        cx.notify();
     }
 
     pub(crate) fn remember_projects(&mut self, folders: impl IntoIterator<Item = PathBuf>) {
@@ -111,68 +128,76 @@ impl Environment {
         }
     }
 
-    pub(crate) fn workspace_target(&self) -> WorkspaceTarget {
-        if self.folder.as_os_str().is_empty() {
-            return WorkspaceTarget::NoProject;
-        }
-        let place = if matches!(self.repo, RepoState::Git { .. }) {
-            match &self.choice {
-                WorktreeChoice::NewWorktree => ProjectPlace::NewWorktree,
-                WorktreeChoice::LocalCheckout => ProjectPlace::LocalCheckout,
-                WorktreeChoice::Existing { path, label } => ProjectPlace::ExistingWorktree {
-                    path: path.clone(),
-                    label: label.clone().into(),
-                },
-            }
-        } else {
-            ProjectPlace::LocalCheckout
+    pub(crate) fn workspace_target(&self) -> Option<WorkspaceTarget> {
+        let (folder, place) = match &self.project {
+            Project::None => return Some(WorkspaceTarget::NoProject),
+            Project::Checking { .. } => return None,
+            Project::WithoutGit { folder } => (folder, ProjectPlace::LocalCheckout),
+            Project::Git { folder, .. } => (folder, self.choice.clone()),
         };
-        WorkspaceTarget::Project {
-            name: file_name(&self.folder),
-            folder: self.folder.clone(),
+        Some(WorkspaceTarget::Project {
+            name: file_name(folder),
+            folder: folder.clone(),
             place,
+        })
+    }
+
+    fn check(folder: PathBuf, cx: &mut Context<Self>) -> Project {
+        let checked = folder.clone();
+        let check = cx.spawn(async move |this, cx| {
+            let looked_in = checked.clone();
+            let repo = cx
+                .background_spawn(async move { git::worktrees(&looked_in) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.project = Project::checked(checked, repo);
+                this.sync_worktree_presence();
+                cx.emit(EnvironmentEvent::ProjectChecked);
+                cx.notify();
+            })
+            .ok();
+        });
+        Project::Checking {
+            folder,
+            _check: check,
         }
     }
 
-    fn refresh_repo(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
-        self.repo_generation += 1;
-        let generation = self.repo_generation;
-        cx.spawn(async move |this, cx| {
-            let repo = cx
-                .background_spawn(async move { git::worktrees(&folder) })
-                .await;
-            this.update(cx, |this, cx| {
-                if this.repo_generation == generation {
-                    this.repo = repo;
-                    this.sync_worktree_presence();
-                    cx.notify();
-                }
-            })
-            .ok();
-        })
-        .detach();
+    #[cfg(test)]
+    pub(crate) fn show_repo(
+        &mut self,
+        folder: PathBuf,
+        repo: RepoState,
+        choice: ProjectPlace,
+        cx: &mut Context<Self>,
+    ) {
+        self.project = Project::checked(folder, repo);
+        self.choice = choice;
+        self.sync_worktree_presence();
+        cx.notify();
     }
 
     fn sync_worktree_presence(&mut self) {
-        let active = matches!(self.repo, RepoState::Git { .. })
+        let active = matches!(self.project, Project::Git { .. })
             && matches!(
                 self.choice,
-                WorktreeChoice::NewWorktree | WorktreeChoice::Existing { .. }
+                ProjectPlace::NewWorktree | ProjectPlace::ExistingWorktree { .. }
             );
         self.worktree_on.set_visible(active);
     }
 
-    fn pick_worktree(&mut self, choice: WorktreeChoice, cx: &mut Context<Self>) {
+    fn pick_worktree(&mut self, choice: ProjectPlace, window: &mut Window, cx: &mut Context<Self>) {
+        back_to_typing(window, cx);
         self.choice = choice;
         self.open_menu = None;
         self.sync_worktree_presence();
         cx.notify();
     }
 
-    fn pick_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
+    fn pick_folder(&mut self, folder: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        back_to_typing(window, cx);
         self.open_menu = None;
-        self.set_folder(folder.clone(), cx);
-        cx.emit(EnvironmentEvent::FolderChanged(folder));
+        self.set_folder(folder, cx);
     }
 
     fn close_menu(&mut self, cx: &mut Context<Self>) {
@@ -182,37 +207,14 @@ impl Environment {
 
     fn menu_items(&self, section: MenuSection, cx: &mut Context<Self>) -> Vec<AnyElement> {
         match section {
-            MenuSection::Machine => self.machine_menu(cx),
             MenuSection::Folder => self.folder_menu(cx),
             MenuSection::Worktree => self.worktree_menu(cx),
         }
     }
 
-    fn machine_menu(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        vec![
-            menu::heading("Runs on").into_any_element(),
-            menu::choice(
-                "this-machine",
-                Some((Icon::MONITOR, theme::text_muted())),
-                machine_name(),
-                true,
-            )
-            .on_click(cx.listener(|this, _, _, cx| this.close_menu(cx)))
-            .into_any_element(),
-            div()
-                .px(px(9.))
-                .py(px(6.))
-                .text_size(px(11.5))
-                .line_height(px(15.))
-                .text_color(theme::text_faint())
-                .child("Your other computers will show here once they connect over Tailscale.")
-                .into_any_element(),
-        ]
-    }
-
     fn folder_menu(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut items = vec![menu::heading("Project folder").into_any_element()];
-        let no_project = self.folder.as_os_str().is_empty();
+        let no_project = matches!(self.project, Project::None);
         items.push(
             menu::choice(
                 "no-project",
@@ -221,13 +223,15 @@ impl Environment {
                 no_project,
             )
             .debug_selector(|| "env-no-project".to_owned())
-            .on_click(cx.listener(|this, _, _, cx| this.pick_folder(PathBuf::new(), cx)))
+            .on_click(
+                cx.listener(|this, _, window, cx| this.pick_folder(PathBuf::new(), window, cx)),
+            )
             .into_any_element(),
         );
         if !self.known_projects.is_empty() {
             let mut project_items = Vec::with_capacity(self.known_projects.len());
             for (index, folder) in self.known_projects.iter().enumerate() {
-                let chosen = *folder == self.folder;
+                let chosen = self.folder() == Some(folder.as_path());
                 let picked = folder.clone();
                 project_items.push(
                     menu::choice(
@@ -236,8 +240,8 @@ impl Environment {
                         file_name(folder),
                         chosen,
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.pick_folder(picked.clone(), cx);
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.pick_folder(picked.clone(), window, cx);
                     }))
                     .into_any_element(),
                 );
@@ -258,6 +262,7 @@ impl Environment {
         items.push(
             menu::item("choose-folder")
                 .on_click(cx.listener(|this, _, window, cx| {
+                    back_to_typing(window, cx);
                     this.close_menu(cx);
                     (this.choose_folder)(window, cx);
                 }))
@@ -269,52 +274,67 @@ impl Environment {
     }
 
     fn worktree_menu(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let RepoState::Git { branch, worktrees } = &self.repo else {
-            let note = if self.folder.as_os_str().is_empty() {
-                "Choose a project folder to use git worktrees."
-            } else {
-                "This folder is not a git repository yet."
-            };
-            return vec![
+        match &self.project {
+            Project::Checking { .. } => vec![
                 menu::heading("Worktree").into_any_element(),
-                menu::choice(
-                    "local-only",
-                    Some((Icon::BRANCH, theme::text_faint())),
-                    "Local checkout",
-                    true,
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.close_menu(cx)))
-                .into_any_element(),
-                div()
-                    .px(px(9.))
-                    .py(px(6.))
-                    .text_size(px(11.5))
-                    .line_height(px(15.))
-                    .text_color(theme::text_faint())
-                    .child(note)
-                    .into_any_element(),
-            ];
-        };
+                menu_note("Looking at this folder…"),
+            ],
+            Project::None => {
+                Self::local_only_menu("Choose a project folder to use git worktrees.", cx)
+            }
+            Project::WithoutGit { .. } => {
+                Self::local_only_menu("This folder is not a git repository yet.", cx)
+            }
+            Project::Git {
+                branch, worktrees, ..
+            } => self.git_menu(branch, worktrees, cx),
+        }
+    }
+
+    fn local_only_menu(note: &'static str, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        vec![
+            menu::heading("Worktree").into_any_element(),
+            menu::choice(
+                "local-only",
+                Some((Icon::BRANCH, theme::text_faint())),
+                "Local checkout",
+                true,
+            )
+            .on_click(cx.listener(|this, _, window, cx| {
+                back_to_typing(window, cx);
+                this.close_menu(cx);
+            }))
+            .into_any_element(),
+            menu_note(note),
+        ]
+    }
+
+    fn git_menu(
+        &self,
+        branch: &str,
+        worktrees: &[WorktreeEntry],
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         let mut items = vec![
             menu::heading("Worktree").into_any_element(),
             menu::choice(
                 "new-worktree",
                 Some((Icon::BRANCH, theme::text_muted())),
                 "New worktree",
-                self.choice == WorktreeChoice::NewWorktree,
+                self.choice == ProjectPlace::NewWorktree,
             )
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.pick_worktree(WorktreeChoice::NewWorktree, cx);
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.pick_worktree(ProjectPlace::NewWorktree, window, cx);
             }))
             .into_any_element(),
             menu::choice(
                 "local-checkout",
                 Some((Icon::FOLDER, theme::text_muted())),
                 format!("Local checkout ({branch})"),
-                self.choice == WorktreeChoice::LocalCheckout,
+                self.choice == ProjectPlace::LocalCheckout,
             )
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.pick_worktree(WorktreeChoice::LocalCheckout, cx);
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.pick_worktree(ProjectPlace::LocalCheckout, window, cx);
             }))
             .into_any_element(),
         ];
@@ -326,11 +346,11 @@ impl Environment {
             for (index, entry) in linked.into_iter().enumerate() {
                 let selected = matches!(
                     &self.choice,
-                    WorktreeChoice::Existing { path, .. } if *path == entry.path
+                    ProjectPlace::ExistingWorktree { path, .. } if *path == entry.path
                 );
-                let target = WorktreeChoice::Existing {
+                let target = ProjectPlace::ExistingWorktree {
                     path: entry.path.clone(),
-                    label: entry.label.clone(),
+                    label: entry.label.clone().into(),
                 };
                 list_items.push(
                     menu::choice(
@@ -339,8 +359,8 @@ impl Environment {
                         entry.label.clone(),
                         selected,
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.pick_worktree(target.clone(), cx);
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.pick_worktree(target.clone(), window, cx);
                     }))
                     .into_any_element(),
                 );
@@ -361,13 +381,14 @@ impl Environment {
     }
 
     fn worktree_selector_label(&self) -> SharedString {
-        match &self.repo {
-            RepoState::NoRepo if self.folder.as_os_str().is_empty() => "No repo".into(),
-            RepoState::NoRepo => "Local checkout".into(),
-            RepoState::Git { branch, .. } => match &self.choice {
-                WorktreeChoice::NewWorktree => "New worktree".into(),
-                WorktreeChoice::LocalCheckout => branch.clone().into(),
-                WorktreeChoice::Existing { label, .. } => label.clone().into(),
+        match &self.project {
+            Project::None => "No repo".into(),
+            Project::Checking { .. } => "Looking…".into(),
+            Project::WithoutGit { .. } => "Local checkout".into(),
+            Project::Git { branch, .. } => match &self.choice {
+                ProjectPlace::NewWorktree => "New worktree".into(),
+                ProjectPlace::LocalCheckout => branch.clone().into(),
+                ProjectPlace::ExistingWorktree { label, .. } => label.clone(),
             },
         }
     }
@@ -381,37 +402,37 @@ impl Environment {
         cx: &mut Context<Self>,
     ) -> Div {
         let is_open = self.open_menu == Some(section);
-        let id = match section {
-            MenuSection::Machine => "env-machine",
-            MenuSection::Folder => "env-folder",
-            MenuSection::Worktree => "env-worktree",
+        let (id, corner) = match section {
+            MenuSection::Folder => ("env-folder", Anchor::TopLeft),
+            MenuSection::Worktree => ("env-worktree", Anchor::TopLeft),
         };
-        let control: Stateful<Div> = div()
-            .id(id)
-            .debug_selector(move || id.to_owned())
-            .h(px(26.))
-            .px(px(7.))
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .rounded(px(7.))
-            .cursor_pointer()
-            .when(is_open, |control| control.bg(theme::hover()))
-            .hover(|style| style.bg(theme::hover()).text_color(theme::text()))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.open_menu = if this.open_menu == Some(section) {
-                    None
-                } else {
-                    Some(section)
-                };
-                cx.notify();
-            }))
-            .child(icon.render(12., icon_color))
-            .child(div().flex_1().min_w_0().truncate().child(label))
-            .when(section == MenuSection::Machine, |control| {
-                control.child(div().size(px(6.)).rounded_full().bg(theme::green()))
-            })
-            .child(Icon::CHEVRON_DOWN.render(10., theme::text_muted()));
+        let opening = cx.weak_entity();
+        let control = menu::opens_menu(
+            div()
+                .id(id)
+                .debug_selector(move || id.to_owned())
+                .h(px(CONTROL_HEIGHT))
+                .px(px(8.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .rounded(px(8.))
+                .cursor_pointer()
+                .when(is_open, |control| control.bg(theme::hover()))
+                .hover(|style| style.bg(theme::hover()).text_color(theme::text())),
+            is_open,
+            &self.rows,
+            move |_, cx| {
+                opening
+                    .update(cx, |environment, cx| {
+                        environment.open_menu = Some(section);
+                        cx.notify();
+                    })
+                    .ok();
+            },
+        )
+        .child(icon.render(14., icon_color))
+        .child(div().flex_1().min_w_0().truncate().child(label));
         div()
             .relative()
             .min_w_0()
@@ -419,11 +440,14 @@ impl Environment {
             .when(is_open, |container| {
                 container.child(menu::corner_popover(
                     "environment-menu",
-                    Anchor::BottomLeft,
-                    point(px(0.), px(-6.)),
+                    corner,
+                    point(px(0.), px(CONTROL_HEIGHT + 10.)),
                     260.,
                     cx.listener(|this, _, _, cx| this.close_menu(cx)),
-                    self.menu_items(section, cx),
+                    [menu::arrow_key_rows(
+                        &self.rows,
+                        self.menu_items(section, cx),
+                    )],
                 ))
             })
     }
@@ -431,22 +455,9 @@ impl Environment {
 
 impl Render for Environment {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let machine = self.selector(
-            MenuSection::Machine,
-            Icon::MONITOR,
-            theme::text_muted(),
-            machine_name(),
-            cx,
-        );
-        let folder_label = if self.folder.as_os_str().is_empty() {
-            "No project".into()
-        } else {
-            file_name(&self.folder)
-        };
-        let folder_tint = if self.folder.as_os_str().is_empty() {
-            theme::text_faint()
-        } else {
-            theme::text_muted()
+        let (folder_label, folder_tint) = match self.folder() {
+            None => ("No project".into(), theme::text_faint()),
+            Some(folder) => (file_name(folder), theme::text_soft()),
         };
         let folder = self.selector(
             MenuSection::Folder,
@@ -456,21 +467,30 @@ impl Render for Environment {
             cx,
         );
         let lit = self.worktree_on.progress(window);
-        let branch_tint = theme::blend(theme::text_faint(), theme::text(), lit);
         let worktree = self.selector(
             MenuSection::Worktree,
             Icon::BRANCH,
-            branch_tint,
+            theme::blend(theme::text_faint(), theme::text_soft(), lit),
             self.worktree_selector_label(),
             cx,
         );
         div()
+            .w_full()
             .min_w_0()
             .flex()
             .items_center()
-            .gap(px(2.))
-            .child(machine.flex_none())
             .child(folder)
-            .child(worktree.flex_none())
+            .child(worktree)
     }
+}
+
+fn menu_note(note: &'static str) -> AnyElement {
+    div()
+        .px(px(9.))
+        .py(px(6.))
+        .text_size(px(11.5))
+        .line_height(px(15.))
+        .text_color(theme::text_faint())
+        .child(note)
+        .into_any_element()
 }

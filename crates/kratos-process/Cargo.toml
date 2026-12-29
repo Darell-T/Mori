@@ -17,6 +17,7 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_Security",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_JobObjects",
+    "Win32_System_Registry",
     "Win32_System_Threading",
 ] }
 
@@ -26,6 +27,9 @@ libc = "0.2.191"
 [dev-dependencies]
 fake-agents.workspace = true
 tokio = { workspace = true, features = ["io-util", "process", "time"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_System_Console", "Win32_System_Threading"] }
 
 [lints]
 workspace = true

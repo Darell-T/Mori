@@ -2,17 +2,17 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use kratos_api_client::{ApiReply, ClientError};
-use kratos_protocol::crews::{CrewToolOutcome, CrewToolRequest, McpToolCatalog};
 use kratos_protocol::{
-    AnswerQuestion, ApprovalDecision, ApprovalId, CreateThread, DecideApproval, ErrorBody,
-    MessageInput, Permission, Provider, QuestionId, RequiredText, SendMessage, Seq, ThreadDetails,
-    ThreadEvent, ThreadId, ThreadSettings, WorkspaceId, routes,
+    AnswerQuestion, ApprovalDecision, ApprovalId, AskForReview, CreateThread, DecideApproval,
+    Effort, ErrorBody, HelperKind, MessageInput, Permission, Provider, QuestionId, RequiredText,
+    SendMessage, Seq, StartHelper, ThreadDetails, ThreadEvent, ThreadId, ThreadSettings,
+    WorkspaceId, routes,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{CREW_INSTRUCTIONS, Call, INSTRUCTIONS, MAX_WAIT_SECONDS, transcript, wait};
+use super::{Call, MAX_WAIT_SECONDS, transcript, wait};
 
 type Answer = Result<Value, String>;
 
@@ -26,7 +26,7 @@ struct Tool {
 const DEFAULT_WAIT_SECONDS: u64 = 300;
 
 #[rustfmt::skip]
-const TOOLS: [Tool; 11] = [
+const TOOLS: [Tool; 14] = [
     Tool { name: "whoami", input: no_input, run: whoami,
         description: "Your own thread: its id, title, workspace, and settings." },
     Tool { name: "list_workspaces", input: no_input, run: list_workspaces,
@@ -39,6 +39,12 @@ const TOOLS: [Tool; 11] = [
         description: "A thread's transcript as short lines, newest last. Pass the returned lastSeq as after to read only what is new." },
     Tool { name: "create_thread", input: create_input, run: create_thread,
         description: "Start a new thread, on your own provider and in your own workspace unless you name others. A model has to belong to the provider you pick. Only a Yolo (fullAccess) thread may name another workspace. It gets your permission unless you ask for less." },
+    Tool { name: "start_helper", input: helper_input, run: start_helper,
+        description: "Start one of Mori's helpers, a reader or a builder. Mori is this app, also called Kratos. A reader reads files and reports, and changes nothing. A builder changes files in its own copy of the project, on its own branch, which starts from your last commit, so commit what it needs first. Its report names the folder and branch, and you check the work and bring it in. Put everything the helper needs in task, because it does not see your conversation. Leave out provider, model and effort unless the user named them, because the user chose them in settings. If the user's words do not match a model exactly, look it up with list_models. If what they named is unavailable, say so instead of picking another. The result comes to you as a message. Send a follow-up with send_message and stop it with stop_thread." },
+    Tool { name: "request_review", input: review_input, run: request_review,
+        description: "Have the user's reviewer check your work. Use it only when the user asks for a review. It starts when your turn ends, so finish your answer after calling it. The user sees what it finds and decides what gets fixed, or you get the problems as a message. To review one helper's work in its own copy, pass its thread id as helper. Put anything the user wants checked in particular in note." },
+    Tool { name: "list_models", input: no_input, run: list_models,
+        description: "Every provider's models and the effort levels each one takes." },
     Tool { name: "send_message", input: send_input, run: send_message,
         description: "Send a message to another thread. It starts a turn when the thread is idle and queues otherwise. The message is labelled with your thread's id, and once its agent has it, that thread runs with no more than your permission until the user raises it. Below Yolo, only threads in your own workspace." },
     Tool { name: "wait_for_turn", input: wait_input, run: wait_for_turn,
@@ -55,25 +61,7 @@ pub(super) fn is_known(name: &str) -> bool {
     TOOLS.iter().any(|tool| tool.name == name)
 }
 
-pub(super) fn list(call: &Call) -> Result<Vec<Value>, String> {
-    let catalog: McpToolCatalog = parse(call.get(routes::CREW_MCP_TOOLS)?)?;
-    match catalog {
-        McpToolCatalog::Normal => Ok(normal_tools()),
-        McpToolCatalog::Crew { tools, .. } => Ok(tools),
-    }
-}
-
-pub(super) fn instructions(call: &Call) -> &'static str {
-    let catalog = call
-        .get(routes::CREW_MCP_TOOLS)
-        .and_then(parse::<McpToolCatalog>);
-    match catalog {
-        Ok(McpToolCatalog::Crew { .. }) => CREW_INSTRUCTIONS,
-        Ok(McpToolCatalog::Normal) | Err(_) => INSTRUCTIONS,
-    }
-}
-
-fn normal_tools() -> Vec<Value> {
+pub(super) fn list() -> Vec<Value> {
     TOOLS
         .iter()
         .map(|tool| {
@@ -93,8 +81,6 @@ pub(super) fn call(call: &Call, ToolCall { name, arguments }: ToolCall) -> Value
     let arguments = arguments.unwrap_or_else(|| json!({}));
     let answer = if let Some(tool) = TOOLS.iter().find(|tool| tool.name == name) {
         (tool.run)(call, arguments)
-    } else if crate::crews::is_crew_tool(&name) {
-        crew_tool(call, name, arguments)
     } else {
         Err(format!("Kratos has no tool named {name}"))
     };
@@ -103,27 +89,6 @@ pub(super) fn call(call: &Call, ToolCall { name, arguments }: ToolCall) -> Value
         Err(refusal) => (refusal, true),
     };
     json!({ "content": [{ "type": "text", "text": text }], "isError": refused })
-}
-
-fn crew_tool(call: &Call, name: String, arguments: Value) -> Answer {
-    let outcome: CrewToolOutcome =
-        parse(call.post(routes::CREW_MCP_CALL, &CrewToolRequest { name, arguments })?)?;
-    match outcome {
-        CrewToolOutcome::Accepted { result } => Ok(result),
-        CrewToolOutcome::RetryMalformed { error } => Err(json!({
-            "status": "retry_malformed",
-            "retriesRemaining": 1,
-            "error": error,
-        })
-        .to_string()),
-        CrewToolOutcome::FailedMalformed { error } => Err(json!({
-            "status": "failed_malformed",
-            "retriesRemaining": 0,
-            "error": error,
-        })
-        .to_string()),
-        CrewToolOutcome::Refused { error } => Err(error),
-    }
 }
 
 #[derive(Deserialize)]
@@ -249,6 +214,21 @@ fn create_thread(call: &Call, arguments: Value) -> Answer {
             place: None,
         },
     )
+}
+
+fn start_helper(call: &Call, arguments: Value) -> Answer {
+    let request: StartHelper = parse_arguments(arguments)?;
+    call.post(routes::HELPERS, &request)
+}
+
+fn request_review(call: &Call, arguments: Value) -> Answer {
+    let request: AskForReview = parse_arguments(arguments)?;
+    call.post(routes::REVIEWS, &request)
+}
+
+fn list_models(call: &Call, arguments: Value) -> Answer {
+    let NoArguments {} = parse_arguments(arguments)?;
+    call.get(routes::MODELS)
 }
 
 fn send_message(call: &Call, arguments: Value) -> Answer {
@@ -388,6 +368,22 @@ fn create_input() -> Value {
                 "model": { "type": "string" } } })
 }
 
+fn helper_input() -> Value {
+    json!({ "type": "object", "required": ["kind", "name", "task"], "additionalProperties": false,
+            "properties": {
+                "kind": { "enum": HelperKind::STARTED_BY_AGENTS },
+                "name": { "type": "string", "description": "A few words the user sees, such as Check the parser." },
+                "task": { "type": "string" },
+                "provider": { "enum": Provider::ALL },
+                "model": { "type": "string" },
+                "effort": { "enum": Effort::ALL } } })
+}
+
+fn review_input() -> Value {
+    json!({ "type": "object", "additionalProperties": false,
+            "properties": { "note": { "type": "string" }, "helper": { "type": "string" } } })
+}
+
 fn send_input() -> Value {
     json!({ "type": "object", "required": ["threadId", "text"], "additionalProperties": false,
             "properties": { "threadId": { "type": "string" }, "text": { "type": "string" } } })
@@ -419,19 +415,34 @@ fn decide_input() -> Value {
 mod tests {
     use super::*;
 
+    type Parse = fn(Value) -> Result<(), String>;
+
+    const PARSES: [(&str, Parse); 14] = [
+        ("whoami", parses::<NoArguments>),
+        ("list_workspaces", parses::<NoArguments>),
+        ("list_models", parses::<NoArguments>),
+        ("list_threads", parses::<InWorkspace>),
+        ("get_thread", parses::<OnThread>),
+        ("stop_thread", parses::<OnThread>),
+        ("read_thread", parses::<ReadArguments>),
+        ("create_thread", parses::<CreateArguments>),
+        ("start_helper", parses::<StartHelper>),
+        ("request_review", parses::<AskForReview>),
+        ("send_message", parses::<SendArguments>),
+        ("wait_for_turn", parses::<WaitArguments>),
+        ("answer_question", parses::<AnswerArguments>),
+        ("decide_approval", parses::<DecideArguments>),
+    ];
+
+    fn parses<T: DeserializeOwned>(arguments: Value) -> Result<(), String> {
+        parse_arguments::<T>(arguments).map(drop)
+    }
+
     fn parse_for(tool: &str, arguments: Value) -> Result<(), String> {
-        match tool {
-            "whoami" | "list_workspaces" => parse_arguments::<NoArguments>(arguments).map(drop),
-            "list_threads" => parse_arguments::<InWorkspace>(arguments).map(drop),
-            "get_thread" | "stop_thread" => parse_arguments::<OnThread>(arguments).map(drop),
-            "read_thread" => parse_arguments::<ReadArguments>(arguments).map(drop),
-            "create_thread" => parse_arguments::<CreateArguments>(arguments).map(drop),
-            "send_message" => parse_arguments::<SendArguments>(arguments).map(drop),
-            "wait_for_turn" => parse_arguments::<WaitArguments>(arguments).map(drop),
-            "answer_question" => parse_arguments::<AnswerArguments>(arguments).map(drop),
-            "decide_approval" => parse_arguments::<DecideArguments>(arguments).map(drop),
-            other => panic!("no arguments struct named for tool {other}"),
-        }
+        let Some((_, parse)) = PARSES.iter().find(|(name, _)| *name == tool) else {
+            panic!("no arguments struct named for tool {tool}");
+        };
+        parse(arguments)
     }
 
     fn samples(schema: &Value) -> Vec<Value> {

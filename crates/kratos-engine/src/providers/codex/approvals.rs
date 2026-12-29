@@ -24,7 +24,7 @@ pub(super) struct WaitingApproval {
     answer: ApprovalAnswer,
 }
 
-pub(super) enum ApprovalAnswer {
+enum ApprovalAnswer {
     Command,
     FileChange,
     Permissions(types::RequestPermissionProfile),
@@ -126,14 +126,18 @@ impl Actor {
                     .attached()
                     .and_then(|attached| attached.file_items.get(&params.item_id))
                     .cloned();
-                let verdict = policy::decide_patch_for_thread(
+                let verdict = policy::decide_under_rule(
                     thread.turn_settings(),
                     rule_for(&rules, "apply_patch", Some(ToolKind::Edits)),
-                    changes.as_deref(),
-                    params.grant_root.is_some(),
-                    std::path::Path::new(&thread.folder),
-                    &self.settings.protected,
-                    &thread.kind,
+                    |settings| {
+                        policy::decide_patch(
+                            settings,
+                            changes.as_deref(),
+                            params.grant_root.is_some(),
+                            std::path::Path::new(&thread.folder),
+                            &self.settings.protected,
+                        )
+                    },
                 );
                 let shown = ApprovalRequest::FileChanges {
                     changes: changes.unwrap_or_default(),
@@ -203,6 +207,7 @@ impl Actor {
         let approval = Approval {
             id: ApprovalId::new(Uuid::new_v4().to_string()),
             turn_id: turn_id.clone(),
+            item_id: request.request.approved_item().map(str::to_owned),
             request: shown,
             why,
         };

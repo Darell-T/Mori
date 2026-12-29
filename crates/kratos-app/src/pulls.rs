@@ -124,6 +124,17 @@ impl PullRequest {
 const FIELDS: &str = "number,title,author,headRefName,baseRefName,state,isDraft,reviewDecision,\
                       statusCheckRollup,additions,deletions,updatedAt,url,reviewRequests";
 
+pub(crate) fn for_branch(folder: &Path, branch: &str) -> Result<Option<PullRequest>, CommandError> {
+    let json = run(
+        "gh",
+        folder,
+        &[
+            "pr", "list", "--head", branch, "--state", "all", "--limit", "1", "--json", FIELDS,
+        ],
+    )?;
+    Ok(parse(&json)?.into_iter().next())
+}
+
 const FINISHED_SHOWN: &str = "50";
 
 pub(crate) fn all(folder: &Path) -> Result<Vec<PullRequest>, CommandError> {
@@ -212,29 +223,28 @@ pub(crate) enum SaidKind {
     Review(Verdict),
 }
 
+impl SaidKind {
+    pub(crate) fn verdict(&self) -> Option<Verdict> {
+        match self {
+            Self::Review(verdict) => Some(*verdict),
+            Self::Comment { .. } => None,
+        }
+    }
+
+    pub(crate) fn delete_id(&self) -> Option<&str> {
+        match self {
+            Self::Comment { delete_id } => delete_id.as_deref(),
+            Self::Review(_) => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Said {
     pub(crate) author: String,
     pub(crate) body: String,
     pub(crate) when: String,
     pub(crate) kind: SaidKind,
-}
-
-impl Said {
-    pub(crate) fn verdict(&self) -> Option<Verdict> {
-        match self.kind {
-            SaidKind::Review(verdict) => Some(verdict),
-            SaidKind::Comment { .. } => None,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn delete_id(&self) -> Option<&str> {
-        match &self.kind {
-            SaidKind::Comment { delete_id } => delete_id.as_deref(),
-            SaidKind::Review(_) => None,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -249,6 +259,26 @@ pub(crate) fn viewer(folder: &Path) -> Option<String> {
     let login = run("gh", folder, &["api", "user", "--jq", ".login"]).ok()?;
     let login = login.trim();
     (!login.is_empty()).then(|| login.to_owned())
+}
+
+#[cfg(test)]
+pub(crate) fn sample(number: u32) -> PullRequest {
+    PullRequest {
+        number,
+        title: "Theme dropdown".into(),
+        author: "sam".into(),
+        branch: "theme-dropdown".into(),
+        base: "main".into(),
+        state: State::Open,
+        draft: false,
+        review: Review::None,
+        checks: Vec::new(),
+        added: 0,
+        removed: 0,
+        updated: String::new(),
+        url: String::new(),
+        reviewers: Vec::new(),
+    }
 }
 
 pub(crate) fn details(folder: &Path, number: u32) -> Result<Details, CommandError> {
@@ -669,6 +699,26 @@ impl<'de> Deserialize<'de> for Details {
 }
 
 #[cfg(test)]
+pub(crate) fn sample_pull(number: u32, branch: &str) -> PullRequest {
+    PullRequest {
+        number,
+        title: "Keep panes in place".into(),
+        author: "sam".into(),
+        branch: branch.to_owned(),
+        base: "main".into(),
+        state: State::Open,
+        draft: false,
+        review: Review::default(),
+        checks: Vec::new(),
+        added: 0,
+        removed: 0,
+        updated: String::new(),
+        url: String::new(),
+        reviewers: Vec::new(),
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -801,7 +851,7 @@ mod tests {
         let said: Vec<(&str, Option<Verdict>)> = details
             .said
             .iter()
-            .map(|said| (said.body.as_str(), said.verdict()))
+            .map(|said| (said.body.as_str(), said.kind.verdict()))
             .collect();
         assert_eq!(
             said,
@@ -891,7 +941,11 @@ mod tests {
             ]
         }"#;
         let details = parse_details(json).expect("the pull request reads");
-        let ids: Vec<Option<&str>> = details.said.iter().map(Said::delete_id).collect();
+        let ids: Vec<Option<&str>> = details
+            .said
+            .iter()
+            .map(|said| said.kind.delete_id())
+            .collect();
         assert_eq!(
             ids,
             [Some("IC_mine"), None, None],

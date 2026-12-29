@@ -14,6 +14,7 @@ pub(crate) enum TurnPause {
     Continue,
     PauseIfWaiting(PauseReason),
     Pause(PauseReason),
+    TellCompactFailed(String),
 }
 
 impl TurnPause {
@@ -22,6 +23,9 @@ impl TurnPause {
             Self::Continue => Ok(()),
             Self::PauseIfWaiting(reason) => pause_if_waiting(write, reason),
             Self::Pause(reason) => write.pause(reason).map(drop),
+            Self::TellCompactFailed(error) => write
+                .append(ThreadEventBody::CompactFailed { error })
+                .map(drop),
         }
     }
 }
@@ -39,6 +43,7 @@ pub(crate) fn write_completed_turn(
         write.append(ThreadEventBody::ItemCompleted {
             item: report_item(&turn_id, report),
             turn_id: turn_id.clone(),
+            reason: None,
         })?;
     }
     write.complete_turn(turn_id, outcome, changes, context)?;
@@ -59,16 +64,14 @@ impl Closed {
 
 pub(crate) struct ThreadRecovery {
     pub thread: ProviderThread,
-    pub running_turn: Option<TurnId>,
-    pub sending: Vec<MessageId>,
-    pub requests: Closed,
+    pub work: UnfinishedEntry,
 }
 
 #[derive(Default)]
-struct UnfinishedEntry {
-    running_turn: Option<TurnId>,
-    sending: Vec<MessageId>,
-    requests: Closed,
+pub(crate) struct UnfinishedEntry {
+    pub running_turn: Option<TurnId>,
+    pub sending: Vec<MessageId>,
+    pub requests: Closed,
 }
 
 pub(crate) fn settle_closed(
@@ -117,6 +120,7 @@ fn add_waiting_requests(
             store
                 .waiting_questions(&thread_id)?
                 .into_iter()
+                .filter(|question| question.asked_in.is_request())
                 .map(|question| question.id),
         );
     }
@@ -128,18 +132,10 @@ pub(crate) fn unfinished_threads(
     provider: Provider,
 ) -> Result<BTreeMap<ThreadId, ThreadRecovery>, StoreError> {
     let mut matching = BTreeMap::new();
-    for (thread_id, entry) in collect_entries(store)? {
+    for (thread_id, work) in collect_entries(store)? {
         let thread = store.provider_thread(&thread_id)?;
         if thread.thread.provider == provider {
-            matching.insert(
-                thread_id,
-                ThreadRecovery {
-                    thread,
-                    running_turn: entry.running_turn,
-                    sending: entry.sending,
-                    requests: entry.requests,
-                },
-            );
+            matching.insert(thread_id, ThreadRecovery { thread, work });
         }
     }
     Ok(matching)

@@ -20,9 +20,19 @@ use alacritty_terminal::{
 };
 use gpui::{Hsla, Keystroke, Rgba};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ShellFamily {
+    PowerShell,
+    CommandPrompt,
+    GitBash,
+    Wsl,
+    Unix,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ShellKind {
     pub(crate) name: &'static str,
+    pub(crate) family: ShellFamily,
     program: PathBuf,
     args: Vec<&'static str>,
 }
@@ -132,6 +142,13 @@ impl Places {
 fn shell(name: &'static str, program: PathBuf, args: &[&'static str]) -> ShellKind {
     ShellKind {
         name,
+        family: match name {
+            "PowerShell" | "Windows PowerShell" => ShellFamily::PowerShell,
+            "Command Prompt" => ShellFamily::CommandPrompt,
+            "Git Bash" => ShellFamily::GitBash,
+            "WSL" => ShellFamily::Wsl,
+            _ => ShellFamily::Unix,
+        },
         program,
         args: args.to_vec(),
     }
@@ -212,6 +229,10 @@ impl Session {
                 ("TERM".to_owned(), "xterm-256color".to_owned()),
                 ("COLORTERM".to_owned(), "truecolor".to_owned()),
                 ("TERM_PROGRAM".to_owned(), "Kratos".to_owned()),
+                (
+                    "PATH".to_owned(),
+                    kratos_process::search_path().to_string_lossy().into_owned(),
+                ),
             ]),
             #[cfg(windows)]
             escape_args: true,

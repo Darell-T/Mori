@@ -8,7 +8,7 @@ use kratos_claude_client::{
 use kratos_protocol::{
     MessageId, MessageStatus, PauseReason, Provider, ThreadId, TurnId, TurnOutcome,
 };
-use kratos_store::{StoreError, ThreadWrite};
+use kratos_store::{ProviderThread, StoreError, ThreadWrite};
 use tokio::sync::mpsc;
 
 use super::actor::{Actor, Done, TranscriptWork};
@@ -17,15 +17,19 @@ use super::threads::{EndedTurn, EndedWork, OpenSession, ProcessProgress};
 use super::{ClaudeSettings, wire};
 use crate::hub::Hub;
 use crate::providers::changes::ChangesRecorder;
-use crate::providers::queue::{mark_refused, mark_uncertain, pause_if_waiting};
-use crate::providers::recovery::{ThreadRecovery, settle_closed, unfinished_threads};
+use crate::providers::queue::{
+    mark_refused, mark_uncertain, pause_if_waiting, pause_unless_only_compacting,
+};
+use crate::providers::recovery::{
+    ThreadRecovery, UnfinishedEntry, settle_closed, unfinished_threads,
+};
 use crate::providers::stops::answer_stops;
 use crate::store_thread::StoreThread;
 use crate::usage::{LimitStop, UsageTracker};
 
 const RESTARTED: &str = "Kratos restarted before Claude confirmed it had the message";
 
-pub(super) enum DeliveryTarget {
+enum DeliveryTarget {
     FreshProcess,
     StartedProcess { run: Option<TurnId> },
 }
@@ -45,7 +49,7 @@ impl DeliveryTarget {
 
 pub(super) struct Settling {
     pub sent: Vec<MessageId>,
-    pub target: DeliveryTarget,
+    target: DeliveryTarget,
     pub reason: String,
 }
 
@@ -65,7 +69,7 @@ fn verdict(native: &str, delivered: &DeliveredMessages, began_turn: bool) -> Ver
     }
 }
 
-pub(super) fn settle_messages(
+fn settle_messages(
     write: &mut ThreadWrite<'_>,
     settling: &Settling,
     delivered: &DeliveredMessages,
@@ -117,8 +121,8 @@ impl Actor {
         let unfinished = store
             .call(|store| unfinished_threads(store, Provider::Claude))
             .await?;
-        for (thread_id, work) in unfinished {
-            let delivered = read_transcript(&settings.claude_home, &thread_id, &work).await;
+        for (thread_id, ThreadRecovery { thread, work }) in unfinished {
+            let delivered = read_transcript(&settings.claude_home, &thread_id, &thread).await;
             hub.write(thread_id, move |write| {
                 settle_recovery(write, work, delivered)
             })
@@ -136,7 +140,12 @@ impl Actor {
             return;
         };
         let closed_by_kratos = close_reason.is_some();
-        let OpenSession { progress, work, .. } = *open;
+        let OpenSession {
+            progress,
+            work,
+            helpers,
+            ..
+        } = *open;
         let EndedWork {
             in_flight,
             turn,
@@ -149,6 +158,8 @@ impl Actor {
                 .restarts
                 .failed(Instant::now(), self.settings.restart_wait, reason.clone());
         }
+        self.stop_helpers_of_closed_session(thread_id, &helpers)
+            .await;
         self.settle_exit(
             thread_id,
             in_flight,
@@ -208,9 +219,9 @@ impl Actor {
                 };
                 end_turn(write, id, end, changes)
             }
-            EndedTurn::None => write
-                .pause(PauseReason::Unavailable { error: reason })
-                .map(|_| ()),
+            EndedTurn::None => {
+                pause_unless_only_compacting(write, PauseReason::Unavailable { error: reason })
+            }
         })
         .await
     }
@@ -279,7 +290,7 @@ fn settling_target(progress: ProcessProgress, turn: &EndedTurn) -> DeliveryTarge
 
 fn settle_recovery(
     write: &mut ThreadWrite<'_>,
-    work: ThreadRecovery,
+    work: UnfinishedEntry,
     delivered: DeliveredMessages,
 ) -> Result<(), StoreError> {
     settle_closed(write, &work.requests, "Kratos restarted")?;
@@ -305,23 +316,18 @@ fn settle_recovery(
 async fn read_transcript(
     claude_home: &Path,
     thread_id: &ThreadId,
-    work: &ThreadRecovery,
+    thread: &ProviderThread,
 ) -> DeliveredMessages {
     let cut_off = DeliveredMessages {
         ids: HashSet::new(),
         incomplete: true,
     };
-    let session = match work
-        .thread
-        .native_id
-        .as_deref()
-        .map(str::parse::<SessionId>)
-    {
+    let session = match thread.native_id.as_deref().map(str::parse::<SessionId>) {
         Some(Ok(stored)) => stored,
         Some(Err(_)) => return cut_off,
-        None => wire::new_session(thread_id, work.thread.ended_sessions),
+        None => wire::new_session(thread_id, thread.ended_sessions),
     };
-    let path = transcript_path(claude_home, Path::new(&work.thread.folder), session);
+    let path = transcript_path(claude_home, Path::new(&thread.folder), session);
     delivered_message_ids(&path).await.unwrap_or(cut_off)
 }
 
@@ -370,6 +376,7 @@ mod tests {
             write.request_approval(Approval {
                 id: expected_id,
                 turn_id: turn_id.clone(),
+                item_id: None,
                 request: ApprovalRequest::Permissions {
                     reason: Some("test".into()),
                     access: ExtraAccess::default(),
@@ -391,7 +398,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            unfinished[&thread_id].requests.approvals,
+            unfinished[&thread_id].work.requests.approvals,
             vec![approval_id.clone()]
         );
 

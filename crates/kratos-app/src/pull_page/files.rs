@@ -134,13 +134,14 @@ impl PullPage {
     }
 
     fn changes(&self, cx: &mut Context<Self>) -> AnyElement {
-        let shown = match self.diffs.get(&self.shown_sha()) {
+        let read = self.diffs.get(&self.shown_diff()).map(|diff| &diff.read);
+        let shown = match read {
             None | Some(Reading::Loading) => notice("Reading the diff…"),
             Some(Reading::Failed(why)) => notice(why.clone()).child(
                 button("retry-diff", Some(Icon::RETRY), "Try again").on_click(cx.listener(
                     |page, _, _, cx| {
-                        let sha = page.shown_sha();
-                        page.load_diff(sha, cx);
+                        let key = page.shown_diff();
+                        page.load_diff(key, cx);
                     },
                 )),
             ),
@@ -167,7 +168,7 @@ impl PullPage {
                 .into_any_element()
         } else {
             self.diff_scroll
-                .over(diff::body(diff, &self.style, None).scrolling(&self.diff_scroll.handle))
+                .over(diff::read_only(diff, &self.style).scrolling(&self.diff_scroll.handle))
                 .into_any_element()
         };
         div()

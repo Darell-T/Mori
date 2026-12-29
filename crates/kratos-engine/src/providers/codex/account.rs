@@ -1,5 +1,5 @@
 use kratos_codex_client::{Codex, RequestError, methods, types};
-use kratos_protocol::Provider;
+use kratos_protocol::{Effort, OfferedModel, Provider};
 
 use super::actor::{Actor, DeferrableCommand, Reply, ServerDone};
 use super::servers::{OutstandingRequest, ServerKey};
@@ -44,6 +44,25 @@ impl Actor {
             ),
             Err(error) => drop(reply.send(Err(error))),
         }
+    }
+
+    pub(super) fn models(&mut self, reply: Reply<Vec<OfferedModel>>) {
+        let (codex, pending_request) = match self.connection(&ServerKey::Account) {
+            Ok(Some(connected)) => connected,
+            Ok(None) => {
+                self.servers
+                    .defer(&ServerKey::Account, DeferrableCommand::Models { reply });
+                return;
+            }
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+        tokio::spawn(async move {
+            let _guard = pending_request;
+            let _ = reply.send(offered_models(&codex).await);
+        });
     }
 
     pub(super) fn read_usage(
@@ -95,5 +114,39 @@ impl Actor {
         if let Some(reply) = reply {
             let _ = reply.send(answer);
         }
+    }
+}
+
+async fn offered_models(codex: &Codex) -> Result<Vec<OfferedModel>, ProviderError> {
+    let mut models = Vec::new();
+    let mut cursor = None;
+    loop {
+        let page = codex
+            .request::<methods::ModelList>(&types::ModelListParams {
+                cursor,
+                ..types::ModelListParams::default()
+            })
+            .await
+            .map_err(|error| {
+                ProviderError::Unavailable(format!("Codex did not list its models: {error}"))
+            })?;
+        models.extend(page.data.into_iter().map(offered_model));
+        match page.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => return Ok(models),
+        }
+    }
+}
+
+fn offered_model(model: types::Model) -> OfferedModel {
+    let levels = model.supported_reasoning_efforts;
+    let efforts = levels
+        .iter()
+        .filter_map(|level| Effort::named(level.reasoning_effort.as_str()))
+        .collect();
+    OfferedModel {
+        id: model.model,
+        name: model.display_name,
+        efforts,
     }
 }

@@ -3,9 +3,9 @@ use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
+use kratos_process::command_without_window;
 use kratos_protocol::ThreadDiff;
 use kratos_store::ProviderThread;
-use tokio::process::Command;
 use uuid::Uuid;
 
 use super::git::{self, CHECKOUT, Capped};
@@ -47,7 +47,7 @@ struct CommitPaths {
     pending: [(Underway, PathBuf); 3],
 }
 
-struct ScratchIndex(PathBuf);
+pub(super) struct ScratchIndex(PathBuf);
 
 impl Deref for ScratchIndex {
     type Target = Path;
@@ -153,7 +153,7 @@ impl Worktrees {
             .await?)
     }
 
-    fn scratch_index(&self) -> ScratchIndex {
+    pub(super) fn scratch_index(&self) -> ScratchIndex {
         ScratchIndex(self.scratch.join(format!("index-{}", Uuid::new_v4())))
     }
 
@@ -471,7 +471,7 @@ impl Worktrees {
     }
 
     async fn gh(&self, folder: &Path, args: &[String]) -> Result<String, PlaceError> {
-        let mut gh = Command::new(&self.gh);
+        let mut gh = command_without_window(&self.gh);
         gh.current_dir(folder)
             .args(args)
             .env("GH_PROMPT_DISABLED", "1")

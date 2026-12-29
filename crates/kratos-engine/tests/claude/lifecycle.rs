@@ -80,7 +80,7 @@ async fn a_failed_write_while_a_background_turn_ends_parks_the_provider_instead_
         .unwrap();
 
     harness
-        .emit_what_makes_kratos_close_claude(&launch, turn_result(&[], json!({})))
+        .emit_until_claude_is_closed(&launch, turn_result(&[], json!({})))
         .await;
     let refused = steer_once_the_turn_is_gone(&harness).await;
 

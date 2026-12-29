@@ -8,10 +8,12 @@ use std::time::Duration;
 
 use tokio::sync::mpsc;
 
+use kratos_acp_client::locate_agy;
 use kratos_api_client::{Client, ClientError};
 use kratos_claude_client::locate_claude;
 use kratos_codex_client::{LocateError, locate_codex};
 use kratos_command_safety::DangerousCommandPlatform;
+use kratos_process::search_path;
 use kratos_store::{
     BackupId, InvalidBackupId, KratosWorktree, OpenError, RestoreError, Store, StoreError,
 };
@@ -20,21 +22,23 @@ use kratos_engine::config::{
     ConfigError, agent_key_from_env, codex_home_from_env, home_from_env, mcp_thread_from_env,
     non_empty_var, port_from_env,
 };
-use kratos_engine::crews::{CrewRunContext, CrewRuns, CrewToolRouter};
 use kratos_engine::hub::Hub;
 use kratos_engine::mcp::{self, McpServer};
-use kratos_engine::providers::Providers;
+use kratos_engine::providers::antigravity::AntigravitySettings;
 use kratos_engine::providers::claude::ClaudeSettings;
 use kratos_engine::providers::codex::{CodexSettings, ProtectedFolders};
+use kratos_engine::providers::{AgentSearch, FindSettings, Providers};
 use kratos_engine::scheduler;
 use kratos_engine::server::{self, ClientToken, ServerState};
 use kratos_engine::store_thread::{self, StoreThread};
+use kratos_engine::test_runs::TestRuns;
 use kratos_engine::usage::UsageTracker;
 use kratos_engine::worktrees::Worktrees;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const CLAUDE_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 const CODEX_INTERRUPT_GRACE: Duration = Duration::from_secs(4);
+const AGY_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 const SESSION_IDLE_CLOSE: Duration = Duration::from_secs(30 * 60);
 const REPORT_TURN_WAIT: Duration = Duration::from_secs(10);
 const CLAUDE_RELEASES: &str = "https://downloads.claude.ai/claude-code-releases";
@@ -143,56 +147,66 @@ fn run_server(
         let port = listener.local_addr()?.port();
         let (limit_stops, stops) = mpsc::unbounded_channel();
         let protected = protected_folders(home, user_home);
-        let providers: Providers = Providers::start_all(
-            codex_settings(home, port, token.clone(), user_home, protected.clone())
-                .map_err(|error| error.to_string()),
-            claude_settings(port, token.clone(), user_home, protected)
-                .map_err(|error| error.to_string()),
+        let search = AgentSearch {
+            codex: {
+                let (home, user_home) = (home.to_path_buf(), user_home.map(Path::to_path_buf));
+                let (token, protected) = (token.clone(), protected.clone());
+                Box::new(move || {
+                    let (token, protected) = (token.clone(), protected.clone());
+                    codex_settings(&home, port, token, user_home.as_deref(), protected)
+                        .map_err(|error| error.to_string())
+                })
+            },
+            claude: {
+                let (user_home, token) = (user_home.map(Path::to_path_buf), token.clone());
+                Box::new(move || {
+                    let (token, protected) = (token.clone(), protected.clone());
+                    claude_settings(port, token, user_home.as_deref(), protected)
+                        .map_err(|error| error.to_string())
+                })
+            },
+            antigravity: find_antigravity(port, token.clone()),
+            hub: hub.clone(),
+            store: store.clone(),
+            usage: usage.clone(),
+            limit_stops: limit_stops.clone(),
+        };
+        let providers = Providers::start_all(
+            (search.codex)(),
+            (search.claude)(),
+            (search.antigravity)(),
             &hub,
             &store,
             &usage,
             limit_stops,
         )
         .await?;
-        let (worktrees, crew_tools) = (Arc::new(worktrees), Arc::new(CrewToolRouter::new()));
-        let crew_runs = Arc::new(CrewRuns::new(CrewRunContext {
-            kratos_home: home.to_path_buf(),
-            store: store.clone(),
-            hub: hub.clone(),
-            providers: providers.clone(),
-            worktrees: worktrees.clone(),
-            crew_tools: crew_tools.clone(),
-        }));
-        crew_runs.pause_after_restart().await?;
-        let scheduler = if providers.none_running() {
-            None
-        } else {
-            Some(
-                scheduler::start(
-                    hub.clone(),
-                    store.clone(),
-                    usage.clone(),
-                    providers.clone(),
-                    stops,
-                )
-                .await?,
-            )
-        };
+        providers.search_later_with(search).await;
+        let worktrees = Arc::new(worktrees);
+        let scheduler = scheduler::start(
+            hub.clone(),
+            store.clone(),
+            usage.clone(),
+            providers.clone(),
+            worktrees.clone(),
+            stops,
+        )
+        .await?;
+        let test_runs = TestRuns::new(hub.clone(), store.clone(), worktrees.clone());
         let state = ServerState {
+            test_runs,
             hub,
             store,
             providers,
-            scheduler,
+            scheduler: Some(scheduler),
             usage,
             token,
             worktrees,
-            crew_tools,
-            crew_runs,
+            chat_stops: server::ChatStops::default(),
         };
         let (sweep_worktrees, sweep_store) = (state.worktrees.clone(), state.store.clone());
         tokio::spawn(async move { sweep_worktrees.sweep(&sweep_store, unfinished).await });
         server::serve(listener, state.clone(), shutdown_signal()).await?;
-        state.crew_runs.stop().await;
         state.providers.shutdown().await;
         Ok(())
     })
@@ -213,8 +227,7 @@ fn claude_settings(
     protected: ProtectedFolders,
 ) -> Result<ClaudeSettings, ClaudeMissing> {
     let claude_exe = std::env::var_os("CLAUDE_EXE");
-    let path = std::env::var_os("PATH");
-    let program = locate_claude(claude_exe.as_deref(), path.as_deref())?;
+    let program = locate_claude(claude_exe.as_deref(), Some(&search_path()))?;
     let claude_home = user_home.ok_or(ClaudeMissing::NoHomeFolder)?.to_path_buf();
     Ok(ClaudeSettings {
         protected,
@@ -237,6 +250,33 @@ fn claude_settings(
     })
 }
 
+fn find_antigravity(port: u16, token: ClientToken) -> FindSettings<AntigravitySettings> {
+    Box::new(move || antigravity_settings(port, token.clone()))
+}
+
+fn antigravity_settings(port: u16, token: ClientToken) -> Result<AntigravitySettings, String> {
+    let agy_exe = std::env::var_os("AGY_EXE");
+    let program =
+        locate_agy(agy_exe.as_deref(), Some(&search_path())).map_err(|error| error.to_string())?;
+    let engine = std::env::current_exe()
+        .map_err(|error| format!("Kratos could not locate its own executable: {error}"))?;
+    Ok(AntigravitySettings {
+        program,
+        args: vec!["acp".into()],
+        usage_args: vec!["usage".into(), "--json".into()],
+        models_args: vec!["models".into()],
+        env_set: Vec::new(),
+        request_timeout: REQUEST_TIMEOUT,
+        stop_timeout: AGY_STOP_TIMEOUT,
+        idle_close: SESSION_IDLE_CLOSE,
+        mcp: Some(McpServer {
+            program: engine,
+            port,
+            token,
+        }),
+    })
+}
+
 fn codex_settings(
     home: &Path,
     port: u16,
@@ -245,8 +285,7 @@ fn codex_settings(
     protected: ProtectedFolders,
 ) -> Result<CodexSettings, CodexMissing> {
     let codex_exe = std::env::var_os("CODEX_EXE");
-    let path = std::env::var_os("PATH");
-    let program = locate_codex(codex_exe.as_deref(), path.as_deref())?;
+    let program = locate_codex(codex_exe.as_deref(), Some(&search_path()))?;
     let server_folder = home.join("codex-server");
     std::fs::create_dir_all(&server_folder).map_err(CodexMissing::ServerFolder)?;
     Ok(CodexSettings {

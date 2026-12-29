@@ -34,7 +34,7 @@ fn store_with_thread(home: &Path) -> (Store, ThreadId) {
         .create_thread(
             &request,
             &NewPlace::ProjectFolder {
-                folder: workspace.path.clone(),
+                folder: workspace.path,
             },
         )
         .unwrap();
@@ -105,6 +105,7 @@ fn approval(name: &str) -> Approval {
     Approval {
         id: ApprovalId::new(name.into()),
         turn_id: TurnId::new("turn-1".into()),
+        item_id: None,
         request: ApprovalRequest::Command {
             command: "rm -rf build".into(),
             cwd: None,
@@ -332,7 +333,7 @@ fn an_approval_of_another_thread_is_unknown_to_this_one() {
         .create_thread(
             &other,
             &NewPlace::ProjectFolder {
-                folder: workspace.path.clone(),
+                folder: workspace.path,
             },
         )
         .unwrap()
@@ -424,6 +425,7 @@ fn an_answered_question_keeps_no_answer_text() {
         turn_id: TurnId::new("turn-1".into()),
         items: Vec::new(),
         blocking: true,
+        asked_in: kratos_protocol::AskedIn::Request,
     };
     let mut write = store.write_thread(&thread).unwrap();
     write.ask_question(question).unwrap();
@@ -934,7 +936,7 @@ fn the_largest_context_limit_is_stored_and_read_back_unchanged() {
         .create_thread(
             &request,
             &NewPlace::ProjectFolder {
-                folder: workspace.path.clone(),
+                folder: workspace.path,
             },
         )
         .unwrap();

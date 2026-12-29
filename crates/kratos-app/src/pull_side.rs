@@ -1,12 +1,11 @@
-use gpui::prelude::FluentBuilder as _;
-use gpui::{Div, FontWeight, ParentElement, Rgba, SharedString, Styled, div, px, relative};
+use gpui::{Div, FontWeight, InteractiveElement, ParentElement, SharedString, Styled, div, px};
 
 use crate::{
     assets::Icon,
     github,
     pull_page::since,
     pulls::{Details, Outcome, PullRequest, Verdict},
-    pulls_page::running_color,
+    pulls_page::{outcome_mark, running_color},
     theme,
 };
 
@@ -27,22 +26,13 @@ pub(crate) fn column(pull: &PullRequest, details: &Details, now: i64) -> Div {
         .gap(px(18.))
         .child(part("Reviewers", reviewers_part(&reviewers(pull, details))))
         .child(part("Checks", checks_part(pull)))
-        .child(part("Changes", changes_part(pull, details.files.len())))
         .child(part("Commits", commits_part(details)))
-        .child(part("Branches", branches_part(pull)))
-        .child(part(
-            "Activity",
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(4.))
-                .child(line("Opened", since(&details.opened, now)))
-                .child(line("Updated", since(&pull.updated, now))),
-        ))
+        .child(part("Activity", line("Updated", since(&pull.updated, now))))
 }
 
 fn part(title: &'static str, content: Div) -> Div {
     div()
+        .debug_selector(move || format!("pull-side-{title}"))
         .flex()
         .flex_col()
         .gap(px(8.))
@@ -79,7 +69,7 @@ fn faint(text: &'static str) -> Div {
 fn reviewers(pull: &PullRequest, details: &Details) -> Vec<Reviewer> {
     let mut reviewers: Vec<Reviewer> = Vec::new();
     for said in &details.said {
-        let Some(verdict) = said.verdict() else {
+        let Some(verdict) = said.kind.verdict() else {
             continue;
         };
         match reviewers.iter_mut().find(|each| each.name == said.author) {
@@ -143,8 +133,9 @@ fn checks_part(pull: &PullRequest) -> Div {
     if pull.checks.is_empty() {
         return faint("No checks");
     }
-    let count = |outcome: Outcome, icon: Icon, color: Rgba, word: &'static str| {
+    let count = |outcome: Outcome, word: &'static str| {
         let count = pull.count(outcome);
+        let (icon, color) = outcome_mark(outcome);
         (count > 0).then(|| {
             div()
                 .flex()
@@ -158,70 +149,9 @@ fn checks_part(pull: &PullRequest) -> Div {
         .flex()
         .flex_col()
         .gap(px(6.))
-        .children(count(
-            Outcome::Failed,
-            Icon::CHECK_FAILED,
-            theme::coral(),
-            "failed",
-        ))
-        .children(count(
-            Outcome::Running,
-            Icon::CHECK_RUNNING,
-            running_color(),
-            "running",
-        ))
-        .children(count(
-            Outcome::Passed,
-            Icon::CHECK_PASSED,
-            theme::green(),
-            "passed",
-        ))
-}
-
-fn changes_part(pull: &PullRequest, files: usize) -> Div {
-    let total = pull.added + pull.removed;
-    let added = if total == 0 {
-        0.
-    } else {
-        pull.added as f32 / total as f32
-    };
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(8.))
-        .child(
-            div()
-                .flex()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .text_color(theme::green())
-                        .child(format!("+{}", pull.added)),
-                )
-                .child(
-                    div()
-                        .text_color(theme::coral())
-                        .child(format!("−{}", pull.removed)),
-                )
-                .child(div().flex_1())
-                .child(div().text_color(theme::text_muted()).child(if files == 1 {
-                    "1 file".to_owned()
-                } else {
-                    format!("{files} files")
-                })),
-        )
-        .child(
-            div()
-                .h(px(6.))
-                .flex()
-                .rounded(px(3.))
-                .overflow_hidden()
-                .bg(theme::on_glass())
-                .when(total > 0, |bar| {
-                    bar.child(div().h_full().w(relative(added)).bg(theme::green()))
-                        .child(div().h_full().flex_1().bg(theme::coral()))
-                }),
-        )
+        .children(count(Outcome::Failed, "failed"))
+        .children(count(Outcome::Running, "running"))
+        .children(count(Outcome::Passed, "passed"))
 }
 
 fn commits_part(details: &Details) -> Div {
@@ -254,35 +184,12 @@ fn commits_part(details: &Details) -> Div {
         }))
 }
 
-fn branches_part(pull: &PullRequest) -> Div {
-    let name = |name: &str| {
-        div()
-            .min_w_0()
-            .truncate()
-            .font_family(theme::MONO_FONT)
-            .text_size(px(12.))
-            .child(name.to_owned())
-    };
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(4.))
-        .child(name(&pull.branch))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .text_color(theme::text_faint())
-                .child("into")
-                .child(name(&pull.base).text_color(theme::text())),
-        )
-}
-
 #[cfg(test)]
 mod tests {
+    use gpui::{Context, IntoElement, Render, TestAppContext, Window};
+
     use super::*;
-    use crate::pulls::{Conflicts, Review, Said, SaidKind, State};
+    use crate::pulls::{Conflicts, Review, Said, SaidKind, State, sample_pull};
 
     fn said(author: &str, verdict: Option<Verdict>) -> Said {
         Said {
@@ -315,18 +222,12 @@ mod tests {
             reviewers: vec!["kim".into(), "sam".into()],
         };
         let details = Details {
-            pull: pull.clone(),
-            description: String::new(),
-            opened: String::new(),
-            conflicts: Conflicts::None,
-            commits: Vec::new(),
-            files: Vec::new(),
             said: vec![
                 said("kim", Some(Verdict::ChangesRequested)),
                 said("lee", None),
                 said("kim", Some(Verdict::Approved)),
             ],
-            finished: None,
+            ..untouched(&pull)
         };
         let found = reviewers(&pull, &details);
         let found: Vec<(&str, Option<Verdict>)> = found
@@ -338,5 +239,40 @@ mod tests {
             [("kim", Some(Verdict::Approved)), ("sam", None)],
             "a plain comment is no review"
         );
+    }
+
+    fn untouched(pull: &PullRequest) -> Details {
+        Details {
+            pull: pull.clone(),
+            description: String::new(),
+            opened: String::new(),
+            conflicts: Conflicts::None,
+            commits: Vec::new(),
+            files: Vec::new(),
+            said: Vec::new(),
+            finished: None,
+        }
+    }
+
+    struct Side(PullRequest);
+
+    impl Render for Side {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            column(&self.0, &untouched(&self.0), 0)
+        }
+    }
+
+    #[gpui::test]
+    fn the_side_leaves_out_what_the_top_of_the_page_says(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| Side(sample_pull(7, "panes")));
+        cx.run_until_parked();
+        for part in ["Reviewers", "Checks", "Commits", "Activity"] {
+            let name: &'static str = format!("pull-side-{part}").leak();
+            assert!(cx.debug_bounds(name).is_some(), "{part}");
+        }
+        for part in ["Changes", "Branches"] {
+            let name: &'static str = format!("pull-side-{part}").leak();
+            assert!(cx.debug_bounds(name).is_none(), "{part}");
+        }
     }
 }

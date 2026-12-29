@@ -269,7 +269,7 @@ fn initialize_response() -> Value {
 
 fn usage_answer(window: &Value) -> Value {
     let pick = |key: &str, default: Value| {
-        window.get(key).map_or(default.clone(), |given| {
+        window.get(key).map_or(default, |given| {
             if given.is_null() {
                 Value::Null
             } else {

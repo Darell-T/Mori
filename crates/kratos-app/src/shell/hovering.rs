@@ -1,0 +1,346 @@
+use std::time::Duration;
+
+use gpui::{Context, SharedString, Task};
+
+use super::{Overlay, Shell};
+use crate::{
+    answers::option_label,
+    approval_box,
+    file_link::ProjectFileLinks,
+    markdown,
+    sidebar::{HoverCard, News, PointedAt, Pointer},
+    threads::{Thread, ThreadId, Unopened},
+};
+
+const FIRST_CARD: Duration = Duration::from_millis(500);
+const NEXT_CARD: Duration = Duration::from_millis(150);
+const TIME_TO_REACH_THE_CARD: Duration = Duration::from_millis(250);
+
+#[derive(Default, PartialEq, Eq)]
+enum Mouse {
+    #[default]
+    Elsewhere,
+    On(PointedAt),
+}
+
+pub(super) struct Hovering {
+    mouse: Mouse,
+    open: Option<ThreadId>,
+    change: Task<()>,
+}
+
+impl Default for Hovering {
+    fn default() -> Self {
+        Self {
+            mouse: Mouse::Elsewhere,
+            open: None,
+            change: Task::ready(()),
+        }
+    }
+}
+
+impl Shell {
+    pub(super) fn point_in_sidebar(&mut self, pointer: Pointer, cx: &mut Context<Self>) {
+        let (mouse, wanted) = match pointer {
+            Pointer::Arrived(at) => (Mouse::On(at), Some(at.thread())),
+            Pointer::Left(at) if self.hovering.mouse == Mouse::On(at) => (Mouse::Elsewhere, None),
+            Pointer::Left(_) => return,
+        };
+        self.hovering.mouse = mouse;
+        if wanted == self.hovering.open {
+            self.hovering.change = Task::ready(());
+            return;
+        }
+        let wait = match (wanted, self.hovering.open) {
+            (Some(_), None) => FIRST_CARD,
+            (Some(_), Some(_)) => NEXT_CARD,
+            (None, _) => TIME_TO_REACH_THE_CARD,
+        };
+        self.hovering.change = cx.spawn(async move |shell, cx| {
+            cx.background_executor().timer(wait).await;
+            shell
+                .update(cx, |shell, cx| {
+                    shell.hovering.open = wanted;
+                    cx.notify();
+                })
+                .ok();
+        });
+    }
+
+    pub(super) fn close_hover_card(&mut self) {
+        self.hovering = Hovering::default();
+    }
+
+    pub(super) fn hover_card(&self) -> Option<HoverCard> {
+        let id = self.hovering.open?;
+        matches!(self.overlay, Overlay::None).then_some(())?;
+        let thread = self.thread(id)?;
+        let place = thread.workspace.place_label();
+        let news = news(thread);
+        Some(HoverCard {
+            id,
+            title: thread.title.clone(),
+            agent: thread.in_charge().model.maker,
+            place: thread.wish().map_or(place, |wish| wish.wants),
+            news,
+        })
+    }
+
+    pub(super) fn choose_answer(&mut self, id: ThreadId, option: usize, cx: &mut Context<Self>) {
+        let is_single = self
+            .thread(id)
+            .and_then(Thread::open_question)
+            .is_some_and(|(_, sheet)| sheet.len() == 1);
+        if !is_single {
+            return;
+        }
+        if let Some(sheet) = self.thread_mut(id).and_then(Thread::open_sheet_mut) {
+            sheet.pick(option);
+            self.send_answers_soon(id, cx);
+        }
+    }
+}
+
+fn news(thread: &Thread) -> News {
+    if let Some(wish) = thread.wish() {
+        return News::Approval {
+            exactly: wish.exactly,
+            why: wish.why,
+        };
+    }
+    if let Some((_, sheet)) = thread.open_question() {
+        let choices = sheet
+            .item()
+            .filter(|item| sheet.len() == 1 && !item.secret)
+            .map(|item| {
+                item.options
+                    .iter()
+                    .map(|option| option_label(&option.label).text.to_owned().into())
+                    .collect()
+            })
+            .unwrap_or_default();
+        return News::Question {
+            text: sheet.headline(),
+            choices,
+        };
+    }
+    if thread.unopened() == Unopened::StoppedWithError
+        && let Some(trouble) = thread.last_trouble()
+    {
+        return News::Trouble(trouble);
+    }
+    thread.last_words().map_or(News::Nothing, News::Said)
+}
+
+impl Thread {
+    pub(super) fn wish(&self) -> Option<approval_box::Wish> {
+        let (_, approvals) = self.waiting_approvals()?;
+        approvals.first().map(|approval| {
+            let folder = self.workspace.working_folder();
+            approval_box::wish(approval, folder, &self.workspace.place_label())
+        })
+    }
+
+    fn last_words(&self) -> Option<SharedString> {
+        let words = self.last_reply()?;
+        let files = ProjectFileLinks::new(self.workspace.working_folder().into());
+        let plain = markdown::replied(words, (0, 0), &files)
+            .iter()
+            .map(|passage| passage.text.trim().to_owned())
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        (!plain.is_empty()).then(|| plain.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, point, px};
+    use kratos_protocol::{
+        AskedIn, Question, QuestionId, ThreadEventBody, TurnChanges, TurnId, TurnOutcome,
+    };
+
+    use super::*;
+    use crate::{
+        agent::Turn,
+        answers::sample_item,
+        approval_box::sample_command,
+        engine::fake::FakeEngine,
+        live::sample_event,
+        shell::long_thread::open_threads,
+        threads::{Entry, Place},
+    };
+
+    fn hear(shell: &Entity<Shell>, body: ThreadEventBody, cx: &mut VisualTestContext) {
+        shell.update(cx, |shell, cx| {
+            let thread = shell.thread_mut(1).expect("the other chat");
+            if !thread.is_busy() {
+                thread.set_remote(kratos_protocol::ThreadId::new("t".into()));
+                thread.entries.push(Entry::Agent(Turn::live()));
+            }
+            shell.apply_live_events(1, vec![sample_event(body)], cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+    }
+
+    fn asks_to_run(command: &str) -> ThreadEventBody {
+        ThreadEventBody::ApprovalRequested {
+            approval: sample_command(command),
+        }
+    }
+
+    fn ends(outcome: TurnOutcome) -> ThreadEventBody {
+        ThreadEventBody::TurnCompleted {
+            turn_id: TurnId::new("turn".into()),
+            outcome,
+            changes: TurnChanges::default(),
+            context: None,
+        }
+    }
+
+    fn wait(time: Duration, cx: &mut VisualTestContext) {
+        cx.executor()
+            .advance_clock(time + Duration::from_millis(10));
+        cx.run_until_parked();
+    }
+
+    fn move_to(name: &'static str, cx: &mut VisualTestContext) {
+        let place = cx
+            .debug_bounds(name)
+            .unwrap_or_else(|| panic!("{name} is drawn"));
+        cx.simulate_mouse_move(place.center(), None, Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    fn click(name: &'static str, cx: &mut VisualTestContext) {
+        let button = cx
+            .debug_bounds(name)
+            .unwrap_or_else(|| panic!("{name} is drawn"));
+        cx.simulate_click(button.center(), Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn the_card_waits_for_a_rest_and_stays_while_the_mouse_goes_to_it(cx: &mut TestAppContext) {
+        let (shell, cx) = open_threads(cx, [2, 2]);
+        hear(&shell, asks_to_run("npm run reset"), cx);
+        move_to("thread-1", cx);
+        assert!(cx.debug_bounds("hover-card-1").is_none());
+        wait(FIRST_CARD, cx);
+        let card = cx.debug_bounds("hover-card-1").expect("the card opens");
+        let row = cx.debug_bounds("thread-1").expect("the row");
+        assert!(card.left() > row.right(), "the card covers no chat titles");
+
+        let between = point((row.right() + card.left()) / 2., row.center().y);
+        cx.simulate_mouse_move(between, None, Modifiers::none());
+        cx.run_until_parked();
+        move_to("hover-command-1", cx);
+        wait(TIME_TO_REACH_THE_CARD, cx);
+        assert!(cx.debug_bounds("hover-card-1").is_some());
+
+        cx.simulate_mouse_move(point(px(900.), px(700.)), None, Modifiers::none());
+        wait(TIME_TO_REACH_THE_CARD, cx);
+        assert!(cx.debug_bounds("hover-card-1").is_none());
+    }
+
+    #[gpui::test]
+    fn a_command_is_allowed_from_the_card_without_opening_the_chat(cx: &mut TestAppContext) {
+        let (shell, cx) = open_threads(cx, [2, 2]);
+        cx.executor().allow_parking();
+        let fake = FakeEngine::start();
+        shell.update(cx, |shell, _| {
+            shell.engine.connect(fake.engine());
+        });
+        hear(&shell, asks_to_run("npm run reset"), cx);
+        move_to("thread-1", cx);
+        wait(FIRST_CARD, cx);
+        assert!(cx.debug_bounds("answer-1-Deny").is_some());
+        click("answer-1-Allow", cx);
+        assert_eq!(fake.sent_to("/api/approvals/a1").len(), 1);
+        assert!(cx.debug_bounds("hover-card-1").is_none());
+        shell.read_with(cx, |shell, _| assert_eq!(shell.place(), Place::Thread(0)));
+    }
+
+    #[gpui::test]
+    fn a_question_is_answered_from_the_card(cx: &mut TestAppContext) {
+        let (shell, cx) = open_threads(cx, [2, 2]);
+        let question = Question {
+            id: QuestionId::new("q".into()),
+            turn_id: TurnId::new("turn".into()),
+            items: vec![sample_item(
+                "charts",
+                "Which library?",
+                &["Recharts", "Chart.js"],
+            )],
+            blocking: true,
+            asked_in: AskedIn::Request,
+        };
+        hear(&shell, ThreadEventBody::QuestionAsked { question }, cx);
+        move_to("thread-1", cx);
+        wait(FIRST_CARD, cx);
+        click("card-choice-1-1", cx);
+        shell.read_with(cx, |shell, _| {
+            let thread = shell.thread(1).expect("the other chat");
+            assert!(!thread.needs_you());
+            assert_eq!(shell.place(), Place::Thread(0));
+        });
+    }
+
+    #[gpui::test]
+    fn a_chat_that_stopped_with_an_error_needs_you_until_you_open_it(cx: &mut TestAppContext) {
+        let (shell, cx) = open_threads(cx, [2, 2]);
+        hear(
+            &shell,
+            ends(TurnOutcome::Failed {
+                error: "Cut off".into(),
+            }),
+            cx,
+        );
+        let state = |shell: &Entity<Shell>, cx: &mut VisualTestContext| {
+            shell.read_with(cx, |shell, _| {
+                let thread = shell.thread(1).expect("the other chat");
+                (thread.needs_you(), thread.unopened())
+            })
+        };
+        assert_eq!(state(&shell, cx), (true, Unopened::StoppedWithError));
+        assert!(cx.debug_bounds("need-1").is_some());
+        click("thread-1", cx);
+        assert_eq!(state(&shell, cx), (false, Unopened::Nothing));
+    }
+
+    #[gpui::test]
+    fn only_a_reply_you_have_not_opened_is_marked_finished(cx: &mut TestAppContext) {
+        let (shell, cx) = open_threads(cx, [2, 2]);
+        hear(&shell, ends(TurnOutcome::Interrupted), cx);
+        assert!(cx.debug_bounds("dot-1").is_none());
+        hear(&shell, ends(TurnOutcome::Completed), cx);
+        assert!(cx.debug_bounds("dot-1").is_some());
+        click("thread-1", cx);
+        assert!(cx.debug_bounds("dot-1").is_none());
+        hear(&shell, ends(TurnOutcome::Completed), cx);
+        assert!(
+            cx.debug_bounds("dot-1").is_none(),
+            "you watched this one end"
+        );
+    }
+
+    #[gpui::test]
+    fn chats_that_ended_before_kratos_opened_are_not_news(cx: &mut TestAppContext) {
+        let (shell, cx) = open_threads(cx, [2, 2]);
+        let event = kratos_protocol::ThreadEvent {
+            thread_id: kratos_protocol::ThreadId::new("t".into()),
+            seq: kratos_protocol::Seq::new(1),
+            at: kratos_protocol::Timestamp::at(std::time::UNIX_EPOCH).expect("a time"),
+            event: ends(TurnOutcome::Completed),
+        };
+        shell.update(cx, |shell, _| {
+            let thread = shell.thread_mut(1).expect("the other chat");
+            thread.entries.push(Entry::Agent(Turn::live()));
+            thread.follow(kratos_api_client::Followed::Event(event));
+            assert!(!thread.is_busy());
+            assert_eq!(thread.unopened(), Unopened::Nothing);
+        });
+    }
+}

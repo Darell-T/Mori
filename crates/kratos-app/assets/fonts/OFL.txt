@@ -1,6 +1,6 @@
 Font copyrights:
-- Google Sans Flex: Copyright 2015 Google LLC (https://fonts.google.com/specimen/Google+Sans+Flex)
-- JetBrains Mono: Copyright 2020 The JetBrains Mono Project Authors (https://github.com/JetBrains/JetBrainsMono)
+- Geist: Copyright 2024 The Geist Project Authors (https://github.com/vercel/geist-font)
+- Ioskeley Mono: Copyright (c) 2025, Ahmed Hatem (https://github.com/ahatem/IoskeleyMono), built from Iosevka, Copyright 2015-2026, Renzhi Li (aka. Belleve Invis)
 
 This Font Software is licensed under the SIL Open Font License, Version 1.1.
 This license is copied below, and is also available with a FAQ at:

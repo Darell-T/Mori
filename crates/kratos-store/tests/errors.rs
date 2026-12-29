@@ -1,4 +1,3 @@
-use kratos_protocol::crews::CrewRunId;
 use kratos_protocol::{
     ApprovalId, ContinuationId, MessageId, MessageStatus, QuestionId, Seq, ThreadId, TurnId,
     WorkspaceId, WorktreeId,
@@ -51,10 +50,6 @@ fn each_store_error_has_one_request_refusal_classification() {
         ),
         (
             StoreError::UnknownWorktree(WorktreeId::new("w".into())),
-            Some(Refusal::Unknown),
-        ),
-        (
-            StoreError::UnknownCrewRun(CrewRunId::new("r".into())),
             Some(Refusal::Unknown),
         ),
         (

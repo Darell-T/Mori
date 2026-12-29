@@ -5,14 +5,17 @@
 
 #[path = "../common/mod.rs"]
 mod common;
+mod compacting;
 mod context;
 mod guards;
 mod harness;
+mod helpers;
 mod lifecycle;
 mod limit_failures;
 mod own_turns;
 mod perf;
 mod permissions;
+mod plans;
 mod protected_reads;
 mod release;
 mod reliability;

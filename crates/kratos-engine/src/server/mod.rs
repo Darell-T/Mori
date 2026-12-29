@@ -1,12 +1,18 @@
 mod acting;
+mod advisor;
 mod agents;
 mod auth;
-mod crews;
+mod chat_stops;
+mod giving_work;
 mod handoff;
+mod helper_threads;
 mod json;
 mod local_only;
 mod private_file;
+mod reviews;
+mod side_chats;
 mod socket;
+mod test_runs;
 mod threads;
 mod tool_rules;
 mod work;
@@ -26,29 +32,33 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use kratos_protocol::routes::{
-    APPROVAL, CLAUDE_CLI, CLAUDE_CLI_UPDATE, CONTINUATION_SCHEDULE, CREW_CONTRACT_ANSWER,
-    CREW_DISPUTE_RULING, CREW_MCP_CALL, CREW_MCP_TOOLS, CREW_RESUME, EVENTS, HEALTH, MESSAGE,
-    MESSAGE_DISCARD, MESSAGE_RETRY, MESSAGE_STEER, QUESTION, THREAD, THREAD_ARCHIVE, THREAD_COMMIT,
-    THREAD_DIFF, THREAD_EVENTS, THREAD_HANDOFF, THREAD_MESSAGES, THREAD_PULL_REQUEST,
-    THREAD_RESUME, THREAD_SETTINGS, THREAD_SKILLS, THREAD_STOP, THREADS, TOOL_RULES, USAGE,
-    WORKSPACE_WORKTREES, WORKSPACES,
+    ADVISOR_SETTINGS, AGENTS_GET_READY, APPROVAL, CLAUDE_CLI, CLAUDE_CLI_UPDATE,
+    CONTINUATION_SCHEDULE, EVENTS, HEALTH, HELPER_MODELS, HELPERS, MESSAGE, MESSAGE_DISCARD,
+    MESSAGE_RETRY, MESSAGE_STEER, MODELS, PROJECT_TESTS, QUESTION, REVIEW, REVIEW_SETTINGS,
+    REVIEWS, THREAD, THREAD_ADVISOR, THREAD_ARCHIVE, THREAD_COMMIT, THREAD_COMPACT, THREAD_CONTEXT,
+    THREAD_DIFF, THREAD_EVENTS, THREAD_HANDOFF, THREAD_MESSAGES, THREAD_PROMOTE,
+    THREAD_PULL_REQUEST, THREAD_RESTORE, THREAD_RESUME, THREAD_REVIEWS, THREAD_SETTINGS,
+    THREAD_SIDE_CHATS, THREAD_SKILLS, THREAD_STOP, THREAD_TESTS, THREADS, TOOL_RULES, USAGE,
+    WORKSPACE_REVIEW_FILE, WORKSPACE_TESTS, WORKSPACE_WORKTREES, WORKSPACES,
 };
 use kratos_protocol::{ErrorBody, Health, MessageId, Provider, ThreadId};
 use kratos_store::{ProviderThread, Refusal, StoreError};
 use serde::Serialize;
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
-use crate::crews::{CrewRunnerError, CrewRuns, CrewToolRouter};
 use crate::hub::Hub;
 use crate::providers::codex::CodexProvider;
 use crate::providers::{Agent, ProviderError, Providers};
 use crate::scheduler::{SchedulerError, SchedulerHandle};
 use crate::store_thread::StoreThread;
+use crate::test_runs::{StartTestsError, TestRuns};
 use crate::usage::UsageTracker;
+use crate::work_proof::WorkProofs;
 use crate::worktrees::{PlaceError, Worktrees};
 
 pub use auth::ClientToken;
+pub use chat_stops::ChatStops;
 
 pub(crate) const MAX_BODY_BYTES: usize = 1024 * 1024;
 pub(crate) const MAX_SOCKET_MESSAGE_BYTES: usize = 64 * 1024;
@@ -63,8 +73,8 @@ pub struct ServerState {
     pub usage: UsageTracker,
     pub token: ClientToken,
     pub worktrees: Arc<Worktrees>,
-    pub crew_tools: Arc<CrewToolRouter>,
-    pub crew_runs: Arc<CrewRuns>,
+    pub chat_stops: ChatStops,
+    pub test_runs: TestRuns,
 }
 
 impl ServerState {
@@ -126,6 +136,18 @@ pub async fn serve(
     state: ServerState,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> io::Result<()> {
+    let test_runs = state.test_runs.clone();
+    let (finished, finished_work) = mpsc::unbounded_channel();
+    let _reviewing = reviews::watch(state.clone(), finished_work);
+    let _advising = advisor::watch(state.clone());
+    let _watching = WorkProofs {
+        hub: state.hub.clone(),
+        store: state.store.clone(),
+        worktrees: state.worktrees.clone(),
+        test_runs: state.test_runs.clone(),
+        finished,
+    }
+    .watch();
     let (draining, drain_started) = oneshot::channel();
     let serving = axum::serve(listener, router(state))
         .with_graceful_shutdown(async move {
@@ -134,21 +156,20 @@ pub async fn serve(
         })
         .into_future();
     tokio::pin!(serving);
-    tokio::select! {
+    let served = tokio::select! {
         result = &mut serving => result,
         _ = drain_started => match tokio::time::timeout(HTTP_DRAIN_TIMEOUT, serving).await {
             Ok(result) => result,
             Err(_) => Ok(()),
         },
-    }
+    };
+    test_runs.stop_all().await;
+    served
 }
 
 fn router(state: ServerState) -> Router {
     let token = state.token.clone();
-    let crew_guard = middleware::from_fn_with_state(state.clone(), acting::refuse_crew_roles);
     let routes = agent_routes()
-        .route_layer(crew_guard)
-        .merge(crew_mcp_routes())
         .merge(user_routes().route_layer(middleware::from_fn(acting::refuse_agents)))
         .fallback(not_found)
         .method_not_allowed_fallback(not_found)
@@ -204,13 +225,10 @@ fn agent_routes() -> Router<ServerState> {
         .route(THREAD_STOP, post(agents::stop))
         .route(APPROVAL, post(agents::decide))
         .route(QUESTION, post(agents::answer))
+        .route(HELPERS, post(helper_threads::start))
+        .route(REVIEWS, post(reviews::ask))
+        .route(MODELS, get(helper_threads::offered_models))
         .route(EVENTS, get(socket::events))
-}
-
-fn crew_mcp_routes() -> Router<ServerState> {
-    Router::new()
-        .route(CREW_MCP_TOOLS, get(crews::mcp_tools))
-        .route(CREW_MCP_CALL, post(crews::mcp_call))
 }
 
 fn user_routes() -> Router<ServerState> {
@@ -243,16 +261,45 @@ fn user_routes() -> Router<ServerState> {
                 agents::message_action(state, ids, MessageAction::Discard)
             }),
         )
+        .route(AGENTS_GET_READY, post(agents::get_ready))
         .route(THREAD_RESUME, post(agents::resume))
-        .route(CREW_RESUME, post(crews::resume))
-        .route(CREW_CONTRACT_ANSWER, post(crews::answer_contract))
-        .route(CREW_DISPUTE_RULING, post(crews::rule_on_dispute))
         .route(THREAD_ARCHIVE, post(threads::archive_thread))
+        .route(THREAD_RESTORE, post(threads::restore_thread))
         .route(THREAD_HANDOFF, post(handoff::hand_off))
+        .route(THREAD_SIDE_CHATS, post(side_chats::start))
+        .route(THREAD_PROMOTE, post(side_chats::promote))
         .route(THREAD_DIFF, get(work::diff))
         .route(THREAD_COMMIT, post(work::commit))
         .route(THREAD_PULL_REQUEST, post(work::pull_request))
         .route(THREAD_SETTINGS, put(agents::put_settings))
+        .route(
+            THREAD_TESTS,
+            get(test_runs::running)
+                .post(test_runs::start)
+                .delete(test_runs::stop),
+        )
+        .route(PROJECT_TESTS, get(test_runs::of_every_project))
+        .route(WORKSPACE_TESTS, put(test_runs::set_for_project))
+        .route(
+            ADVISOR_SETTINGS,
+            get(advisor::settings).put(advisor::set_settings),
+        )
+        .route(
+            THREAD_ADVISOR,
+            get(advisor::of_chat).put(advisor::set_for_chat),
+        )
+        .route(
+            REVIEW_SETTINGS,
+            get(reviews::overview).put(reviews::set_settings),
+        )
+        .route(WORKSPACE_REVIEW_FILE, put(reviews::set_project_file))
+        .route(
+            THREAD_REVIEWS,
+            get(reviews::of_chat).put(reviews::set_choice),
+        )
+        .route(REVIEW, post(reviews::decide))
+        .route(THREAD_CONTEXT, get(agents::context))
+        .route(THREAD_COMPACT, post(agents::compact))
         .route(THREAD_SKILLS, get(agents::skills))
         .route(
             CONTINUATION_SCHEDULE,
@@ -265,6 +312,10 @@ fn user_routes() -> Router<ServerState> {
         )
         .route(USAGE, get(agents::usage))
         .route(TOOL_RULES, get(tool_rules::list).put(tool_rules::set))
+        .route(
+            HELPER_MODELS,
+            get(helper_threads::models_for_helpers).put(helper_threads::set_model),
+        )
         .route(CLAUDE_CLI, get(agents::claude_cli))
         .route(CLAUDE_CLI_UPDATE, post(agents::update_claude_cli))
 }
@@ -403,23 +454,13 @@ impl From<ProviderError> for ApiError {
     }
 }
 
-impl From<CrewRunnerError> for ApiError {
-    fn from(error: CrewRunnerError) -> ApiError {
+impl From<StartTestsError> for ApiError {
+    fn from(error: StartTestsError) -> ApiError {
         match error {
-            CrewRunnerError::Store(error) => error.into(),
-            CrewRunnerError::Provider(error) => error.into(),
-            CrewRunnerError::Unavailable(message) => ApiError::unavailable(message),
-            CrewRunnerError::Refused(_) => {
-                ApiError::conflict("This crew is not waiting to be resumed after a restart.")
-            }
-            conflict @ (CrewRunnerError::AgentBusy(_)
-            | CrewRunnerError::QuestionClosed
-            | CrewRunnerError::ResumeFirst) => ApiError::conflict(conflict.to_string()),
-            failed @ (CrewRunnerError::Folder(_)
-            | CrewRunnerError::Follow(_)
-            | CrewRunnerError::Git(_)
-            | CrewRunnerError::Protocol(_)
-            | CrewRunnerError::TurnFailed(_)) => ApiError::internal(&failed),
+            StartTestsError::Store(error) => error.into(),
+            conflict @ (StartTestsError::AlreadyRunning
+            | StartTestsError::NoCommand
+            | StartTestsError::NoWorkYet) => ApiError::conflict(conflict.to_string()),
         }
     }
 }

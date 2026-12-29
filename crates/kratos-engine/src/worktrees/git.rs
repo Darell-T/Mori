@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::time::Duration;
 
+use kratos_process::command_without_window;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 
@@ -200,7 +201,7 @@ impl Git {
     }
 
     fn command(&self, folder: &Path, args: &[&str], index: Option<&Path>) -> Command {
-        let mut git = Command::new("git");
+        let mut git = command_without_window("git");
         if let Some(index) = index {
             git.env("GIT_INDEX_FILE", index);
         }

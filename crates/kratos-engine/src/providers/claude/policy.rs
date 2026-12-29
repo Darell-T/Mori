@@ -6,7 +6,6 @@ pub(super) use crate::providers::writes::Destination;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Action {
-    OwnCrewPlan,
     File(Destination),
     Command { flagged: bool },
     Read,
@@ -33,7 +32,7 @@ pub(super) fn decide_under_rule(
     action: Action,
     saved: Option<&SavedToolRule>,
 ) -> Decision {
-    let Some(saved) = saved.filter(|_| action != Action::OwnCrewPlan) else {
+    let Some(saved) = saved else {
         return decide(settings, action);
     };
     let is_allowed_by_name =
@@ -57,7 +56,7 @@ pub(super) fn decide_under_rule(
 pub(super) fn decide(settings: &ThreadSettings, action: Action) -> Decision {
     match action {
         Action::Question => Decision::Question,
-        Action::Free | Action::OwnCrewPlan => Decision::Allow,
+        Action::Free => Decision::Allow,
         Action::Invalid => Decision::Deny,
         _ if settings.runs_without_asking() => Decision::Allow,
         Action::Unchecked => Decision::Ask(AskReason::Unchecked),
@@ -77,7 +76,7 @@ fn decide_mode(settings: &ThreadSettings, action: Action) -> Decision {
         (Action::ProtectedRead, _, _) => Decision::Deny,
         (Action::ExitPlan, true, _) => Decision::Deny,
         (Action::Command { flagged: true }, _, _) => Decision::Ask(AskReason::Dangerous),
-        (Action::Read, true, _) => Decision::Allow,
+        (Action::Read, true, _) | (_, true, Permission::FullAccess) => Decision::Allow,
         (_, true, _) | (_, _, Permission::AskMe) => Decision::Ask(AskReason::AskEveryAction),
         _ => Decision::Allow,
     }
@@ -105,12 +104,17 @@ mod tests {
         let (ordinary, read, protected_read, exit_plan) = expected_row(permission, plan_mode);
         assert_eq!(decide(&settings, Action::Read), read);
         assert_eq!(decide(&settings, Action::Free), Decision::Allow);
-        for action in [
-            Action::Fetch,
-            Action::File(Destination::Inside),
-            Action::Command { flagged: false },
-        ] {
-            assert_eq!(decide(&settings, action), ordinary);
+        assert_eq!(
+            decide(&settings, Action::File(Destination::Inside)),
+            ordinary
+        );
+        let looks_around = if permission == Permission::FullAccess {
+            Decision::Allow
+        } else {
+            ordinary
+        };
+        for action in [Action::Fetch, Action::Command { flagged: false }] {
+            assert_eq!(decide(&settings, action), looks_around);
         }
         assert_eq!(decide(&settings, Action::Question), Decision::Question);
         assert_eq!(decide(&settings, Action::Invalid), Decision::Deny);
@@ -186,12 +190,6 @@ mod tests {
                 blocked.clone(),
             ),
             (Permission::FullAccess, &plain, ToolRule::Block, blocked),
-            (
-                Permission::FullAccess,
-                &Action::OwnCrewPlan,
-                ToolRule::Block,
-                Decision::Allow,
-            ),
         ] {
             let settings = ThreadSettings {
                 permission,

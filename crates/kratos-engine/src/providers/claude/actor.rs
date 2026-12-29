@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use kratos_claude_client::{
@@ -10,6 +11,7 @@ use kratos_store::{StoreError, ThreadWrite};
 use tokio::sync::{mpsc, oneshot};
 
 use super::recovery::Settling;
+use super::release::SupportCheck;
 use super::session::fail_all;
 use super::threads::{SessionConfig, StopId, ThreadState, Waiter};
 use super::{ClaudeSettings, ProviderError};
@@ -160,7 +162,7 @@ impl ProviderLifecycle {
         matches!(self, Self::Running)
     }
 
-    pub(super) fn is_parked(&self) -> bool {
+    fn is_parked(&self) -> bool {
         matches!(self, Self::Parked { .. })
     }
 }
@@ -171,6 +173,7 @@ pub(crate) struct Actor {
     pub(super) store: StoreThread,
     pub(super) usage: UsageTracker,
     pub(super) signed_in: Option<String>,
+    pub(super) support: Arc<SupportCheck>,
     pub(super) usage_probe: Vec<Reply<()>>,
     pub(super) limit_stops: mpsc::UnboundedSender<LimitStop>,
     pub(super) threads: HashMap<ThreadId, ThreadState>,
@@ -198,6 +201,7 @@ impl Actor {
             store,
             usage,
             signed_in: None,
+            support: Arc::default(),
             usage_probe: Vec::new(),
             limit_stops,
             threads: HashMap::new(),
@@ -233,7 +237,7 @@ impl Actor {
                     self.release_updater_when_idle().await;
                 }
                 Some(event) = self.incoming.recv() => self.on_event(event).await,
-                _ = idle_check.tick() => self.close_sessions_idle_for(self.settings.idle_close),
+                _ = idle_check.tick() => self.close_sessions_idle_for(self.settings.idle_close).await,
             }
         }
     }
@@ -601,7 +605,9 @@ mod tests {
             .unwrap();
 
         let (archive_reply, mut archived) = oneshot::channel();
-        env.actor.close_archived(&env.thread_id, archive_reply);
+        env.actor
+            .close_archived(&env.thread_id, archive_reply)
+            .await;
         let opened = env.actor.completions.recv().await.unwrap();
 
         assert!(
@@ -675,10 +681,12 @@ mod tests {
             turn.changes.record(&kratos_protocol::AgentItem::Command {
                 id: "cmd-1".into(),
                 command: "echo hi".into(),
+                purpose: kratos_protocol::CommandPurpose::Run,
                 cwd: None,
                 status: kratos_protocol::ItemStatus::Completed,
                 output: kratos_protocol::CappedText::new("", 0),
                 exit_code: Some(0),
+                tests: None,
             });
         }
 

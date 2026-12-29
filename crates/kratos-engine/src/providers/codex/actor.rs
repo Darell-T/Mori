@@ -2,13 +2,16 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use kratos_codex_client::{Codex, Incoming, RequestError, types};
-use kratos_protocol::{CommandResult, ContextLimit, Message, MessageId, Skill, ThreadId};
+use kratos_protocol::{
+    CommandResult, ContextLimit, Message, MessageId, OfferedModel, Skill, ThreadId,
+};
 use kratos_store::{StoreError, ThreadWrite};
 use tokio::sync::{mpsc, oneshot};
 
 use super::connection::StartError;
-use super::profiles::NpmCache;
+use super::profiles::Profile;
 use super::servers::{ServerKey, Servers};
+use super::spare::SpareServer;
 use super::threads::ThreadState;
 use super::turns::Delivery;
 use super::{CodexSettings, ProviderError};
@@ -21,7 +24,13 @@ use crate::usage::UsageTracker;
 pub(super) enum Command {
     Common(CommonCommand),
     Deferrable(DeferrableCommand),
-    Shutdown { reply: oneshot::Sender<()> },
+    GetReady {
+        chat: Option<ThreadId>,
+        reply: Reply<()>,
+    },
+    Shutdown {
+        reply: oneshot::Sender<()>,
+    },
 }
 
 impl From<QueueCommand> for Command {
@@ -45,6 +54,9 @@ pub(super) enum DeferrableCommand {
     RefreshUsage {
         reply: Reply<()>,
     },
+    Models {
+        reply: Reply<Vec<OfferedModel>>,
+    },
     Skills {
         thread_id: ThreadId,
         reply: Reply<Vec<Skill>>,
@@ -62,6 +74,7 @@ impl DeferrableCommand {
         match self {
             Self::Discard { reply, .. } => drop(reply.send(Err(error))),
             Self::RefreshUsage { reply } => drop(reply.send(Err(error))),
+            Self::Models { reply } => drop(reply.send(Err(error))),
             Self::Skills { reply, .. } => drop(reply.send(Err(error))),
             Self::Run { reply, .. } => drop(reply.send(Err(error))),
         }
@@ -88,7 +101,7 @@ pub(super) enum ServerDone {
 pub(super) enum TurnDone {
     StartAnswered {
         request: super::turns::StartRequest,
-        result: Result<Box<types::Turn>, RequestError>,
+        result: Result<super::turns::StartAnswer, RequestError>,
     },
     DeliveryChecked {
         thread_id: ThreadId,
@@ -119,7 +132,7 @@ pub(super) enum Done {
         thread_id: ThreadId,
         context_limit: Option<ContextLimit>,
         access: kratos_protocol::AccessLimit,
-        npm_cache: NpmCache,
+        profile: Profile,
         result: Result<Opened, RequestError>,
     },
     Turn(TurnDone),
@@ -209,6 +222,7 @@ pub(crate) struct Actor {
     pub(super) store: StoreThread,
     pub(super) usage: UsageTracker,
     pub(super) servers: Servers,
+    pub(super) spare: Option<SpareServer>,
     pub(super) frames: mpsc::Receiver<Frame>,
     pub(super) frame_sender: mpsc::Sender<Frame>,
     pub(super) windows: HashMap<String, u64>,
@@ -281,10 +295,10 @@ impl Actor {
                 thread_id,
                 context_limit,
                 access,
-                npm_cache,
+                profile,
                 result,
             } => {
-                self.on_attached(thread_id, context_limit, access, npm_cache, result)
+                self.on_attached(thread_id, context_limit, access, profile, result)
                     .await
             }
             Done::Turn(turn) => self.on_turn_done(turn).await,

@@ -16,6 +16,7 @@ use gpui::{
 use super::{TerminalEvent, TerminalPanel};
 use crate::{
     assets::Icon,
+    file_link::FileLink,
     terminal::{Listener, Press, Session},
     theme,
 };
@@ -26,10 +27,7 @@ const WORD: &str = r#"[^\s"'`()\[\]{}<>|]+"#;
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Link {
     Web(String),
-    File {
-        path: SharedString,
-        line: Option<u32>,
-    },
+    File(FileLink),
 }
 
 pub(super) fn link_at<T>(term: &Term<T>, point: GridPoint, folder: &Path) -> Option<(Match, Link)> {
@@ -47,29 +45,7 @@ fn link(text: &str, folder: &Path) -> Option<Link> {
     if text.starts_with("https://") || text.starts_with("http://") {
         return Some(Link::Web(text.to_owned()));
     }
-    let (path, line) = with_line(text);
-    let root = folder.canonicalize().ok()?;
-    let file = root.join(path).canonicalize().ok()?;
-    let inside = file.strip_prefix(&root).ok()?;
-    file.is_file().then(|| Link::File {
-        path: inside.to_string_lossy().replace('\\', "/").into(),
-        line,
-    })
-}
-
-fn with_line(text: &str) -> (&str, Option<u32>) {
-    let mut path = text;
-    let mut line = None;
-    for _ in 0..2 {
-        match path.rsplit_once(':') {
-            Some((head, tail)) if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) => {
-                line = tail.parse().ok();
-                path = head;
-            }
-            _ => break,
-        }
-    }
-    (path, line)
+    FileLink::find(text, folder).map(Link::File)
 }
 
 struct CompiledSearch {
@@ -90,19 +66,13 @@ impl Search {
         }
     }
 
-    pub(super) fn has_match(&self) -> bool {
-        self.compiled
-            .as_ref()
-            .is_some_and(|compiled| compiled.found.is_some())
-    }
-
     pub(super) fn found_match(&self) -> Option<&Match> {
         self.compiled
             .as_ref()
             .and_then(|compiled| compiled.found.as_ref())
     }
 
-    pub(super) fn retype<T>(&mut self, query: String, term: &Term<T>) {
+    fn retype<T>(&mut self, query: String, term: &Term<T>) {
         self.compiled = (!query.is_empty())
             .then(|| RegexSearch::new(&literal(&query)).ok())
             .flatten()
@@ -258,7 +228,7 @@ impl TerminalPanel {
         };
         match link {
             Link::Web(address) => cx.open_url(&address),
-            Link::File { path, line } => cx.emit(TerminalEvent::Open { path, line }),
+            Link::File(link) => cx.emit(TerminalEvent::Open(link)),
         }
         self.link = None;
         cx.notify();
@@ -287,7 +257,7 @@ impl TerminalPanel {
     }
 
     pub(super) fn search_bar(&self, search: &Search, cx: &mut Context<Self>) -> impl IntoElement {
-        let missing = !search.query.is_empty() && !search.has_match();
+        let missing = !search.query.is_empty() && search.found_match().is_none();
         let query = div().flex_1().min_w_0().truncate();
         let query = if search.query.is_empty() {
             query
@@ -373,14 +343,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_path_keeps_its_line_and_drops_the_column() {
-        assert_eq!(with_line("src/main.rs:12:5"), ("src/main.rs", Some(12)));
-        assert_eq!(with_line("src/main.rs:12"), ("src/main.rs", Some(12)));
-        assert_eq!(with_line("src/main.rs"), ("src/main.rs", None));
-        assert_eq!(with_line(r"C:\work\a.rs"), (r"C:\work\a.rs", None));
-    }
-
-    #[test]
     fn web_addresses_and_project_files_are_links_and_other_words_are_not() {
         let temp = tempfile::tempdir().unwrap();
         let folder = temp.path();
@@ -392,23 +354,13 @@ mod tests {
         );
         assert_eq!(
             link("src/main.rs:3:1:", folder),
-            Some(Link::File {
+            Some(Link::File(FileLink {
                 path: "src/main.rs".into(),
                 line: Some(3)
-            })
+            }))
         );
         assert_eq!(link("src/missing.rs", folder), None);
         assert_eq!(link("warning", folder), None);
-    }
-
-    #[test]
-    fn links_cannot_escape_the_project_folder() {
-        let temp = tempfile::tempdir().unwrap();
-        let project = temp.path().join("project");
-        fs::create_dir_all(&project).unwrap();
-        fs::write(temp.path().join("secret.txt"), "secret").unwrap();
-        assert_eq!(link("../secret.txt", &project), None);
-        assert_eq!(link("../secret.txt:1", &project), None);
     }
 
     #[test]

@@ -77,7 +77,8 @@ impl CommonActor for Actor {
         self.runs_background_work(thread_id, reply);
     }
 
-    fn close_thread(&mut self, thread_id: &ThreadId, reply: Reply<()>) {
+    async fn close_thread(&mut self, thread_id: &ThreadId, reply: Reply<()>) {
+        self.stop_working_helpers(thread_id).await;
         self.close_archived(thread_id, reply);
         self.threads.remove(thread_id);
     }
@@ -105,6 +106,10 @@ impl Actor {
         match command {
             Command::Common(common) => handle_common(self, common).await,
             Command::Deferrable(command) => self.on_deferrable(command).await,
+            Command::GetReady { chat, reply } => {
+                self.get_ready(chat).await;
+                let _ = reply.send(Ok(()));
+            }
             Command::Shutdown { .. } => {}
         }
     }
@@ -124,6 +129,7 @@ impl Actor {
                 reply,
             } => self.run_command(thread_id, command, timeout, reply).await,
             DeferrableCommand::RefreshUsage { reply } => self.refresh_usage(reply),
+            DeferrableCommand::Models { reply } => self.models(reply),
         }
     }
 

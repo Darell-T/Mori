@@ -4,6 +4,8 @@ use super::ProviderError;
 use super::actor::Actor;
 use super::threads::SessionConfig;
 
+const MIN_COMPACT_WINDOW: u64 = 100_000;
+
 impl Actor {
     pub(super) async fn set_settings(
         &mut self,
@@ -22,7 +24,7 @@ impl Actor {
             .open()
             .is_some_and(|open| open.config != SessionConfig::of(&thread.settings));
         if outdated && !thread.is_busy() && !thread.holds_background_work() {
-            self.retire_session(thread_id);
+            self.retire_session(thread_id).await;
         }
         Ok(())
     }
@@ -30,10 +32,13 @@ impl Actor {
 
 pub(super) fn check_settings(settings: &ThreadSettings) -> Result<(), ProviderError> {
     crate::providers::queue::check_report_format(settings)?;
-    if settings.context_limit_tokens.is_some() {
-        return Err(ProviderError::Unsupported(
-            "contextLimitTokens: Kratos cannot set Claude's context window yet".into(),
-        ));
+    if settings
+        .context_limit_tokens
+        .is_some_and(|limit| limit.get() < MIN_COMPACT_WINDOW)
+    {
+        return Err(ProviderError::Unsupported(format!(
+            "contextLimitTokens: Claude takes {MIN_COMPACT_WINDOW} or more"
+        )));
     }
     Ok(())
 }

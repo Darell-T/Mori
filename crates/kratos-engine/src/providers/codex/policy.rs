@@ -10,7 +10,6 @@ use kratos_protocol::{
 };
 
 use super::profiles::Profile;
-use crate::crews::ThreadKind;
 use crate::providers::ProtectedFolders;
 use crate::providers::danger;
 use crate::providers::tool_rules::{asked_by, settings_under};
@@ -106,39 +105,6 @@ fn command_verdict(command: Option<&str>, platform: DangerousCommandPlatform) ->
         return Verdict::Ask(AskReason::Unchecked);
     }
     Verdict::Accept
-}
-
-pub(super) fn decide_patch_for_thread(
-    settings: &ThreadSettings,
-    saved_rule: Option<&SavedToolRule>,
-    changes: Option<&[FileChange]>,
-    asks_for_root: bool,
-    folder: &Path,
-    protected: &ProtectedFolders,
-    kind: &ThreadKind,
-) -> Verdict {
-    if !asks_for_root
-        && let Some(changes) = changes
-        && !changes.is_empty()
-    {
-        let remaining: Vec<FileChange> = changes
-            .iter()
-            .filter(|change| {
-                !changed_paths(change)
-                    .all(|path| writes::is_orchestrator_plan(&folder.join(path), protected, kind))
-            })
-            .cloned()
-            .collect();
-        if remaining.is_empty() {
-            return Verdict::Accept;
-        }
-        return decide_under_rule(settings, saved_rule, |settings| {
-            decide_patch(settings, Some(&remaining), asks_for_root, folder, protected)
-        });
-    }
-    decide_under_rule(settings, saved_rule, |settings| {
-        decide_patch(settings, changes, asks_for_root, folder, protected)
-    })
 }
 
 pub fn decide_patch(
@@ -588,110 +554,5 @@ mod tests {
             decide(Permission::ApproveForMe, false, Some(&inside[..])),
             Verdict::Accept
         );
-    }
-
-    #[test]
-    fn only_an_orchestrator_patching_its_own_plan_is_accepted_without_asking() {
-        use kratos_protocol::crews::{CrewRole, CrewRunId, RosterSlotId};
-        use kratos_protocol::{ThreadId, Timestamp};
-        use kratos_store::CrewMemberRecord;
-
-        let root = tempfile::tempdir().unwrap();
-        let kratos_home = std::fs::canonicalize(root.path()).unwrap().join("kratos");
-        let plan = kratos_home.join("crews").join("run-1").join("plan.md");
-        let other_plan = kratos_home.join("crews").join("run-2").join("plan.md");
-        let folder = root.path().join("role-copy");
-        std::fs::create_dir_all(plan.parent().unwrap()).unwrap();
-        std::fs::create_dir_all(other_plan.parent().unwrap()).unwrap();
-        std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(&plan, "").unwrap();
-        std::fs::write(&other_plan, "").unwrap();
-        let protected = ProtectedFolders::new(kratos_home.clone(), None, None);
-
-        let member = |role| {
-            ThreadKind::Crew(CrewMemberRecord {
-                run_id: CrewRunId::new("run-1".to_owned()),
-                slot_id: RosterSlotId::new("slot".to_owned()),
-                role,
-                thread_id: ThreadId::new("t-1".to_owned()),
-                created_at: Timestamp::try_from("2026-12-20T00:00:00.000Z".to_owned()).unwrap(),
-            })
-        };
-
-        let plan_patch = [change(&plan.to_string_lossy(), FileChangeKind::Add)];
-        let other_plan_patch = [change(&other_plan.to_string_lossy(), FileChangeKind::Add)];
-        let token_patch = [change(
-            &kratos_home.join("client-token").to_string_lossy(),
-            FileChangeKind::Add,
-        )];
-        let mixed_patch = [
-            change(&plan.to_string_lossy(), FileChangeKind::Add),
-            change("other.txt", FileChangeKind::Add),
-        ];
-
-        for permission in Permission::ALL {
-            assert_eq!(
-                decide_patch_for_thread(
-                    &settings(permission, false),
-                    None,
-                    Some(&plan_patch),
-                    false,
-                    &folder,
-                    &protected,
-                    &member(CrewRole::Orchestrator),
-                ),
-                Verdict::Accept
-            );
-        }
-        assert!(matches!(
-            decide_patch_for_thread(
-                &settings(Permission::AskMe, false),
-                None,
-                Some(&other_plan_patch),
-                false,
-                &folder,
-                &protected,
-                &member(CrewRole::Orchestrator),
-            ),
-            Verdict::Ask(AskReason::ProtectedFolder { .. })
-        ));
-        assert!(matches!(
-            decide_patch_for_thread(
-                &settings(Permission::AskMe, false),
-                None,
-                Some(&token_patch),
-                false,
-                &folder,
-                &protected,
-                &member(CrewRole::Orchestrator),
-            ),
-            Verdict::Ask(AskReason::ProtectedFolder { .. })
-        ));
-        assert!(matches!(
-            decide_patch_for_thread(
-                &settings(Permission::AskMe, false),
-                None,
-                Some(&mixed_patch),
-                false,
-                &folder,
-                &protected,
-                &member(CrewRole::Orchestrator),
-            ),
-            Verdict::Ask(AskReason::AskEveryAction)
-        ));
-        for role in [CrewRole::Builder, CrewRole::Reviewer] {
-            assert!(matches!(
-                decide_patch_for_thread(
-                    &settings(Permission::AskMe, false),
-                    None,
-                    Some(&plan_patch),
-                    false,
-                    &folder,
-                    &protected,
-                    &member(role),
-                ),
-                Verdict::Ask(AskReason::ProtectedFolder { .. })
-            ));
-        }
     }
 }

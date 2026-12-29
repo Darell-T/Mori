@@ -11,7 +11,7 @@ use crate::{
     menu,
     settings_page::{Change, OnChange, ThemeChange},
     theme::{self, Appearance, Palette},
-    themes::{self, Source, Theme, ThemeChoice},
+    theme_catalog::{self, Source, Theme, ThemeChoice},
 };
 
 pub(crate) struct ThemeSettings {
@@ -47,7 +47,7 @@ fn lines(themes: &[Theme], showing: Appearance) -> Vec<Line<'_>> {
 }
 
 pub(crate) fn chosen_line(themes: &[Theme], choice: &ThemeChoice, showing: Appearance) -> usize {
-    let chosen = themes::find(themes, choice.name(showing), showing);
+    let chosen = theme_catalog::find(themes, choice.name(showing), showing);
     lines(themes, showing)
         .iter()
         .position(|line| matches!(line, Line::Theme(_, theme) if std::ptr::eq(*theme, chosen)))
@@ -55,7 +55,7 @@ pub(crate) fn chosen_line(themes: &[Theme], choice: &ThemeChoice, showing: Appea
 }
 
 pub(crate) fn theme_dropdown(settings: &ThemeSettings, change: &OnChange) -> Div {
-    let chosen = themes::find(
+    let chosen = theme_catalog::find(
         &settings.themes,
         settings.choice.name(settings.showing),
         settings.showing,

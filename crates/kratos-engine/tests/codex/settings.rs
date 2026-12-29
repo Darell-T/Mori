@@ -95,6 +95,63 @@ async fn a_permission_reduction_replaces_the_native_session_and_keeps_history() 
 }
 
 #[tokio::test]
+async fn a_turn_never_inherits_the_sandbox_of_a_thread_opened_on_the_other_side_of_yolo() {
+    let every: Vec<ThreadSettings> = [
+        Permission::AskMe,
+        Permission::ApproveForMe,
+        Permission::FullAccess,
+    ]
+    .into_iter()
+    .flat_map(|permission| {
+        [false, true].map(|plan_mode| ThreadSettings {
+            permission,
+            plan_mode,
+            ..ThreadSettings::default()
+        })
+    })
+    .collect();
+    for first in &every {
+        for next in every.iter().filter(|next| *next != first) {
+            let mut harness = Harness::start(Options {
+                settings: first.clone(),
+                ..Options::default()
+            })
+            .await;
+            harness.running_turn("a", "turn-1").await;
+            harness.complete(THREAD, "turn-1", "completed").await;
+            harness
+                .wait_for(|event| matches!(event, ThreadEventBody::TurnCompleted { .. }))
+                .await;
+            harness
+                .provider
+                .set_settings(harness.thread_id.clone(), next.clone())
+                .await
+                .unwrap();
+            harness.send("b", "second").await;
+            let runs_as = harness.held("turn/start", 2).await[1]["params"]["permissions"].clone();
+            let requests = harness.control("test/threadRequests", json!({})).await;
+            let opened_as = requests
+                .as_array()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|request| request["method"] != "thread/unsubscribe")
+                .map(|opened| opened["params"]["permissions"].clone())
+                .unwrap();
+            let is_yolo = next.permission == Permission::FullAccess && !next.plan_mode;
+            for profile in [runs_as, opened_as] {
+                assert_eq!(
+                    profile == ":danger-full-access",
+                    is_yolo,
+                    "{first:?} to {next:?}: {requests}"
+                );
+            }
+            harness.stop().await;
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_sender_limit_replaces_the_receivers_old_native_approval_session() {
     let mut harness = Harness::start(Options {
         settings: ThreadSettings {
@@ -300,6 +357,32 @@ async fn a_context_limit_larger_than_the_model_s_window_is_refused() {
 }
 
 #[tokio::test]
+async fn a_saved_context_limit_does_not_block_other_settings_after_a_restart() {
+    let mut harness = Harness::start(Options::default()).await;
+    learn_the_window(&mut harness, 200_000).await;
+    harness
+        .provider
+        .set_settings(harness.thread_id.clone(), with_limit(150_000))
+        .await
+        .unwrap();
+    let (root, thread_id) = harness.stop().await;
+    let harness = Harness::start_in(root, Options::default(), Some(thread_id)).await;
+
+    let changed = harness
+        .provider
+        .set_settings(
+            harness.thread_id.clone(),
+            ThreadSettings {
+                plan_mode: true,
+                ..with_limit(150_000)
+            },
+        )
+        .await;
+
+    assert!(changed.is_ok(), "{changed:?}");
+}
+
+#[tokio::test]
 async fn a_new_context_limit_reloads_the_thread_with_it_before_the_next_turn() {
     let mut harness = Harness::start(Options::default()).await;
     learn_the_window(&mut harness, 200_000).await;
@@ -324,7 +407,7 @@ async fn a_new_context_limit_reloads_the_thread_with_it_before_the_next_turn() {
         ["thread/start", "thread/unsubscribe", "thread/resume"]
     );
     assert_eq!(
-        opened[2]["params"]["config"]["model_context_window"],
+        opened[2]["params"]["config"]["model_auto_compact_token_limit"],
         50_000
     );
 }
@@ -347,7 +430,7 @@ async fn a_limit_changed_while_a_turn_runs_reaches_codex_before_the_next_turn() 
     let opened = harness.control("test/threadRequests", json!({})).await;
     assert_eq!(opened.as_array().unwrap().len(), 3);
     assert_eq!(
-        opened[2]["params"]["config"]["model_context_window"],
+        opened[2]["params"]["config"]["model_auto_compact_token_limit"],
         50_000
     );
 }

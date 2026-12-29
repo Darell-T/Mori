@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
+pub(crate) use transcript::line as transcript_line;
 
 use kratos_api_client::Client;
 use kratos_codex_client::RequestId;
@@ -23,7 +24,7 @@ pub const MAX_WAIT_SECONDS: u64 = 1800;
 pub const SUBCOMMAND: &str = "mcp";
 
 pub(crate) fn is_kratos_tool(name: &str) -> bool {
-    tools::is_known(name) || crate::crews::is_crew_tool(name)
+    tools::is_known(name)
 }
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -32,12 +33,14 @@ const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 
-const INSTRUCTIONS: &str = "Tools for working with the other threads in Kratos: list and read \
-threads, start new ones, send them messages, wait for their turns, and answer what they ask. The \
+const INSTRUCTIONS: &str = "Tools for working with the other threads in Mori, the app the user \
+is talking to you in, which is also called Kratos: list and read threads, start new ones, send them messages, wait for their turns, and answer what they ask. The \
 receiver of a message answers in its own thread, so read the answer with wait_for_turn or \
-read_thread.";
-
-const CREW_INSTRUCTIONS: &str = "Tools for your role in the current Kratos crew run.";
+read_thread. To hand work to a subagent, use start_helper. A reader looks and reports. A builder \
+changes files in its own copy of the project. The user has chosen the model of each kind, so name \
+a provider, model or effort only when the user asked for one. You can start several at once. Each \
+helper's result comes to you as a message when it finishes, so do not wait for it or check on it. \
+End your turn when only their results are left.";
 
 #[derive(Clone, Debug)]
 pub struct McpServer {
@@ -51,14 +54,25 @@ impl McpServer {
         self.launch(thread_id, &self.token.agent_key(thread_id))
     }
 
-    pub fn claude_config(&self, thread_id: &ThreadId) -> String {
-        json!({ "mcpServers": { "kratos": self.claude_launch(thread_id) } }).to_string()
+    pub(crate) fn acp_server(&self, thread_id: &ThreadId) -> kratos_acp_client::McpServer {
+        let variable = |name: &str, value: String| kratos_acp_client::EnvVariable {
+            name: name.to_owned(),
+            value,
+        };
+        kratos_acp_client::McpServer::started_by_agent(
+            "kratos",
+            self.program.clone(),
+            vec![SUBCOMMAND.to_owned()],
+            vec![
+                variable(PORT_VAR, self.port.to_string()),
+                variable(THREAD_ID_VAR, thread_id.as_str().to_owned()),
+                variable(AGENT_KEY_VAR, self.token.agent_key(thread_id)),
+            ],
+        )
     }
 
-    pub fn claude_crew_config(&self, thread_id: &ThreadId) -> String {
-        let mut server = self.claude_launch(thread_id);
-        server["alwaysLoad"] = json!(true);
-        json!({ "mcpServers": { "kratos": server } }).to_string()
+    pub fn claude_config(&self, thread_id: &ThreadId) -> String {
+        json!({ "mcpServers": { "kratos": self.claude_launch(thread_id) } }).to_string()
     }
 
     pub fn claude_env(&self, thread_id: &ThreadId) -> (OsString, OsString) {
@@ -233,13 +247,10 @@ fn answer(call: &Call, request: RpcRequest) -> Value {
             "protocolVersion": params["protocolVersion"].as_str().unwrap_or(PROTOCOL_VERSION),
             "capabilities": { "tools": {} },
             "serverInfo": { "name": "kratos", "version": env!("CARGO_PKG_VERSION") },
-            "instructions": tools::instructions(call),
+            "instructions": INSTRUCTIONS,
         }),
         "ping" => json!({}),
-        "tools/list" => match tools::list(call) {
-            Ok(tools) => json!({ "tools": tools }),
-            Err(error) => return failure(id, INVALID_REQUEST, &error),
-        },
+        "tools/list" => json!({ "tools": tools::list() }),
         "tools/call" => match serde_json::from_value(params) {
             Ok(tool_call) => tools::call(call, tool_call),
             Err(error) => return failure(id, INVALID_PARAMS, &error.to_string()),

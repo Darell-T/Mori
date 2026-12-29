@@ -72,6 +72,7 @@ impl Actor {
         let approval = Approval {
             id: ApprovalId::new(Uuid::new_v4().to_string()),
             turn_id,
+            item_id: super::permissions::asked_item(&pending.control),
             request,
             why,
         };
