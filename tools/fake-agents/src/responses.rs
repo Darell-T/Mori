@@ -1,6 +1,8 @@
 use std::collections::VecDeque;
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::Bytes;
@@ -10,10 +12,13 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use serde_json::{Value, json};
 
+use crate::MAX_HOLD;
+
 pub enum Reply {
     Command(String),
     EscalatedCommand(String),
     Text(String),
+    TextOnceFileExists { file: PathBuf, text: String },
 }
 
 impl Reply {
@@ -116,6 +121,9 @@ async fn respond(State(script): State<Arc<Mutex<Script>>>, body: Bytes) -> Respo
         )
             .into_response();
     };
+    if let Reply::TextOnceFileExists { file, .. } = &reply {
+        wait_for_file(file).await;
+    }
     let response_id = format!("resp-{number}");
     let item_id = format!("item-{number}");
     let exec = |command: String| json!({ "cmd": command, "yield_time_ms": 10000, "max_output_tokens": 2000 });
@@ -134,7 +142,7 @@ async fn respond(State(script): State<Arc<Mutex<Script>>>, body: Bytes) -> Respo
             arguments["justification"] = json!("The test writes outside the workspace.");
             tool_call(arguments)
         }
-        Reply::Text(text) => json!({
+        Reply::Text(text) | Reply::TextOnceFileExists { text, .. } => json!({
             "type": "message", "id": item_id, "role": "assistant", "status": "completed",
             "content": [{ "type": "output_text", "text": text, "annotations": [] }],
         }),
@@ -166,4 +174,40 @@ async fn respond(State(script): State<Arc<Mutex<Script>>>, body: Bytes) -> Respo
     ]
     .concat();
     ([(header::CONTENT_TYPE, "text/event-stream")], stream).into_response()
+}
+
+async fn wait_for_file(file: &Path) {
+    let appeared = async {
+        while !file.exists() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let _ = tokio::time::timeout(MAX_HOLD, appeared).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_reply_held_for_a_file_comes_only_once_the_file_exists() {
+        let file = std::env::temp_dir().join(format!("kratos-held-reply-{}", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let script = Arc::new(Mutex::new(Script {
+            replies: VecDeque::from([Reply::TextOnceFileExists {
+                file: file.clone(),
+                text: "Done.".to_owned(),
+            }]),
+            requests: Vec::new(),
+        }));
+        let mut reply = tokio::spawn(respond(State(script), Bytes::from_static(b"{}")));
+
+        let early = tokio::time::timeout(Duration::from_millis(300), &mut reply).await;
+        assert!(early.is_err(), "the reply came before the file");
+        std::fs::write(&file, "").unwrap();
+        let held = tokio::time::timeout(Duration::from_secs(10), reply).await;
+        std::fs::remove_file(&file).unwrap();
+
+        assert_eq!(held.unwrap().unwrap().status(), StatusCode::OK);
+    }
 }

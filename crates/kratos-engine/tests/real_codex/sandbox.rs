@@ -308,10 +308,9 @@ async fn npm_install_works_in_a_sandboxed_thread() {
             permission: Permission::ApproveForMe,
             ..ThreadSettings::default()
         },
-        vec![
-            Reply::command("npm install --no-audit --no-fund --no-package-lock is-number@7.0.0"),
-            Reply::Text("Done.".into()),
-        ],
+        vec![Reply::command(
+            "npm install --no-audit --no-fund --no-package-lock is-number@7.0.0",
+        )],
     )
     .await;
     let installed = harness
@@ -319,6 +318,10 @@ async fn npm_install_works_in_a_sandboxed_thread() {
         .join("node_modules")
         .join("is-number")
         .join("package.json");
+    harness.model.enqueue([Reply::TextOnceFileExists {
+        file: installed.clone(),
+        text: "Done.".into(),
+    }]);
     harness.send("npm-install");
     loop {
         match harness.next_event().await {
