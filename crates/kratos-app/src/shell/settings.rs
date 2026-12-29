@@ -108,6 +108,11 @@ impl AppearanceState {
         }
     }
 
+    pub(super) fn selected_theme(&self) -> &Theme {
+        let appearance = self.showing();
+        theme_catalog::find(&self.themes, self.theme_choice.name(appearance), appearance)
+    }
+
     pub(super) fn showing(&self) -> theme::Appearance {
         self.theme_choice.appearance(self.system_appearance)
     }
@@ -623,6 +628,28 @@ mod tests {
         shell::long_thread::{open_threads, settle},
         threads::Place,
     };
+
+    #[gpui::test]
+    fn switching_between_dark_themes_replaces_the_code_palette(cx: &mut TestAppContext) {
+        let (shell, cx) = open_threads(cx, [2]);
+        shell.update_in(cx, |shell, window, cx| {
+            shell.appearance.themes = Rc::new(theme_catalog::built_in());
+            shell.appearance.theme_choice = ThemeChoice::default();
+            shell.apply_theme(window, cx);
+            let before = shell.code_style.palette;
+            let index = shell
+                .appearance
+                .themes
+                .iter()
+                .position(|theme| theme.name == "Tokyo Night")
+                .expect("Tokyo Night");
+            let expected = shell.appearance.themes[index].code;
+            shell.handle_theme_change(ThemeChange::Theme(index), window, cx);
+            assert_eq!(shell.code_style.palette, expected);
+            assert_ne!(before.tokens, expected.tokens);
+            assert_ne!(before.surface, expected.surface);
+        });
+    }
 
     #[gpui::test]
     fn appearance_switch_changes_the_saved_composer_quota(cx: &mut TestAppContext) {

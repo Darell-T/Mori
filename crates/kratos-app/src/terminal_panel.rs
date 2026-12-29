@@ -32,7 +32,7 @@ mod tests;
 
 use crate::{
     assets::Icon,
-    code::CodeStyle,
+    code::{CodePalette, CodeStyle},
     connect::SetUp,
     file_link::{FileLink, LinksByFolder},
     menu,
@@ -43,8 +43,6 @@ use crate::{
 };
 
 const HEADER: f32 = 36.;
-const FONT_SIZE: f32 = 13.;
-const LINE_HEIGHT: f32 = 17.;
 const INSET: f32 = 12.;
 pub(crate) const HEIGHT: f32 = 240.;
 pub(crate) use folded::FOLDED;
@@ -78,6 +76,25 @@ struct Tab {
     _events: Task<()>,
 }
 
+#[derive(Clone)]
+struct TerminalStyle {
+    font: Font,
+    size: f32,
+    line_height: f32,
+    palette: CodePalette,
+}
+
+impl From<&CodeStyle> for TerminalStyle {
+    fn from(style: &CodeStyle) -> Self {
+        Self {
+            font: font(style.terminal_font.clone()),
+            size: style.terminal_size,
+            line_height: (style.terminal_size * 1.3).round().max(1.),
+            palette: style.palette,
+        }
+    }
+}
+
 pub(crate) struct TerminalPanel {
     shells: Vec<ShellKind>,
     default: usize,
@@ -85,8 +102,7 @@ pub(crate) struct TerminalPanel {
     active: usize,
     next_id: u32,
     folder: PathBuf,
-    font: Font,
-    ansi: [Hsla; 16],
+    style: TerminalStyle,
     focus: FocusHandle,
     menu: bool,
     failed: Option<SharedString>,
@@ -119,8 +135,7 @@ impl TerminalPanel {
             next_id: 0,
             files: LinksByFolder::at(folder.clone()),
             folder,
-            font: font(style.terminal_font.clone()),
-            ansi: style.ansi,
+            style: style.into(),
             focus: cx.focus_handle(),
             menu: false,
             failed: None,
@@ -153,8 +168,7 @@ impl TerminalPanel {
     }
 
     pub(crate) fn set_style(&mut self, style: &CodeStyle) {
-        self.font = font(style.terminal_font.clone());
-        self.ansi = style.ansi;
+        self.style = style.into();
     }
 
     pub(crate) fn set_default(&mut self, index: usize) {
@@ -195,7 +209,7 @@ impl TerminalPanel {
             columns: 80,
             lines: 24,
             cell_width: 8,
-            cell_height: LINE_HEIGHT as u16,
+            cell_height: self.style.line_height as u16,
         };
         let (session, events) = match Session::start(shell, &self.folder, size) {
             Ok(started) => started,
@@ -253,7 +267,7 @@ impl TerminalPanel {
                         .unwrap_or_default();
                     session.borrow().write(format(&text).into_bytes());
                 }
-                other => session.borrow().answer(&other, &self.ansi),
+                other => session.borrow().answer(&other, &self.style.palette),
             }
         }
         self.follow_set_up(index, cx);
@@ -364,9 +378,11 @@ impl TerminalPanel {
         let x = f32::from(position.x - grid.origin.x).max(0.);
         let y = f32::from(position.y - grid.origin.y).max(0.);
         let columns = (f32::from(grid.size.width) / width).floor().max(1.);
-        let lines = (f32::from(grid.size.height) / LINE_HEIGHT).floor().max(1.);
+        let lines = (f32::from(grid.size.height) / self.style.line_height)
+            .floor()
+            .max(1.);
         let column = (x / width).floor().min(columns - 1.);
-        let line = (y / LINE_HEIGHT).floor().min(lines - 1.);
+        let line = (y / self.style.line_height).floor().min(lines - 1.);
         let side = if x / width - column < 0.5 {
             Side::Left
         } else {
@@ -447,7 +463,8 @@ impl TerminalPanel {
         let Some(session) = self.session() else {
             return;
         };
-        self.scrolled += f32::from(event.delta.pixel_delta(px(LINE_HEIGHT)).y) / LINE_HEIGHT;
+        self.scrolled += f32::from(event.delta.pixel_delta(px(self.style.line_height)).y)
+            / self.style.line_height;
         let lines = self.scrolled.trunc() as i32;
         if lines == 0 {
             return;
@@ -706,8 +723,7 @@ impl TerminalPanel {
         let found = self.found(&session);
         let painter = Painter {
             session,
-            font: self.font.clone(),
-            ansi: self.ansi,
+            style: self.style.clone(),
             cursor: if focused {
                 CursorPaint::Focused(self.composing.clone())
             } else {
@@ -722,6 +738,7 @@ impl TerminalPanel {
         let keys = self.focus.clone();
         div()
             .id("terminal-grid")
+            .bg(self.style.palette.surface)
             .track_focus(&self.focus)
             .key_context("Terminal")
             .flex_1()
@@ -786,8 +803,7 @@ enum CursorPaint {
 #[derive(Clone)]
 struct Painter {
     session: Rc<RefCell<Session>>,
-    font: Font,
-    ansi: [Hsla; 16],
+    style: TerminalStyle,
     cursor: CursorPaint,
     grid: Rc<Cell<Bounds<Pixels>>>,
     cell: Rc<Cell<f32>>,
@@ -824,18 +840,18 @@ struct Screen {
 impl Painter {
     fn fit(&self, bounds: Bounds<Pixels>, window: &mut Window) -> Pixels {
         let text = window.text_system();
-        let id = text.resolve_font(&self.font);
+        let id = text.resolve_font(&self.style.font);
         let width = text
-            .advance(id, px(FONT_SIZE), 'm')
+            .advance(id, px(self.style.size), 'm')
             .map(|advance| advance.width)
-            .unwrap_or(px(FONT_SIZE * 0.6));
+            .unwrap_or(px(self.style.size * 0.6));
         let columns = (f32::from(bounds.size.width) / f32::from(width)).floor() as u16;
-        let lines = (f32::from(bounds.size.height) / LINE_HEIGHT).floor() as u16;
+        let lines = (f32::from(bounds.size.height) / self.style.line_height).floor() as u16;
         self.session.borrow_mut().resize(GridSize {
             columns: columns.max(2),
             lines: lines.max(1),
             cell_width: f32::from(width).round() as u16,
-            cell_height: LINE_HEIGHT as u16,
+            cell_height: self.style.line_height as u16,
         });
         self.grid.set(bounds);
         self.cell.set(f32::from(width));
@@ -895,11 +911,11 @@ impl Painter {
         colors: &Colors,
         selection: Option<SelectionRange>,
     ) -> Look {
-        let mut fg = terminal::color(cell.fg, colors, &self.ansi);
+        let mut fg = terminal::color(cell.fg, colors, &self.style.palette);
         let mut bg = (cell.bg != Color::Named(NamedColor::Background))
-            .then(|| terminal::color(cell.bg, colors, &self.ansi));
+            .then(|| terminal::color(cell.bg, colors, &self.style.palette));
         if cell.flags.contains(Flags::INVERSE) {
-            let back = bg.unwrap_or(theme::well(1.).into());
+            let back = bg.unwrap_or(self.style.palette.surface);
             bg = Some(fg);
             fg = back;
         }
@@ -923,7 +939,7 @@ impl Painter {
         for (index, row) in screen.rows.iter().enumerate() {
             let left = point(
                 bounds.origin.x,
-                bounds.origin.y + px(LINE_HEIGHT) * index as f32,
+                bounds.origin.y + px(self.style.line_height) * index as f32,
             );
             for stretch in row {
                 self.paint_stretch(stretch, left, width, window, cx);
@@ -944,7 +960,7 @@ impl Painter {
     ) {
         let at = point(left.x + width * stretch.column as f32, left.y);
         if let Some(bg) = stretch.look.bg {
-            let room = size(width * stretch.cells as f32, px(LINE_HEIGHT));
+            let room = size(width * stretch.cells as f32, px(self.style.line_height));
             window.paint_quad(fill(Bounds::new(at, room), bg));
         }
         let is_blank = stretch.text.trim().is_empty();
@@ -963,12 +979,12 @@ impl Painter {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let line = px(LINE_HEIGHT);
+        let line = px(self.style.line_height);
         let at = point(
             origin.x + width * cursor.column as f32,
             origin.y + line * cursor.row as f32,
         );
-        let color: Hsla = theme::text().into();
+        let color = self.style.palette.plain;
         let block = Bounds::new(at, size(width, line));
         match (&self.cursor, cursor.shape) {
             (CursorPaint::Focused(Some(text)), _) => self.compose(text, at, window, cx),
@@ -982,7 +998,7 @@ impl Painter {
             (CursorPaint::Focused(None), _) => {
                 window.paint_quad(fill(block, color.opacity(0.9)));
                 if cursor.under != ' ' {
-                    let look = (theme::well(1.).into(), Flags::empty());
+                    let look = (self.style.palette.surface, Flags::empty());
                     self.text(&cursor.under.to_string(), look, at, width, window, cx);
                 }
             }
@@ -1001,7 +1017,7 @@ impl Painter {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let mut font = self.font.clone();
+        let mut font = self.style.font.clone();
         if flags.contains(Flags::BOLD) {
             font.weight = FontWeight::BOLD;
         }
@@ -1027,20 +1043,21 @@ impl Painter {
                     color: Some(color),
                 }),
         };
+        let height = px(self.style.line_height);
         let shaped = window.text_system().shape_line(
             text.to_owned().into(),
-            px(FONT_SIZE),
+            px(self.style.size),
             &[run],
             Some(width),
         );
         shaped
-            .paint(at, px(LINE_HEIGHT), TextAlign::Left, None, window, cx)
+            .paint(at, height, TextAlign::Left, None, window, cx)
             .ok();
     }
 
     fn lit(&self, point: GridPoint, selection: Option<SelectionRange>) -> Option<Hsla> {
         if selection.is_some_and(|range| range.contains(point)) {
-            return Some(theme::with_alpha(theme::text(), 0.25).into());
+            return Some(self.style.palette.plain.opacity(0.25));
         }
         let index = self.found.iter().position(|found| found.contains(&point))?;
         let alpha = if index == 0 { 0.55 } else { 0.22 };
@@ -1048,10 +1065,10 @@ impl Painter {
     }
 
     fn compose(&self, text: &str, at: Point<Pixels>, window: &mut Window, cx: &mut App) {
-        let color: Hsla = theme::text().into();
+        let color = self.style.palette.plain;
         let run = TextRun {
             len: text.len(),
-            font: self.font.clone(),
+            font: self.style.font.clone(),
             color,
             background_color: None,
             underline: Some(UnderlineStyle {
@@ -1061,16 +1078,19 @@ impl Painter {
             }),
             strikethrough: None,
         };
-        let shaped =
-            window
-                .text_system()
-                .shape_line(text.to_owned().into(), px(FONT_SIZE), &[run], None);
+        let height = px(self.style.line_height);
+        let shaped = window.text_system().shape_line(
+            text.to_owned().into(),
+            px(self.style.size),
+            &[run],
+            None,
+        );
         window.paint_quad(fill(
-            Bounds::new(at, size(shaped.width, px(LINE_HEIGHT))),
-            theme::well(1.),
+            Bounds::new(at, size(shaped.width, height)),
+            self.style.palette.surface,
         ));
         shaped
-            .paint(at, px(LINE_HEIGHT), TextAlign::Left, None, window, cx)
+            .paint(at, height, TextAlign::Left, None, window, cx)
             .ok();
     }
 }

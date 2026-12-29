@@ -20,6 +20,8 @@ use alacritty_terminal::{
 };
 use gpui::{Hsla, Keystroke, Rgba};
 
+use crate::code::CodePalette;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ShellFamily {
     PowerShell,
@@ -275,7 +277,7 @@ impl Session {
         self.write(bytes.into_bytes());
     }
 
-    pub(crate) fn answer(&self, event: &Event, ansi: &[Hsla; 16]) {
+    pub(crate) fn answer(&self, event: &Event, palette: &CodePalette) {
         match event {
             Event::PtyWrite(text) => self.write(text.clone().into_bytes()),
             Event::TextAreaSizeRequest(format) => {
@@ -283,7 +285,7 @@ impl Session {
             }
             Event::ColorRequest(index, format) => {
                 let colors = *self.term.lock().colors();
-                let rgba = Rgba::from(color(Color::Indexed(*index as u8), &colors, ansi));
+                let rgba = Rgba::from(color(requested_color(*index), &colors, palette));
                 let channel = |value: f32| (value * 255.).round() as u8;
                 let rgb = Rgb {
                     r: channel(rgba.r),
@@ -303,15 +305,24 @@ impl Drop for Session {
     }
 }
 
-pub(crate) fn color(color: Color, colors: &term::color::Colors, ansi: &[Hsla; 16]) -> Hsla {
+fn requested_color(index: usize) -> Color {
+    match u8::try_from(index) {
+        Ok(index) => Color::Indexed(index),
+        Err(_) if index == NamedColor::Background as usize => Color::Named(NamedColor::Background),
+        Err(_) if index == NamedColor::Cursor as usize => Color::Named(NamedColor::Cursor),
+        Err(_) => Color::Named(NamedColor::Foreground),
+    }
+}
+
+pub(crate) fn color(color: Color, colors: &term::color::Colors, palette: &CodePalette) -> Hsla {
     match color {
         Color::Spec(rgb) => from_rgb(rgb),
         Color::Indexed(index) => colors[usize::from(index)]
             .map(from_rgb)
-            .unwrap_or_else(|| indexed(index, ansi)),
+            .unwrap_or_else(|| indexed(index, &palette.ansi)),
         Color::Named(named) => colors[named]
             .map(from_rgb)
-            .unwrap_or_else(|| named_color(named, ansi)),
+            .unwrap_or_else(|| named_color(named, palette)),
     }
 }
 
@@ -348,16 +359,14 @@ fn indexed(index: u8, ansi: &[Hsla; 16]) -> Hsla {
     }
 }
 
-fn named_color(named: NamedColor, ansi: &[Hsla; 16]) -> Hsla {
+fn named_color(named: NamedColor, palette: &CodePalette) -> Hsla {
     let index = named as usize;
     match named {
-        NamedColor::Foreground | NamedColor::BrightForeground | NamedColor::Cursor => {
-            crate::theme::text().into()
-        }
-        NamedColor::DimForeground => crate::theme::text_muted().into(),
-        NamedColor::Background => gpui::transparent_black(),
-        _ if index < 16 => ansi[index],
-        _ => ansi[index - NamedColor::DimBlack as usize].opacity(0.7),
+        NamedColor::Foreground | NamedColor::BrightForeground | NamedColor::Cursor => palette.plain,
+        NamedColor::DimForeground => palette.plain.opacity(0.7),
+        NamedColor::Background => palette.surface,
+        _ if index < 16 => palette.ansi[index],
+        _ => palette.ansi[index - NamedColor::DimBlack as usize].opacity(0.7),
     }
 }
 
@@ -636,6 +645,28 @@ mod tests {
             places.unix(|path| path == Path::new("/bin/zsh") || path == Path::new("/bin/bash"));
         let names: Vec<_> = found.iter().map(|shell| shell.name).collect();
         assert_eq!(names, ["zsh", "bash"]);
+    }
+
+    #[test]
+    fn terminal_colors_and_queries_follow_the_code_palette() {
+        let colors = term::color::Colors::default();
+        for appearance in [
+            crate::theme::Appearance::Light,
+            crate::theme::Appearance::Dark,
+        ] {
+            let palette = CodePalette::for_appearance(appearance);
+            for (named, expected) in [
+                (NamedColor::Background, palette.surface),
+                (NamedColor::Foreground, palette.plain),
+                (NamedColor::Red, palette.ansi[1]),
+            ] {
+                assert_eq!(color(Color::Named(named), &colors, &palette), expected);
+                assert_eq!(
+                    color(requested_color(named as usize), &colors, &palette),
+                    expected
+                );
+            }
+        }
     }
 
     #[test]

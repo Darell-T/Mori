@@ -77,14 +77,15 @@ impl FilePeek {
         }
     }
 
-    pub(crate) fn look_in(&mut self, folder: &PathBuf, style: &CodeStyle, cx: &mut Context<Self>) {
+    pub(crate) fn look_in(&mut self, folder: &PathBuf, cx: &mut Context<Self>) {
         if self.folder != *folder {
             self.folder.clone_from(folder);
             self.leave(cx);
         }
-        if self.style != *style {
-            self.style = style.clone();
-        }
+    }
+
+    pub(crate) fn set_style(&mut self, style: &CodeStyle) {
+        self.style.clone_from(style);
     }
 
     pub(crate) fn point_at(&mut self, spot: Spot, cx: &mut Context<Self>) {
@@ -180,6 +181,7 @@ impl FilePeek {
         let style = self.style.reading(Language::of_file(&link.path));
         let mut carry = Carry::Nothing;
         div()
+            .bg(style.surface)
             .py(px(PADDING))
             .font_family(style.font.clone())
             .text_size(px(style.size))

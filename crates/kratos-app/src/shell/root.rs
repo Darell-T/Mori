@@ -130,7 +130,7 @@ impl Shell {
         self.keep_panel_tabs();
         self.place_terminal(cx);
         self.file_peek.update(cx, |peek, cx| {
-            peek.look_in(&self.panes.folder, &self.code_style, cx);
+            peek.look_in(&self.panes.folder, cx);
         });
         self.settle_side_box(window, cx);
         self.settle_steering(window, cx);

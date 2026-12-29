@@ -56,11 +56,17 @@ pub(crate) struct CodeStyle {
     pub(crate) font: SharedString,
     pub(crate) size: f32,
     pub(crate) spacing: f32,
+    pub(crate) terminal_font: SharedString,
+    pub(crate) terminal_size: f32,
+    pub(crate) palette: CodePalette,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct CodePalette {
     pub(crate) plain: Hsla,
     pub(crate) line_number: Hsla,
-    pub(crate) surface: Option<Hsla>,
+    pub(crate) surface: Hsla,
     pub(crate) tokens: [Paint; 12],
-    pub(crate) terminal_font: SharedString,
     pub(crate) ansi: [Hsla; 16],
 }
 
@@ -114,27 +120,49 @@ const LIGHT: Colors = Colors {
     ],
 };
 
-impl CodeStyle {
-    pub(crate) fn kratos(appearance: Appearance) -> Self {
-        let colors = match appearance {
-            Appearance::Dark => &DARK,
-            Appearance::Light => &LIGHT,
+impl CodePalette {
+    pub(crate) fn for_appearance(appearance: Appearance) -> Self {
+        let (colors, palette, surface) = match appearance {
+            Appearance::Dark => (&DARK, theme::Palette::KRATOS_DARK, 0x11110F),
+            Appearance::Light => (&LIGHT, theme::Palette::KRATOS_LIGHT, 0xF7F5EF),
         };
         let color = |hex: u32| -> Hsla { rgb(hex).into() };
+        Self {
+            plain: color(colors.plain),
+            line_number: palette.text_faint.into(),
+            surface: color(surface),
+            tokens: colors.tokens.map(|(hex, italic)| Paint {
+                color: color(hex),
+                italic,
+            }),
+            ansi: colors.ansi.map(color),
+        }
+    }
+}
+
+impl std::ops::Deref for CodeStyle {
+    type Target = CodePalette;
+
+    fn deref(&self) -> &CodePalette {
+        &self.palette
+    }
+}
+
+impl CodeStyle {
+    #[cfg(test)]
+    pub(crate) fn kratos(appearance: Appearance) -> Self {
+        Self::new(CodePalette::for_appearance(appearance))
+    }
+
+    pub(crate) fn new(palette: CodePalette) -> Self {
         Self {
             language: &PLAIN,
             font: theme::MONO_FONT.into(),
             size: 12.5,
             spacing: 1.6,
-            plain: color(colors.plain),
-            line_number: theme::text_faint().into(),
-            surface: None,
-            tokens: colors.tokens.map(|(hex, italic)| Paint {
-                color: color(hex),
-                italic,
-            }),
             terminal_font: theme::MONO_FONT.into(),
-            ansi: colors.ansi.map(color),
+            terminal_size: 13.,
+            palette,
         }
     }
 
@@ -260,6 +288,7 @@ pub(crate) fn read_lines(
 }
 
 pub(crate) struct Columns {
+    surface: Hsla,
     pub(crate) gutter: Div,
     pub(crate) code: Div,
 }
@@ -274,6 +303,7 @@ impl Columns {
                 .text_size(px(style.size))
         };
         Self {
+            surface: style.surface,
             gutter: column(),
             code: column(),
         }
@@ -281,18 +311,20 @@ impl Columns {
 
     pub(crate) fn row(self, gutter: Div, code: Div) -> Self {
         Self {
+            surface: self.surface,
             gutter: self.gutter.child(gutter),
             code: self.code.child(code),
         }
     }
 
     pub(crate) fn scrolling(self, scroll: &ScrollHandle) -> Stateful<Div> {
-        Self::page(scroll, self.sideways("code-columns"))
+        Self::page(scroll, self.surface, self.sideways("code-columns"))
     }
 
     pub(crate) fn beside(old: Self, new: Self, scroll: &ScrollHandle) -> Stateful<Div> {
         Self::page(
             scroll,
+            old.surface,
             div()
                 .flex_1()
                 .min_w_0()
@@ -320,9 +352,10 @@ impl Columns {
             .child(code)
     }
 
-    fn page(scroll: &ScrollHandle, rows: Div) -> Stateful<Div> {
+    fn page(scroll: &ScrollHandle, surface: Hsla, rows: Div) -> Stateful<Div> {
         let mut page = div()
             .id("code-page")
+            .bg(surface)
             .track_scroll(scroll)
             .flex_1()
             .min_h_0()

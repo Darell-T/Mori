@@ -176,7 +176,7 @@ impl PullPage {
             .min_w_0()
             .flex()
             .flex_col()
-            .when_some(self.style.surface, |column, surface| column.bg(surface))
+            .bg(self.style.surface)
             .child(
                 div()
                     .h(px(BAR))

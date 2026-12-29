@@ -11,7 +11,6 @@ use super::{
 use crate::cli::run;
 use crate::engine::fake::{CHANGES, FakeEngine, changed_file, changes_to};
 use crate::git::{Branch, Head, Scope};
-use crate::zed;
 
 fn git(folder: &Path, args: &[&str]) -> String {
     run("git", folder, args).expect("git runs")
@@ -43,7 +42,7 @@ fn open<'a>(
 ) -> (Entity<GitTab>, Sent, &'a mut VisualTestContext) {
     cx.executor().allow_parking();
     let project = folder.to_owned();
-    let style = zed::code_style(crate::theme::Appearance::Dark);
+    let style = crate::code::CodeStyle::kratos(crate::theme::Appearance::Dark);
     let (tab, cx) = cx.add_window_view(|window, cx| {
         gpui_base::init(cx);
         GitTab::new(project, &style, window, cx)
