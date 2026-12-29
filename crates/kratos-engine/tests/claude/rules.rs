@@ -58,8 +58,10 @@ async fn a_failed_event_write_closes_claude_and_refuses_new_work() {
         )
         .unwrap();
 
-    harness.accept(&launch, A).await;
-    harness.wait_ended(&launch).await;
+    let acceptance = harness.acceptance(&launch, A);
+    harness
+        .emit_until_claude_is_closed(&launch, acceptance)
+        .await;
     let refused = harness
         .provider
         .send(
