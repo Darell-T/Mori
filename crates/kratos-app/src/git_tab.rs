@@ -20,6 +20,7 @@ use crate::{
     ui,
 };
 
+mod chat;
 mod comments;
 mod open_change;
 #[cfg(test)]
@@ -27,15 +28,20 @@ mod tests;
 mod unfinished_comment;
 mod view;
 
+use chat::{ChatChanges, Wanted};
+pub(crate) use chat::{ChatFile, ChatSource, Showing, lines_changed};
 use comments::{Comment, Comments};
 use open_change::{OpenChange, Undo};
 use unfinished_comment::{UnfinishedComment, UnfinishedComments};
 use view::Size;
+pub(crate) use view::status_badge;
 
 pub(crate) struct GitTab {
     project: ProjectChanges,
+    chat: ChatChanges,
+    wanted: Option<Wanted>,
     unfinished_elsewhere: HashMap<PathBuf, Unfinished>,
-    scope: Scope,
+    showing: Showing,
     shape: Shape,
     comments: Comments,
     style: CodeStyle,
@@ -234,8 +240,10 @@ impl GitTab {
     ) -> Self {
         Self {
             project: ProjectChanges::unread(project, Unfinished::new(window, cx)),
+            chat: ChatChanges::default(),
+            wanted: None,
             unfinished_elsewhere: HashMap::new(),
-            scope: Scope::default(),
+            showing: Showing::default(),
             shape: Shape::default(),
             comments: Comments::default(),
             style: style.clone(),
@@ -310,7 +318,10 @@ impl GitTab {
     }
 
     pub(crate) fn count(&self) -> Option<usize> {
-        self.snapshot().map(|snapshot| snapshot.status.files.len())
+        match self.showing {
+            Showing::ThisChat => self.chat.files().map(<[ChatFile]>::len),
+            Showing::Repo(_) => self.snapshot().map(|snapshot| snapshot.status.files.len()),
+        }
     }
 
     fn snapshot(&self) -> Option<&Snapshot> {
@@ -334,15 +345,6 @@ impl GitTab {
         }
     }
 
-    pub(crate) fn lines_changed(&self) -> (u32, u32) {
-        let files = self
-            .snapshot()
-            .map_or(&[][..], |snapshot| &snapshot.status.files);
-        files.iter().fold((0, 0), |(added, removed), file| {
-            (added + file.added, removed + file.removed)
-        })
-    }
-
     pub(crate) fn watch(&mut self, wanted: Option<Pace>, cx: &mut Context<Self>) {
         let Some(pace) = wanted else {
             self.watching = Watch::Off;
@@ -357,7 +359,10 @@ impl GitTab {
                 loop {
                     let read = tab.update(cx, |tab, cx| {
                         if matches!(tab.project.reading, Refresh::Idle) {
-                            tab.refresh(cx);
+                            tab.refresh_repo(cx);
+                        }
+                        if tab.chat.is_idle() {
+                            tab.refresh_chat(Duration::ZERO, cx);
                         }
                     });
                     if read.is_err() {
@@ -370,15 +375,12 @@ impl GitTab {
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        self.read_then(None, cx);
+        self.refresh_repo(cx);
+        self.refresh_chat(Duration::ZERO, cx);
     }
 
-    pub(crate) fn follow_edit(&mut self, path: String, cx: &mut Context<Self>) {
-        self.read_then(Some(path), cx);
-    }
-
-    fn read_then(&mut self, opens: Option<String>, cx: &mut Context<Self>) {
-        let (folder, scope) = (self.project.folder.clone(), self.scope);
+    fn refresh_repo(&mut self, cx: &mut Context<Self>) {
+        let (folder, scope) = (self.project.folder.clone(), self.showing.scope());
         self.project.reading = Refresh::Running {
             _task: cx.spawn(async move |tab, cx| {
                 let read = cx
@@ -387,10 +389,8 @@ impl GitTab {
                 tab.update(cx, |tab, cx| {
                     tab.project.reading = Refresh::Idle;
                     tab.settle(read, cx);
-                    if let Some(path) = opens
-                        && !tab.is_choosing_lines()
-                    {
-                        tab.open(&path, cx);
+                    if matches!(tab.showing, Showing::Repo(_)) {
+                        tab.open_wanted(cx);
                     }
                 })
                 .ok();
@@ -446,23 +446,41 @@ impl GitTab {
     }
 
     fn first_change(&self) -> Option<OpenChange> {
-        let first = self.snapshot()?.diffs.first()?.path.to_string();
+        let first = self.diffs()?.first()?.path.to_string();
         self.scroll.jump_to(0.);
         self.change_to(&first)
     }
 
+    fn diffs(&self) -> Option<Vec<&Diff>> {
+        match self.showing {
+            Showing::ThisChat => {
+                let files = self.chat.files()?;
+                Some(files.iter().map(|file| &file.diff).collect())
+            }
+            Showing::Repo(_) => Some(self.snapshot()?.diffs.iter().collect()),
+        }
+    }
+
     fn change_to(&self, path: &str) -> Option<OpenChange> {
-        let snapshot = self.snapshot()?;
-        let diff = snapshot.diffs.iter().find(|diff| diff.path == path)?;
-        let tracked = snapshot.status.files.iter().any(|file| {
-            file.path == path && !matches!(file.change, Change::Added | Change::Untracked)
-        });
-        let undo = if self.scope == Scope::Uncommitted && tracked {
+        let diff = self.diffs()?.into_iter().find(|diff| diff.path == path)?;
+        let undo = if self.can_undo(path) {
             Undo::Offered
         } else {
             Undo::Unavailable
         };
         Some(OpenChange::new(diff.clone(), undo, &self.project.folder))
+    }
+
+    fn can_undo(&self, path: &str) -> bool {
+        match self.showing {
+            Showing::ThisChat => self.chat.file(path).is_some_and(ChatFile::can_be_undone),
+            Showing::Repo(Scope::Uncommitted) => self.snapshot().is_some_and(|snapshot| {
+                snapshot.status.files.iter().any(|file| {
+                    file.path == path && !matches!(file.change, Change::Added | Change::Untracked)
+                })
+            }),
+            Showing::Repo(Scope::Branch) => false,
+        }
     }
 
     pub(crate) fn open_path(&self) -> Option<&str> {
@@ -560,16 +578,6 @@ impl GitTab {
     fn set_tick(&mut self, path: String, tick: Tick, cx: &mut Context<Self>) {
         self.project.unfinished.commit.ticks.insert(path, tick);
         cx.notify();
-    }
-
-    fn set_scope(&mut self, scope: Scope, cx: &mut Context<Self>) {
-        if scope != self.scope {
-            self.scope = scope;
-            self.project.read = Reading::Loading;
-            self.edition += 1;
-            self.refresh(cx);
-            cx.notify();
-        }
     }
 
     fn ticked(&self, file: &ChangedFile) -> bool {

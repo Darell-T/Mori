@@ -35,8 +35,8 @@ use kratos_protocol::routes::{
     ADVISOR_SETTINGS, AGENTS_GET_READY, APPROVAL, CLAUDE_CLI, CLAUDE_CLI_UPDATE,
     CONTINUATION_SCHEDULE, EVENTS, HEALTH, HELPER_MODELS, HELPERS, MESSAGE, MESSAGE_DISCARD,
     MESSAGE_RETRY, MESSAGE_STEER, MODELS, PROJECT_TESTS, QUESTION, REVIEW, REVIEW_SETTINGS,
-    REVIEWS, THREAD, THREAD_ADVISOR, THREAD_ARCHIVE, THREAD_COMMIT, THREAD_COMPACT, THREAD_CONTEXT,
-    THREAD_DIFF, THREAD_EVENTS, THREAD_HANDOFF, THREAD_MESSAGES, THREAD_PROMOTE,
+    REVIEWS, THREAD, THREAD_ADVISOR, THREAD_ARCHIVE, THREAD_CHANGES, THREAD_COMMIT, THREAD_COMPACT,
+    THREAD_CONTEXT, THREAD_DIFF, THREAD_EVENTS, THREAD_HANDOFF, THREAD_MESSAGES, THREAD_PROMOTE,
     THREAD_PULL_REQUEST, THREAD_RESTORE, THREAD_RESUME, THREAD_REVIEWS, THREAD_SETTINGS,
     THREAD_SIDE_CHATS, THREAD_SKILLS, THREAD_STOP, THREAD_TESTS, THREADS, TOOL_RULES, USAGE,
     WORKSPACE_REVIEW_FILE, WORKSPACE_TESTS, WORKSPACE_WORKTREES, WORKSPACES,
@@ -47,6 +47,7 @@ use serde::Serialize;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::chat_changes::RunningTurns;
 use crate::hub::Hub;
 use crate::providers::codex::CodexProvider;
 use crate::providers::{Agent, ProviderError, Providers};
@@ -75,6 +76,7 @@ pub struct ServerState {
     pub worktrees: Arc<Worktrees>,
     pub chat_stops: ChatStops,
     pub test_runs: TestRuns,
+    pub running_turns: RunningTurns,
 }
 
 impl ServerState {
@@ -145,6 +147,7 @@ pub async fn serve(
         store: state.store.clone(),
         worktrees: state.worktrees.clone(),
         test_runs: state.test_runs.clone(),
+        running_turns: state.running_turns.clone(),
         finished,
     }
     .watch();
@@ -269,6 +272,7 @@ fn user_routes() -> Router<ServerState> {
         .route(THREAD_SIDE_CHATS, post(side_chats::start))
         .route(THREAD_PROMOTE, post(side_chats::promote))
         .route(THREAD_DIFF, get(work::diff))
+        .route(THREAD_CHANGES, get(work::changes))
         .route(THREAD_COMMIT, post(work::commit))
         .route(THREAD_PULL_REQUEST, post(work::pull_request))
         .route(THREAD_SETTINGS, put(agents::put_settings))

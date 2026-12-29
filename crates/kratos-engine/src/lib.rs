@@ -1,3 +1,4 @@
+pub mod chat_changes;
 pub mod clock;
 pub mod config;
 pub mod handoff;

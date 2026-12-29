@@ -2,9 +2,15 @@ use std::{cell::RefCell, fs, path::Path, rc::Rc};
 
 use gpui::{Context, Entity, Modifiers, TestAppContext, VisualTestContext, Window};
 
-use super::{Doing, GitEvent, GitTab, Pace, Reading, Said, Tick, Undo, is_feature_branch};
+use kratos_protocol::{ChangedFileStatus, ChangesBaseline, ThreadChanges};
+
+use super::{
+    ChatSource, Doing, GitEvent, GitTab, Pace, Reading, Said, Showing, Tick, Undo,
+    chat::AFTER_AN_EDIT, is_feature_branch,
+};
 use crate::cli::run;
-use crate::git::{Branch, Head};
+use crate::engine::fake::{CHANGES, FakeEngine, changed_file, changes_to};
+use crate::git::{Branch, Head, Scope};
 use crate::zed;
 
 fn git(folder: &Path, args: &[&str]) -> String {
@@ -52,9 +58,176 @@ fn open<'a>(
         })
         .detach();
     });
-    tab.update(cx, |tab, cx| tab.watch(Some(Pace::Closely), cx));
+    tab.update(cx, |tab, cx| {
+        tab.show(UNCOMMITTED, cx);
+        tab.watch(Some(Pace::Closely), cx);
+    });
     cx.run_until_parked();
     (tab, sent, cx)
+}
+
+const UNCOMMITTED: Showing = Showing::Repo(Scope::Uncommitted);
+
+fn from_engine(engine: &FakeEngine) -> ChatSource {
+    ChatSource::Engine {
+        engine: engine.engine(),
+        remote: kratos_protocol::ThreadId::new("t".into()),
+    }
+}
+
+fn open_chat<'a>(
+    folder: &Path,
+    engine: &FakeEngine,
+    cx: &'a mut TestAppContext,
+) -> (Entity<GitTab>, &'a mut VisualTestContext) {
+    let (tab, _, cx) = open(folder, cx);
+    tab.update(cx, |tab, cx| {
+        tab.show_chat(Some(0), from_engine(engine), cx)
+    });
+    cx.run_until_parked();
+    (tab, cx)
+}
+
+fn listed(tab: &Entity<GitTab>, cx: &mut VisualTestContext) -> Option<Vec<String>> {
+    tab.read_with(cx, |tab, _| {
+        let diffs = tab.diffs()?;
+        Some(diffs.iter().map(|diff| diff.path.to_string()).collect())
+    })
+}
+
+fn reread(tab: &Entity<GitTab>, cx: &mut VisualTestContext) {
+    tab.update(cx, |tab, cx| tab.refresh(cx));
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn a_new_chat_lists_none_of_what_was_already_changed(cx: &mut TestAppContext) {
+    let folder = repo();
+    fs::write(folder.path().join("a.txt"), "a\nmine\n").unwrap();
+    let engine = FakeEngine::start();
+    let (tab, cx) = open_chat(folder.path(), &engine, cx);
+    assert_eq!(listed(&tab, cx), Some(Vec::new()));
+    assert_eq!(on_screen(&tab, cx), None);
+    assert_eq!(tab.read_with(cx, |tab, _| tab.count()), Some(0));
+    assert!(cx.debug_bounds("no-chat-changes").is_some());
+    click_on("see-uncommitted", cx);
+    assert_eq!(listed(&tab, cx), Some(vec!["a.txt".to_owned()]));
+    assert_eq!(
+        on_screen(&tab, cx),
+        Some(("a.txt".to_owned(), Undo::Offered))
+    );
+    click_on("This chat", cx);
+    assert_eq!(on_screen(&tab, cx), None);
+    assert!(cx.debug_bounds("no-chat-changes").is_some());
+}
+
+#[gpui::test]
+fn undo_in_this_chat_keeps_what_was_there_before_it(cx: &mut TestAppContext) {
+    let folder = repo();
+    let path = folder.path();
+    fs::write(path.join("a.txt"), "a\nmine\nthe agent's\n").unwrap();
+    fs::write(path.join("b.txt"), "b\nalso mine\n").unwrap();
+    let engine = FakeEngine::start();
+    let edit = changed_file(
+        "a.txt",
+        ChangedFileStatus::Modified,
+        "@@ -1,2 +1,3 @@\n a\n mine\n+the agent's\n",
+    );
+    engine.answer(CHANGES, 200, &changes_to(vec![edit]));
+    let (tab, cx) = open_chat(path, &engine, cx);
+    assert_eq!(listed(&tab, cx), Some(vec!["a.txt".to_owned()]));
+    assert_eq!(
+        on_screen(&tab, cx),
+        Some(("a.txt".to_owned(), Undo::Offered))
+    );
+    tab.update(cx, |tab, cx| tab.undo_change(0, cx));
+    cx.run_until_parked();
+    let left = fs::read_to_string(path.join("a.txt")).unwrap();
+    assert_eq!(left.replace('\r', ""), "a\nmine\n");
+}
+
+#[gpui::test]
+fn each_chat_starts_on_its_own_changes(cx: &mut TestAppContext) {
+    let folder = repo();
+    fs::write(folder.path().join("a.txt"), "a\nmine\n").unwrap();
+    let engine = FakeEngine::start();
+    let edit = changed_file(
+        "new.txt",
+        ChangedFileStatus::Untracked,
+        "@@ -0,0 +1 @@\n+x\n",
+    );
+    engine.answer(CHANGES, 200, &changes_to(vec![edit]));
+    let (tab, cx) = open_chat(folder.path(), &engine, cx);
+    assert_eq!(
+        on_screen(&tab, cx),
+        Some(("new.txt".to_owned(), Undo::Unavailable))
+    );
+    tab.update(cx, |tab, cx| tab.show(UNCOMMITTED, cx));
+    tab.update(cx, |tab, cx| {
+        tab.show_chat(Some(0), from_engine(&engine), cx);
+    });
+    assert_eq!(tab.read_with(cx, |tab, _| tab.showing), UNCOMMITTED);
+    tab.update(cx, |tab, cx| {
+        tab.show_chat(Some(1), ChatSource::NothingSent, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(tab.read_with(cx, |tab, _| tab.showing), Showing::ThisChat);
+    assert_eq!(listed(&tab, cx), Some(Vec::new()));
+}
+
+#[gpui::test]
+fn a_missed_answer_keeps_the_changes_already_read(cx: &mut TestAppContext) {
+    let folder = repo();
+    let engine = FakeEngine::start();
+    let edit = changed_file(
+        "a.txt",
+        ChangedFileStatus::Modified,
+        "@@ -1 +1 @@\n-a\n+b\n",
+    );
+    engine.answer(CHANGES, 200, &changes_to(vec![edit]));
+    let (tab, cx) = open_chat(folder.path(), &engine, cx);
+    engine.answer(CHANGES, 500, &serde_json::json!({ "error": "busy" }));
+    reread(&tab, cx);
+    assert_eq!(listed(&tab, cx), Some(vec!["a.txt".to_owned()]));
+}
+
+#[gpui::test]
+fn a_chat_kratos_could_not_trace_says_so_and_follows_the_repo(cx: &mut TestAppContext) {
+    let folder = repo();
+    fs::write(folder.path().join("a.txt"), "a\nmine\n").unwrap();
+    fs::write(folder.path().join("b.txt"), "b\nmine\n").unwrap();
+    let engine = FakeEngine::start();
+    let untraced = ThreadChanges::none_since(ChangesBaseline::Unavailable);
+    let untraced = serde_json::to_value(untraced).expect("json");
+    engine.answer(CHANGES, 200, &untraced);
+    let (tab, cx) = open_chat(folder.path(), &engine, cx);
+    assert_eq!(listed(&tab, cx), None, "it never claims nothing changed");
+    tab.update(cx, |tab, cx| tab.follow_edit("b.txt".into(), cx));
+    cx.executor().advance_clock(AFTER_AN_EDIT);
+    cx.run_until_parked();
+    assert_eq!(
+        on_screen(&tab, cx),
+        Some(("b.txt".to_owned(), Undo::Offered))
+    );
+}
+
+#[gpui::test]
+fn a_followed_edit_opens_once_the_engine_has_noted_it(cx: &mut TestAppContext) {
+    let folder = repo();
+    let engine = FakeEngine::start();
+    let edit =
+        |path: &str| changed_file(path, ChangedFileStatus::Modified, "@@ -1 +1 @@\n-a\n+b\n");
+    engine.answer(CHANGES, 200, &changes_to(vec![edit("a.txt")]));
+    let (tab, cx) = open_chat(folder.path(), &engine, cx);
+    tab.update(cx, |tab, cx| tab.follow_edit("b.txt".into(), cx));
+    cx.executor().advance_clock(AFTER_AN_EDIT);
+    cx.run_until_parked();
+    let shown = |cx: &mut VisualTestContext| on_screen(&tab, cx).map(|(path, _)| path);
+    assert_eq!(shown(cx).as_deref(), Some("a.txt"), "not noted yet");
+    let both = vec![edit("a.txt"), edit("b.txt")];
+    engine.answer(CHANGES, 200, &changes_to(both));
+    reread(&tab, cx);
+    assert_eq!(shown(cx).as_deref(), Some("b.txt"));
 }
 
 fn on_screen(tab: &Entity<GitTab>, cx: &mut VisualTestContext) -> Option<(String, Undo)> {

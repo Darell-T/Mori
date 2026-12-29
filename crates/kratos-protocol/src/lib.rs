@@ -25,6 +25,7 @@ macro_rules! string_id {
 mod advisor;
 mod api;
 mod approvals;
+mod changes;
 mod cli;
 mod context;
 mod context_limit;
@@ -55,6 +56,7 @@ pub use approvals::{
     AskReason, AskedIn, DecideApproval, ExtraAccess, NetworkAccess, PathAccess, PathAccessMode,
     Question, QuestionId, QuestionItem, QuestionOption, QuestionOutcome,
 };
+pub use changes::{ChangedFile, ChangedFileStatus, ChangesBaseline, ThreadChanges};
 pub use cli::{CliRelease, CliUpdate};
 pub use context::{
     CompactStart, CompactedSize, Compaction, ContextItem, ContextPart, ContextReport,

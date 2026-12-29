@@ -1,5 +1,6 @@
 use gpui::{SharedString, Task};
 
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Reading<T> {
     Loading,
     Failed(SharedString),

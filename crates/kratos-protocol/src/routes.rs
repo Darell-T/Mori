@@ -39,6 +39,7 @@ pub const THREAD_HANDOFF: &str = "/api/threads/{id}/handoff";
 pub const THREAD_SIDE_CHATS: &str = "/api/threads/{id}/side-chats";
 pub const THREAD_PROMOTE: &str = "/api/threads/{id}/promote";
 pub const THREAD_DIFF: &str = "/api/threads/{id}/diff";
+pub const THREAD_CHANGES: &str = "/api/threads/{id}/changes";
 pub const THREAD_TESTS: &str = "/api/threads/{id}/tests";
 pub const THREAD_COMMIT: &str = "/api/threads/{id}/commit";
 pub const THREAD_PULL_REQUEST: &str = "/api/threads/{id}/pull-request";
@@ -124,6 +125,10 @@ pub fn thread_compact(id: &ThreadId) -> String {
 
 pub fn thread_diff(id: &ThreadId) -> String {
     fill(THREAD_DIFF, &[id.as_str()])
+}
+
+pub fn thread_changes(id: &ThreadId) -> String {
+    fill(THREAD_CHANGES, &[id.as_str()])
 }
 
 pub fn thread_commit(id: &ThreadId) -> String {
@@ -253,6 +258,7 @@ mod tests {
             (THREAD_SKILLS, thread_skills(&thread_id)),
             (THREAD_CONTEXT, thread_context(&thread_id)),
             (THREAD_TESTS, thread_tests(&thread_id)),
+            (THREAD_CHANGES, thread_changes(&thread_id)),
             (THREAD_COMPACT, thread_compact(&thread_id)),
             (THREAD_HANDOFF, thread_handoff(&thread_id)),
             (THREAD_SIDE_CHATS, thread_side_chats(&thread_id)),

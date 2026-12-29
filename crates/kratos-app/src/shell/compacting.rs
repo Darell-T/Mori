@@ -31,11 +31,6 @@ impl Shell {
 
     fn in_chat(&self, thread: &Thread) -> InChat {
         let size = thread.context.size();
-        let compact = match size {
-            None => CompactNow::BeforeFirstReply,
-            Some(_) if thread.can_start_turn() => CompactNow::Ready,
-            Some(_) => CompactNow::WhenTurnEnds,
-        };
         let next_model = size
             .and_then(|size| self.too_small_for(thread, size.tokens))
             .unwrap_or_default();
@@ -45,7 +40,7 @@ impl Shell {
             agent: answering_model(thread).name.into(),
             size: thread.context,
             own_limit: thread.backend.own_limit.tokens(),
-            compact,
+            compact: compact_now(thread),
             next_model,
         }
     }
@@ -86,7 +81,7 @@ impl Shell {
         });
     }
 
-    fn compact(&mut self, chat: ThreadId, cx: &mut Context<Self>) {
+    pub(super) fn compact(&mut self, chat: ThreadId, cx: &mut Context<Self>) {
         let started = self.spawn_for_chat(chat, cx, Engine::compact, move |shell, asked, cx| {
             if let Err(error) = asked {
                 if let Some(thread) = shell.thread_mut(chat) {
@@ -127,6 +122,14 @@ impl Shell {
 
     pub(super) fn remote_of(&self, chat: ThreadId) -> Option<kratos_protocol::ThreadId> {
         self.thread(chat)?.remote().cloned()
+    }
+}
+
+pub(super) fn compact_now(thread: &Thread) -> CompactNow {
+    match thread.context.size() {
+        None => CompactNow::BeforeFirstReply,
+        Some(_) if thread.can_start_turn() => CompactNow::Ready,
+        Some(_) => CompactNow::WhenTurnEnds,
     }
 }
 

@@ -8,7 +8,7 @@ use gpui::{
 use gpui_base::input::TextareaState;
 
 use super::{
-    Doing, GitTab, Reading, Said, Tick,
+    ChatFile, Doing, GitTab, Reading, Said, Showing, Tick,
     comments::Comment,
     is_feature_branch,
     open_change::{OpenChange, Undo},
@@ -18,7 +18,7 @@ use crate::{
     assets::Icon,
     code::Columns,
     diff::{self, Diff, Inline, Review, Shape},
-    empty_state::notice,
+    empty_state::{notice, notice_button},
     file_icon::FileIcon,
     git::{Scope, Snapshot},
     text_box::TextBox,
@@ -97,10 +97,15 @@ impl GitTab {
     }
 
     fn top_bar(&self, cx: &Context<Self>) -> Div {
-        let scope = |scope: Scope, label: &'static str, explained: &'static str| {
-            segment(label, scope == self.scope)
+        let scope = |showing: Showing, label: &'static str, explained: &'static str| {
+            segment(label, showing == self.showing)
+                .children(
+                    self.files_in(showing)
+                        .filter(|files| *files > 0)
+                        .map(file_count),
+                )
                 .tooltip(hint(explained))
-                .on_click(cx.listener(move |tab, _, _, cx| tab.set_scope(scope, cx)))
+                .on_click(cx.listener(move |tab, _, _, cx| tab.show(showing, cx)))
         };
         let shape = |shape: Shape, label: &'static str, explained: &'static str| {
             segment(label, shape == self.shape)
@@ -121,12 +126,17 @@ impl GitTab {
             .border_b_1()
             .border_color(theme::divider())
             .child(scope(
-                Scope::Uncommitted,
+                Showing::ThisChat,
+                "This chat",
+                "Only what this chat changed",
+            ))
+            .child(scope(
+                Showing::Repo(Scope::Uncommitted),
                 "Uncommitted",
                 "Changes that are not saved in a commit yet",
             ))
             .child(scope(
-                Scope::Branch,
+                Showing::Repo(Scope::Branch),
                 "Branch",
                 "Everything that changed since this branch began",
             ))
@@ -152,22 +162,10 @@ impl GitTab {
     }
 
     fn middle(&self, cx: &Context<Self>) -> AnyElement {
-        let snapshot = match &self.project.read {
-            Reading::Loading => return filling(note("Reading the changes…")),
-            Reading::Failed(_) if self.project.folder.as_os_str().is_empty() => {
-                return filling(notice(
-                    "No project in this thread",
-                    "Start a thread in a project to see the files the agent changes.",
-                ));
-            }
-            Reading::Failed(why) => return filling(notice("Can't show changes", why.clone())),
-            Reading::Read(snapshot) => snapshot,
-        };
-        if snapshot.diffs.is_empty() {
-            let (title, detail) = self.nothing_changed(snapshot);
-            return filling(notice(title, detail));
+        if let Some(instead) = self.instead_of_files(cx) {
+            return filling(instead);
         }
-        let list = self.list(snapshot, cx);
+        let list = self.list(cx);
         let border = theme::divider();
         let is_list_on_top = self.size.is_list_on_top(self.fitting_shape());
         div()
@@ -196,24 +194,79 @@ impl GitTab {
             .into_any_element()
     }
 
-    fn nothing_changed(&self, snapshot: &Snapshot) -> (&'static str, SharedString) {
-        match (self.scope, snapshot.base()) {
-            (Scope::Uncommitted, _) => (
-                "No uncommitted changes",
-                "Edits the agent makes in this thread show up here, line by line.".into(),
-            ),
-            (Scope::Branch, Some(base)) => (
-                "Nothing changed on this branch",
-                format!("It is the same as {base}.").into(),
-            ),
-            (Scope::Branch, None) => (
-                "Nothing to compare with",
-                "This project has no main branch yet.".into(),
-            ),
+    fn files_in(&self, showing: Showing) -> Option<usize> {
+        match showing {
+            Showing::ThisChat => self.chat.files().map(<[ChatFile]>::len),
+            Showing::Repo(Scope::Uncommitted) => {
+                self.snapshot().map(|snapshot| snapshot.status.files.len())
+            }
+            Showing::Repo(Scope::Branch) => None,
         }
     }
 
-    fn list(&self, snapshot: &Snapshot, cx: &Context<Self>) -> Stateful<Div> {
+    fn instead_of_files(&self, cx: &Context<Self>) -> Option<Div> {
+        match (&self.project.read, self.showing) {
+            (Reading::Failed(_), _) if self.project.folder.as_os_str().is_empty() => Some(notice(
+                "No project in this thread",
+                "Start a thread in a project to see the files the agent changes.",
+            )),
+            (Reading::Failed(why), _) => Some(notice("Can't show changes", why.clone())),
+            (_, Showing::ThisChat) => self.instead_of_chat_files(cx),
+            (Reading::Loading, Showing::Repo(_)) => Some(note("Reading the changes…")),
+            (Reading::Read(snapshot), Showing::Repo(scope)) => {
+                let (title, detail) = nothing_changed(scope, snapshot);
+                snapshot.diffs.is_empty().then(|| notice(title, detail))
+            }
+        }
+    }
+
+    fn instead_of_chat_files(&self, cx: &Context<Self>) -> Option<Div> {
+        match &self.chat.read {
+            Reading::Loading => Some(note("Reading the changes…")),
+            Reading::Failed(why) => Some(
+                notice("Can't tell what this chat changed", why.clone())
+                    .children(self.see_uncommitted("", cx)),
+            ),
+            Reading::Read(files) => files.is_empty().then(|| {
+                notice(
+                    "No changes in this chat yet",
+                    "Files the agent edits here show up line by line.",
+                )
+                .debug_selector(|| "no-chat-changes".to_owned())
+                .children(self.see_uncommitted("pre-existing ", cx))
+            }),
+        }
+    }
+
+    fn see_uncommitted(&self, kind: &str, cx: &Context<Self>) -> Option<Stateful<Div>> {
+        let files = &self.snapshot()?.status.files;
+        let noun = match files.len() {
+            0 => return None,
+            1 => "file",
+            _ => "files",
+        };
+        let added: u32 = files.iter().map(|file| file.added).sum();
+        let lines = if added > 0 {
+            format!(" (+{added})")
+        } else {
+            String::new()
+        };
+        let label = format!("See {} {kind}uncommitted {noun}{lines}", files.len());
+        let tab = cx.weak_entity();
+        let see = Rc::new(move |_: &mut Window, cx: &mut App| {
+            tab.update(cx, |tab, cx| {
+                tab.show(Showing::Repo(Scope::Uncommitted), cx);
+            })
+            .ok();
+        });
+        Some(
+            notice_button("see-uncommitted", label, see)
+                .debug_selector(|| "see-uncommitted".to_owned()),
+        )
+    }
+
+    fn list(&self, cx: &Context<Self>) -> Stateful<Div> {
+        let diffs = self.diffs().unwrap_or_default();
         let mut list = div()
             .id("changes")
             .flex_1()
@@ -223,59 +276,64 @@ impl GitTab {
             .flex_col()
             .overflow_y_scroll()
             .children(
-                snapshot
-                    .diffs
-                    .iter()
+                diffs
+                    .into_iter()
                     .enumerate()
-                    .map(|(index, diff)| self.file_row(index, diff, snapshot, cx)),
+                    .map(|(index, diff)| self.file_row(index, diff, cx)),
             );
         list.style().restrict_scroll_to_axis = Some(true);
         list
     }
 
-    fn file_row(
-        &self,
-        index: usize,
-        diff: &Diff,
-        snapshot: &Snapshot,
-        cx: &Context<Self>,
-    ) -> Stateful<Div> {
+    fn file_row(&self, index: usize, diff: &Diff, cx: &Context<Self>) -> Stateful<Div> {
         let path = diff.path.to_string();
         let file_name = path.rsplit('/').next().unwrap_or(&path).to_owned();
         let selected = self.open_path() == Some(path.as_str());
-        let ticked = snapshot
-            .status
-            .files
-            .iter()
-            .any(|file| file.path == path && self.ticked(file));
+        let in_chat = match self.showing {
+            Showing::ThisChat => self.chat.file(&path),
+            Showing::Repo(_) => None,
+        };
+        let counts = in_chat.map_or_else(
+            || diff::counts(diff),
+            |file| diff::line_counts(file.added, file.removed),
+        );
+        let explained = in_chat.map_or_else(|| path.clone(), ChatFile::explained);
+        list_row(("changed", index), selected)
+            .debug_selector(move || format!("changed-{index}"))
+            .pl(px(8.))
+            .pr(px(8.))
+            .tooltip(hint(explained))
+            .children(self.tick_box(index, &path, cx))
+            .children(in_chat.map(status_badge))
+            .child(FileIcon::file(&file_name).render(14.))
+            .child(name(file_name.into()))
+            .child(
+                counts
+                    .debug_selector(|| "changed-counts".to_owned())
+                    .gap(px(4.))
+                    .text_size(px(10.5)),
+            )
+            .on_click(cx.listener(move |tab, _, _, cx| tab.open(&path, cx)))
+    }
+
+    fn tick_box(&self, index: usize, path: &str, cx: &Context<Self>) -> Option<Stateful<Div>> {
+        if self.showing != Showing::Repo(Scope::Uncommitted) {
+            return None;
+        }
+        let mut files = self.snapshot()?.status.files.iter();
+        let ticked = files.any(|file| file.path == path && self.ticked(file));
         let other = if ticked {
             Tick::LeftOut
         } else {
             Tick::Included
         };
-        let (open, tick) = (path.clone(), path.clone());
-        list_row(("changed", index), selected)
-            .debug_selector(move || format!("changed-{index}"))
-            .pl(px(8.))
-            .pr(px(8.))
-            .tooltip(hint(path))
-            .on_click(cx.listener(move |tab, _, _, cx| tab.open(&open, cx)))
-            .when(self.scope == Scope::Uncommitted, |row| {
-                row.child(checkbox(("tick", index), ticked).on_click(cx.listener(
-                    move |tab, _, _, cx| {
-                        cx.stop_propagation();
-                        tab.set_tick(tick.clone(), other, cx);
-                    },
-                )))
-            })
-            .child(FileIcon::file(&file_name).render(14.))
-            .child(name(file_name.into()))
-            .child(
-                diff::counts(diff)
-                    .debug_selector(|| "changed-counts".to_owned())
-                    .gap(px(4.))
-                    .text_size(px(10.5)),
-            )
+        let path = path.to_owned();
+        Some(
+            checkbox(("tick", index), ticked).on_click(cx.listener(move |tab, _, _, cx| {
+                cx.stop_propagation();
+                tab.set_tick(path.clone(), other, cx);
+            })),
+        )
     }
 
     fn change(&self, open: &OpenChange, cx: &Context<Self>) -> Div {
@@ -309,10 +367,15 @@ impl GitTab {
     fn code(&self, open: &OpenChange, cx: &Context<Self>) -> Stateful<Div> {
         let shown = open.shown();
         if shown.hunks.is_empty() {
-            return div().id("no-lines").flex_1().child(notice(
-                "Nothing to read here",
-                "This file was renamed, or it is a picture or another file that isn't text.",
-            ));
+            let why = if self.chat.file(&shown.path).is_some_and(ChatFile::is_cut) {
+                "This chat changed too many lines to show them all."
+            } else {
+                "This file was renamed, or it is a picture or another file that isn't text."
+            };
+            return div()
+                .id("no-lines")
+                .flex_1()
+                .child(notice("Nothing to read here", why));
         }
         let picked = self.unfinished_comment().map(UnfinishedComment::lines);
         let picker = cx.weak_entity();
@@ -529,7 +592,8 @@ impl GitTab {
     }
 
     fn commit_row(&self, snapshot: &Snapshot, cx: &Context<Self>) -> Option<AnyElement> {
-        let commits = self.scope == Scope::Uncommitted && !snapshot.status.files.is_empty();
+        let commits =
+            self.showing == Showing::Repo(Scope::Uncommitted) && !snapshot.status.files.is_empty();
         let branch = &snapshot.status.branch;
         let pushes =
             !commits && (branch.ahead > 0 || branch.upstream.is_none()) && snapshot.has_commits();
@@ -620,6 +684,42 @@ impl GitTab {
     }
 }
 
+fn nothing_changed(scope: Scope, snapshot: &Snapshot) -> (&'static str, SharedString) {
+    match (scope, snapshot.base()) {
+        (Scope::Uncommitted, _) => (
+            "No uncommitted changes",
+            "Everything in this project is saved in a commit.".into(),
+        ),
+        (Scope::Branch, Some(base)) => (
+            "Nothing changed on this branch",
+            format!("It is the same as {base}.").into(),
+        ),
+        (Scope::Branch, None) => (
+            "Nothing to compare with",
+            "This project has no main branch yet.".into(),
+        ),
+    }
+}
+
+fn file_count(files: usize) -> Div {
+    div()
+        .font_family(theme::MONO_FONT)
+        .text_size(px(10.5))
+        .text_color(theme::text_faint())
+        .child(files.to_string())
+}
+
+pub(crate) fn status_badge(file: &ChatFile) -> Div {
+    let (letter, color) = file.badge();
+    div()
+        .w(px(9.))
+        .flex_none()
+        .font_family(theme::MONO_FONT)
+        .text_size(px(11.))
+        .text_color(color)
+        .child(letter)
+}
+
 fn filling(content: impl IntoElement) -> AnyElement {
     div()
         .flex_1()
@@ -648,7 +748,9 @@ fn inline_card(width: f32) -> Div {
 fn segment(label: &'static str, chosen: bool) -> Stateful<Div> {
     div()
         .id(label)
+        .debug_selector(move || label.to_owned())
         .h(px(24.))
+        .gap(px(5.))
         .px(px(8.))
         .flex()
         .flex_none()

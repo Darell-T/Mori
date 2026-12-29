@@ -23,18 +23,11 @@ enum Target {
     Folder(PathBuf),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Look {
-    IconOnly,
-    Named,
-}
-
 pub(crate) struct OpenIn {
     editors: Vec<Editor>,
     chosen: usize,
     open: bool,
     target: Target,
-    look: Look,
 }
 
 impl OpenIn {
@@ -44,14 +37,12 @@ impl OpenIn {
             chosen: 0,
             open: false,
             target: Target::Nothing,
-            look: Look::IconOnly,
         }
     }
 
-    pub(crate) fn named(folder: PathBuf) -> Self {
+    pub(crate) fn at_folder(folder: PathBuf) -> Self {
         Self {
             target: Target::Folder(folder),
-            look: Look::Named,
             ..Self::new()
         }
     }
@@ -73,6 +64,14 @@ impl OpenIn {
         self.editors = editors;
     }
 
+    fn explained(&self, editor: Editor) -> String {
+        let what = match self.target {
+            Target::Folder(_) => "the project",
+            Target::Nothing | Target::Line(..) => "this file",
+        };
+        format!("Open {what} in {}", editor.name())
+    }
+
     fn launch(&self, editor: Editor, cx: &App) {
         match &self.target {
             Target::Nothing => {}
@@ -85,28 +84,20 @@ impl OpenIn {
 impl Render for OpenIn {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let showing = self.open;
-        let icon_only = self.look == Look::IconOnly;
         let Some(&editor) = self.editors.get(self.chosen) else {
             return div();
         };
         let open = div()
             .id("open-in")
             .h_full()
-            .px(px(if icon_only { 10. } else { 8. }))
-            .when(!icon_only, |open| open.flex_1())
+            .px(px(10.))
             .flex()
             .items_center()
             .hover(|style| style.bg(theme::hover()))
             .debug_selector(|| "open-in".to_owned())
             .on_click(cx.listener(move |this, _, _, cx| this.launch(editor, cx)))
-            .gap(px(8.))
-            .child(mark(editor))
-            .map(|open| match self.look {
-                Look::IconOnly => {
-                    open.tooltip(hint(format!("Open this file in {}", editor.name())))
-                }
-                Look::Named => open.child(format!("Open in {}", editor.name())),
-            });
+            .tooltip(hint(self.explained(editor)))
+            .child(mark(editor));
         let pick = div()
             .id("pick-editor")
             .debug_selector(|| "pick-editor".to_owned())
@@ -114,9 +105,8 @@ impl Render for OpenIn {
             .px(px(6.))
             .flex()
             .items_center()
-            .when(icon_only, |pick| {
-                pick.border_l_1().border_color(theme::ink(0.08))
-            })
+            .border_l_1()
+            .border_color(theme::ink(0.08))
             .hover(|style| style.bg(theme::hover()))
             .on_mouse_down(
                 MouseButton::Left,
@@ -131,13 +121,12 @@ impl Render for OpenIn {
         div()
             .relative()
             .flex_none()
-            .when(!icon_only, |button| button.w_full())
             .child(
                 div()
                     .h(px(BUTTON))
                     .flex()
                     .rounded(px(7.))
-                    .when(icon_only, |button| button.bg(theme::on_glass()))
+                    .bg(theme::on_glass())
                     .overflow_hidden()
                     .text_size(px(12.5))
                     .text_color(theme::text_soft())
@@ -234,18 +223,20 @@ mod tests {
     }
 
     #[gpui::test]
-    fn the_button_above_a_file_is_only_the_editors_icon(cx: &mut TestAppContext) {
-        let mut width = |look: Look| {
-            let window = cx.add_window(|_, _| OpenIn {
-                editors: vec![Editor::Zed],
-                look,
-                ..OpenIn::new()
-            });
-            let mut cx = VisualTestContext::from_window(window.into(), cx);
-            cx.run_until_parked();
-            cx.debug_bounds("open-in").expect("a button").size.width
-        };
-        assert!(width(Look::IconOnly) < px(40.));
-        assert!(width(Look::Named) > px(80.));
+    fn the_button_is_only_the_editors_icon_and_its_hint_says_what_opens(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| OpenIn {
+            editors: vec![Editor::Zed],
+            ..OpenIn::at_folder("kratos".into())
+        });
+        let open_in = window.root(cx).expect("the window has a root");
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        let button = cx.debug_bounds("open-in").expect("a button");
+        assert!(button.size.width < px(40.));
+        open_in.update(&mut cx, |open_in, _| {
+            assert_eq!(open_in.explained(Editor::Zed), "Open the project in Zed");
+            open_in.aim("kratos/main.rs".into(), 1);
+            assert_eq!(open_in.explained(Editor::Zed), "Open this file in Zed");
+        });
     }
 }
