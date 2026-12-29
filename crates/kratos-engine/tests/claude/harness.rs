@@ -421,14 +421,15 @@ impl Harness {
     }
 
     pub(crate) async fn accept(&self, launch: &Launch, id: &str) {
+        let acceptance = self.acceptance(launch, id);
+        self.emit(launch, acceptance).await;
+    }
+
+    pub(crate) fn acceptance(&self, launch: &Launch, id: &str) -> Value {
         self.record(launch, id);
         let session = launch.session().to_string();
-        self.emit(
-            launch,
-            json!({ "type": "user", "isReplay": true, "uuid": id, "session_id": session,
-                    "message": { "role": "user", "content": [] }, "parent_tool_use_id": null }),
-        )
-        .await;
+        json!({ "type": "user", "isReplay": true, "uuid": id, "session_id": session,
+                "message": { "role": "user", "content": [] }, "parent_tool_use_id": null })
     }
 
     pub(crate) fn record(&self, launch: &Launch, id: &str) {
@@ -441,14 +442,7 @@ impl Harness {
     }
 
     pub(crate) async fn finish(&self, launch: &Launch, ids: &[&str], outcome: Value) {
-        let mut result = json!({
-            "type": "result", "subtype": "success", "is_error": false, "result": "Done",
-            "user_message_uuids": ids,
-        });
-        if let Value::Object(fields) = outcome {
-            result.as_object_mut().unwrap().extend(fields);
-        }
-        self.emit(launch, result).await;
+        self.emit(launch, turn_result(ids, outcome)).await;
     }
 
     pub(crate) async fn begin(&self, id: &str, n: usize) -> Launch {
@@ -561,4 +555,15 @@ impl Harness {
         })
         .await
     }
+}
+
+pub(crate) fn turn_result(ids: &[&str], outcome: Value) -> Value {
+    let mut result = json!({
+        "type": "result", "subtype": "success", "is_error": false, "result": "Done",
+        "user_message_uuids": ids,
+    });
+    if let Value::Object(fields) = outcome {
+        result.as_object_mut().unwrap().extend(fields);
+    }
+    result
 }
