@@ -4,15 +4,37 @@ use alacritty_terminal::{Term, event::EventListener};
 use gpui::{Context, Task, Window};
 
 use super::{TerminalEvent, TerminalPanel};
-use crate::{agent_check::Step, connect::SetUp, terminal::ShellKind};
+use crate::{
+    agent_check::Step,
+    connect::SetUp,
+    terminal::{ShellFamily, ShellKind},
+};
 
 const PROMPT_SETTLES: Duration = Duration::from_millis(350);
 
+#[derive(Clone)]
+pub(super) enum ToType {
+    SetUp(SetUp),
+    Action(String),
+}
+
 pub(super) enum Work {
     Yours,
-    WaitingForPrompt { set_up: SetUp, _type_soon: Task<()> },
-    Typed { set_up: SetUp, prompt: String },
-    Running { set_up: SetUp, prompt: String },
+    WaitingForPrompt {
+        to_type: ToType,
+        _type_soon: Task<()>,
+    },
+    RanAction {
+        prompt: String,
+    },
+    Typed {
+        set_up: SetUp,
+        prompt: String,
+    },
+    Running {
+        set_up: SetUp,
+        prompt: String,
+    },
 }
 
 impl TerminalPanel {
@@ -32,9 +54,53 @@ impl TerminalPanel {
         let before = self.tabs.len();
         self.start(&shell, cx);
         if self.tabs.len() > before {
-            self.type_soon(self.active, set_up, cx);
+            self.type_soon(self.active, ToType::SetUp(set_up), cx);
         }
         self.focus.focus(window, cx);
+    }
+
+    pub(crate) fn run_action(
+        &mut self,
+        command: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((index, prompt)) = self.tab_at_rest() {
+            self.active = index;
+            self.run_in(index, command, prompt);
+        } else if let Some(shell) = self.shells.get(self.default).cloned() {
+            let before = self.tabs.len();
+            self.start(&shell, cx);
+            if self.tabs.len() > before {
+                self.type_soon(self.active, ToType::Action(command.to_owned()), cx);
+            }
+        }
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn tab_at_rest(&self) -> Option<(usize, String)> {
+        self.tabs.iter().enumerate().find_map(|(index, tab)| {
+            let Work::RanAction { prompt } = &tab.work else {
+                return None;
+            };
+            let is_at_rest = tab.folder == self.folder
+                && cursor_line(&tab.session.borrow().term.lock()) == *prompt;
+            is_at_rest.then(|| (index, prompt.clone()))
+        })
+    }
+
+    fn run_in(&mut self, index: usize, command: &str, prompt: String) {
+        let tab = &mut self.tabs[index];
+        let session = tab.session.borrow();
+        session.paste(command);
+        session.write(b"\r".as_slice());
+        drop(session);
+        tab.work = Work::RanAction { prompt };
+    }
+
+    pub(crate) fn default_family(&self) -> Option<ShellFamily> {
+        self.shells.get(self.default).map(|shell| shell.family)
     }
 
     fn shell_for(&self, set_up: SetUp) -> Option<ShellKind> {
@@ -49,7 +115,7 @@ impl TerminalPanel {
             .cloned()
     }
 
-    fn type_soon(&mut self, index: usize, set_up: SetUp, cx: &mut Context<Self>) {
+    fn type_soon(&mut self, index: usize, to_type: ToType, cx: &mut Context<Self>) {
         let id = self.tabs[index].id;
         let soon = cx.spawn(async move |panel, cx| {
             cx.background_executor().timer(PROMPT_SETTLES).await;
@@ -58,7 +124,7 @@ impl TerminalPanel {
                 .ok();
         });
         self.tabs[index].work = Work::WaitingForPrompt {
-            set_up,
+            to_type,
             _type_soon: soon,
         };
     }
@@ -67,14 +133,23 @@ impl TerminalPanel {
         let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
             return;
         };
-        let Work::WaitingForPrompt { set_up, .. } = self.tabs[index].work else {
+        let Work::WaitingForPrompt { to_type, .. } = &self.tabs[index].work else {
             return;
         };
+        let to_type = to_type.clone();
         let prompt = cursor_line(&self.tabs[index].session.borrow().term.lock());
         if prompt.is_empty() {
-            self.type_soon(index, set_up, cx);
+            self.type_soon(index, to_type, cx);
             return;
         }
+        let set_up = match to_type {
+            ToType::SetUp(set_up) => set_up,
+            ToType::Action(command) => {
+                self.run_in(index, &command, prompt);
+                cx.notify();
+                return;
+            }
+        };
         let Some(command) = self.command_in(index, set_up) else {
             return;
         };
@@ -91,10 +166,10 @@ impl TerminalPanel {
 
     pub(super) fn follow_set_up(&mut self, index: usize, cx: &mut Context<Self>) {
         match &self.tabs[index].work {
-            Work::Yours | Work::Typed { .. } => {}
-            Work::WaitingForPrompt { set_up, .. } => {
-                let set_up = *set_up;
-                self.type_soon(index, set_up, cx);
+            Work::Yours | Work::Typed { .. } | Work::RanAction { .. } => {}
+            Work::WaitingForPrompt { to_type, .. } => {
+                let to_type = to_type.clone();
+                self.type_soon(index, to_type, cx);
             }
             Work::Running { set_up, prompt } => {
                 let is_back =
@@ -126,7 +201,7 @@ impl TerminalPanel {
             return None;
         }
         match &tab.work {
-            Work::Yours | Work::WaitingForPrompt { .. } => None,
+            Work::Yours | Work::WaitingForPrompt { .. } | Work::RanAction { .. } => None,
             Work::Typed { set_up, .. } => Some(match set_up.step {
                 Step::SignIn => "Press Enter to sign in",
                 Step::Install => "Press Enter to install",

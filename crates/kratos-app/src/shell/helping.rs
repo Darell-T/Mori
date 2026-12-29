@@ -3,13 +3,13 @@ use gpui::{
 };
 use kratos_protocol::HelperId;
 
-use super::Shell;
+use super::{Shell, side_chat::SideBox};
 use crate::{
     agent::Act,
     helper_panel::{Contents, helpers_chat, helpers_talk},
     helper_tiles::{HelperAct, Room, Tile, Waits},
     helpers::Helper,
-    side_panel::PanelView,
+    side_panel::PanelTab,
     theme::{self, Backing},
     threads::{Thread, ThreadId},
 };
@@ -57,9 +57,25 @@ impl Shell {
         self.helper_tiles.update(cx, |shown, _| {
             shown.show(tiles.unwrap_or_default(), room, (color, behind_chat));
         });
-        let contents = self.helper_contents(self.panes.drawn_view());
-        self.helper_panel
-            .update(cx, |panel, _| panel.show(contents, color));
+        let mut tabs = self
+            .panes
+            .panel
+            .current()
+            .into_iter()
+            .flat_map(|slot| slot.tabs());
+        for panel in &self.helper_panels {
+            let contents = tabs
+                .next()
+                .map_or(Contents::Nothing, |tab| self.helper_contents(tab));
+            panel.update(cx, |panel, _| panel.show(contents, color));
+        }
+    }
+
+    pub(super) fn has_helpers(&self) -> bool {
+        [self.current(), self.side_chat()]
+            .into_iter()
+            .flatten()
+            .any(|thread| !thread.helpers.is_empty())
     }
 
     pub(super) fn agent_color(thread: &Thread) -> gpui::Rgba {
@@ -83,11 +99,21 @@ impl Shell {
     }
 
     pub(super) fn helper_chat_on_screen(&self) -> Option<&Thread> {
-        let Some(PanelView::Helper(id)) = self.panes.dock.view() else {
+        if !self.panes.dock.is_panel_open() || !self.panes.panel.shows_its_tabs() {
             return None;
-        };
-        self.with_helper(id)?;
-        self.helper_chat(id)
+        }
+        if self.panes.side_box == SideBox::SideChat && self.shows_side_chat() {
+            return None;
+        }
+        self.panes
+            .panel
+            .current()?
+            .tabs()
+            .filter_map(|tab| match tab {
+                PanelTab::Helper(id) => self.helper_chat(id),
+                _ => None,
+            })
+            .max_by_key(|chat| self.panes.side_box == SideBox::Helper(chat.id))
     }
 
     pub(super) fn helper_id_of(&self, id: ThreadId) -> Option<HelperId> {
@@ -120,74 +146,81 @@ impl Shell {
         tiles
     }
 
-    fn helper_contents(&self, view: &PanelView) -> Contents {
+    pub(super) fn helpers_here(&self) -> Vec<Tile> {
+        match self.helper_contents(&PanelTab::Helpers) {
+            Contents::All(tiles) => tiles,
+            Contents::Nothing | Contents::One(_) => Vec::new(),
+        }
+    }
+
+    pub(super) fn helper_here(&self, id: &HelperId) -> Option<Tile> {
+        let (_, helper) = self.with_helper(id)?;
+        let tile = helper.tile(&self.panes.folder);
+        self.with_what_they_wait_for(vec![tile]).pop()
+    }
+
+    fn helper_contents(&self, view: &PanelTab) -> Contents {
         let folder = &self.panes.folder;
         match view {
-            PanelView::Tabs => Contents::Nothing,
-            PanelView::AllHelpers => {
-                let tiles = self
-                    .current()
-                    .map(|thread| self.with_what_they_wait_for(thread.helpers.all(folder)))
-                    .unwrap_or_default();
-                if tiles.is_empty() {
-                    Contents::Nothing
-                } else {
-                    Contents::All(tiles)
-                }
+            PanelTab::Helpers => {
+                let tiles = [self.current(), self.side_chat()]
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|thread| thread.helpers.all(folder))
+                    .collect();
+                Contents::All(self.with_what_they_wait_for(tiles))
             }
-            PanelView::Helper(id) => self
+            PanelTab::Helper(id) => self
                 .with_helper(id)
                 .map_or(Contents::Nothing, |(_, helper)| {
                     Contents::One(Box::new(helper.tile(folder)))
                 }),
+            _ => Contents::Nothing,
         }
     }
 
-    pub(super) fn is_showing_helpers(&self) -> bool {
-        self.panes
-            .dock
-            .view()
-            .is_some_and(|view| self.helper_contents(view) != Contents::Nothing)
-    }
-
-    pub(super) fn show_helpers(&mut self, view: PanelView, cx: &mut Context<Self>) {
-        if let PanelView::Helper(id) = &view {
+    pub(super) fn show_helpers(&mut self, view: PanelTab, cx: &mut Context<Self>) {
+        if let PanelTab::Helper(id) = &view {
             self.load_helper_chat(id, cx);
             if let Some(chat) = self.helper_chat(id) {
                 chat.transcript.scroll_to_bottom();
             }
         }
-        self.panes.helper_scroll.scroll_to_bottom();
-        self.panes.dock.open_panel(view);
+        self.show_tab(view);
+        self.panes.helper_scroll[0].scroll_to_bottom();
         cx.notify();
     }
 
     pub(super) fn hear_helpers(&mut self, act: &HelperAct, cx: &mut Context<Self>) {
         match act {
-            HelperAct::Open(id) => self.show_helpers(PanelView::Helper(id.clone()), cx),
+            HelperAct::Open(id) => self.show_helpers(PanelTab::Helper(id.clone()), cx),
             HelperAct::Answer(id, answer) => {
                 if let Some(chat) = self.helper_chat(id).map(|chat| chat.id) {
                     self.answer_waiting(chat, *answer, cx);
                     cx.notify();
                 }
             }
-            HelperAct::OpenAll => self.show_helpers(PanelView::AllHelpers, cx),
-            HelperAct::Close => {
-                self.panes.dock.close_panel();
-                cx.notify();
-            }
+            HelperAct::OpenAll => self.show_helpers(PanelTab::Helpers, cx),
         }
     }
 
     pub(super) fn follow_open_helper(&self) {
-        if self.panes.helper_scroll.is_at_end() {
-            self.panes.helper_scroll.scroll_to_bottom();
+        for scroll in &self.panes.helper_scroll {
+            if scroll.is_at_end() {
+                scroll.scroll_to_bottom();
+            }
         }
     }
 
-    pub(super) fn helpers_view(&self, window: &Window, cx: &Context<Self>) -> Option<AnyElement> {
-        let panel = self.helper_panel.clone();
-        match self.helper_contents(self.panes.drawn_view()) {
+    pub(super) fn helpers_view(
+        &self,
+        index: usize,
+        tab: &PanelTab,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let panel = self.helper_panels[index].clone();
+        match self.helper_contents(tab) {
             Contents::Nothing => None,
             Contents::All(_) => Some(panel.into_any_element()),
             Contents::One(tile) => {
@@ -204,7 +237,7 @@ impl Shell {
                 });
                 let mut scope = self.scope_of(thread, &act);
                 scope.selection = None;
-                let talk = helpers_talk(helper, &self.panes.helper_scroll, &scope);
+                let talk = helpers_talk(helper, &self.panes.helper_scroll[index], &scope);
                 let view = div().size_full().flex().flex_col().child(panel).child(talk);
                 Some(view.into_any_element())
             }

@@ -118,8 +118,14 @@ fn the_line_opens_and_a_file_leads_to_its_change(cx: &mut TestAppContext) {
     click("proof-file-src/split.rs", cx);
     shell.read_with(cx, |shell, _| {
         assert!(shell.panes.dock.is_panel_open());
-        assert!(shell.panes.panel.shows(PanelTab::Files), "no git here");
-        let file = shell.panes.file.as_ref().expect("a file");
+        assert!(
+            shell.panes.panel.shows(PanelTab::File {
+                path: "src/split.rs".into(),
+                kept: crate::side_panel::FileKeep::Preview
+            }),
+            "no git here"
+        );
+        let file = &shell.panes.files.get("src/split.rs").expect("a file").view;
         assert_eq!(file.path, "src/split.rs");
     });
 }

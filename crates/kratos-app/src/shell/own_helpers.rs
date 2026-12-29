@@ -23,7 +23,7 @@ use crate::{
     kept::Kept,
     live::{Part, sample_event},
     provider::{Maker, ModelIcon, Provider},
-    side_panel::PanelView,
+    side_panel::PanelTab,
     threads::{Entry, Place, ThreadId},
 };
 
@@ -280,6 +280,29 @@ fn you_read_and_write_to_a_helper_in_the_side_panel(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_paired_helper_and_side_chat_keep_their_own_drafts(cx: &mut TestAppContext) {
+    let (shell, _engine, helper, cx) = with_helper(cx);
+    click("helper-h", cx);
+    shell.update(cx, |shell, cx| {
+        shell.thread_mut(CHAT).expect("parent").unsent_side_chat = "aside".into();
+        shell.panes.panel.open_beside(PanelTab::SideChat);
+        cx.notify();
+    });
+    settle(cx);
+    assert!(has("helper-chat", cx) && has("side-chat", cx));
+    click("reply-here", cx);
+    shell.read_with(cx, |shell, cx| {
+        assert_eq!(shell.side_reply.read(cx).value(), "aside");
+        assert!(shell.helper_chat_on_screen().is_none());
+    });
+    click("reply-here", cx);
+    shell.read_with(cx, |shell, cx| {
+        assert_eq!(shell.side_reply.read(cx).value(), "");
+        assert_eq!(shell.chat_in_panel().map(|thread| thread.id), Some(helper));
+    });
+}
+
+#[gpui::test]
 fn the_main_agents_words_are_not_yours_and_leave_out_the_rules(cx: &mut TestAppContext) {
     let (shell, _engine, helper, cx) = with_helper(cx);
     let given = queued(
@@ -396,7 +419,7 @@ fn an_approval_open_in_the_side_panel_is_not_shown_twice(cx: &mut TestAppContext
     hear(&shell, helper, [asks_to_run("cargo publish")], cx);
     assert!(has("helper-h-Allow", cx));
     shell.update(cx, |shell, cx| {
-        shell.show_helpers(PanelView::Helper(id()), cx)
+        shell.show_helpers(PanelTab::Helper(id()), cx)
     });
     settle(cx);
     assert!(has("approval-box", cx) && has("helper-h", cx));

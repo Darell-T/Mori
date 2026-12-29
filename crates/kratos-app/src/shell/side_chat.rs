@@ -15,7 +15,7 @@ use super::{
 use crate::{
     composer::{AboveReply, Attaching, ComposerControls, ReviewSlot, side_reply_composer},
     live::{Part, Trouble},
-    side_panel::{PanelTab, SideChatTab},
+    side_panel::PanelTab,
     theme,
     thread_view::{self, title_from},
     threads::{Place, QueuedMessage, Thread, ThreadId, ThreadKind},
@@ -75,8 +75,8 @@ impl Shell {
 
     pub(super) fn shows_side_chat(&self) -> bool {
         self.panes.dock.is_panel_open()
+            && self.panes.panel.shows_its_tabs()
             && self.panes.panel.shows(PanelTab::SideChat)
-            && !self.is_showing_helpers()
     }
 
     pub(super) fn chat_in_panel(&self) -> Option<&Thread> {
@@ -86,14 +86,6 @@ impl Shell {
     pub(super) fn chat_on_panel_screen(&self) -> Option<&Thread> {
         self.helper_chat_on_screen()
             .or_else(|| self.side_chat_on_screen())
-    }
-
-    pub(super) fn side_chat_tab(&self) -> SideChatTab {
-        if self.side_chat().is_some() || self.panes.panel.shows(PanelTab::SideChat) {
-            SideChatTab::InUse
-        } else {
-            SideChatTab::Hidden
-        }
     }
 
     pub(super) fn can_ask_aside(&self) -> bool {
@@ -111,7 +103,7 @@ impl Shell {
 
     pub(super) fn settle_side_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.side_chat().is_none() {
-            self.panes.panel.leave_side_chat();
+            self.panes.panel.close(&PanelTab::SideChat);
         }
         self.panes.side_box = SideBox::SideChat;
         self.fill_side_box(window, cx);
@@ -121,6 +113,10 @@ impl Shell {
         let wanted = self
             .helper_chat_on_screen()
             .map_or(SideBox::SideChat, |helper| SideBox::Helper(helper.id));
+        self.select_side_box(wanted, window, cx);
+    }
+
+    fn select_side_box(&mut self, wanted: SideBox, window: &mut Window, cx: &mut Context<Self>) {
         if wanted != self.panes.side_box {
             self.panes.side_box = wanted;
             self.fill_side_box(window, cx);
@@ -188,6 +184,11 @@ impl Shell {
 
     pub(super) fn open_side_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_tab(PanelTab::SideChat);
+        self.type_aside(window, cx);
+    }
+
+    pub(super) fn type_aside(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_side_box(SideBox::SideChat, window, cx);
         self.show_newest_aside();
         self.side_reply
             .update(cx, |reply, cx| crate::text_box::type_in(reply, window, cx));
@@ -373,6 +374,19 @@ impl Shell {
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
+        if self.chat_in_panel().map(|thread| thread.id) != chat.map(|thread| thread.id) {
+            let target = chat
+                .filter(|thread| thread.kind.is_helper())
+                .map_or(SideBox::SideChat, |thread| SideBox::Helper(thread.id));
+            return ui::text_button("reply-here", "Reply here")
+                .debug_selector(|| "reply-here".to_owned())
+                .on_click(cx.listener(move |shell, _, window, cx| {
+                    shell.select_side_box(target, window, cx);
+                    shell.side_reply.focus_handle(cx).focus(window, cx);
+                    cx.notify();
+                }))
+                .into_any_element();
+        }
         let above = chat.map_or_else(AboveReply::default, |chat| {
             self.above_reply(
                 chat,
@@ -487,10 +501,9 @@ mod tests {
         answers::sample_item,
         engine::fake::FakeEngine,
         live::Part,
-        menu::MenuState,
         plan::{PlanStage, Proposal},
         shell::long_thread::{open_threads, settle},
-        side_panel::{self, Views},
+        side_panel::{self, TabSlot},
         threads::Entry,
         title_bar::Waiting,
     };
@@ -594,6 +607,14 @@ mod tests {
                 plan: Box::new(Proposal::read("# Keep widths\n\n1. Do it".into())),
                 stage: PlanStage::Proposed,
             });
+            for tab in [
+                PanelTab::Plan,
+                PanelTab::Changes,
+                PanelTab::Files,
+                PanelTab::SideChat,
+            ] {
+                shell.show_tab(tab);
+            }
             shell.panes.column_width = side_panel::NARROWEST;
             cx.notify();
         });
@@ -608,18 +629,31 @@ mod tests {
             click(tab, cx);
             let panel = cx.debug_bounds("side-panel").expect("the panel is open");
             assert!(panel.size.width <= gpui::px(side_panel::NARROWEST));
-            let close = cx.debug_bounds("close-panel").expect("the close button");
-            assert!(close.right() <= panel.right(), "{close:?} leaves {panel:?}");
+            assert!(cx.debug_bounds("close-panel").is_none());
+            let [plus, resize] =
+                ["panel-launcher", "resize-panel"].map(|name| cx.debug_bounds(name).expect(name));
+            assert!(plus.right() <= resize.left());
+            assert!(
+                resize.right() <= panel.right(),
+                "{resize:?} leaves {panel:?}"
+            );
             for name in tabs {
                 let tab = cx.debug_bounds(name).expect(name);
-                assert!(tab.left() >= panel.left() && tab.right() <= close.left());
+                assert!(tab.left() >= panel.left() && tab.right() <= plus.left());
             }
         }
-        click("panel-tools", cx);
-        click("split-panel", cx);
+        assert!(
+            cx.debug_bounds("split-panel").is_none(),
+            "there is no room for two"
+        );
+        click("panel-launcher", cx);
+        click("beside-panel-files", cx);
         shell.read_with(cx, |shell, _| {
-            assert_eq!(shell.panes.panel.views, Views::Two);
-            assert_eq!(shell.panes.panel.tools, MenuState::Closed);
+            assert_eq!(
+                shell.panes.panel.current(),
+                Some(&TabSlot::Pair(PanelTab::SideChat, PanelTab::Files))
+            );
+            assert_eq!(shell.panes.panel.launcher, side_panel::Launcher::Closed);
         });
     }
 
@@ -742,6 +776,8 @@ mod tests {
             shell.navigate_to(Place::Thread(PARENT), window, cx);
         });
         settle(cx);
+        assert!(cx.debug_bounds("panel-side-chat").is_none());
+        click("open-panel-side-chat", cx);
         assert!(cx.debug_bounds("panel-side-chat").is_some());
         assert_eq!(input.read_with(cx, |input, _| input.value()), "half a");
     }

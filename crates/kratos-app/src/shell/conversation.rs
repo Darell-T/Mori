@@ -18,7 +18,7 @@ use crate::{
     live_line::WorkingIcon,
     mention,
     picker::Choice,
-    side_panel::{PanelTab, PanelView},
+    side_panel::PanelTab,
     theme,
     thread_view::title_from,
     threads::{Entry, Place, QueuedMessage, Thread, ThreadId, WorkspaceTarget},
@@ -262,7 +262,7 @@ impl Shell {
         match (action, turn) {
             (Act::OpenPlan, _) => self.show_tab(PanelTab::Plan),
             (Act::Review(act), _) => self.act_on_review(id, entry_index, act, cx),
-            (Act::OpenHelper(helper), _) => self.show_helpers(PanelView::Helper(helper), cx),
+            (Act::OpenHelper(helper), _) => self.show_helpers(PanelTab::Helper(helper), cx),
             (Act::Toggle(step), Some(Entry::Agent(turn))) => turn.toggle(step),
             (Act::Fold, Some(Entry::Agent(turn))) => turn.fold_or_unfold(),
             (Act::Answer(answer), Some(Entry::Agent(turn))) => {

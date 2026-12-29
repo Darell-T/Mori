@@ -351,6 +351,10 @@ impl Helpers {
         }
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.list.is_empty()
+    }
+
     pub(crate) fn any_at_work(&self) -> bool {
         self.list.iter().any(Helper::is_working)
     }

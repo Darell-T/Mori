@@ -9,7 +9,7 @@ use crate::{
     pull_page::PullPage,
     pulls::PullRequest,
     saved::{Look, WaitingMessage},
-    side_panel::PanelView,
+    side_panel::PanelTab,
     sidebar::{
         self, Need, OnSidebarAction, RowActivity, RowMode, RowSelection, SidebarAction,
         SidebarProps, ThreadAction, ThreadRow, Work,
@@ -61,7 +61,7 @@ impl Shell {
         if let Some(parent) = self.threads.parent_of(id).map(|parent| parent.id) {
             self.navigate_to(Place::Thread(parent), window, cx);
             match self.helper_id_of(id) {
-                Some(helper) => self.show_helpers(PanelView::Helper(helper), cx),
+                Some(helper) => self.show_helpers(PanelTab::Helper(helper), cx),
                 None => self.open_side_chat(window, cx),
             }
         } else {
@@ -362,7 +362,7 @@ impl Shell {
             waiting,
             panel: Toggle {
                 active: self.panes.dock.is_panel_open(),
-                action: Self::action(cx, |shell, _, _| shell.toggle_panel()),
+                action: Self::action(cx, Self::press_panel_toggle),
             },
             session_card: self.current().map(|_| Toggle {
                 active: self.is_session_card_open(window),

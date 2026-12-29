@@ -12,7 +12,6 @@ use super::{Overlay, Shell};
 use crate::{
     agent::{Act, Turn},
     file_link::FileLink,
-    files_tab::FileView,
     live::{End, Part},
     provider::Model,
     saved::Saved,
@@ -627,7 +626,10 @@ fn a_file_link_opens_the_side_panel_at_its_line(cx: &mut TestAppContext) {
         let id = shell.current().expect("the current thread").id;
         shell.act_in_thread(id, (0, Act::OpenLink(link)), window, cx);
         assert!(shell.panes.dock.is_panel_open());
-        assert_eq!(shell.panes.file.as_ref().map(FileView::line), Some(30));
+        assert_eq!(
+            shell.panes.files.get("notes.md").map(|doc| doc.view.line()),
+            Some(30)
+        );
     });
 }
 
@@ -719,7 +721,9 @@ fn links_answer_a_press_and_release_within_one_frame(cx: &mut TestAppContext) {
 
     say(&shell, reply("[the notes](notes.md:30)"), cx);
     click_within_one_frame("links", cx);
-    let line = shell.read_with(cx, |shell, _| shell.panes.file.as_ref().map(FileView::line));
+    let line = shell.read_with(cx, |shell, _| {
+        shell.panes.files.get("notes.md").map(|doc| doc.view.line())
+    });
     assert_eq!(line, Some(30));
 
     let plan = Part::Plan {

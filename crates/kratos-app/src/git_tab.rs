@@ -338,6 +338,11 @@ impl GitTab {
         }
     }
 
+    pub(crate) fn uncommitted(&self) -> &[ChangedFile] {
+        self.snapshot()
+            .map_or(&[], |snapshot| &snapshot.status.files)
+    }
+
     fn snapshot(&self) -> Option<&Snapshot> {
         match &self.project.read {
             Reading::Read(looked) => Some(&looked.snapshot),

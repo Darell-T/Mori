@@ -73,7 +73,7 @@ impl Palette {
     }
 }
 
-fn score(label: &str, query: &str) -> Option<i32> {
+pub(crate) fn score(label: &str, query: &str) -> Option<i32> {
     let label = label.to_lowercase();
     let query = query.trim().to_lowercase();
     if query.is_empty() {

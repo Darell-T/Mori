@@ -73,6 +73,7 @@ impl Shell {
                             folders,
                         };
                         shell.refill_mentions();
+                        shell.refill_search(cx);
                         cx.notify();
                     }
                 })
@@ -140,11 +141,20 @@ impl Shell {
             cx.notify();
             return;
         }
-        if self.handle_plan_shortcut(keystroke, window, cx) || keystroke.modifiers.modified() {
+        if self.handle_plan_shortcut(keystroke, window, cx) {
             return;
         }
-        let key = keystroke.key.as_str();
-        let handled = match self.overlay {
+        if self.handle_launcher_key(keystroke, window, cx)
+            || (!keystroke.modifiers.modified()
+                && self.handle_plain_key(keystroke.key.as_str(), window, cx))
+        {
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+
+    fn handle_plain_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        match self.overlay {
             Overlay::Palette(_) => self.handle_palette_key(key, window, cx),
             Overlay::Pictures(_) => self.handle_viewer_key(key, window, cx),
             Overlay::None => {
@@ -155,10 +165,6 @@ impl Shell {
             Overlay::Renaming(..) | Overlay::ThreadMenu(_) => {
                 self.handle_closing_key(key, window, cx)
             }
-        };
-        if handled {
-            cx.stop_propagation();
-            cx.notify();
         }
     }
 

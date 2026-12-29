@@ -34,6 +34,7 @@ mod helper_picking;
 mod helping;
 mod hovering;
 mod keeping_focus;
+mod launcher;
 mod live_link;
 #[cfg(test)]
 mod long_thread;
@@ -131,7 +132,7 @@ use crate::{
     picker::{ChipPlace, ModelPicker, PickerEvent},
     pulls_page::PullsPage,
     review_menu::ReviewMenu,
-    saved::{Look, Saved, WindowPlace},
+    saved::{Look, PanelActions, Saved, WindowPlace},
     settings_page::{Settings, SettingsState, settings_page},
     side_panel::PanelTab,
     tabs::Tabs,
@@ -215,6 +216,7 @@ pub(crate) struct Shell {
     notices: noticing::Notices,
     closed_alerts: ClosedAlerts,
     missing_tests_said: BTreeMap<String, TurnId>,
+    panel_actions: PanelActions,
     tree: FileTree,
     pulls: PullRequests,
     panes: PaneState,
@@ -233,7 +235,7 @@ pub(crate) struct Shell {
     side_test_row: Entity<TestRow>,
     review_menu: Entity<ReviewMenu>,
     helper_tiles: Entity<HelperTiles>,
-    helper_panel: Entity<HelperPanel>,
+    helper_panels: [Entity<HelperPanel>; 2],
     environment: Entity<Environment>,
     copied: CopyFeedback,
     project_files: ProjectFiles,
@@ -360,11 +362,12 @@ impl Shell {
             shell.hear_helpers(act, cx)
         })
         .detach();
-        let helper_panel = cx.new(|_| HelperPanel::new());
-        cx.subscribe(&helper_panel, |shell, _, act, cx| {
-            shell.hear_helpers(act, cx)
-        })
-        .detach();
+        let helper_panels = [(); 2].map(|()| {
+            let panel = cx.new(|_| HelperPanel::new());
+            cx.subscribe(&panel, |shell, _, act, cx| shell.hear_helpers(act, cx))
+                .detach();
+            panel
+        });
         cx.subscribe(&context_meter, |shell, meter, ask: &ContextAsk, cx| {
             shell.hear_context_meter(&meter, ask, cx);
         })
@@ -412,7 +415,7 @@ impl Shell {
             side_test_row,
             review_menu: reviewing::review_menu(cx),
             helper_tiles,
-            helper_panel,
+            helper_panels,
             environment,
             copied: CopyFeedback::None,
             project_files: ProjectFiles::Unloaded,
@@ -426,6 +429,7 @@ impl Shell {
             typing_before: keeping_focus::TypingBefore::default(),
             window_place: WindowPlace::of(window.window_bounds()),
             looks: saved.looks,
+            panel_actions: saved.panel_actions,
             persistence: settings_path.map(Persistence::new),
             _intercept: intercept,
             _appearance_watch: appearance_watch,
@@ -837,10 +841,14 @@ impl Shell {
         if event.keystroke.key != "escape" || !self.panes.dock.is_panel_open() {
             return;
         }
+        if self.step_back_in_launcher(window, cx) {
+            cx.notify();
+            return;
+        }
         if self.panes.dock.is_full_panel() {
             self.panes.dock.unfull_panel();
         } else {
-            self.panes.dock.close_panel();
+            self.shut_panel();
         }
         self.back_to_typing(window, cx);
         cx.notify();
@@ -888,9 +896,10 @@ impl Shell {
         match pane {
             PaneCommand::Sidebar => self.toggle_sidebar(cx),
             PaneCommand::Terminal => self.toggle_terminal(window, cx),
-            PaneCommand::Details => self.toggle_panel(),
+            PaneCommand::Details => self.press_panel_toggle(window, cx),
+            PaneCommand::Launcher => self.toggle_launcher(window, cx),
             PaneCommand::Code => self.show_tab(PanelTab::Files),
-            PaneCommand::Changes => self.show_tab(PanelTab::Changes),
+            PaneCommand::Changes => self.show_changes(cx),
         }
     }
 }
@@ -923,6 +932,10 @@ fn bind_commands(
         AppCommand::Pane(PaneCommand::Terminal)
     );
     on_cmd!(keys::ToggleDetails, AppCommand::Pane(PaneCommand::Details));
+    on_cmd!(
+        keys::TogglePanelLauncher,
+        AppCommand::Pane(PaneCommand::Launcher)
+    );
     on_cmd!(keys::ViewChanges, AppCommand::Pane(PaneCommand::Changes));
     on_cmd!(keys::BiggerText, AppCommand::TextSize(SizeStep::Bigger));
     on_cmd!(keys::SmallerText, AppCommand::TextSize(SizeStep::Smaller));
@@ -981,10 +994,17 @@ mod tests {
         cx.update(gpui_base::init);
         let dir = tempfile::tempdir().unwrap();
         let settings_path = dir.path().join("app-settings.json");
-        let initial = Saved {
+        let mut initial = Saved {
             wallpaper: Some(PathBuf::from("pictures/old.jpg")),
             ..Saved::default()
         };
+        initial.panel_actions.add(
+            dir.path(),
+            crate::saved::PanelAction {
+                name: "Check".into(),
+                command: "cargo check".into(),
+            },
+        );
         crate::saved::store(&settings_path, &initial).unwrap();
         let (shell, cx) = open_shell(cx, |window, cx| {
             Shell::new(
@@ -1003,6 +1023,7 @@ mod tests {
             shell.handle_settings_change(Change::Wallpaper(WallpaperChange::Remove), window, cx);
         });
         let loaded = crate::saved::load(&settings_path);
+        assert_eq!(loaded.panel_actions, initial.panel_actions);
         assert_eq!(
             loaded.wallpaper, None,
             "wallpaper change must persist immediately even if the window closes right away"

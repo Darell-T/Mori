@@ -296,3 +296,39 @@ fn a_set_up_command_waits_for_enter_in_every_shell(cx: &mut TestAppContext) {
         }
     }
 }
+
+#[gpui::test]
+fn an_action_runs_in_its_own_tab_and_uses_it_again(cx: &mut TestAppContext) {
+    let (panel, cx) = open(cx);
+    panel.update_in(cx, |panel, window, cx| {
+        let name = shell().name;
+        let index = panel.shell_names().iter().position(|shown| *shown == name);
+        panel.set_default(index.expect("the shell is offered"));
+        panel.run_action("echo from-action", window, cx);
+        assert_eq!(panel.tabs.len(), 2, "your own tab is left alone");
+    });
+    wait_to_run(&panel, cx, "from-action");
+    panel.update_in(cx, |panel, window, cx| {
+        panel.run_action("echo once-more", window, cx);
+        assert_eq!(panel.tabs.len(), 2, "a tab at rest is used again");
+    });
+    wait_to_run(&panel, cx, "once-more");
+}
+
+fn wait_to_run(panel: &Entity<TerminalPanel>, cx: &mut VisualTestContext, said: &str) {
+    let started = Instant::now();
+    loop {
+        cx.executor().advance_clock(Duration::from_millis(400));
+        cx.run_until_parked();
+        let shown = screen(panel, cx);
+        let is_at_rest = panel.read_with(cx, |panel, _| panel.tab_at_rest().is_some());
+        if shown.matches(said).count() >= 2 && is_at_rest {
+            return;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "waited for {said}; the terminal shows:\n{shown}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+}

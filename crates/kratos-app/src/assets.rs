@@ -278,6 +278,22 @@ impl Icon {
         bytes: include_bytes!("../assets/icons/providers/openai.svg"),
     };
 
+    pub(crate) const DIFF: Self = Self {
+        path: "icons/diff.svg",
+        bytes: include_bytes!("../assets/icons/diff.svg"),
+    };
+    pub(crate) const SPLIT: Self = Self {
+        path: "icons/split.svg",
+        bytes: include_bytes!("../assets/icons/split.svg"),
+    };
+    pub(crate) const EYE: Self = Self {
+        path: "icons/eye.svg",
+        bytes: include_bytes!("../assets/icons/eye.svg"),
+    };
+    pub(crate) const PLAY: Self = Self {
+        path: "icons/play.svg",
+        bytes: include_bytes!("../assets/icons/play.svg"),
+    };
     pub(crate) const ALERT: Self = Self {
         path: "icons/alert.svg",
         bytes: include_bytes!("../assets/icons/alert.svg"),
@@ -287,7 +303,11 @@ impl Icon {
         bytes: include_bytes!("../assets/icons/question.svg"),
     };
 
-    const ALL: [Self; 62] = [
+    const ALL: [Self; 66] = [
+        Self::DIFF,
+        Self::SPLIT,
+        Self::EYE,
+        Self::PLAY,
         Self::ALERT,
         Self::QUESTION,
         Self::ARROW_UP,
