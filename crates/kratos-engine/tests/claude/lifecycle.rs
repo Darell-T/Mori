@@ -4,7 +4,7 @@ use kratos_engine::providers::ProviderError;
 use kratos_protocol::{MessageStatus, RequiredText, ThreadEventBody, ThreadSettings};
 use serde_json::json;
 
-use crate::harness::{A, B, Harness, Launch, Options, WAIT, message_id};
+use crate::harness::{A, B, Harness, Launch, Options, WAIT, message_id, turn_result};
 use crate::requests::{approval, response, send as ask_tool};
 
 async fn finished_turn(harness: &mut Harness) -> Launch {
@@ -79,7 +79,9 @@ async fn a_failed_write_while_a_background_turn_ends_parks_the_provider_instead_
         )
         .unwrap();
 
-    harness.finish(&launch, &[], json!({})).await;
+    harness
+        .emit_until_claude_is_closed(&launch, turn_result(&[], json!({})))
+        .await;
     let refused = steer_once_the_turn_is_gone(&harness).await;
 
     assert!(
