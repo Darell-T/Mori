@@ -14,6 +14,7 @@ use super::profiles::Profile;
 use super::recovery::{EndingTurn, RecordedTurnEnd, SettlingTurn};
 use super::started_commands::StartedCommands;
 use crate::providers::changes::ChangesRecorder;
+use crate::providers::running_hooks::RunningHooks;
 use crate::providers::stops::{StopRequest, answer_stops};
 
 pub(super) struct ThreadState {
@@ -89,7 +90,7 @@ impl ThreadState {
 
     pub(super) fn where_request_waits(&mut self, turn_id: &TurnId) -> &mut WaitingRequests {
         let turn_work = match &mut self.link {
-            ThreadLink::Attached(attached) => attached.turn.work_for_request_mut(turn_id),
+            ThreadLink::Attached(attached) => attached.turn.work_for_mut(turn_id),
             ThreadLink::Detached | ThreadLink::Attaching { .. } => None,
         };
         match turn_work {
@@ -288,6 +289,7 @@ pub(super) struct TurnWork {
     pub output: CommandOutput,
     pub commands: StartedCommands,
     pub requests: WaitingRequests,
+    pub hooks: RunningHooks,
 }
 
 impl TurnWork {
@@ -342,14 +344,14 @@ impl TurnState {
         }
     }
 
-    fn work(&self) -> Option<&TurnWork> {
+    pub(super) fn work(&self) -> Option<&TurnWork> {
         match self {
             TurnState::Starting { work, .. } | TurnState::Running { work, .. } => Some(work),
             TurnState::Idle | TurnState::EndNotRecorded(_) => None,
         }
     }
 
-    fn work_for_request_mut(&mut self, turn_id: &TurnId) -> Option<&mut TurnWork> {
+    pub(super) fn work_for_mut(&mut self, turn_id: &TurnId) -> Option<&mut TurnWork> {
         match self {
             TurnState::Starting { work, .. } => Some(work),
             TurnState::Running {

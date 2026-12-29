@@ -492,7 +492,15 @@ impl Claude {
     }
 
     pub async fn close(&self) {
-        self.shared.shutdown(self.shared.close_timeout);
+        self.shut_down_within(self.shared.close_timeout).await;
+    }
+
+    pub async fn terminate(&self) {
+        self.shut_down_within(Duration::ZERO).await;
+    }
+
+    async fn shut_down_within(&self, timeout: Duration) {
+        self.shared.shutdown(timeout);
         let _ = self.shared.transport.wait_exit().await;
     }
 }

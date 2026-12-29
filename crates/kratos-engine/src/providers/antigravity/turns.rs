@@ -20,7 +20,7 @@ use crate::providers::queue::{
     next_ready_message,
 };
 use crate::providers::recovery::{TurnPause, write_completed_turn};
-use crate::providers::stops::{StopId, answer_stops, draft_queued};
+use crate::providers::stops::{StopId, answer_stops, draft_queued, draft_queued_behind_a_stop};
 use crate::providers::{publish_context, sender_label, worktree_gone};
 
 const NOT_CONFIRMED: &str = "The turn ended before Antigravity confirmed this message";
@@ -108,7 +108,7 @@ impl Actor {
             }
             Session::Open(_) => self.change_config(thread_id, wanted),
             Session::Closed => self.open_session(thread_id, wanted),
-            Session::Opening { .. } => {}
+            Session::Opening { .. } | Session::Ending(_) => {}
         }
     }
 
@@ -185,11 +185,13 @@ impl Actor {
             return;
         };
         let turn_id = turn.id.clone();
+        turn.quiet.heard(&update, &self.hub, thread_id, &turn_id);
         match update {
             SessionUpdate::AgentMessageChunk {
                 content: Content::Text { text },
             } => {
                 let item_id = turn.add_to_reply(&text);
+                turn.wait_for_quiet();
                 let delta = text;
                 self.hub.publish(
                     thread_id,
@@ -355,6 +357,7 @@ impl Actor {
         turn_id: TurnId,
         message_id: MessageId,
     ) {
+        self.end_quiet(thread_id);
         let said_before: Vec<Step> = self
             .threads
             .get_mut(thread_id)
@@ -390,13 +393,9 @@ impl Actor {
         let _ = self
             .close_requests(thread_id, &format!("{NAME}'s turn ended"))
             .await;
+        self.end_quiet(thread_id);
         let thread = self.threads.get_mut(thread_id)?;
-        let Session::Open(open) = &mut thread.session else {
-            return None;
-        };
-        let Work::Running(mut turn) = std::mem::replace(&mut open.work, Work::idle()) else {
-            return None;
-        };
+        let mut turn = thread.session.end_work()?;
         let outcome = if turn.stop.is_requested() {
             TurnOutcome::Interrupted
         } else {
@@ -404,7 +403,7 @@ impl Actor {
         };
         let waiters = turn.stop.take_waiters();
         let unconfirmed = turn.unconfirmed_steer.take();
-        let finished = finish(*turn, outcome);
+        let finished = finish(turn, outcome);
         thread.size_before_compacting = finished.size_after(thread.size_before_compacting);
         let turn_id = finished.id.clone();
         let recorded = self
@@ -429,12 +428,16 @@ impl Actor {
             let _ = reply.send(Ok(()));
             return;
         }
-        if let Err(error) = draft_queued(self, thread_id).await {
-            let _ = reply.send(Err(error));
+        if self.threads[thread_id].turn().is_some() {
+            self.interrupt(thread_id, Some(reply)).await;
+            draft_queued_behind_a_stop(self, thread_id).await;
             return;
         }
-        self.abandon_opening(thread_id);
-        self.interrupt(thread_id, Some(reply)).await;
+        let drafted = draft_queued(self, thread_id).await;
+        if drafted.is_ok() {
+            self.abandon_opening(thread_id);
+        }
+        let _ = reply.send(drafted);
     }
 
     fn abandon_opening(&mut self, thread_id: &ThreadId) {
@@ -457,37 +460,32 @@ impl Actor {
         let Some(stop_id) = turn.stop.request(reply) else {
             return;
         };
-        let _ = self.close_requests(thread_id, "The turn was stopped").await;
+        let timeout = turn.quiet.stop_timeout(self.settings.stop_timeout);
         if let Some(Session::Open(open)) = self.threads.get(thread_id).map(|thread| &thread.session)
         {
             open.agent.cancel(&open.session_id);
         }
-        self.expire_stop(thread_id.clone(), stop_id, self.settings.stop_timeout);
+        self.expire_stop(thread_id.clone(), stop_id, timeout);
+        let _ = self.close_requests(thread_id, "The turn was stopped").await;
     }
 
-    fn expire_stop(&self, thread_id: ThreadId, stop_id: StopId, after: Duration) {
+    pub(super) fn expire_stop(&self, thread_id: ThreadId, stop_id: StopId, after: Duration) {
         self.spawn(async move {
             tokio::time::sleep(after).await;
             Done::StopExpired { thread_id, stop_id }
         });
     }
 
-    pub(super) async fn on_stop_expired(&mut self, thread_id: &ThreadId, stop_id: StopId) {
-        let still_stopping = self
-            .threads
-            .get(thread_id)
-            .and_then(super::threads::ThreadState::turn)
-            .is_some_and(|turn| turn.stop.is_current(stop_id));
-        if !still_stopping {
+    pub(super) fn on_stop_expired(&mut self, thread_id: &ThreadId, stop_id: StopId) {
+        let Some(thread) = self.threads.get_mut(thread_id) else {
             return;
+        };
+        let still_stopping = thread
+            .turn()
+            .is_some_and(|turn| turn.stop.is_current(stop_id));
+        if still_stopping && let Some(agent) = thread.session.begin_ending() {
+            self.closing.spawn(async move { agent.terminate().await });
         }
-        self.end_turn(thread_id, TurnOutcome::Interrupted).await;
-        if let Some(thread) = self.threads.get_mut(thread_id)
-            && let Session::Open(open) = std::mem::replace(&mut thread.session, Session::Closed)
-        {
-            self.closing.spawn(async move { open.agent.close().await });
-        }
-        self.dispatch(thread_id).await;
     }
 }
 

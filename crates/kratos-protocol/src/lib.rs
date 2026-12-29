@@ -81,7 +81,9 @@ pub use reviews::{
     SetProjectReviewFile,
 };
 pub use skills::{Skill, SlashCommand, ThreadSkills};
-pub use socket::{ClientMessage, LiveUpdate, ReplySoFar, ServerMessage};
+pub use socket::{
+    ActiveHook, ClientMessage, HookId, HookState, LiveUpdate, ReplySoFar, ServerMessage,
+};
 pub use test_runs::{
     ProjectTests, RunTests, RunTestsWhen, RunningTests, SetProjectTests, TestCommand, TestProof,
     TestReport, TestRun, TestRunEnd, TestRunId, TestRunner, UnclearResult, VanishedTests,

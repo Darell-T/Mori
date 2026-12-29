@@ -16,9 +16,9 @@ use kratos_engine::providers::ProviderError;
 use kratos_engine::providers::antigravity::{self, AntigravityProvider, AntigravitySettings};
 use kratos_engine::usage::UsageTracker;
 use kratos_protocol::{
-    AgentItem, Approval, ApprovalDecision, ApprovalRequest, CompactStart, CompactedSize, Message,
-    MessageOrigin, MessageStatus, PauseReason, Permission, Provider, Seq, SetToolRule,
-    ThreadEventBody, ThreadSettings, ToolRule, TurnOutcome,
+    AgentItem, Approval, ApprovalDecision, ApprovalRequest, CompactStart, CompactedSize,
+    LiveUpdate, Message, MessageOrigin, MessageStatus, PauseReason, Permission, Provider, Seq,
+    SetToolRule, ThreadEventBody, ThreadSettings, ToolRule, TurnOutcome,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -43,10 +43,14 @@ async fn open(settings: ThreadSettings) -> Chat {
 }
 
 async fn start(env: TestEnv) -> Chat {
-    start_opening_slowly(env, Duration::ZERO).await
+    start_with(env, Duration::ZERO, Duration::from_millis(500)).await
 }
 
 async fn start_opening_slowly(env: TestEnv, delay: Duration) -> Chat {
+    start_with(env, delay, Duration::from_millis(500)).await
+}
+
+async fn start_with(env: TestEnv, delay: Duration, stop_timeout: Duration) -> Chat {
     let settings = AntigravitySettings {
         program: fake_agents::executable("fake-acp"),
         args: Vec::new(),
@@ -60,7 +64,7 @@ async fn start_opening_slowly(env: TestEnv, delay: Duration) -> Chat {
             ),
         ],
         request_timeout: Duration::from_secs(10),
-        stop_timeout: Duration::from_millis(500),
+        stop_timeout,
         idle_close: Duration::from_secs(1800),
         mcp: None,
     };
@@ -399,6 +403,74 @@ async fn an_agent_that_ignores_stop_is_closed_and_the_next_message_still_runs() 
     assert_eq!(chat.turn_end().await.0, TurnOutcome::Interrupted);
 
     chat.send("m2", "1").await;
+    assert_eq!(chat.turn_end().await.0, TurnOutcome::Completed);
+}
+
+fn shown(chat: &Chat) -> Vec<String> {
+    match chat.env.hub.watch_live(&chat.env.thread_id).0 {
+        Some(LiveUpdate::Snapshot { hooks, .. }) => {
+            hooks.into_iter().map(|hook| hook.label).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+async fn shows(chat: &Chat, expected: &[&str]) {
+    poll_until(async || {
+        let shown = shown(chat);
+        (shown == expected)
+            .then_some(())
+            .ok_or_else(|| format!("the chat shows {shown:?}, not {expected:?}"))
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_quiet_turn_says_it_is_finishing_up_until_agy_speaks_again() {
+    let mut chat = open(ThreadSettings::default()).await;
+    chat.send("m1", "wait").await;
+    chat.turn_started().await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        shown(&chat),
+        Vec::<String>::new(),
+        "a short pause is normal"
+    );
+    shows(&chat, &["Finishing up…"]).await;
+
+    chat.send("m2", "ask").await;
+    chat.steer("m2").await.unwrap();
+    chat.next_approval().await;
+    shows(&chat, &[]).await;
+}
+
+#[tokio::test]
+async fn stop_ends_a_quiet_turn_in_about_two_seconds_and_never_before_agy_is_gone() {
+    let root = tempfile::tempdir().unwrap();
+    let env = TestEnv::open(root, None, "antigravity", ThreadSettings::default());
+    let mut chat = start_with(env, Duration::ZERO, Duration::from_secs(60)).await;
+    chat.send("m1", "linger").await;
+    chat.turn_started().await;
+    shows(&chat, &["Finishing up…"]).await;
+
+    let asked = std::time::Instant::now();
+    let stop = tokio::spawn({
+        let (provider, thread_id) = (chat.provider.clone(), chat.env.thread_id.clone());
+        async move { provider.stop(thread_id).await }
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    chat.send("m2", "1").await;
+    stop.await.unwrap().unwrap();
+    let took = asked.elapsed();
+
+    let agy: u32 = chat.next_reply().await.parse().unwrap();
+    assert!(!fake_agents::process_is_running(agy));
+    assert_eq!(chat.turn_end().await.0, TurnOutcome::Interrupted);
+    assert!(
+        (Duration::from_millis(1_500)..Duration::from_secs(5)).contains(&took),
+        "Stop took {took:?}"
+    );
+    assert_eq!(chat.next_reply().await, "word ");
     assert_eq!(chat.turn_end().await.0, TurnOutcome::Completed);
 }
 

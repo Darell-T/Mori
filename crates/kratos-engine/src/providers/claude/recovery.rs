@@ -133,6 +133,7 @@ impl Actor {
 
     pub(super) async fn on_exit(&mut self, thread_id: &ThreadId, exit: Exit) {
         let _ = self.close_requests(thread_id, None, "Claude exited").await;
+        self.clear_hooks(thread_id);
         let Some(thread) = self.threads.get_mut(thread_id) else {
             return;
         };
@@ -146,6 +147,7 @@ impl Actor {
             helpers,
             ..
         } = *open;
+        let ended_by_a_stop = work.is_stopping();
         let EndedWork {
             in_flight,
             turn,
@@ -153,7 +155,7 @@ impl Actor {
         } = work.end();
         answer_stops(stop_waiters);
         let reason = close_reason.unwrap_or_else(|| exit.to_string());
-        if progress != ProcessProgress::FinishedTurn {
+        if progress != ProcessProgress::FinishedTurn && !ended_by_a_stop {
             thread
                 .restarts
                 .failed(Instant::now(), self.settings.restart_wait, reason.clone());

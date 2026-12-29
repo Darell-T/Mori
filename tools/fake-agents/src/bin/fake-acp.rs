@@ -144,7 +144,7 @@ fn prompt(text: &str, running_prompt: &mut Value) {
             step(&json!({ "sessionUpdate": "usage_update", "used": 1900, "size": 1_000_000 }));
             end_turn(running_prompt, "end_turn");
         }
-        "ignore stop" => std::thread::sleep(std::time::Duration::from_secs(30)),
+        "linger" | "ignore stop" => hang(text),
         "work" => {
             say("Editing now.");
             step(&json!({
@@ -172,6 +172,13 @@ fn prompt(text: &str, running_prompt: &mut Value) {
             end_turn(running_prompt, "end_turn");
         }
     }
+}
+
+fn hang(text: &str) {
+    if text == "linger" {
+        say(&std::process::id().to_string());
+    }
+    std::thread::sleep(std::time::Duration::from_secs(30));
 }
 
 fn scripted_advice(prompt: &str) -> String {

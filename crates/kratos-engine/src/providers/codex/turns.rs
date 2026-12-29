@@ -19,7 +19,9 @@ use crate::providers::queue::{
     report_format_pause_message,
 };
 use crate::providers::recovery::{TurnPause, settle_closed};
-use crate::providers::stops::{StopId, answer_stops, draft_queued, fail_stops};
+use crate::providers::stops::{
+    HOOK_STOP_GRACE, StopId, answer_stops, draft_queued, draft_queued_behind_a_stop, fail_stops,
+};
 use crate::providers::worktree_gone;
 
 const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -466,6 +468,7 @@ impl Actor {
             self.finish_turn(thread_id, finished).await;
             return;
         }
+        self.show_hooks_from_before_the_turn_was_known(thread_id);
         if needs_interrupt {
             self.interrupt(thread_id);
         }
@@ -483,6 +486,7 @@ impl Actor {
     }
 
     pub(super) async fn finish_turn(&mut self, thread_id: &ThreadId, turn: types::Turn) {
+        let hub = self.hub.clone();
         let Some(attached) = self
             .threads
             .get_mut(thread_id)
@@ -498,9 +502,10 @@ impl Actor {
             completed_before_answer.insert(turn.id.clone(), turn);
             return;
         }
-        let Some((turn_id, work)) = attached.turn.end_running(&turn.id) else {
+        let Some((turn_id, mut work)) = attached.turn.end_running(&turn.id) else {
             return;
         };
+        work.hooks.clear(&hub, thread_id, &turn_id);
         attached.context.turn_ended();
         let (outcome, after, at_limit) =
             classify_turn_end(&turn, work.is_stop_requested(), &turn_id);
@@ -588,33 +593,35 @@ impl Actor {
             let _ = reply.send(Err(error));
             return;
         }
-        if (self.is_opening(thread_id) || self.turn_work_mut(thread_id).is_some())
-            && let Err(error) = draft_queued(self, thread_id).await
-        {
-            let _ = reply.send(Err(error));
+        let Some(work) = self.turn_work_mut(thread_id) else {
+            let drafted = if self.is_opening(thread_id) {
+                draft_queued(self, thread_id).await
+            } else {
+                Ok(())
+            };
+            let _ = reply.send(drafted);
             return;
-        }
-        let turn = self
-            .threads
-            .get_mut(thread_id)
-            .and_then(ThreadState::attached_mut)
-            .map(|attached| &mut attached.turn);
-        let new_stop = match turn {
-            None | Some(TurnState::Idle | TurnState::EndNotRecorded(_)) => {
-                let _ = reply.send(Ok(()));
-                return;
-            }
-            Some(TurnState::Starting { work, .. }) => work.stop.request(Some(reply)),
-            Some(TurnState::Running { work, .. }) => {
-                let new_stop = work.stop.request(Some(reply));
-                if new_stop.is_some() {
-                    self.interrupt(thread_id);
-                }
-                new_stop
-            }
         };
-        if let Some(stop_id) = new_stop {
-            self.start_stop_deadline(thread_id, stop_id);
+        if let Some(stop_id) = work.stop.request(Some(reply)) {
+            self.begin_stop(thread_id, stop_id);
+        }
+        draft_queued_behind_a_stop(self, thread_id).await;
+    }
+
+    fn begin_stop(&mut self, thread_id: &ThreadId, stop_id: StopId) {
+        let is_held_by_a_hook = self
+            .turn_work_mut(thread_id)
+            .is_some_and(|work| !work.hooks.is_empty());
+        let mut timeout = self.settings.stop_timeout;
+        if is_held_by_a_hook {
+            timeout = timeout.min(HOOK_STOP_GRACE);
+        }
+        self.start_stop_deadline(thread_id, stop_id, timeout);
+        let is_running = self
+            .turn_of(thread_id)
+            .is_some_and(|turn| turn.running_id().is_some());
+        if is_running {
+            self.interrupt(thread_id);
         }
     }
 
@@ -633,8 +640,13 @@ impl Actor {
             })
     }
 
-    fn start_stop_deadline(&mut self, thread_id: &ThreadId, stop_id: StopId) {
-        let deadline = tokio::time::Instant::now() + self.settings.stop_timeout;
+    pub(super) fn start_stop_deadline(
+        &self,
+        thread_id: &ThreadId,
+        stop_id: StopId,
+        after: Duration,
+    ) {
+        let deadline = tokio::time::Instant::now() + after;
         let thread_id = thread_id.clone();
         self.spawn(&ServerKey::Thread(thread_id.clone()), async move {
             tokio::time::sleep_until(deadline).await;

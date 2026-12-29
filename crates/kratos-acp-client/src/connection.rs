@@ -421,7 +421,15 @@ impl Agent {
     }
 
     pub async fn close(&self) {
-        self.shared.transport.shutdown(self.shared.close_timeout);
+        self.close_within(self.shared.close_timeout).await;
+    }
+
+    pub async fn terminate(&self) {
+        self.close_within(Duration::ZERO).await;
+    }
+
+    async fn close_within(&self, timeout: Duration) {
+        self.shared.transport.shutdown(timeout);
         let _ = self.shared.transport.wait_exit().await;
     }
 }

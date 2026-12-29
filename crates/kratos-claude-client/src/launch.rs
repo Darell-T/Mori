@@ -60,6 +60,13 @@ pub enum BuiltInTools {
     Only(Vec<String>),
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HookEvents {
+    #[default]
+    LeftOut,
+    Included,
+}
+
 #[derive(Clone, Debug)]
 pub struct Launch {
     pub program: PathBuf,
@@ -71,6 +78,7 @@ pub struct Launch {
     pub session: SessionStart,
     pub mcp_config: McpConfig,
     pub built_in_tools: BuiltInTools,
+    pub hook_events: HookEvents,
     pub disallowed_tools: Vec<String>,
     pub added_instructions: Option<String>,
     pub env_set: Vec<(OsString, OsString)>,
@@ -92,6 +100,7 @@ impl Launch {
             setting_sources: Vec::new(),
             mcp_config: McpConfig::None,
             built_in_tools: BuiltInTools::All,
+            hook_events: HookEvents::LeftOut,
             disallowed_tools: Vec::new(),
             added_instructions: None,
             env_set: Vec::new(),
@@ -122,6 +131,9 @@ pub(crate) fn command_args(launch: &Launch) -> Vec<OsString> {
     .into_iter()
     .map(OsString::from)
     .collect();
+    if launch.hook_events == HookEvents::Included {
+        args.push("--include-hook-events".into());
+    }
     args.push(launch.session.flag().into());
     args.push(format!("--permission-mode={}", launch.permission_mode.as_str()).into());
     args.push(format!("--setting-sources={sources}").into());

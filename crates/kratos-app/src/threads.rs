@@ -643,6 +643,17 @@ impl Thread {
         is_done
     }
 
+    pub(crate) fn stop_answered(&mut self) {
+        let never_started = self
+            .entries
+            .iter_mut()
+            .filter_map(Entry::turn_mut)
+            .filter(|turn| turn.live.turn.is_none());
+        for turn in never_started {
+            turn.nothing_left_to_stop();
+        }
+    }
+
     pub(crate) fn could_not_stop(&mut self) {
         self.backend.start = Start::Over;
         self.entries
@@ -758,9 +769,21 @@ impl Thread {
             &followed,
             Followed::Event(event) if matches!(event.event, ThreadEventBody::QuestionAsked { .. })
         );
-        let changed = self.running_live().is_some_and(|live| live.apply(followed));
+        let changed = self.apply_to_its_turn(followed);
         if asks {
             self.keep_question_behind_draft();
+        }
+        changed
+    }
+
+    fn apply_to_its_turn(&mut self, followed: Followed) -> bool {
+        let owner = live::turn_of(&followed).and_then(|id| self.turn_with_id(id));
+        let Some((entry, turn)) = owner else {
+            return self.running_live().is_some_and(|live| live.apply(followed));
+        };
+        let changed = turn.live.apply(followed);
+        if changed {
+            self.nearby.changed_from(entry);
         }
         changed
     }
@@ -1273,7 +1296,7 @@ impl Thread {
             .iter_mut()
             .rev()
             .filter_map(Entry::turn_mut)
-            .map(|turn| &mut turn.live)
+            .map(|turn| &mut *turn.live)
             .find(|live| live.end.is_none())
     }
 
@@ -1492,7 +1515,7 @@ impl Thread {
             .filter_map(Entry::turn_mut)
             .find_map(|turn| {
                 turn.live.question_stage_mut(id)?;
-                Some(&mut turn.live)
+                Some(&mut *turn.live)
             })
     }
 
@@ -1695,8 +1718,12 @@ mod tests {
     }
 
     fn said(text: &str) -> Followed {
+        said_in("turn", text)
+    }
+
+    fn said_in(turn: &str, text: &str) -> Followed {
         event(ThreadEventBody::ItemCompleted {
-            turn_id: TurnId::new("turn".into()),
+            turn_id: TurnId::new(turn.into()),
             item: AgentItem::Message {
                 id: format!("i-{text}"),
                 text: text.into(),
@@ -1818,7 +1845,7 @@ mod tests {
                 origin: TurnOrigin::Messages,
             }),
             accepted("second", "turn-2"),
-            said("two"),
+            said_in("turn-2", "two"),
         ] {
             thread.follow(followed);
         }

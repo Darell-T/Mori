@@ -12,6 +12,7 @@ mod events;
 mod guards;
 mod harness;
 mod helpers;
+mod hooks;
 mod plans;
 mod queue;
 mod ready;
