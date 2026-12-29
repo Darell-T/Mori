@@ -67,6 +67,10 @@ impl Shell {
         });
     }
 
+    pub(super) fn has_hover_card_of(&self, id: ThreadId) -> bool {
+        self.hovering.open == Some(id)
+    }
+
     pub(super) fn close_hover_card(&mut self) {
         self.hovering = Hovering::default();
     }

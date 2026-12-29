@@ -458,7 +458,7 @@ impl Shell {
     }
 }
 
-fn row_activity(thread: &Thread, working: Rgba) -> RowActivity {
+pub(super) fn row_activity(thread: &Thread, working: Rgba) -> RowActivity {
     match thread.waiting_for() {
         Some(WaitingFor::Permission(_)) => RowActivity::NeedsYou(Need::Approval),
         Some(WaitingFor::Answer(_)) => RowActivity::NeedsYou(Need::Answer),

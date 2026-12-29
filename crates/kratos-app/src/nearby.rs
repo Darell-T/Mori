@@ -154,9 +154,9 @@ impl NearbyEntries {
         let nearby = self.clone();
         canvas(
             move |bounds, window, cx| {
-                let has_new_view = nearby.settle_view(bounds.size);
+                let has_new_view = nearby.settle_view(bounds.size, widest);
                 let is_measuring = !entries.is_empty();
-                let width = (bounds.size.width - px(BESIDE * 2.)).min(px(widest));
+                let width = text_width(bounds.size, widest);
                 let space = size(AvailableSpace::Definite(width), AvailableSpace::MinContent);
                 for (index, mut entry) in entries {
                     let height = entry.layout_as_root(space, window, cx).height;
@@ -226,10 +226,10 @@ impl NearbyEntries {
         motion::instant().saturating_duration_since(self.state.borrow().arrival.at) < ARRIVAL
     }
 
-    fn settle_view(&self, view: Size<Pixels>) -> bool {
+    fn settle_view(&self, view: Size<Pixels>, widest: f32) -> bool {
         let mut state = self.state.borrow_mut();
         let before = std::mem::replace(&mut state.view, view);
-        if before.width != view.width {
+        if text_width(before, widest) != text_width(view, widest) {
             for height in &mut state.heights {
                 *height = height.doubted();
             }
@@ -238,6 +238,8 @@ impl NearbyEntries {
     }
 
     fn measured(&self, entry: usize, height: f32) {
+        #[cfg(test)]
+        crate::perf::count(crate::perf::Counted::OffscreenMeasure);
         let mut state = self.state.borrow_mut();
         let Some(known) = state.heights.get_mut(entry) else {
             return;
@@ -248,6 +250,10 @@ impl NearbyEntries {
             self.glide.content_above_grew(grown);
         }
     }
+}
+
+fn text_width(view: Size<Pixels>, widest: f32) -> Pixels {
+    (view.width - px(BESIDE * 2.)).min(px(widest))
 }
 
 impl State {
@@ -315,5 +321,26 @@ impl State {
         let above = (0..self.drawn.start).rev().filter(is_guess);
         let below = (self.drawn.end..self.heights.len()).filter(is_guess);
         above.chain(below).take(MEASURED_PER_FRAME).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WIDEST: f32 = 720.;
+
+    #[test]
+    fn heights_are_kept_until_the_text_wraps_differently() {
+        let nearby = NearbyEntries::new(Glide::new());
+        let seen_at = |width: f32| {
+            nearby.settle_view(size(px(width), px(600.)), WIDEST);
+            nearby.state.borrow().heights.clone()
+        };
+        seen_at(1200.);
+        nearby.state.borrow_mut().heights = vec![Height::Measured(80.)];
+        assert_eq!(seen_at(900.), [Height::Measured(80.)]);
+        assert_eq!(seen_at(WIDEST + BESIDE * 2.), [Height::Measured(80.)]);
+        assert_eq!(seen_at(WIDEST), [Height::Guessed(80.)]);
     }
 }

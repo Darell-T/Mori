@@ -249,7 +249,8 @@ impl Element for TextBox {
             }
         });
         if self.places(cx) != placed.tags {
-            window.on_next_frame(|window, _| window.refresh());
+            let view = window.current_view();
+            window.on_next_frame(move |_, cx| cx.notify(view));
         }
         let caret = follow_caret(&self.state, placed.caret, window, cx);
         remember(LastLayout::Painted(caret), id, window);

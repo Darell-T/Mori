@@ -518,6 +518,8 @@ impl Wallpaper {
         {
             return cached.image.clone();
         }
+        #[cfg(test)]
+        crate::perf::count(crate::perf::Counted::WallpaperProcessed);
         let mut rendered = image::imageops::resize(
             &self.source,
             pixels.width.max(1),

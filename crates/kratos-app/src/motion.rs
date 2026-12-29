@@ -1,5 +1,7 @@
+mod nested;
+
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     mem::take,
     rc::Rc,
     sync::OnceLock,
@@ -11,6 +13,9 @@ use gpui::{
     Global, HitboxBehavior, IntoElement, ParentElement, Pixels, ScrollHandle, ScrollWheelEvent,
     Styled, Window, canvas, div, ease_in_out, ease_out_quint, point, px,
 };
+
+use nested::Nested;
+pub(crate) use nested::{passes_scroll_on, scrolls_inside};
 
 pub(crate) fn frame(window: &mut Window) -> f32 {
     window.request_animation_frame();
@@ -63,6 +68,7 @@ pub(crate) fn instant() -> Instant {
 #[cfg(test)]
 thread_local! {
     static OFFSET: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+    static HELD: Cell<Option<Instant>> = const { Cell::new(None) };
     static MOVING: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -85,8 +91,23 @@ pub(crate) fn was_moving() -> bool {
 }
 
 #[cfg(test)]
+pub(crate) struct HeldClock(Option<Instant>);
+
+#[cfg(test)]
+impl Drop for HeldClock {
+    fn drop(&mut self) {
+        HELD.with(|held| held.set(self.0));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn hold_clock() -> HeldClock {
+    HeldClock(HELD.with(|held| held.replace(Some(Instant::now()))))
+}
+
+#[cfg(test)]
 pub(crate) fn instant() -> Instant {
-    Instant::now() + OFFSET.with(Cell::get)
+    HELD.with(Cell::get).unwrap_or_else(Instant::now) + OFFSET.with(Cell::get)
 }
 
 #[cfg(test)]
@@ -200,6 +221,7 @@ pub(crate) struct Glide {
     last_frame: Rc<Cell<Option<Instant>>>,
     resting: Rc<Cell<Resting>>,
     viewport_height: Rc<Cell<Pixels>>,
+    nested: Rc<RefCell<Nested>>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -217,6 +239,7 @@ impl Glide {
             last_frame: Rc::default(),
             resting: Rc::default(),
             viewport_height: Rc::default(),
+            nested: Rc::default(),
         }
     }
 
@@ -268,19 +291,31 @@ impl Glide {
             .flex()
             .flex_col()
             .child(self.wheel())
-            .child(list)
+            .child(self.holding(list))
     }
 
     pub(crate) fn scroll_by(&self, delta_y: f32) {
-        let current = self
-            .target_y
+        self.set_target_y(self.heading() + delta_y);
+    }
+
+    fn take(&self, delta_y: f32) -> f32 {
+        let before = self.heading().max(self.end());
+        self.scroll_by(delta_y);
+        delta_y - (self.heading() - before)
+    }
+
+    fn heading(&self) -> f32 {
+        self.target_y
             .get()
-            .unwrap_or_else(|| f32::from(self.handle.offset().y));
-        self.set_target_y(current + delta_y);
+            .unwrap_or_else(|| f32::from(self.handle.offset().y))
+    }
+
+    fn end(&self) -> f32 {
+        (-f32::from(self.handle.max_offset().y)).min(0.)
     }
 
     fn set_target_y(&self, target_y: f32) {
-        let end = (-f32::from(self.handle.max_offset().y)).min(0.);
+        let end = self.end();
         let target_y = target_y.clamp(end, 0.);
         self.resting.set(if target_y == end {
             Resting::AtEnd
@@ -291,10 +326,7 @@ impl Glide {
     }
 
     pub(crate) fn reveal(&self, top: f32, bottom: f32) {
-        let offset_y = self
-            .target_y
-            .get()
-            .unwrap_or_else(|| f32::from(self.handle.offset().y));
+        let offset_y = self.heading();
         let viewport_height = f32::from(self.handle.bounds().size.height);
         if let Some(target_y) = reveal_offset(offset_y, viewport_height, top, bottom) {
             self.set_target_y(target_y);
@@ -336,21 +368,21 @@ impl Glide {
         canvas(
             move |bounds, window, _| {
                 resized.keep_end_in_view(bounds.size.height);
+                resized.forget_boxes();
                 window.insert_hitbox(bounds, HitboxBehavior::Normal)
             },
             move |_, hitbox, window, _| {
                 glide.step(window);
+                let view = window.current_view();
                 let line_height = window.line_height();
                 window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
                     let delta = event.delta.pixel_delta(line_height);
                     let is_vertical = delta.y.abs() >= delta.x.abs();
                     if phase == DispatchPhase::Capture
                         && is_vertical
-                        && hitbox.should_handle_scroll(window)
+                        && glide.takes_wheel(f32::from(delta.y), (&hitbox, view), window, cx)
                     {
-                        glide.scroll_by(f32::from(delta.y));
                         cx.stop_propagation();
-                        window.refresh();
                     }
                 });
             },

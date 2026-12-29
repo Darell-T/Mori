@@ -2,13 +2,14 @@ use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Anchor, AnyElement, App, AppContext as _, Bounds, Context, EventEmitter, FocusHandle,
-    InteractiveElement, IntoElement, MouseDownEvent, ParentElement, PathBuilder, Pixels, Render,
-    SharedString, StatefulInteractiveElement, Styled, Task, Window, canvas, div, point, px,
+    Anchor, AnyElement, App, AppContext as _, Context, EventEmitter, FocusHandle,
+    InteractiveElement, IntoElement, MouseDownEvent, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, Task, Transformation, Window, div, point, px, radians,
 };
 
 use crate::{
     agent_check::{Connection, Readiness, Step, offered},
+    assets::Icon,
     menu::{self, MenuState},
     motion::Presence,
     provider::Provider,
@@ -19,12 +20,12 @@ use crate::{
 const CARD: f32 = 42.;
 const CORNER: f32 = 12.;
 const MARK: f32 = 20.;
+const ROOM_TO_TURN: f32 = 2.;
 const STACKED: f32 = -12.;
 const FANNED: f32 = 8.;
 const TILTS: [f32; 4] = [-5., 3., -3., 5.];
 const LIST_WIDTH: f32 = 330.;
 const LIST_GAP: f32 = 8.;
-const CIRCLE_TO_BEZIER: f32 = 0.552_28;
 
 type Look = Arc<dyn Fn(&Connection) -> Readiness + Send + Sync>;
 
@@ -433,48 +434,20 @@ fn card(provider: Provider, tilt: f32) -> impl IntoElement {
         .flex()
         .items_center()
         .justify_center()
-        .child(
-            canvas(
-                |_, _, _| {},
-                move |bounds, (), window, _| paint_card(bounds, tilt, window),
-            )
-            .absolute()
-            .size_full(),
+        .children(
+            [(Icon::CARD_FACE, 0.05), (Icon::CARD_EDGE, 0.18)].map(|(shape, ink)| {
+                shape
+                    .render(
+                        CARD + ROOM_TO_TURN * 2.,
+                        theme::mix(theme::surface(1.), theme::text(), ink),
+                    )
+                    .absolute()
+                    .left(px(-ROOM_TO_TURN))
+                    .top(px(-ROOM_TO_TURN))
+                    .with_transformation(Transformation::rotate(radians(turn)))
+            }),
         )
         .child(provider.turned_logo(MARK, turn))
-}
-
-fn paint_card(bounds: Bounds<Pixels>, tilt: f32, window: &mut Window) {
-    let fill = theme::mix(theme::surface(1.), theme::text(), 0.05);
-    let edge = theme::mix(theme::surface(1.), theme::text(), 0.18);
-    for (mut path, color) in [
-        (PathBuilder::fill(), fill),
-        (PathBuilder::stroke(px(1.)), edge),
-    ] {
-        trace_card(&mut path);
-        path.rotate(tilt);
-        path.translate(bounds.center());
-        if let Ok(path) = path.build() {
-            window.paint_path(path, color);
-        }
-    }
-}
-
-fn trace_card(path: &mut PathBuilder) {
-    let half = (CARD - 1.) / 2.;
-    let straight = half - CORNER;
-    let bend = straight + CORNER * CIRCLE_TO_BEZIER;
-    let at = |x: f32, y: f32| point(px(x), px(y));
-    path.move_to(at(-straight, -half));
-    path.line_to(at(straight, -half));
-    path.cubic_bezier_to(at(half, -straight), at(bend, -half), at(half, -bend));
-    path.line_to(at(half, straight));
-    path.cubic_bezier_to(at(straight, half), at(half, bend), at(bend, half));
-    path.line_to(at(-straight, half));
-    path.cubic_bezier_to(at(-half, straight), at(-bend, half), at(-half, bend));
-    path.line_to(at(-half, -straight));
-    path.cubic_bezier_to(at(-straight, -half), at(-half, -bend), at(-bend, -half));
-    path.close();
 }
 
 #[cfg(test)]

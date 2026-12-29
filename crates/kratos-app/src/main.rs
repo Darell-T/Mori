@@ -64,6 +64,8 @@ mod nearby;
 mod notifications;
 mod open_in;
 mod palette;
+#[cfg(test)]
+mod perf;
 mod picker;
 mod picture;
 mod plan;

@@ -173,6 +173,8 @@ impl CodeStyle {
         mark: Option<(Range<usize>, Hsla)>,
         carry: &mut Carry,
     ) -> StyledText {
+        #[cfg(test)]
+        crate::perf::count(crate::perf::Counted::HighlightedLine);
         let mut highlights: Vec<(Range<usize>, HighlightStyle)> =
             language::highlight(text, self.language, carry)
                 .into_iter()

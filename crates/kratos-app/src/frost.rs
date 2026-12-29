@@ -30,7 +30,7 @@ pub(crate) fn hanging_glass(corner_radius: f32, child: impl IntoElement) -> Fros
 
 fn frosted_by(blur_radius: f32, corner_radius: f32, child: impl IntoElement) -> Frosted {
     Frosted {
-        blur_radius,
+        blur_radius: theme::uses_backdrop_blur().then_some(px(blur_radius)),
         corners: Corners::all(px(corner_radius)),
         child: child.into_any_element(),
     }
@@ -63,7 +63,7 @@ pub(crate) fn floating_card(corner_radius: f32, shadow: BoxShadow, content: Div)
 }
 
 pub(crate) struct Frosted {
-    blur_radius: f32,
+    blur_radius: Option<Pixels>,
     corners: Corners<Pixels>,
     child: AnyElement,
 }
@@ -113,8 +113,8 @@ impl Element for Frosted {
         cx: &mut App,
     ) {
         window.paint_layer(bounds, |window| {
-            if theme::uses_backdrop_blur() {
-                window.paint_backdrop_blur(bounds, self.corners, px(self.blur_radius));
+            if let Some(blur_radius) = self.blur_radius {
+                window.paint_backdrop_blur(bounds, self.corners, blur_radius);
             }
             self.child.paint(window, cx);
         });
@@ -126,5 +126,33 @@ impl IntoElement for Frosted {
 
     fn into_element(self) -> Self::Element {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::div;
+
+    use super::*;
+    use crate::theme::{Backing, Glass, Palette};
+
+    #[test]
+    fn only_a_card_you_can_see_through_blurs_what_is_behind_it() {
+        let blurs = || {
+            frosted(8., div().bg(theme::floating()))
+                .blur_radius
+                .is_some()
+        };
+        for (glass, blurred) in [
+            (Glass::SeeThrough, true),
+            (Glass::Clear, false),
+            (Glass::Solid, false),
+        ] {
+            theme::set(Palette::KRATOS_DARK, glass);
+            assert_eq!(blurs(), blurred, "{}", glass.name());
+        }
+        theme::set(Palette::KRATOS_DARK, Glass::SeeThrough);
+        assert!(!theme::drawn_over(Backing::Picture, blurs));
+        assert!(theme::drawn_over(Backing::Glass, blurs));
     }
 }

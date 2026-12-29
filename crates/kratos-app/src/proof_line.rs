@@ -1,6 +1,6 @@
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, ClickEvent, Div, FontWeight, InteractiveElement as _, IntoElement as _,
+    AnyElement, ClickEvent, Div, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Svg,
     Window, div, px,
 };
@@ -10,6 +10,7 @@ use crate::{
     as_shown,
     assets::Icon,
     markdown::Scope,
+    motion::scrolls_inside,
     proof::{CheckedWork, FileChanged, Headline, Mark, Offer, ProofPart, ProofRow, Word},
     text_size::scaled,
     theme, ui,
@@ -188,7 +189,7 @@ fn opened(work: &CheckedWork, rows: Vec<ProofRow>, entry: usize, act: &OnAct) ->
         .children(rows);
     detail_card()
         .debug_selector(|| format!("proof-open-{entry}"))
-        .child(list)
+        .child(scrolls_inside(list))
 }
 
 pub(crate) fn detail_card() -> Div {
@@ -342,21 +343,19 @@ fn output_rows(output: &str, is_open: bool, entry: usize, act: &OnAct) -> Vec<An
     [Some(fold), shown].into_iter().flatten().collect()
 }
 
-pub(crate) fn output_box(id: gpui::ElementId, output: &str) -> Stateful<Div> {
-    let is_long = output.lines().count() as f32 * scaled(OUTPUT_LINE) > OUTPUT_HEIGHT;
+pub(crate) fn output_box(id: gpui::ElementId, output: &str) -> impl IntoElement {
     let lines = output.lines().map(|line| {
         div()
             .whitespace_nowrap()
             .min_h(px(scaled(OUTPUT_LINE)))
             .child(line.to_owned())
     });
-    div()
+    let shown = div()
         .id(id)
         .debug_selector(|| "test-output-text".to_owned())
         .flex_none()
         .max_h(px(OUTPUT_HEIGHT))
         .overflow_scroll()
-        .when(is_long, gpui::InteractiveElement::occlude)
         .flex()
         .flex_col()
         .items_start()
@@ -369,5 +368,6 @@ pub(crate) fn output_box(id: gpui::ElementId, output: &str) -> Stateful<Div> {
         .text_size(px(scaled(12.)))
         .line_height(px(scaled(OUTPUT_LINE)))
         .text_color(theme::text_muted())
-        .children(lines)
+        .children(lines);
+    scrolls_inside(shown)
 }

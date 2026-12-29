@@ -365,17 +365,19 @@ impl TextSelection {
             return;
         }
         let selection = self.clone();
-        window.on_next_frame(move |window, _| {
+        let view = window.current_view();
+        window.on_next_frame(move |window, cx| {
             glide.scroll_by(-f32::from(past) * EDGE_SCROLL);
             selection.0.borrow_mut().drag_to(window.mouse_position());
-            window.refresh();
+            cx.notify(view);
         });
     }
 
     fn listen(&self, hitbox: Hitbox, window: &mut Window) {
         let selection = self.clone();
+        let view = window.current_view();
         let before_press = Cell::new(Selected::Nothing);
-        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, _| {
+        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
             if event.button != MouseButton::Left {
                 return;
             }
@@ -385,10 +387,10 @@ impl TextSelection {
             } else if hitbox.is_hovered(window) {
                 state.press(event, before_press.take());
             }
-            window.refresh();
+            cx.notify(view);
         });
         let selection = self.clone();
-        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, _| {
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
             let mut state = selection.0.borrow_mut();
             if phase != DispatchPhase::Bubble || !matches!(state.selected, Selected::Dragging(_)) {
                 return;
@@ -398,7 +400,7 @@ impl TextSelection {
             } else {
                 state.release();
             }
-            window.refresh();
+            cx.notify(view);
         });
         let selection = self.clone();
         window.on_mouse_event(move |event: &MouseUpEvent, _, _, _| {

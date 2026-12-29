@@ -32,7 +32,6 @@ use crate::{
 const CORNER_RADIUS: f32 = 18.;
 const TALLEST_BODY: f32 = 260.;
 const LINE: f32 = 19.;
-const SHORTEST_LINE: usize = 60;
 
 struct Asked {
     icon: Icon,
@@ -375,26 +374,6 @@ fn quiet(text: impl Into<SharedString>) -> Div {
     div().text_color(theme::text_muted()).child(text.into())
 }
 
-fn estimated_lines(text: &str) -> usize {
-    text.lines()
-        .map(|line| line.len() / SHORTEST_LINE + 1)
-        .sum()
-}
-
-fn is_taller_than_the_box(request: &ApprovalRequest) -> bool {
-    let lines = match request {
-        ApprovalRequest::Command { command, .. } => estimated_lines(command),
-        ApprovalRequest::FileChanges { changes, .. } => changes
-            .iter()
-            .map(|change| change.diff.text.lines().count() + 2)
-            .sum(),
-        ApprovalRequest::Permissions { access, reason } => {
-            access_lines(access).len() + estimated_lines(reason.as_deref().unwrap_or_default())
-        }
-    };
-    lines as f32 * LINE > TALLEST_BODY
-}
-
 fn body(
     request: &ApprovalRequest,
     entry: usize,
@@ -405,9 +384,8 @@ fn body(
         .id(("approval-body", entry))
         .debug_selector(|| "approval-body".to_owned())
         .max_h(px(TALLEST_BODY))
-        .overflow_y_scroll()
-        .when(is_taller_than_the_box(request), InteractiveElement::occlude);
-    match request {
+        .overflow_y_scroll();
+    let shown = match request {
         ApprovalRequest::Command { command, .. } => {
             shown.child(mono(format!("$ {}", as_shown::command(command))))
         }
@@ -425,7 +403,8 @@ fn body(
                 shown.child(mono(lines.join("\n")))
             }
         }
-    }
+    };
+    motion::scrolls_inside(shown)
 }
 
 fn mono(text: String) -> Div {

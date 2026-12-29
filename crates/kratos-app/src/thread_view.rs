@@ -63,6 +63,8 @@ pub(crate) fn thread(
     left_of_chat: f32,
     (find_bar, composer): (Option<AnyElement>, AnyElement),
 ) -> impl IntoElement {
+    #[cfg(test)]
+    crate::perf::count(crate::perf::Counted::TranscriptRender);
     let entries = &thread.entries;
     let transcript = &thread.transcript;
     let first_unseen = thread.first_unseen();
@@ -147,7 +149,8 @@ pub(crate) fn thread(
         .child(nearby.measure(measured, WIDTH))
         .child(thread.selection.mouse(transcript))
         .when(!transcript.is_at_end(), |view| {
-            view.child(theme::on_card(|| jump_button(jumps.to_newest.clone())))
+            let button = theme::on_card(|| jump_button(jumps.to_newest.clone()));
+            view.child(transcript.holding(button))
         })
         .children(turn_marks(
             entries,
@@ -165,7 +168,7 @@ pub(crate) fn thread(
         .flex_col()
         .children(find_bar.map(above_chat))
         .child(transcript_view)
-        .child(composer_place(composer))
+        .child(transcript.holding(composer_place(composer)))
 }
 
 fn proof_under(
@@ -276,11 +279,10 @@ fn jump_button(jump_to_newest: WindowAction) -> impl IntoElement {
         .w_full()
         .flex()
         .justify_center()
-        .child(
+        .child(motion::passes_scroll_on(
             div()
                 .id("jump-to-newest")
                 .debug_selector(|| "jump-to-newest".to_owned())
-                .occlude()
                 .size(px(JUMP_BUTTON))
                 .flex()
                 .items_center()
@@ -294,7 +296,7 @@ fn jump_button(jump_to_newest: WindowAction) -> impl IntoElement {
                 .hover(|style| style.bg(theme::blend(theme::surface(1.), theme::text(), 0.08)))
                 .on_click(move |_, window, cx| jump_to_newest(window, cx))
                 .child(Icon::ARROW_DOWN.render(15., theme::text_soft())),
-        )
+        ))
 }
 
 fn bubble(

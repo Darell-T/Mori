@@ -120,7 +120,7 @@ fn opened(review: &ShownReview, below: Below, place: &ReviewPlace) -> Div {
         .children(rows);
     crate::proof_line::detail_card()
         .debug_selector(|| format!("review-open-{entry}"))
-        .child(list)
+        .child(crate::motion::scrolls_inside(list))
         .when(can_decide, |card| card.child(decisions(review, place)))
 }
 

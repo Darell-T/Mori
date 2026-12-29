@@ -251,12 +251,14 @@ impl Render for TestRow {
         let now = SystemTime::now();
         let shown = theme::drawn_over(self.backing, || {
             let details = self.is_open(&Opened::Row).then(|| {
-                div()
-                    .id("test-details")
-                    .debug_selector(|| "test-details".to_owned())
-                    .max_h(px(DETAILS_HEIGHT))
-                    .overflow_y_scroll()
-                    .children(self.details(now, cx))
+                crate::motion::scrolls_inside(
+                    div()
+                        .id("test-details")
+                        .debug_selector(|| "test-details".to_owned())
+                        .max_h(px(DETAILS_HEIGHT))
+                        .overflow_y_scroll()
+                        .children(self.details(now, cx)),
+                )
             });
             let mut problems = self.runs.iter().map(|run| &run.why_not_stopped);
             let problem = problems.find_map(Clone::clone).map(|problem| {

@@ -6,13 +6,22 @@ use std::{
 };
 
 use crate::{
-    cli::{CommandError, run},
+    cli::{CommandError, run, run_with},
     diff::{self, Diff},
 };
 
 const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
-fn git(folder: &Path, args: &[&str]) -> Result<String, CommandError> {
+fn read(folder: &Path, args: &[&str]) -> Result<String, CommandError> {
+    #[cfg(test)]
+    crate::perf::count(crate::perf::Counted::GitProcess);
+    let args = [&["-c", "diff.autoRefreshIndex=false"], args].concat();
+    run_with("git", folder, &args, &[("GIT_OPTIONAL_LOCKS", "0")])
+}
+
+fn write(folder: &Path, args: &[&str]) -> Result<String, CommandError> {
+    #[cfg(test)]
+    crate::perf::count(crate::perf::Counted::GitProcess);
     run("git", folder, args)
 }
 
@@ -55,7 +64,7 @@ pub(crate) struct Status {
 }
 
 fn status(folder: &Path, history: &History) -> Result<Status, CommandError> {
-    let porcelain = git(
+    let porcelain = read(
         folder,
         &[
             "status",
@@ -67,7 +76,7 @@ fn status(folder: &Path, history: &History) -> Result<Status, CommandError> {
     )?;
     let (branch, mut files) = parse_status(&porcelain);
     let numstat = match history {
-        History::Committed { .. } => git(folder, &["diff", "HEAD", "--numstat", "-z"])?,
+        History::Committed { .. } => read(folder, &["diff", "HEAD", "--numstat", "-z"])?,
         History::Unborn => String::new(),
     };
     let counts = parse_numstat(&numstat);
@@ -83,7 +92,7 @@ fn status(folder: &Path, history: &History) -> Result<Status, CommandError> {
 }
 
 fn history(folder: &Path) -> History {
-    match git(folder, &["rev-parse", "--verify", "--quiet", "HEAD"]) {
+    match read(folder, &["rev-parse", "--verify", "--quiet", "HEAD"]) {
         Ok(_) => History::Committed { base: base(folder) },
         Err(_) => History::Unborn,
     }
@@ -238,12 +247,14 @@ impl Snapshot {
 }
 
 pub(crate) fn snapshot(folder: &Path, scope: Scope) -> Result<Snapshot, CommandError> {
+    #[cfg(test)]
+    crate::perf::count(crate::perf::Counted::GitSnapshot);
     let history = history(folder);
     let status = status(folder, &history)?;
     let diffs = match (scope, &history) {
         (Scope::Uncommitted, _) => uncommitted(folder, &status.files, history != History::Unborn)?,
         (Scope::Branch, History::Committed { base: Some(base) }) => {
-            let fork = git(folder, &["merge-base", "HEAD", base])?;
+            let fork = read(folder, &["merge-base", "HEAD", base])?;
             diff_against(folder, fork.trim())?
         }
         (Scope::Branch, _) => Vec::new(),
@@ -256,7 +267,7 @@ pub(crate) fn snapshot(folder: &Path, scope: Scope) -> Result<Snapshot, CommandE
 }
 
 fn diff_against(folder: &Path, commit: &str) -> Result<Vec<Diff>, CommandError> {
-    let text = git(
+    let text = read(
         folder,
         &[
             "-c",
@@ -289,7 +300,7 @@ fn uncommitted(
 }
 
 fn base(folder: &Path) -> Option<String> {
-    if let Ok(remote) = git(
+    if let Ok(remote) = read(
         folder,
         &[
             "symbolic-ref",
@@ -302,7 +313,7 @@ fn base(folder: &Path) -> Option<String> {
     }
     ["main", "master"]
         .into_iter()
-        .find(|name| git(folder, &["rev-parse", "--verify", "--quiet", name]).is_ok())
+        .find(|name| read(folder, &["rev-parse", "--verify", "--quiet", name]).is_ok())
         .map(str::to_owned)
 }
 
@@ -317,7 +328,7 @@ pub(crate) fn undo(folder: &Path, diff: &Diff, index: usize) -> Result<(), Comma
     let patch = env::temp_dir().join(format!("kratos-undo-{}-{seq}.patch", process::id()));
     fs::write(&patch, hunk.patch(&diff.path))
         .map_err(|error| CommandError::Failed(format!("Couldn't write the undo: {error}")))?;
-    let undone = git(folder, &["apply", "--reverse", &patch.to_string_lossy()]);
+    let undone = write(folder, &["apply", "--reverse", &patch.to_string_lossy()]);
     fs::remove_file(&patch).ok();
     undone.map(drop)
 }
@@ -328,8 +339,8 @@ pub(crate) fn commit(folder: &Path, paths: &[&str], message: &str) -> Result<(),
             "Choose at least one file to commit.".into(),
         ));
     }
-    git(folder, &[&["add", "--all", "--"], paths].concat())?;
-    git(
+    write(folder, &[&["add", "--all", "--"], paths].concat())?;
+    write(
         folder,
         &[&["commit", "--message", message, "--only", "--"], paths].concat(),
     )?;
@@ -338,8 +349,8 @@ pub(crate) fn commit(folder: &Path, paths: &[&str], message: &str) -> Result<(),
 
 pub(crate) fn push(folder: &Path, branch: &Branch) -> Result<(), CommandError> {
     match branch.upstream {
-        Some(_) => git(folder, &["push"]),
-        None => git(folder, &["push", "--set-upstream", "origin", "HEAD"]),
+        Some(_) => write(folder, &["push"]),
+        None => write(folder, &["push", "--set-upstream", "origin", "HEAD"]),
     }
     .map(drop)
 }
@@ -365,7 +376,7 @@ pub(crate) fn worktrees(folder: &Path) -> RepoState {
     if folder.as_os_str().is_empty() {
         return RepoState::NoRepo;
     }
-    match git(folder, &["worktree", "list", "--porcelain"]) {
+    match read(folder, &["worktree", "list", "--porcelain"]) {
         Ok(output) => parse_worktrees(&output),
         Err(_) => RepoState::NoRepo,
     }
@@ -548,11 +559,11 @@ mod tests {
             &["config", "user.email", "test@example.com"],
             &["config", "commit.gpgsign", "false"],
         ] {
-            git(path, args).expect("git set up");
+            write(path, args).expect("git set up");
         }
         fs::write(path.join("kept.txt"), "one\ntwo\n").unwrap();
-        git(path, &["add", "kept.txt"]).unwrap();
-        git(path, &["commit", "--quiet", "--message", "first"]).unwrap();
+        write(path, &["add", "kept.txt"]).unwrap();
+        write(path, &["commit", "--quiet", "--message", "first"]).unwrap();
         folder
     }
 
@@ -571,6 +582,25 @@ mod tests {
                 file("new.txt", Change::Untracked, 3, 0),
             ]
         );
+    }
+
+    #[test]
+    fn looking_at_the_changes_never_writes_the_index() {
+        let folder = repo();
+        let path = folder.path();
+        let kept = fs::File::options()
+            .write(true)
+            .open(path.join("kept.txt"))
+            .unwrap();
+        kept.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000))
+            .unwrap();
+        drop(kept);
+        let index = || fs::read(path.join(".git/index")).unwrap();
+        let before = index();
+        snapshot(path, Scope::Uncommitted).expect("a snapshot");
+        assert_eq!(index(), before, "an agent may hold the lock");
+        write(path, &["status"]).unwrap();
+        assert_ne!(index(), before, "git would have refreshed it");
     }
 
     #[test]
@@ -593,17 +623,17 @@ mod tests {
         let folder = repo();
         let path = folder.path();
         fs::write(path.join("staged.txt"), "staged\n").unwrap();
-        git(path, &["add", "staged.txt"]).unwrap();
+        write(path, &["add", "staged.txt"]).unwrap();
         fs::write(path.join("chosen.txt"), "chosen\n").unwrap();
         commit(path, &["chosen.txt"], "Add chosen").expect("commit");
         assert_eq!(
-            git(path, &["show", "--name-only", "--format=", "HEAD"])
+            write(path, &["show", "--name-only", "--format=", "HEAD"])
                 .unwrap()
                 .trim(),
             "chosen.txt"
         );
         assert_eq!(
-            git(path, &["diff", "--cached", "--name-only"])
+            write(path, &["diff", "--cached", "--name-only"])
                 .unwrap()
                 .trim(),
             "staged.txt"
@@ -629,7 +659,7 @@ mod tests {
             "the file not chosen is still uncommitted"
         );
         assert_eq!(
-            git(path, &["log", "-1", "--format=%s"]).unwrap().trim(),
+            write(path, &["log", "-1", "--format=%s"]).unwrap().trim(),
             "Add new"
         );
     }
@@ -662,7 +692,7 @@ mod tests {
     fn the_branch_scope_shows_everything_since_the_branch_left_main() {
         let folder = repo();
         let path = folder.path();
-        git(path, &["switch", "--quiet", "--create", "feature"]).unwrap();
+        write(path, &["switch", "--quiet", "--create", "feature"]).unwrap();
         fs::write(path.join("done.txt"), "committed\n").unwrap();
         commit(path, &["done.txt"], "Add done").unwrap();
         fs::write(path.join("kept.txt"), "one\ntwo\nthree\n").unwrap();
@@ -709,7 +739,7 @@ mod tests {
         .unwrap();
         assert!(commit(path, &[], "Nothing").is_err());
         assert_eq!(
-            git(path, &["log", "-1", "--format=%s"]).unwrap().trim(),
+            write(path, &["log", "-1", "--format=%s"]).unwrap().trim(),
             "first"
         );
     }

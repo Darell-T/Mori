@@ -118,6 +118,8 @@ fn plain<'a>(event: &'a Event) -> &'a str {
 }
 
 fn parse(text: &str) -> Vec<Block> {
+    #[cfg(test)]
+    crate::perf::count(crate::perf::Counted::MarkdownParse);
     let mut events =
         Parser::new_ext(text, Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES).peekable();
     blocks(&mut events, None)
@@ -331,6 +333,8 @@ fn block_element(
     scope: &Scope,
 ) -> AnyElement {
     *counter += 1;
+    #[cfg(test)]
+    crate::perf::count(crate::perf::Counted::MarkdownBlock);
     let id = format!("md-{}-{}-{}", at.0, at.1, counter);
     let text_id = TextId {
         entry: at.0,

@@ -57,9 +57,9 @@ pub(crate) fn session_card(contents: Contents, actions: Actions) -> impl IntoEle
         project,
         context_used,
     } = contents;
-    div()
+    let card = div()
+        .id("session-card")
         .debug_selector(|| "session-card".to_owned())
-        .occlude()
         .w(px(WIDTH))
         .child(floating_card(
             RADIUS,
@@ -73,7 +73,8 @@ pub(crate) fn session_card(contents: Contents, actions: Actions) -> impl IntoEle
                 .text_color(theme::text_soft())
                 .children(project.map(|project| about_project(project, actions)))
                 .child(context_row(context_used)),
-        ))
+        ));
+    crate::motion::passes_scroll_on(card)
 }
 
 fn about_project(project: Project, actions: Actions) -> Div {

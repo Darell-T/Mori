@@ -3,11 +3,11 @@ use std::path::{Path, PathBuf};
 use gpui::{AppContext as _, Context, SharedString};
 use kratos_api_client::{ClientError, Followed};
 use kratos_protocol::{
-    ApprovalDecision, ApprovalId, GetReady, HelperId, Provider as EngineProvider, SetToolRule,
-    ThreadEventBody,
+    ApprovalDecision, ApprovalId, GetReady, HelperId, LiveUpdate, Provider as EngineProvider,
+    SetToolRule, ThreadEventBody,
 };
 
-use super::{Shell, engine_connection::EngineState};
+use super::{Shell, engine_connection::EngineState, navigation::row_activity};
 use crate::{
     agent::{Answer, Status},
     engine::{self, Engine, Started},
@@ -270,7 +270,7 @@ impl Shell {
         cx.notify();
     }
 
-    fn follow_live(
+    pub(super) fn follow_live(
         &mut self,
         id: ThreadId,
         followed: async_channel::Receiver<Followed>,
@@ -283,8 +283,9 @@ impl Shell {
                     batch.push(more);
                 }
                 let updated = shell.update(cx, |shell, cx| {
-                    shell.apply_live_events(id, batch, cx);
-                    cx.notify();
+                    if shell.hear(id, batch, cx) == Heard::SomethingShown {
+                        cx.notify();
+                    }
                 });
                 if updated.is_err() {
                     return;
@@ -292,6 +293,29 @@ impl Shell {
             }
         });
         self.engine.follow(id, task);
+    }
+
+    fn hear(&mut self, id: ThreadId, batch: Vec<Followed>, cx: &mut Context<Self>) -> Heard {
+        let is_only_text = batch.iter().all(is_streamed_text);
+        let row = |shell: &Self| {
+            let thread = shell.thread(id)?;
+            Some(row_activity(thread, Self::agent_color(thread)))
+        };
+        let before = row(self);
+        self.apply_live_events(id, batch, cx);
+        if is_only_text && !self.shows_words_of(id) && row(self) == before {
+            Heard::WordsOffScreen
+        } else {
+            Heard::SomethingShown
+        }
+    }
+
+    fn shows_words_of(&self, id: ThreadId) -> bool {
+        let is_it = |thread: &Thread| thread.id == id;
+        self.current().is_some_and(is_it)
+            || self.chat_in_panel().is_some_and(is_it)
+            || self.is_helper_of_open_chat(id)
+            || self.has_hover_card_of(id)
     }
 
     pub(super) fn apply_live_events(
@@ -361,6 +385,23 @@ impl Shell {
         })
         .detach();
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Heard {
+    WordsOffScreen,
+    SomethingShown,
+}
+
+fn is_streamed_text(followed: &Followed) -> bool {
+    matches!(
+        followed,
+        Followed::Live(
+            LiveUpdate::ReplyDelta { .. }
+                | LiveUpdate::OutputDelta { .. }
+                | LiveUpdate::TestOutput { .. }
+        )
+    )
 }
 
 pub(super) enum Runner {

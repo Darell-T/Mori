@@ -111,6 +111,8 @@ pub(super) fn part(
     entry: usize,
     scope: &Scope,
 ) -> AnyElement {
+    #[cfg(test)]
+    crate::perf::count(crate::perf::Counted::TurnPart);
     match shown {
         Shown::Thinking { seconds, .. } => thought(seconds).into_any_element(),
         Shown::Answered { summary, answer } => answered(summary, answer),

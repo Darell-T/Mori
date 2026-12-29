@@ -1,2 +1,6 @@
 max-fn-params-bools = 1
 max-struct-bools = 1
+# One path makes DirectX clear and resolve a window-sized 4x MSAA texture in that frame. Draw a cached SVG or quads.
+disallowed-methods = [
+    { path = "gpui::Window::paint_path", reason = "one path costs a full-window texture; paint a cached SVG or quads", allow-invalid = true },
+]

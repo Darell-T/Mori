@@ -39,7 +39,7 @@ const AGENT_ICON: f32 = 14.;
 const ICON_GAP: f32 = 8.;
 const ROW_PADDING: f32 = 8.;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum RowActivity {
     Resting,
     Working(Rgba),
