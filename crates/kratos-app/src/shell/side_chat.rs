@@ -14,6 +14,7 @@ use super::{
 };
 use crate::{
     composer::{AboveReply, Attaching, ComposerControls, ReviewSlot, side_reply_composer},
+    lift::{Tall, lift_view},
     live::{Part, Trouble},
     side_panel::PanelTab,
     theme,
@@ -349,6 +350,7 @@ impl Shell {
             mentions: self.shown_mentions(&self.side_reply, window, cx),
             drop: Rc::new(|_, _, _| {}),
             paste: Rc::new(|_, _| false),
+            quota: crate::composer::QuotaStrip::Hidden,
         }
     }
 
@@ -415,11 +417,14 @@ impl Shell {
             shell.act_in_thread(id, (entry, act), window, cx);
         });
         let scope = self.scope_of(side_chat, &on_action);
+        let live = (!self.asks_at_composer(side_chat) && self.side_live_line.read(cx).is_shown(cx))
+            .then(|| lift_view(&self.side_live_line, Tall::AsDrawn).into_any_element());
         thread_view::thread(
             side_chat,
             &scope,
             &Self::jumps_in(id, cx),
             0.,
+            live,
             (None, Some(composer)),
         )
         .into_any_element()

@@ -18,6 +18,10 @@ pub(crate) type OpenFile = Rc<dyn Fn(SharedString, &mut Window, &mut App)>;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Act {
     OpenLink(FileLink),
+    OpenSnippet {
+        link: FileLink,
+        snippet: SharedString,
+    },
     SeePictures(Pictures),
     Toggle(usize),
     Fold,

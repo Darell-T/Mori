@@ -17,7 +17,8 @@ use crate::{
 };
 
 const LONG: &str = "Write a very short plan to add a docstring to the module and ask questions first, \
-then fix the converter so that Kelvin works as well as Celsius does, and add a test for each one of them";
+then fix the converter so that Kelvin works as well as Celsius does, add a test for each one of them, \
+and finally verify the rounding behavior at the boundary values to make sure nothing is off by one";
 
 fn text_height(cx: &mut VisualTestContext) -> Pixels {
     cx.debug_bounds("message-text")
@@ -430,14 +431,18 @@ fn home_has_the_glass_box_and_an_open_chat_the_compact_one(cx: &mut TestAppConte
     let reply_box = drawn("reply-box", cx);
     let field = drawn("reply-field", cx);
     let tray = drawn("reply-tray", cx);
-    assert_eq!(field.size.height, px(46.));
-    assert!(reply_box.size.height <= px(82.), "{reply_box:?}");
-    assert_eq!(tray.left(), reply_box.left(), "no narrower shelf");
+    assert!(reply_box.size.height <= px(90.), "{reply_box:?}");
+    assert!(holds(reply_box, tray), "tray lives inside the reply card");
     assert!(holds(tray, drawn("model-picker", cx)));
     assert!(holds(tray, drawn("access", cx)));
-    assert!(holds(tray, drawn("reply-context", cx)));
+    assert!(cx.debug_bounds("reply-context").is_none());
+    let context_meter = drawn("context-meter", cx);
+    assert!(
+        context_meter.bottom() <= reply_box.top(),
+        "context-meter sits above the reply-box"
+    );
     for action in places("send-dimmed", cx) {
-        assert!(holds(field, action), "{action:?} is not in {field:?}");
+        assert!(holds(tray, action), "{action:?} is not in {tray:?}");
     }
 
     shell.update_in(cx, |shell, window, cx| {
@@ -447,14 +452,15 @@ fn home_has_the_glass_box_and_an_open_chat_the_compact_one(cx: &mut TestAppConte
     assert!(cx.debug_bounds("reply-box").is_none());
     assert!(cx.debug_bounds("reply-tray").is_none());
     let message_box = drawn("message-box", cx);
-    let shelf = drawn("tray", cx);
+    let toolbar = drawn("tray", cx);
     assert!(message_box.size.height > field.size.height * 2.);
-    assert!(shelf.left() > message_box.left() && shelf.right() < message_box.right());
-    assert!(holds(message_box, drawn("model-picker", cx)));
-    assert!(holds(shelf, drawn("access", cx)));
+    assert!(holds(message_box, toolbar));
+    assert!(holds(toolbar, drawn("model-picker", cx)));
+    assert!(holds(toolbar, drawn("access", cx)));
     for action in places("send-dimmed", cx) {
-        assert!(holds(message_box, action));
+        assert!(holds(toolbar, action));
     }
+    assert!(cx.debug_bounds("block-row").is_none());
 }
 
 #[gpui::test]
@@ -477,25 +483,7 @@ fn files_wait_above_the_compact_box_and_it_stops_growing(cx: &mut TestAppContext
 }
 
 #[gpui::test]
-fn the_blocks_stand_on_the_new_chat_box_only(cx: &mut TestAppContext) {
-    let (shell, cx) = open_threads(cx, [2]);
-    assert!(cx.debug_bounds("block-row").is_none());
-    shell.update_in(cx, |shell, window, cx| {
-        shell.navigate_to(Place::Home, window, cx);
-    });
-    settle(cx);
-    let blocks = cx.debug_bounds("block-row").expect("the blocks");
-    let message_box = cx.debug_bounds("message-box").expect("the box");
-    let shelf = cx.debug_bounds("tray").expect("the shelf");
-    assert_eq!(blocks.bottom(), message_box.top());
-    assert_eq!(blocks.center().x, message_box.center().x);
-    assert_eq!(shelf.top(), message_box.bottom());
-    assert_eq!(shelf.left() - message_box.left(), px(16.));
-    assert_eq!(message_box.right() - shelf.right(), px(16.));
-}
-
-#[gpui::test]
-fn sending_turns_the_blocks_into_the_working_icon(cx: &mut TestAppContext) {
+fn sending_from_home_opens_the_chat_with_a_clean_live_line(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let engine = crate::engine::fake::FakeEngine::start();
     let (shell, cx) = open_threads(cx, [2]);
@@ -504,6 +492,7 @@ fn sending_turns_the_blocks_into_the_working_icon(cx: &mut TestAppContext) {
         shell.navigate_to(Place::Home, window, cx);
     });
     settle(cx);
+    assert!(cx.debug_bounds("block-row").is_none());
     shell.update(cx, |shell, cx| {
         shell.environment.update(cx, |environment, cx| {
             let repo = RepoState::Git {
@@ -515,15 +504,72 @@ fn sending_turns_the_blocks_into_the_working_icon(cx: &mut TestAppContext) {
         });
     });
     type_and_see("Fix it", &shell, cx);
-    let is_flying = |shell: &Shell, cx: &gpui::App| shell.blocks.read(cx).is_becoming_icon();
     shell.update_in(cx, |shell, window, cx| {
-        assert!(!is_flying(shell, cx));
         shell.send_new_thread(window, cx);
         assert!(matches!(shell.place(), Place::Thread(_)));
-        assert!(is_flying(shell, cx));
     });
-    assert!(cx.debug_bounds("live-blocks").is_some());
-    crate::motion::advance(std::time::Duration::from_millis(650));
-    change(&shell, cx, |_| {});
-    assert!(!shell.read_with(cx, is_flying));
+    settle(cx);
+    settle(cx);
+    assert!(cx.debug_bounds("reply-box").is_some());
+    assert!(cx.debug_bounds("block-row").is_none());
+    assert!(cx.debug_bounds("live-blocks").is_none());
+}
+
+#[gpui::test]
+fn quota_strip_follows_setting_and_active_antigravity_model(cx: &mut TestAppContext) {
+    use crate::{
+        provider::Provider,
+        saved::ComposerQuota,
+        usage::{Group, Limit, Subscription},
+    };
+
+    let (shell, cx) = open_threads(cx, [2]);
+    let agy = Provider::Antigravity;
+    let opus = agy.model_known_as("claude-opus-5-5");
+    let neon = agy.custom_or_listed("gemini-4-neon", "Gemini Neon");
+    let group_limit = |group: &str, period: &str, used: f32| Limit {
+        group: Group::Named(group.to_owned()),
+        period: period.to_owned(),
+        used,
+        resets_at: None,
+    };
+    let sub = Subscription {
+        provider: agy,
+        plan: "Pro".into(),
+        blocked: false,
+        limits: vec![
+            group_limit("Claude Models", "5-hour", 0.25),
+            group_limit("Claude Models", "Weekly", 0.20),
+            group_limit("Gemini Models", "5-hour", 0.90),
+            group_limit("Gemini Models", "Weekly", 0.80),
+        ],
+    };
+    shell.update(cx, |shell, cx| {
+        shell.show_usage(vec![sub], cx);
+        shell.thread_mut(0).expect("chat").defaults.model = opus;
+        cx.notify();
+    });
+    settle(cx);
+    assert!(cx.debug_bounds("composer-quota-strip").is_some());
+    let first_quota = shell.read_with(cx, |shell, cx| {
+        let model = shell.thread(0).expect("chat").in_charge().model;
+        crate::usage::subscription(model.subscription, cx)
+            .and_then(|plan| plan.limits_for(model).0.map(Limit::left_percent))
+    });
+    assert_eq!(first_quota, Some(75));
+
+    change(&shell, cx, |shell| {
+        shell.thread_mut(0).expect("chat").defaults.model = neon;
+    });
+    let second_quota = shell.read_with(cx, |shell, cx| {
+        let model = shell.thread(0).expect("chat").in_charge().model;
+        crate::usage::subscription(model.subscription, cx)
+            .and_then(|plan| plan.limits_for(model).0.map(Limit::left_percent))
+    });
+    assert_eq!(second_quota, Some(10));
+
+    change(&shell, cx, |shell| {
+        shell.appearance.composer_quota = ComposerQuota::Hidden;
+    });
+    assert!(cx.debug_bounds("composer-quota-strip").is_none());
 }

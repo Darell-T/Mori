@@ -374,17 +374,27 @@ impl PaneState {
 
 impl Shell {
     pub(super) fn open_link(&mut self, link: FileLink, cx: &mut Context<Self>) {
-        self.open_at(link, FileKeep::Preview, cx);
+        self.open_at(link, None, FileKeep::Preview, cx);
     }
 
     pub(super) fn open_file(&mut self, path: SharedString, cx: &mut Context<Self>) {
-        self.open_link(FileLink { path, line: None }, cx);
+        self.open_link(FileLink { path, lines: None }, cx);
     }
 
-    fn open_at(&mut self, link: FileLink, kept: FileKeep, cx: &mut Context<Self>) {
-        let FileLink { path, line } = link;
-        if line.is_some() || !self.panes.files.contains_key(&path) {
-            let doc = Document::open(path.clone(), line, &self.panes.folder, &self.code_style, cx);
+    pub(super) fn open_snippet(&mut self, link: FileLink, snippet: &str, cx: &mut Context<Self>) {
+        self.open_at(link, Some(snippet), FileKeep::Preview, cx);
+    }
+
+    fn open_at(
+        &mut self,
+        link: FileLink,
+        snippet: Option<&str>,
+        kept: FileKeep,
+        cx: &mut Context<Self>,
+    ) {
+        let path = link.path.clone();
+        if snippet.is_some() || link.lines.is_some() || !self.panes.files.contains_key(&path) {
+            let doc = Document::open(link, snippet, &self.panes.folder, &self.code_style, cx);
             self.panes.files.insert(path.clone(), doc);
         }
         self.tree.reveal(&path);
@@ -397,7 +407,9 @@ impl Shell {
         let pick = tab.clone();
         let attach = tab.clone();
         files_tab::Actions {
-            open: Self::callback2(cx, |shell, link, kept, _, cx| shell.open_at(link, kept, cx)),
+            open: Self::callback2(cx, |shell, link, kept, _, cx| {
+                shell.open_at(link, None, kept, cx)
+            }),
             folder: Self::callback(cx, |shell, path: SharedString, _, cx| {
                 shell.tree.toggle(&path);
                 cx.notify();
@@ -978,7 +990,7 @@ impl Shell {
     }
 
     pub(super) fn card_place(&self, window: &Window) -> CardPlace {
-        let Some(thread) = self.current() else {
+        let Some(thread) = self.card_thread() else {
             return CardPlace::Away;
         };
         let panel_width = f32::from(panel_size(window, self.panel_left(window)).width);
@@ -1398,7 +1410,7 @@ mod tests {
             shell.open_link(
                 FileLink {
                     path: "a.rs".into(),
-                    line: Some(20),
+                    lines: Some(20.into()),
                 },
                 cx,
             )
@@ -1422,7 +1434,7 @@ mod tests {
             shell.open_link(
                 FileLink {
                     path: "b.rs".into(),
-                    line: Some(4),
+                    lines: Some(4.into()),
                 },
                 cx,
             );

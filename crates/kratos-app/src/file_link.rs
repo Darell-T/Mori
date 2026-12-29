@@ -1,9 +1,11 @@
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
-    path::{Path, PathBuf},
+    ffi::OsString,
+    path::{Component, Path, PathBuf},
     rc::Rc,
     sync::atomic::{AtomicU64, Ordering},
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -13,49 +15,144 @@ use crate::motion;
 
 const CHECK_AGAIN: Duration = Duration::from_secs(10);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LineRange {
+    pub(crate) start: u32,
+    pub(crate) end: u32,
+}
+
+impl From<u32> for LineRange {
+    fn from(start: u32) -> Self {
+        Self { start, end: start }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FileLink {
     pub(crate) path: SharedString,
-    pub(crate) line: Option<u32>,
+    pub(crate) lines: Option<LineRange>,
 }
 
+type Index = OnceLock<HashMap<OsString, Vec<PathBuf>>>;
+
 impl FileLink {
-    #[cfg(test)]
-    pub(crate) fn find(text: &str, folder: &Path) -> Option<Self> {
-        Self::find_in(text, &folder.canonicalize().ok()?)
+    pub(crate) fn line(&self) -> Option<u32> {
+        self.lines.map(|lines| lines.start)
     }
 
-    fn find_in(text: &str, root: &Path) -> Option<Self> {
-        let (path, line) = with_line(text);
-        let file = root.join(path).canonicalize().ok()?;
+    #[cfg(test)]
+    pub(crate) fn find(text: &str, folder: &Path) -> Option<Self> {
+        Self::find_in(text, &folder.canonicalize().ok()?, &Index::new())
+    }
+
+    fn find_in(text: &str, root: &Path, index: &Index) -> Option<Self> {
+        let (path, lines) = with_line(text);
+        let path = local_path(path)?;
+        let file = root.join(&path);
+        let file = match file.canonicalize() {
+            Ok(exact) => exact,
+            Err(_) => root
+                .join(unique_suffix(root, &path, index)?)
+                .canonicalize()
+                .ok()?,
+        };
         let inside = file.strip_prefix(root).ok()?;
         file.is_file().then(|| Self {
             path: inside.to_string_lossy().replace('\\', "/").into(),
-            line,
+            lines,
         })
     }
 }
 
-fn with_line(text: &str) -> (&str, Option<u32>) {
-    let is_number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
-    if let Some((path, line)) = text.rsplit_once("#L") {
-        let first = line.split('-').next().unwrap_or(line);
-        if is_number(first) {
-            return (path, first.parse().ok());
-        }
+fn local_path(text: &str) -> Option<PathBuf> {
+    let path = if let Some(uri) = text.strip_prefix("file://") {
+        let local = uri
+            .strip_prefix("localhost")
+            .filter(|path| path.starts_with('/'))
+            .unwrap_or(uri);
+        let local = if local.starts_with('/') && local.as_bytes().get(2) == Some(&b':') {
+            &local[1..]
+        } else {
+            local
+        };
+        local.replace("%20", " ")
+    } else if text.contains("://") {
+        return None;
+    } else {
+        text.to_owned()
+    };
+    let path = path.replace('\\', "/");
+    (!path.starts_with("//")).then(|| PathBuf::from(path))
+}
+
+fn unique_suffix<'a>(root: &Path, path: &Path, index: &'a Index) -> Option<&'a Path> {
+    if path
+        .components()
+        .any(|part| !matches!(part, Component::Normal(_) | Component::CurDir))
+    {
+        return None;
     }
-    let mut path = text;
-    let mut line = None;
-    for _ in 0..2 {
-        match path.rsplit_once(':') {
-            Some((head, tail)) if is_number(tail) => {
-                line = tail.parse().ok();
-                path = head;
+    let name = path.file_name()?;
+    let files = index.get_or_init(|| index_files(root));
+    let mut matches = files
+        .get(name)?
+        .iter()
+        .filter(|candidate| candidate.ends_with(path));
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
+}
+
+fn index_files(root: &Path) -> HashMap<OsString, Vec<PathBuf>> {
+    let mut files = HashMap::<_, Vec<_>>::new();
+    let mut pending = vec![PathBuf::new()];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = root.join(&dir).read_dir() else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let name = entry.file_name();
+            let path = dir.join(&name);
+            if kind.is_file() {
+                files.entry(name).or_default().push(path);
+            } else if kind.is_dir()
+                && !matches!(
+                    name.to_str(),
+                    Some(".git" | "target" | "node_modules" | ".next" | "dist")
+                )
+            {
+                pending.push(path);
             }
-            _ => break,
         }
     }
-    (path, line)
+    files
+}
+
+fn line_range(text: &str) -> Option<LineRange> {
+    let (first, last) = text.split_once('-').unwrap_or((text, text));
+    let start = first.parse().ok()?;
+    let end = last.trim_start_matches('L').parse().ok()?;
+    (start > 0 && end >= start).then_some(LineRange { start, end })
+}
+
+fn with_line(text: &str) -> (&str, Option<LineRange>) {
+    if let Some((path, span)) = text.rsplit_once("#L") {
+        return (path, line_range(span));
+    }
+    let Some((path, last)) = text.rsplit_once(':') else {
+        return (text, None);
+    };
+    let Some(span) = line_range(last) else {
+        return (text, None);
+    };
+    if let Some((file, line)) = path.rsplit_once(':')
+        && let Ok(start) = line.parse::<u32>()
+    {
+        return (file, Some(start.into()));
+    }
+    (path, Some(span))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,6 +168,7 @@ fn next_edition() -> u64 {
 
 pub(crate) struct ProjectFileLinks {
     folder: PathBuf,
+    index: RefCell<Arc<Index>>,
     looked: RefCell<HashMap<String, Looked>>,
     wanted: RefCell<Vec<String>>,
     checked: Cell<Instant>,
@@ -80,6 +178,7 @@ pub(crate) struct ProjectFileLinks {
 pub(crate) struct LookUp {
     folder: PathBuf,
     texts: Vec<String>,
+    index: Arc<Index>,
 }
 
 pub(crate) type Found = Vec<(String, Option<FileLink>)>;
@@ -92,7 +191,7 @@ impl LookUp {
             .map(|text| {
                 let found = root
                     .as_deref()
-                    .and_then(|root| FileLink::find_in(&text, root));
+                    .and_then(|root| FileLink::find_in(&text, root, &self.index));
                 (text, found)
             })
             .collect()
@@ -103,6 +202,7 @@ impl ProjectFileLinks {
     pub(crate) fn new(folder: PathBuf) -> Self {
         Self {
             folder,
+            index: RefCell::default(),
             looked: RefCell::default(),
             wanted: RefCell::default(),
             checked: Cell::new(motion::instant()),
@@ -143,6 +243,7 @@ impl ProjectFileLinks {
         let mut texts = self.wanted.take();
         if now.saturating_duration_since(self.checked.get()) >= CHECK_AGAIN {
             self.checked.set(now);
+            self.index.replace(Arc::default());
             let looked = self.looked.borrow();
             let known = looked
                 .iter()
@@ -151,6 +252,7 @@ impl ProjectFileLinks {
         }
         (!texts.is_empty()).then(|| LookUp {
             folder: self.folder.clone(),
+            index: self.index.borrow().clone(),
             texts,
         })
     }
@@ -212,9 +314,24 @@ mod tests {
 
     #[test]
     fn a_path_keeps_its_line_and_drops_the_column() {
-        assert_eq!(with_line("src/main.rs:12:5"), ("src/main.rs", Some(12)));
-        assert_eq!(with_line("src/main.rs:12"), ("src/main.rs", Some(12)));
-        assert_eq!(with_line("src/main.rs#L12-L20"), ("src/main.rs", Some(12)));
+        assert_eq!(
+            with_line("src/main.rs:12:5"),
+            ("src/main.rs", Some(12.into()))
+        );
+        assert_eq!(
+            with_line("src/main.rs:12"),
+            ("src/main.rs", Some(12.into()))
+        );
+        for suffix in ["#L12-L20", ":12-20"] {
+            assert_eq!(
+                with_line(&format!("src/main.rs{suffix}")),
+                ("src/main.rs", Some(LineRange { start: 12, end: 20 }))
+            );
+        }
+        assert_eq!(
+            with_line("src/main.rs#L12"),
+            ("src/main.rs", Some(12.into()))
+        );
         assert_eq!(with_line("src/main.rs"), ("src/main.rs", None));
         assert_eq!(with_line(r"C:\work\a.rs"), (r"C:\work\a.rs", None));
     }
@@ -227,6 +344,48 @@ mod tests {
         fs::write(temp.path().join("secret.txt"), "secret").unwrap();
         assert_eq!(FileLink::find("../secret.txt", &project), None);
         assert_eq!(FileLink::find("../secret.txt:1", &project), None);
+    }
+
+    #[test]
+    fn project_suffixes_are_unique_and_file_uris_keep_ranges() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        for dir in [
+            "src/claude",
+            "other",
+            "target",
+            ".next",
+            "node_modules",
+            "dist",
+            ".git",
+        ] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+            fs::write(root.join(dir).join("policy.rs"), "").unwrap();
+            if dir != "other" {
+                fs::write(root.join(dir).join("unique.rs"), "").unwrap();
+            }
+        }
+        fs::write(root.join("src/title bar.rs"), "").unwrap();
+        let find = |text| FileLink::find(text, root);
+        assert!(find("policy.rs").is_none());
+        assert_eq!(find("unique.rs").unwrap().path, "src/claude/unique.rs");
+        assert_eq!(
+            find("claude/policy.rs").unwrap().path,
+            "src/claude/policy.rs"
+        );
+        assert_eq!(find("title bar.rs").unwrap().path, "src/title bar.rs");
+        let path = root
+            .join("src/title bar.rs")
+            .to_string_lossy()
+            .replace('\\', "/")
+            .replace(' ', "%20");
+        let uri = format!("file:///{}#L2-L5", path.trim_start_matches('/'));
+        assert_eq!(
+            find(&uri).unwrap().lines,
+            Some(LineRange { start: 2, end: 5 })
+        );
+        fs::write(root.join("policy.rs"), "").unwrap();
+        assert_eq!(find("policy.rs").unwrap().path, "policy.rs");
     }
 
     fn look_up(links: &ProjectFileLinks) -> bool {
@@ -247,7 +406,7 @@ mod tests {
             links.find("notes.md:3"),
             Some(FileLink {
                 path: "notes.md".into(),
-                line: Some(3)
+                lines: Some(3.into())
             })
         );
         assert_eq!(links.find("missing.md"), None);
@@ -274,6 +433,21 @@ mod tests {
         assert!(look_up(&links));
         assert_ne!(links.edition(), first);
         assert!(links.find("later.md").is_some());
+    }
+
+    #[test]
+    fn an_index_refresh_drops_a_basename_that_became_ambiguous() {
+        let root = tempfile::tempdir().unwrap();
+        let links = ProjectFileLinks::new(root.path().into());
+        for dir in ["a", "b"] {
+            let folder = root.path().join(dir);
+            fs::create_dir(&folder).unwrap();
+            fs::write(folder.join("notes.md"), "").unwrap();
+            links.find("notes.md");
+            motion::advance(CHECK_AGAIN);
+            assert!(look_up(&links));
+            assert_eq!(links.find("notes.md").is_some(), dir == "a");
+        }
     }
 
     #[test]

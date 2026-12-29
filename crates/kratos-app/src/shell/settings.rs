@@ -22,7 +22,7 @@ use crate::{
     motion::Glide,
     projects::Projects,
     reviewer_settings::ReviewerSettings,
-    saved::{self, Layout, Saved},
+    saved::{self, ComposerQuota, Layout, Saved},
     settings_page::{
         Change, Recording, Section, SettingsState, ShortcutChange, ThemeChange, WallpaperChange,
     },
@@ -77,6 +77,7 @@ pub(super) struct AppearanceState {
     pub(super) theme_choice: ThemeChoice,
     pub(super) system_appearance: theme::Appearance,
     pub(super) text_size: TextSize,
+    pub(super) composer_quota: ComposerQuota,
 }
 
 impl AppearanceState {
@@ -102,6 +103,7 @@ impl AppearanceState {
             themes: Rc::new(theme_catalog::all()),
             theme_choice: saved.theme.clone(),
             text_size: saved.text_size,
+            composer_quota: saved.composer_quota,
             system_appearance: map_window_appearance(window.appearance()),
         }
     }
@@ -371,6 +373,7 @@ impl Shell {
             | Change::Shortcut(_)
             | Change::ColorSlot(_)
             | Change::Theme(_)
+            | Change::ComposerQuota
             | Change::TextSize(_)
             | Change::ToolRule(_)
             | Change::BringBack(_)
@@ -402,6 +405,13 @@ impl Shell {
                 self.sync_slot_hex(window, cx);
             }
             Change::Theme(change) => self.handle_theme_change(change, window, cx),
+            Change::ComposerQuota => {
+                self.appearance.composer_quota = match self.appearance.composer_quota {
+                    ComposerQuota::Shown => ComposerQuota::Hidden,
+                    ComposerQuota::Hidden => ComposerQuota::Shown,
+                };
+                self.schedule_save(cx);
+            }
             Change::TextSize(size) => self.set_text_size(size, window, cx),
             Change::ToolRule(change) => self.handle_tool_rule_change(change, window, cx),
             Change::Project(change) => self.handle_project_change(change, window, cx),
@@ -515,6 +525,7 @@ impl Shell {
                 .map(|name| (*name).to_owned()),
             theme: self.appearance.theme_choice.clone(),
             text_size: self.appearance.text_size,
+            composer_quota: self.appearance.composer_quota,
             shortcuts: self.settings.shortcuts.clone(),
             notices: self.notices.switches.clone(),
             closed_alerts: self.closed_alerts.clone(),
@@ -600,5 +611,34 @@ pub(super) fn map_window_appearance(appearance: WindowAppearance) -> theme::Appe
     match appearance {
         WindowAppearance::Light | WindowAppearance::VibrantLight => theme::Appearance::Light,
         WindowAppearance::Dark | WindowAppearance::VibrantDark => theme::Appearance::Dark,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{Modifiers, TestAppContext};
+
+    use super::*;
+    use crate::{
+        shell::long_thread::{open_threads, settle},
+        threads::Place,
+    };
+
+    #[gpui::test]
+    fn appearance_switch_changes_the_saved_composer_quota(cx: &mut TestAppContext) {
+        let (shell, cx) = open_threads(cx, [2]);
+        shell.update_in(cx, |shell, window, cx| {
+            shell.navigate_to(Place::Settings, window, cx);
+            shell.show_section(Section::Appearance);
+        });
+        settle(cx);
+        for expected in [ComposerQuota::Hidden, ComposerQuota::Shown] {
+            let switch = cx.debug_bounds("composer-quota").expect("the quota switch");
+            cx.simulate_click(switch.center(), Modifiers::none());
+            settle(cx);
+            shell.read_with(cx, |shell, cx| {
+                assert_eq!(shell.to_saved_settings(cx).composer_quota, expected);
+            });
+        }
     }
 }

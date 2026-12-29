@@ -108,7 +108,7 @@ impl Render for AccessPicker {
         let current = self.current;
         let provider = self.provider;
         let (height, padding, radius, color) = match self.place {
-            ChipPlace::Thread => (24., 8., 6., current.color()),
+            ChipPlace::Thread => (24., 4., 6., current.color()),
             ChipPlace::NewThread | ChipPlace::Settings => (28., 8., 8., theme::text_soft()),
         };
         let items = Access::ALL.into_iter().map(|access| {
@@ -185,7 +185,7 @@ impl Render for AccessPicker {
                         .px(px(padding))
                         .flex()
                         .items_center()
-                        .gap(px(8.))
+                        .gap(px(5.))
                         .rounded(px(radius))
                         .cursor_pointer()
                         .text_color(color)
@@ -202,6 +202,7 @@ impl Render for AccessPicker {
                             .ok();
                     },
                 )
+                .child(current.icon().render(12., color))
                 .child(div().child(current.name()).with_animation(
                     current.name(),
                     motion::appear(motion::QUICK_DURATION),

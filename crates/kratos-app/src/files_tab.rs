@@ -14,7 +14,7 @@ use crate::{
     diff::{self, Diff, PickLine},
     empty_state::{notice, notice_button},
     file_icon::FileIcon,
-    file_link::FileLink,
+    file_link::{FileLink, LineRange},
     file_search::Results,
     language::{Carry, Language},
     motion::Glide,
@@ -51,13 +51,44 @@ pub(crate) struct FileView {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Marks {
     Nothing,
-    Found(u32),
+    Found(LineRange),
     Picked(u32, u32),
 }
 
+fn snippet_range(lines: &[SharedString], snippet: &str) -> Option<LineRange> {
+    let wanted: Vec<_> = snippet
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let first = *wanted.first()?;
+    let mut source = lines
+        .iter()
+        .enumerate()
+        .map(|(i, line)| (i as u32 + 1, line.trim()))
+        .filter(|(_, line)| !line.is_empty());
+    while let Some((start, _)) = source.find(|(_, line)| *line == first) {
+        let mut rest = source.clone();
+        let mut end = start;
+        if wanted[1..].iter().all(|expected| {
+            rest.next().is_some_and(|(number, line)| {
+                end = number;
+                line == *expected
+            })
+        }) {
+            return Some(LineRange { start, end });
+        }
+    }
+    None
+}
+
 impl FileView {
-    pub(crate) fn open(path: SharedString, found: Option<u32>, project: &Path) -> Self {
+    pub(crate) fn open(link: FileLink, snippet: Option<&str>, project: &Path) -> Self {
+        let path = link.path;
         let lines = read(&project.join(path.as_ref()), &path);
+        let found = snippet
+            .and_then(|text| snippet_range(lines.as_ref().ok()?, text))
+            .or(link.lines);
         Self {
             path,
             lines,
@@ -88,7 +119,7 @@ impl FileView {
 
     pub(crate) fn line(&self) -> u32 {
         match self.marks {
-            Marks::Found(line) => line,
+            Marks::Found(lines) => lines.start,
             Marks::Nothing | Marks::Picked(..) => 1,
         }
     }
@@ -111,7 +142,10 @@ impl Actions {
         line: Option<u32>,
     ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + use<> {
         let open = self.open.clone();
-        let link = FileLink { path, line };
+        let link = FileLink {
+            path,
+            lines: line.map(Into::into),
+        };
         move |event, window, cx| {
             let kept = if matches!(event, ClickEvent::Mouse(mouse) if mouse.down.click_count == 2) {
                 FileKeep::Kept
@@ -131,13 +165,13 @@ pub(crate) struct Document {
 
 impl Document {
     pub(crate) fn open(
-        path: SharedString,
-        line: Option<u32>,
+        link: FileLink,
+        snippet: Option<&str>,
         folder: &Path,
         style: &CodeStyle,
         cx: &mut App,
     ) -> Self {
-        let view = FileView::open(path, line, folder);
+        let view = FileView::open(link, snippet, folder);
         let scroll = Glide::new();
         scroll.jump_to(view.line().saturating_sub(6) as f32 * style.line_height());
         let open_in = cx.new(|_| {
@@ -494,7 +528,9 @@ fn code(lines: &[SharedString], marks: Marks, style: &CodeStyle, pick: PickLine)
                 Marks::Picked(from, to) if (from.min(to)..=from.max(to)).contains(&number) => {
                     Some(theme::with_alpha(theme::accent(), 0.16))
                 }
-                Marks::Found(line) if line == number => Some(rgba(FOUND_LINE)),
+                Marks::Found(lines) if (lines.start..=lines.end).contains(&number) => {
+                    Some(rgba(FOUND_LINE))
+                }
                 Marks::Nothing | Marks::Found(_) | Marks::Picked(..) => None,
             };
             let pick = pick.clone();
@@ -528,10 +564,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn snippets_highlight_the_first_complete_match_or_use_the_link_range() {
+        let project = tempfile::tempdir().unwrap();
+        fs::write(project.path().join("a.rs"), "a\nx\n a  \n\n b\na\nb").unwrap();
+        let link = FileLink {
+            path: "a.rs".into(),
+            lines: Some(LineRange { start: 1, end: 2 }),
+        };
+        let open = |text| FileView::open(link.clone(), text, project.path());
+        let view = open(Some("  a\nb\n"));
+        assert_eq!(view.line(), 3);
+        assert_eq!(view.marks, Marks::Found(LineRange { start: 3, end: 5 }));
+        for text in [Some("missing"), Some(" "), None] {
+            assert_eq!(
+                open(text).marks,
+                Marks::Found(LineRange { start: 1, end: 2 })
+            );
+        }
+    }
+
+    #[test]
     fn picked_lines_become_one_reference_in_order_and_the_pick_clears() {
         let project = tempfile::tempdir().unwrap();
         fs::write(project.path().join("main.rs"), "a\nb\nc\nd\ne\n").unwrap();
-        let mut view = FileView::open("main.rs".into(), None, project.path());
+        let mut view = FileView::open(
+            FileLink {
+                path: "main.rs".into(),
+                lines: None,
+            },
+            None,
+            project.path(),
+        );
         view.pick(4, false);
         view.pick(2, true);
         assert_eq!(view.picked(), Some((2, 4)), "Shift+click above the pick");

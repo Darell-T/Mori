@@ -380,6 +380,6 @@ mod tests {
         let shown = advisor_display(&status, AdvisorLooks::AfterEveryStep, Work::Running, &now)
             .expect("it watches");
         assert_eq!(shown.icon, ModelIcon::Maker(Maker::Claude));
-        assert_eq!(shown.runs_on, "Opus 5.5 in Antigravity");
+        assert_eq!(shown.runs_on, "Opus 5.5");
     }
 }

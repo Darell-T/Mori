@@ -97,7 +97,7 @@ impl FilePeek {
             cx.background_executor().timer(REST_FIRST).await;
             let read = cx.background_spawn(async move {
                 files_tab::read(&folder.join(link.path.as_ref()), &link.path)
-                    .map(|lines| around(link.line, &lines))
+                    .map(|lines| around(link.line(), &lines))
             });
             let lines = read.await;
             peek.update(cx, |peek, cx| {
@@ -168,7 +168,7 @@ impl FilePeek {
                     .debug_selector(|| "file-peek-counts".to_owned())
                     .flex_none()
             }))
-            .children(link.line.map(|line| {
+            .children(link.line().map(|line| {
                 div()
                     .flex_none()
                     .text_color(theme::text_faint())
@@ -189,7 +189,7 @@ impl FilePeek {
                     .h(px(style.line_height()))
                     .flex()
                     .items_center()
-                    .when(link.line == Some(*number), |row| {
+                    .when(link.line() == Some(*number), |row| {
                         row.bg(theme::ink(0.07))
                             .debug_selector(|| "file-peek-line".to_owned())
                     })

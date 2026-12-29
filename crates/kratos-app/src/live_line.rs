@@ -1,23 +1,17 @@
-use std::{
-    sync::Arc,
-    time::{Duration, SystemTime},
-};
+use std::time::{Duration, SystemTime};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, AppContext as _, Bounds, Context, Corners, Div, Entity, EventEmitter,
-    InteractiveElement, IntoElement, ParentElement, Render, RenderImage, Rgba, SharedString,
-    Styled, Task, Window, canvas, div, ease_in_out, point, px, size,
+    AnyElement, App, AppContext as _, Context, Div, Entity, InteractiveElement, IntoElement,
+    ParentElement, Render, Rgba, SharedString, Styled, Task, Transformation, Window, div,
+    ease_in_out, percentage, px,
 };
 
 use crate::{
     advisor::{AdvisorLabel, ChatAdvisorDisplay},
     agent::{LiveStep, Pace},
     assets::Icon,
-    block_row::Spot,
-    blocks::{self, Move, Reel},
     checklist::Checklist,
-    compacting_blocks::Squeeze,
     loading_animation::swept,
     motion::{self, Glide},
     theme::{self, Backing},
@@ -28,13 +22,6 @@ const ROLL: f32 = 0.26;
 const DIGIT: (f32, f32) = (8.2, 19.);
 const FONT_SIZE: f32 = 14.;
 const LAST_ROW_SHOWS: f32 = 20.;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum WorkingIcon {
-    #[default]
-    Here,
-    OnItsWay,
-}
 
 #[derive(Clone, Default)]
 pub(crate) enum Told {
@@ -53,34 +40,22 @@ impl Told {
 }
 
 pub(crate) struct LiveLine {
-    icon: WorkingIcon,
-    icon_feet: Spot,
     step: Option<LiveStep>,
     told: Told,
     color: Rgba,
     backing: Backing,
-    blocks: Reel,
-    squeeze: Squeeze,
     next_second: Task<()>,
     checklist: Entity<Checklist>,
     advisor: Entity<AdvisorLabel>,
 }
 
-pub(crate) struct LoopOver;
-
-impl EventEmitter<LoopOver> for LiveLine {}
-
 impl LiveLine {
     pub(crate) fn new(cx: &mut Context<Self>) -> Self {
         Self {
-            icon: WorkingIcon::Here,
-            icon_feet: Spot::default(),
             step: None,
             told: Told::OnlyHere,
             color: theme::text(),
             backing: Backing::Glass,
-            blocks: Reel::default(),
-            squeeze: Squeeze::NotCompacting,
             next_second: Task::ready(()),
             checklist: cx.new(|cx| Checklist::new(cx)),
             advisor: cx.new(AdvisorLabel::new),
@@ -96,16 +71,7 @@ impl LiveLine {
     ) {
         self.color = color;
         self.backing = backing;
-        let (before, now) = (self.squeeze.in_chat(chat), motion::now());
-        self.squeeze = match (chat, step.as_ref().map(|step| step.pace)) {
-            _ if cx.reduce_motion() => Squeeze::NotCompacting,
-            (None, _) | (_, Some(Pace::Waiting | Pace::Stopping)) => Squeeze::NotCompacting,
-            (Some(chat), Some(Pace::Compacting)) => before.carry_on(chat, now),
-            (Some(_), Some(Pace::Working) | None) => before.finish(now),
-        };
-        if !matches!(self.squeeze, Squeeze::Finishing { .. }) {
-            self.step = step;
-        }
+        self.step = step;
         let steps = self.step.as_ref().map(|step| step.todos.clone());
         self.checklist.update(cx, |list, _| {
             list.show(chat, steps.unwrap_or_default(), backing);
@@ -124,14 +90,6 @@ impl LiveLine {
         Some(step)
     }
 
-    pub(crate) fn icon_feet(&self) -> Spot {
-        self.icon_feet.clone()
-    }
-
-    pub(crate) fn wait_for_icon(&mut self, icon: WorkingIcon) {
-        self.icon = icon;
-    }
-
     pub(crate) fn close_checklist(&self, cx: &mut Context<Self>) {
         self.checklist.update(cx, |list, _| list.close());
     }
@@ -146,19 +104,6 @@ impl LiveLine {
 
     pub(crate) fn is_shown(&self, cx: &App) -> bool {
         self.step.is_some() || self.advisor.read(cx).is_shown()
-    }
-
-    fn moves_at(&mut self, pace: Pace, now: f32, cx: &mut Context<Self>) -> (Move, f32) {
-        if pace != Pace::Compacting {
-            return (Move::Working, now);
-        }
-        let seconds = self.squeeze.since().map_or(0., |since| now - since);
-        if let Squeeze::Finishing { until, .. } = self.squeeze
-            && now >= until
-        {
-            cx.emit(LoopOver);
-        }
-        (Move::Compacting, seconds.max(0.))
     }
 
     fn draw_again_after(&mut self, wait: Duration, cx: &Context<Self>) {
@@ -186,14 +131,15 @@ impl LiveLine {
         let still = cx.reduce_motion();
         let mark = match step.pace {
             Pace::Working | Pace::Compacting | Pace::Stopping => {
-                if still {
+                let (alpha, turn) = if still {
                     self.draw_again_after(Duration::from_secs(1), cx);
-                }
-                let paint = blocks::Paint::of(self.color, window);
-                let (moves, seconds) = self.moves_at(step.pace, motion::beat(window, cx), cx);
-                let frame = self.blocks.picture((moves, paint), seconds, window, cx);
-                let frame = frame.filter(|_| self.icon == WorkingIcon::Here);
-                moving_blocks(frame, self.icon_feet.clone())
+                    (0.55, 0.)
+                } else {
+                    let phase = motion::beat(window, cx);
+                    let alpha = 0.35 + 0.55 * (0.5 + 0.5 * (phase * 3.5).sin());
+                    (alpha, (phase * 1.1).rem_euclid(1.))
+                };
+                status_dot(theme::with_alpha(self.color, alpha), turn)
             }
             Pace::Waiting => {
                 self.next_second = Task::ready(());
@@ -242,27 +188,15 @@ fn row() -> Div {
         .line_height(px(DIGIT.1))
 }
 
-fn moving_blocks(frame: Option<Arc<RenderImage>>, feet: Spot) -> AnyElement {
-    let picture = canvas(
-        |_, _, _| {},
-        move |bounds, (), window, _| {
-            let below = point(px(0.), px(blocks::feet_below_icon_center()));
-            feet.set(Some(bounds.center() + below));
-            if let Some(frame) = frame {
-                let (width, height) = blocks::SIZE;
-                let place = Bounds::centered_at(bounds.center(), size(px(width), px(height)));
-                window
-                    .paint_image(place, Corners::default(), frame, 0, false)
-                    .ok();
-            }
-        },
-    );
+fn status_dot(color: Rgba, turn: f32) -> AnyElement {
     div()
-        .debug_selector(|| "live-blocks".to_owned())
-        .w(px(18.))
-        .h(px(17.))
+        .debug_selector(|| "live-dot".to_owned())
         .flex_none()
-        .child(picture.size_full())
+        .child(
+            Icon::SPINNER
+                .render(14., color)
+                .with_transformation(Transformation::rotate(percentage(turn))),
+        )
         .into_any_element()
 }
 
@@ -332,7 +266,7 @@ fn rolling_letter(was: char, letter: char, rolled: f32) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use gpui::TestAppContext;
+    use gpui::{TestAppContext, size};
     use kratos_protocol::{Todo, TodoStatus};
 
     use super::*;
@@ -417,24 +351,6 @@ mod tests {
     }
 
     #[gpui::test]
-    fn the_blocks_rest_in_the_grey_of_what_they_are_drawn_over(cx: &mut TestAppContext) {
-        let grey = theme::drawn_over(Backing::Picture, theme::text_muted);
-        assert_ne!(grey, theme::text_muted());
-        let (line, cx) = cx.add_window_view(|_, cx| {
-            let mut line = LiveLine::new(cx);
-            line.show(
-                Some(0),
-                Some(working("Reading")),
-                (theme::text(), Backing::Picture),
-                cx,
-            );
-            line
-        });
-        let rest = line.read_with(cx, |line, _| line.blocks.rest());
-        assert_eq!(rest, grey);
-    }
-
-    #[gpui::test]
     fn someone_who_wants_less_motion_sees_a_still_line(cx: &mut TestAppContext) {
         cx.update(|cx| cx.set_reduce_motion(true));
         let (line, cx) = cx.add_window_view(|_, cx| {
@@ -455,74 +371,6 @@ mod tests {
             motion::let_a_beat_pass(cx);
         }
         assert_eq!(seen.get(), 0, "only the clock changes, once a second");
-        assert!(cx.debug_bounds("live-blocks").is_some());
-    }
-
-    fn compacting() -> LiveStep {
-        LiveStep {
-            pace: Pace::Compacting,
-            ..working("Compacting")
-        }
-    }
-
-    fn after_compacting(
-        next: (ThreadId, Option<LiveStep>),
-        cx: &mut TestAppContext,
-    ) -> Option<LiveStep> {
-        let line = cx.new(LiveLine::new);
-        let look = (theme::text(), Backing::Glass);
-        line.update(cx, |line, cx| {
-            line.show(Some(0), Some(compacting()), look, cx);
-            line.show(Some(next.0), next.1, look, cx);
-            line.step.clone()
-        })
-    }
-
-    #[gpui::test]
-    fn the_icon_ends_its_loop_unless_you_leave_or_are_asked_something(cx: &mut TestAppContext) {
-        let shown = Some(compacting());
-        let asking = Some(LiveStep {
-            pace: Pace::Waiting,
-            ..working("Wants to run a command")
-        });
-        assert_eq!(after_compacting((0, None), cx), shown);
-        assert_eq!(after_compacting((0, Some(working("Reading"))), cx), shown);
-        assert_eq!(after_compacting((1, None), cx), None);
-        assert_eq!(after_compacting((0, asking.clone()), cx), asking);
-        let stopping = Some(LiveStep {
-            pace: Pace::Stopping,
-            ..working("Stopping…")
-        });
-        assert_eq!(after_compacting((0, stopping.clone()), cx), stopping);
-        cx.update(|cx| cx.set_reduce_motion(true));
-        assert_eq!(after_compacting((0, None), cx), None);
-    }
-
-    #[gpui::test]
-    fn the_line_asks_for_what_comes_next_once_the_loop_is_over(cx: &mut TestAppContext) {
-        let (line, cx) = cx.add_window_view(|_, cx| {
-            let mut line = LiveLine::new(cx);
-            line.show(
-                Some(0),
-                Some(compacting()),
-                (theme::text(), Backing::Glass),
-                cx,
-            );
-            line.squeeze = Squeeze::Finishing {
-                chat: 0,
-                since: -10.,
-                until: -7.2,
-            };
-            line
-        });
-        let asked = std::rc::Rc::new(std::cell::Cell::new(0));
-        let counted = asked.clone();
-        let _watch = cx.update(|_, cx| {
-            cx.subscribe(&line, move |_, _: &LoopOver, _| {
-                counted.set(counted.get() + 1)
-            })
-        });
-        motion::let_a_beat_pass(cx);
-        assert!(asked.get() > 0);
+        assert!(cx.debug_bounds("live-dot").is_some());
     }
 }

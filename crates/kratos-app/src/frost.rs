@@ -2,13 +2,13 @@ use std::{cell::RefCell, sync::Arc};
 
 use gpui::{
     AnyElement, App, Bounds, BoxShadow, Corners, Div, Element, ElementId, GlobalElementId, Hsla,
-    InspectorElementId, IntoElement, LayoutId, Pixels, RenderImage, Styled, Window, fill, point,
-    px,
+    InspectorElementId, IntoElement, LayoutId, Pixels, RenderImage, Styled, Window, point, px,
 };
 
 use crate::theme;
 
 pub(crate) const BLUR_RADIUS: f32 = 16.;
+pub(crate) const PICTURE_BLUR_RADIUS: f32 = 30.;
 const THICK_GLASS_BLUR_RADIUS: f32 = 36.;
 
 thread_local! {
@@ -19,17 +19,14 @@ thread_local! {
 pub(crate) struct FrostedPicture {
     pub(crate) picture: Arc<RenderImage>,
     pub(crate) bounds: Bounds<Pixels>,
-    pub(crate) strength: f32,
 }
 
 impl FrostedPicture {
-    fn paint(&self, bounds: Bounds<Pixels>, corners: Corners<Pixels>, window: &mut Window) {
+    fn paint_image(&self, bounds: Bounds<Pixels>, corners: Corners<Pixels>, window: &mut Window) {
         let picture = self.picture.clone();
         window
             .paint_image_fitted(bounds, self.bounds, corners, picture, 0, false)
             .ok();
-        let wash = theme::with_alpha(theme::current().panel, 1. - self.strength);
-        window.paint_quad(fill(bounds, wash).corner_radii(corners));
     }
 }
 
@@ -57,24 +54,25 @@ pub(crate) fn bubble(corner_radius: f32, content: Div) -> Frosted {
     }
 }
 
+pub(crate) fn composer_glass(corner_radius: f32, content: Div) -> Frosted {
+    match PICTURE.with_borrow(Clone::clone) {
+        Some(picture) => Frosted {
+            behind: Behind::Picture(picture),
+            corners: Corners::all(px(corner_radius)),
+            child: content
+                .bg(theme::composer_over_picture())
+                .into_any_element(),
+        },
+        None => thick_glass(corner_radius, content.bg(theme::composer_surface())),
+    }
+}
+
 pub(crate) fn frosted(corner_radius: f32, child: impl IntoElement) -> Frosted {
     frosted_by(BLUR_RADIUS, corner_radius, child)
 }
 
 pub(crate) fn thick_glass(corner_radius: f32, child: impl IntoElement) -> Frosted {
     frosted_by(THICK_GLASS_BLUR_RADIUS, corner_radius, child)
-}
-
-pub(crate) fn hanging_glass(corner_radius: f32, child: impl IntoElement) -> Frosted {
-    let round = px(corner_radius);
-    Frosted {
-        corners: Corners {
-            bottom_left: round,
-            bottom_right: round,
-            ..Corners::default()
-        },
-        ..thick_glass(corner_radius, child)
-    }
 }
 
 pub(crate) fn pane_glass(corners: Corners<Pixels>, child: impl IntoElement) -> Frosted {
@@ -172,16 +170,27 @@ impl Element for Frosted {
         window: &mut Window,
         cx: &mut App,
     ) {
-        window.paint_layer(bounds, |window| {
-            match &self.behind {
-                Behind::Nothing => {}
-                Behind::Screen(radius) => {
-                    window.paint_backdrop_blur(bounds, self.corners, *radius);
-                }
-                Behind::Picture(picture) => picture.paint(bounds, self.corners, window),
+        match &self.behind {
+            Behind::Nothing => {
+                window.paint_layer(bounds, |window| {
+                    self.child.paint(window, cx);
+                });
             }
-            self.child.paint(window, cx);
-        });
+            Behind::Screen(radius) => {
+                window.paint_layer(bounds, |window| {
+                    window.paint_backdrop_blur(bounds, self.corners, *radius);
+                    self.child.paint(window, cx);
+                });
+            }
+            Behind::Picture(picture) => {
+                window.paint_layer(bounds, |window| {
+                    picture.paint_image(bounds, self.corners, window);
+                });
+                window.paint_layer(bounds, |window| {
+                    self.child.paint(window, cx);
+                });
+            }
+        }
     }
 }
 
@@ -229,12 +238,29 @@ mod tests {
                 image::RgbaImage::new(2, 2),
             )])),
             bounds: Bounds::default(),
-            strength: 0.4,
         };
         let samples = || matches!(bubble(8., div()).behind, Behind::Picture(_));
         assert!(over_picture(Some(picture), samples));
         assert!(!samples(), "only while the picture is behind it");
         let blurs = matches!(bubble(8., div()).behind, Behind::Screen(_));
         assert!(blurs, "a bubble over glass still blurs the screen");
+    }
+
+    #[test]
+    fn composer_glass_samples_picture_over_wallpaper_and_screen_over_glass() {
+        theme::set(Palette::KRATOS_DARK, Glass::SeeThrough);
+        let picture = FrostedPicture {
+            picture: Arc::new(RenderImage::new([image::Frame::new(
+                image::RgbaImage::new(2, 2),
+            )])),
+            bounds: Bounds::default(),
+        };
+        let samples = || matches!(composer_glass(24., div()).behind, Behind::Picture(_));
+        assert!(over_picture(Some(picture), samples));
+        assert!(!samples());
+        assert!(matches!(
+            composer_glass(24., div()).behind,
+            Behind::Screen(_)
+        ));
     }
 }

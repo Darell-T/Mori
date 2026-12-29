@@ -153,16 +153,13 @@ mod tests {
     }
 
     #[test]
-    fn a_takeover_names_the_harness_of_a_model_from_another_maker() {
+    fn a_takeover_names_both_models_without_their_harnesses() {
         let agent = |provider, model| AgentName::of(provider, RequiredText::new(model).as_ref());
         let takeover = Takeover {
             from: agent(EngineProvider::Antigravity, "claude-opus-5-5"),
             to: agent(EngineProvider::Codex, "deepseek"),
         };
-        assert_eq!(
-            takeover.headline(),
-            "DeepSeek in Codex took over from Opus 5.5 in Antigravity"
-        );
+        assert_eq!(takeover.headline(), "DeepSeek took over from Opus 5.5");
         assert_eq!(takeover.to.icon, ModelIcon::Maker(Maker::DeepSeek));
         assert_eq!(takeover.from.icon, ModelIcon::Maker(Maker::Claude));
     }

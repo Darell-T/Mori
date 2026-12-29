@@ -399,7 +399,7 @@ fn a_chat_shows_the_wallpaper_only_when_asked_to(cx: &mut TestAppContext) {
     let loaded = crate::wallpaper::load(&picture).expect("it loads");
     shell.update(cx, |shell, _| shell.wallpaper.set_image(loaded, picture));
     open(&shell, 0, cx);
-    assert!(!has_picture(cx), "off until it is switched on");
+    assert!(has_picture(cx), "on by default once a picture is picked");
 
     show_settings(cx);
     let switch = cx.debug_bounds("wallpaper-in-chats").expect("the switch");
@@ -413,7 +413,7 @@ fn a_chat_shows_the_wallpaper_only_when_asked_to(cx: &mut TestAppContext) {
     cx.simulate_click(switch.center(), Modifiers::none());
     assert!(!has_picture(cx), "settings keep their own background");
     open(&shell, 0, cx);
-    assert!(has_picture(cx));
+    assert!(!has_picture(cx), "off once switched off");
 }
 
 #[gpui::test]
@@ -613,7 +613,11 @@ fn right_clicking_a_sidebar_row_opens_its_menu(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_file_link_opens_the_side_panel_at_its_line(cx: &mut TestAppContext) {
     let folder = tempfile::tempdir().expect("a temp folder");
-    std::fs::write(folder.path().join("notes.md"), "line\n".repeat(40)).expect("a file");
+    std::fs::write(
+        folder.path().join("notes.md"),
+        "line\n".repeat(40) + "first\n  last\n",
+    )
+    .expect("a file");
     let (shell, cx) = open_threads(cx, [2]);
     shell.update_in(cx, |shell, window, cx| {
         shell.thread_mut(0).expect("the thread").workspace = WorkspaceTarget::Project {
@@ -630,6 +634,12 @@ fn a_file_link_opens_the_side_panel_at_its_line(cx: &mut TestAppContext) {
             shell.panes.files.get("notes.md").map(|doc| doc.view.line()),
             Some(30)
         );
+        let action = Act::OpenSnippet {
+            link: FileLink::find("notes.md:30", folder.path()).unwrap(),
+            snippet: " first\nlast".into(),
+        };
+        shell.act_in_thread(id, (0, action), window, cx);
+        assert_eq!(shell.panes.files["notes.md"].view.line(), 41);
     });
 }
 

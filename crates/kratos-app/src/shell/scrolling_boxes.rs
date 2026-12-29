@@ -216,6 +216,7 @@ fn a_floating_pane_keeps_scroll_away_from_the_chat_and_its_boxes(cx: &mut TestAp
 #[gpui::test]
 fn the_jump_button_and_the_session_card_pass_scroll_to_the_chat(cx: &mut TestAppContext) {
     let mut chat = Chat::with(ran(&lines(3)), cx);
+    super::session_card::tests::give_project(&chat.shell, 0, chat.cx);
     chat.cx.simulate_resize(size(px(1440.), px(900.)));
     settle(chat.cx);
     for name in ["jump-to-newest", "session-card"] {

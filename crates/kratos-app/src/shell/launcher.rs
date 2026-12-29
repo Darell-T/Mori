@@ -520,7 +520,16 @@ impl Shell {
             return;
         };
         if !self.panes.files.contains_key(path) {
-            let doc = Document::open(path.clone(), None, &self.panes.folder, &self.code_style, cx);
+            let doc = Document::open(
+                crate::file_link::FileLink {
+                    path: path.clone(),
+                    lines: None,
+                },
+                None,
+                &self.panes.folder,
+                &self.code_style,
+                cx,
+            );
             self.panes.files.insert(path.clone(), doc);
             self.tree.reveal(path);
         }

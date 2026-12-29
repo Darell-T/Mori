@@ -1,7 +1,8 @@
 use gpui::{App, Entity, SharedString};
 use gpui_base::input::TextareaState;
+use kratos_protocol::ContextLimit;
 
-use crate::threads::QueuedMessage;
+use crate::{provider::Model, threads::QueuedMessage};
 
 #[derive(Debug, Default)]
 enum Sending {
@@ -18,6 +19,7 @@ pub(super) struct NewThread {
     pub(super) message: Entity<TextareaState>,
     pub(super) files: Vec<SharedString>,
     sending: Sending,
+    pub(super) limit: Option<(Model, ContextLimit)>,
 }
 
 impl NewThread {
@@ -26,7 +28,14 @@ impl NewThread {
             message,
             files: Vec::new(),
             sending: Sending::default(),
+            limit: None,
         }
+    }
+
+    pub(super) fn limit_for(&self, model: Model) -> Option<ContextLimit> {
+        self.limit
+            .filter(|(chosen, _)| *chosen == model)
+            .map(|(_, limit)| limit)
     }
 
     pub(super) fn send_when_project_is_checked(&mut self, cx: &App) {

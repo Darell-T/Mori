@@ -935,7 +935,7 @@ mod tests {
     fn a_chat_on_a_model_the_user_added_keeps_it_and_its_effort() {
         let name = RequiredText::new("deepseek-r1").expect("a name");
         let model = chosen_model(EngineProvider::Codex, Some(&name), Some(EngineEffort::High));
-        assert_eq!(model.label(), "DeepSeek R1 in Codex");
+        assert_eq!(model.label(), "DeepSeek R1");
         assert_eq!(model.subscription, Provider::OpenAi);
         let mut thread = Thread::new(0, "Check".into(), model);
         thread.defaults.set_effort(Effort::High);

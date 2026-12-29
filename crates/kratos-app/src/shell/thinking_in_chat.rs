@@ -124,7 +124,7 @@ fn thinking_shows_in_the_chat_at_once_and_only_there(cx: &mut TestAppContext) {
     let note = cx.debug_bounds("thinking").expect("it shows at once");
     let line = cx.debug_bounds("live-line").expect("the line below");
     assert!(note.bottom() <= line.top(), "{note:?} {line:?}");
-    assert!(has("live-blocks", cx));
+    assert!(has("live-dot", cx));
     assert!(!has("live-words", cx), "it is said once");
     hear(
         &shell,

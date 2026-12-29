@@ -19,7 +19,7 @@ struct ClosedAlert {
 
 impl ClosedAlert {
     fn is_about(&self, provider: Provider, limit: &Limit) -> bool {
-        self.provider == provider && self.period == limit.period
+        self.provider == provider && self.period == limit.label()
     }
 
     fn has_reset(&self, now: SystemTime) -> bool {
@@ -36,7 +36,7 @@ impl ClosedAlerts {
         self.0.retain(|closed| !closed.is_about(provider, limit));
         self.0.push(ClosedAlert {
             provider,
-            period: limit.period.clone(),
+            period: limit.label(),
             resets_at: limit.resets_at,
         });
     }
@@ -76,7 +76,8 @@ pub(crate) fn nearly_out<'a>(
 }
 
 pub(crate) fn nearly_out_title(provider: Provider, limit: &Limit) -> String {
-    let mut letters = limit.period.chars();
+    let label = limit.label();
+    let mut letters = label.chars();
     let period: String = letters
         .next()
         .map(|first| first.to_lowercase().chain(letters).collect())
@@ -98,6 +99,7 @@ mod tests {
 
     fn limit(period: &str, used: f32, resets_at: Option<SystemTime>) -> Limit {
         Limit {
+            group: crate::usage::Group::All,
             period: period.to_owned(),
             used,
             resets_at,
@@ -135,6 +137,24 @@ mod tests {
         let now = SystemTime::now();
         let old = claude(vec![limit("5-hour", 0.95, Some(now - HOUR))]);
         assert_eq!(nearly_out(&old, &ClosedAlerts::default(), now), None);
+    }
+
+    #[test]
+    fn closing_one_model_groups_alert_leaves_the_other_visible() {
+        let mut gemini = limit("5-hour", 1., None);
+        gemini.group = crate::usage::Group::Named("Gemini Models".into());
+        let mut opus = limit("5-hour", 0.95, None);
+        opus.group = crate::usage::Group::Named("Claude Models".into());
+        let mut closed = ClosedAlerts::default();
+        closed.close(Provider::Antigravity, &gemini);
+        let plan = Subscription {
+            provider: Provider::Antigravity,
+            plan: "Pro".into(),
+            blocked: false,
+            limits: vec![gemini, opus],
+        };
+        let found = nearly_out(&plan, &closed, SystemTime::now()).unwrap();
+        assert_eq!(found.label(), "5-hour Claude Models");
     }
 
     #[test]

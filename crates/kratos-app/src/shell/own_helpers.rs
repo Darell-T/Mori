@@ -619,7 +619,7 @@ fn a_helper_shows_who_made_its_model_once_that_is_known(cx: &mut TestAppContext)
     let tile = tile(&shell, cx);
     assert_eq!(tile.agent, Provider::Antigravity);
     let label = tile.model.map(|model| model.label());
-    assert_eq!(label, Some("Opus 5.5 in Antigravity".into()));
+    assert_eq!(label, Some("Opus 5.5".into()));
 }
 
 fn beside_an_open_panel(

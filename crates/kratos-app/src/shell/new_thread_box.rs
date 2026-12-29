@@ -187,8 +187,7 @@ fn a_second_press_on_a_button_closes_its_menu_and_keeps_you_typing(cx: &mut Test
 fn tab_goes_through_the_box_from_top_to_bottom(cx: &mut TestAppContext) {
     let (shell, cx) = open_new_thread(cx);
     let from_attach_to_picker = 2;
-    let from_picker_to_folder = if crate::dictation::AVAILABLE { 2 } else { 1 };
-    let folder = from_attach_to_picker + from_picker_to_folder;
+    let folder = from_attach_to_picker + 1;
     for (tabs, button) in [
         (from_attach_to_picker, "model-picker"),
         (folder, "env-folder"),
@@ -274,14 +273,12 @@ fn where_the_agent_works_sits_left_and_how_it_works_sits_right(cx: &mut TestAppC
         "tray-access",
     ]
     .map(|selector| bounds(selector, cx));
-    assert!(composer.size.width <= px(720.), "{composer:?}");
-    assert!(message.bottom() <= picker.top());
-    assert!(picker.right() < send.left() && send.right() < composer.right());
-    assert!(send.bottom() < tray.top());
-    assert!(folder.left() - tray.left() < px(16.));
-    assert!(picker.right() < composer.center().x);
-    assert!(folder.right() <= worktree.left() && worktree.right() < composer.center().x);
-    assert!(access.left() > worktree.right() && tray.right() - access.right() < px(16.));
+    assert!(composer.size.width <= px(736.), "{composer:?}");
+    assert!(message.bottom() <= tray.top());
+    assert!(picker.right() <= folder.left());
+    assert!(folder.right() <= worktree.left());
+    assert!(worktree.right() <= access.left());
+    assert!(access.right() < send.left() && send.right() <= tray.right());
 }
 
 #[gpui::test]
@@ -505,4 +502,44 @@ fn the_send_button_shows_that_a_message_waits(cx: &mut TestAppContext) {
     });
     assert!(cx.debug_bounds("send-waiting").is_some());
     drop(shell);
+}
+
+#[gpui::test]
+fn home_mark_resets_and_reaches_the_first_order(cx: &mut TestAppContext) {
+    let (shell, cx) = open_new_thread(cx);
+    let model = crate::provider::Provider::Claude.default_model();
+    shell.update(cx, |shell, cx| {
+        shell.defaults.set_model(model);
+        cx.notify();
+    });
+    settle(cx);
+    click("context-hairline", cx);
+    click("compacts-at-mark", cx);
+    press("left", cx);
+    click("reset-mark", cx);
+    assert!(cx.debug_bounds("reset-mark").is_none());
+    click("compacts-at-mark", cx);
+    press("left", cx);
+    shell.update_in(cx, |shell, window, cx| {
+        let limit = shell.new_thread.limit_for(model).expect("home limit");
+        assert_eq!(
+            i64::from(limit),
+            model.max_context_tokens().unwrap() - 10_000
+        );
+        shell
+            .new_thread
+            .message
+            .update(cx, |message, cx| message.set_value("Hello", window, cx));
+        shell.send_new_thread(window, cx);
+        let chat = shell.current().expect("new chat");
+        assert_eq!(chat.backend.own_limit.tokens(), Some(limit.into()));
+        assert_eq!(
+            crate::engine::order(chat)
+                .unwrap()
+                .settings
+                .context_limit_tokens,
+            Some(limit)
+        );
+        assert!(shell.new_thread.limit.is_none());
+    });
 }

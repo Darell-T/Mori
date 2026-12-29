@@ -140,6 +140,8 @@ fn a_hidden_window_rests_and_moves_again_once_you_see_it(cx: &mut TestAppContext
 #[gpui::test]
 fn a_chat_you_switch_to_is_drawn_everywhere(cx: &mut TestAppContext) {
     let (shell, cx) = open_threads(cx, [30, 4]);
+    super::session_card::tests::give_project(&shell, 0, cx);
+    super::session_card::tests::give_project(&shell, 1, cx);
     let _kept = kept(cx);
     let switched = work_done_by(|| {
         shell.update_in(cx, |shell, window, cx| {

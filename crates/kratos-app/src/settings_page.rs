@@ -23,6 +23,7 @@ use crate::{
     projects::{ProjectChange, Projects, projects_section},
     provider::{Model, Provider},
     reviewer_settings::{ReviewerChange, ReviewerSettings},
+    saved::ComposerQuota,
     slider::stepped_slider,
     text_box::TextBox,
     text_size::TextSize,
@@ -96,6 +97,7 @@ pub(crate) enum Change {
     ColorSlot(Slot),
     Theme(ThemeChange),
     TextSize(TextSize),
+    ComposerQuota,
     ToolRule(ToolRuleChange),
     Connect(Provider),
     HelperSameAsChat(HelperKind),
@@ -162,6 +164,7 @@ pub(crate) struct Settings<'a> {
     pub(crate) shells: Vec<&'static str>,
     pub(crate) shell: usize,
     pub(crate) text_size: TextSize,
+    pub(crate) composer_quota: ComposerQuota,
     pub(crate) themes: ThemeSettings,
 }
 
@@ -273,7 +276,12 @@ fn chosen_section(settings: &Settings, on_change: &OnChange) -> Vec<Div> {
         )],
         Section::Notices => vec![notices_section(&settings.notices, on_change)],
         Section::Appearance => vec![
-            appearance_section(&settings.themes, settings.text_size, on_change),
+            appearance_section(
+                &settings.themes,
+                settings.text_size,
+                settings.composer_quota,
+                on_change,
+            ),
             wallpaper_section(settings, on_change),
             effort_colors_section(settings, on_change),
         ],
@@ -516,7 +524,12 @@ fn text_sizes(current: TextSize, on_change: &OnChange) -> Div {
     }))
 }
 
-fn appearance_section(themes: &ThemeSettings, text_size: TextSize, on_change: &OnChange) -> Div {
+fn appearance_section(
+    themes: &ThemeSettings,
+    text_size: TextSize,
+    quota: ComposerQuota,
+    on_change: &OnChange,
+) -> Div {
     let modes = Mode::ALL.into_iter().map(|mode| {
         option_button(
             ("theme-mode", mode as usize),
@@ -568,6 +581,16 @@ fn appearance_section(themes: &ThemeSettings, text_size: TextSize, on_change: &O
                 "Text size",
                 "Messages, code and the message box.",
                 text_sizes(text_size, on_change),
+            ),
+            row(
+                "Show quota above composer",
+                "See how much of your session and weekly limits you have left.",
+                switch_button(
+                    "composer-quota",
+                    quota == ComposerQuota::Shown,
+                    on_change,
+                    Change::ComposerQuota,
+                ),
             ),
         ],
     )
@@ -1023,7 +1046,7 @@ mod tests {
             open: false,
             scroll: ScrollHandle::new(),
         };
-        appearance_section(&themes, TextSize::Normal, on_change)
+        appearance_section(&themes, TextSize::Normal, ComposerQuota::Shown, on_change)
     }
 
     #[gpui::test]

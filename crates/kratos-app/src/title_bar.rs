@@ -121,15 +121,6 @@ pub(crate) fn title_bar(props: TitleBarProps) -> impl IntoElement {
         .flex()
         .items_center()
         .gap(px(1.))
-        .p(px(2.))
-        .rounded(px(9.))
-        .border_1()
-        .border_color(if sidebar.active {
-            gpui::transparent_black().into()
-        } else {
-            theme::ink(0.08)
-        })
-        .when(!sidebar.active, |pill| pill.bg(theme::floating()))
         .child(nav_button(
             "sidebar-toggle",
             Icon::PANEL_LEFT,

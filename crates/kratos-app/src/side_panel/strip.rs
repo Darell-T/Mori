@@ -177,18 +177,32 @@ impl Strip<'_> {
             .border_b_1()
             .border_color(theme::divider())
             .text_size(px(TEXT))
-            .child(
+            .child({
+                let scroll = self.scroll.clone();
                 div()
                     .id("panel-tabs")
-                    .track_scroll(self.scroll)
+                    .track_scroll(&scroll)
                     .min_w_0()
                     .h_full()
                     .flex()
                     .items_center()
                     .gap(px(GAP))
                     .overflow_x_scroll()
-                    .children(slots),
-            )
+                    .on_scroll_wheel(move |event, _, cx| {
+                        let max_x = scroll.max_offset().x;
+                        if max_x <= px(0.) {
+                            return;
+                        }
+                        let dy = event.delta.pixel_delta(px(28.)).y;
+                        if dy != px(0.) {
+                            let offset = scroll.offset();
+                            let next_x = (offset.x + dy).clamp(-max_x, px(0.));
+                            scroll.set_offset(gpui::point(next_x, offset.y));
+                            cx.stop_propagation();
+                        }
+                    })
+                    .children(slots)
+            })
             .child(self.plus(actions))
             .child(div().flex_1())
             .children(self.can_split().then(|| self.split(actions)))
@@ -505,5 +519,66 @@ mod tests {
             assert!(full > slim && slim >= bare);
             assert!(bare >= INSET * 2. + MARK + SPOT);
         }
+    }
+
+    #[gpui::test]
+    fn scrolling_the_wheel_moves_overflowing_side_panel_tabs(cx: &mut gpui::TestAppContext) {
+        use gpui::{Context, Render, ScrollDelta, ScrollWheelEvent, Window, point, size};
+
+        struct StripHost {
+            panel: SidePanel,
+            scroll: ScrollHandle,
+            actions: Actions,
+        }
+
+        impl Render for StripHost {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let look = |tab: &PanelTab| TabLook {
+                    mark: tab.mark(),
+                    name: tab.label(),
+                    status: Status::Quiet,
+                };
+                div().w(px(260.)).child(
+                    Strip {
+                        panel: &self.panel,
+                        look: &look,
+                        size: PanelSize::Beside,
+                        width: 260.,
+                        scroll: &self.scroll,
+                    }
+                    .render(&self.actions),
+                )
+            }
+        }
+
+        let scroll = ScrollHandle::new();
+        let observed = scroll.clone();
+        let (_, cx) = cx.add_window_view(|_, _| {
+            let mut panel = SidePanel::default();
+            for index in 0..12 {
+                panel.open(PanelTab::File {
+                    path: format!("src/very_long_file_name_{index}.rs").into(),
+                    kept: FileKeep::Kept,
+                });
+            }
+            StripHost {
+                panel,
+                scroll,
+                actions: Actions {
+                    act: std::rc::Rc::new(|_, _, _| {}),
+                    toggle_full: std::rc::Rc::new(|_, _| {}),
+                },
+            }
+        });
+        cx.simulate_resize(size(px(260.), px(120.)));
+        assert!(observed.max_offset().x > px(0.), "tabs overflow");
+        let strip = cx.debug_bounds("panel-strip").expect("strip drawn");
+        cx.simulate_event(ScrollWheelEvent {
+            position: point(strip.left() + px(40.), strip.center().y),
+            delta: ScrollDelta::Lines(point(0., -3.)),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        assert!(observed.offset().x < px(0.), "wheel scrolled tabs right");
     }
 }
