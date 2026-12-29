@@ -195,7 +195,6 @@ pub(crate) fn window() -> Rgba {
 const WINDOW_TINT_ALPHA: f32 = 0.8;
 const PANEL_TINT_ALPHA: f32 = 0.4;
 const FLOATING_TINT_ALPHA: f32 = 0.5;
-const CARD_TINT_ALPHA: f32 = 0.4;
 const MESSAGE_BOX_TINT_ALPHA: f32 = 0.85;
 const SHELF_TINT_ALPHA: f32 = 0.72;
 
@@ -308,10 +307,6 @@ pub(crate) fn floating() -> Rgba {
         Glass::Clear => readable_tint(current().panel, CLEAR_TEXT_SURFACE_ALPHA),
         Glass::SeeThrough | Glass::Solid => readable_tint(current().panel, FLOATING_TINT_ALPHA),
     }
-}
-
-pub(crate) fn card() -> Rgba {
-    legible_tint(current().panel, CARD_TINT_ALPHA)
 }
 
 pub(crate) fn glass_rim() -> Rgba {
@@ -524,6 +519,10 @@ pub(crate) fn mix(from: Rgba, to: Rgba, amount: f32) -> Rgba {
 mod tests {
     use super::*;
 
+    fn on_panel_color() -> Rgba {
+        legible_tint(current().panel, PANEL_TINT_ALPHA)
+    }
+
     #[test]
     fn the_keyboard_ring_stays_at_the_edge_of_a_see_through_button() {
         let rings = focus_ring().box_shadow.expect("a ring");
@@ -535,7 +534,7 @@ mod tests {
         set_desktop(Some(hex(0x101018)));
         set(Palette::KRATOS_DARK, Glass::Clear);
         assert_eq!(glass().a, 0.);
-        assert_eq!(card().a, 0.);
+        assert_eq!(on_panel_color().a, 0.);
         assert_eq!(chrome_glass().a, 0.);
         assert_eq!(window_tint().a, 0.);
         assert_eq!(wallpaper_backing().a, 0.);
@@ -562,7 +561,7 @@ mod tests {
             for (surface, tint) in [
                 ("panel", glass()),
                 ("title bar", chrome_glass()),
-                ("card", card()),
+                ("panel color", on_panel_color()),
             ] {
                 let under = mix(bright, opaque(tint), tint.a);
                 assert!(
@@ -651,7 +650,8 @@ mod tests {
             ..Palette::KRATOS_DARK
         };
         set(washed, Glass::SeeThrough);
-        assert!(card().a > CARD_TINT_ALPHA, "card covers {}", card().a);
+        let covers = on_panel_color().a;
+        assert!(covers > PANEL_TINT_ALPHA, "the panel color covers {covers}");
         set(Palette::KRATOS_DARK, Glass::SeeThrough);
     }
 

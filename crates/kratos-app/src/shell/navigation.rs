@@ -1,8 +1,6 @@
 use std::path::PathBuf;
 
-use std::rc::Rc;
-
-use gpui::{App, AppContext, Context, IntoElement, Rgba, SharedString, Window};
+use gpui::{App, AppContext, Context, IntoElement, SharedString, Window};
 
 use super::{Overlay, Shell, panes::CardOverChat, regions::Region};
 use crate::{
@@ -10,18 +8,15 @@ use crate::{
     assets::Icon,
     pull_page::PullPage,
     pulls::PullRequest,
-    pulls_page::{DraggedPull, Opening, PullsPage},
     saved::{Look, WaitingMessage},
     side_panel::PanelView,
     sidebar::{
         self, Need, OnSidebarAction, RowActivity, RowMode, RowSelection, SidebarAction,
-        SidebarProps, ThreadAction, ThreadRow,
+        SidebarProps, ThreadAction, ThreadRow, Work,
     },
-    tabs::ScreenChange,
     threads::{Place, Thread, ThreadId, Unopened},
     title_bar::{
-        NavButton, OnDropPull, PullDrop, TabAction, TabIcon, TabItem, ThreadActivity,
-        TitleBarProps, Toggle, Waiting,
+        NavButton, TabAction, TabIcon, TabItem, ThreadActivity, TitleBarProps, Toggle, Waiting,
     },
 };
 
@@ -32,9 +27,6 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if place == Place::PullRequests {
-            self.pulls.list().update(cx, PullsPage::opened);
-        }
         let left = self.place();
         self.tabs.go_to(place);
         self.finish_navigation(left, window, cx);
@@ -78,6 +70,15 @@ impl Shell {
         }
     }
 
+    fn open_next_waiting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rows = self.sidebar_rows();
+        if let Some((section, id)) = sidebar::next_waiting(&rows, &self.project_folder(cx)) {
+            self.sidebar.unfold(&section);
+            self.navigate_to(Place::Thread(id), window, cx);
+            self.show_newest();
+        }
+    }
+
     pub(super) fn finish_navigation(
         &mut self,
         left: Place,
@@ -102,7 +103,6 @@ impl Shell {
         &mut self,
         folder: PathBuf,
         pull: PullRequest,
-        opening: Opening,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -116,27 +116,8 @@ impl Shell {
         });
         let place = Place::PullRequest(page);
         let left = self.place();
-        match self.tabs.open(place, opening) {
-            ScreenChange::Changed => self.finish_navigation(left, window, cx),
-            ScreenChange::Unchanged => cx.notify(),
-        }
-    }
-
-    pub(super) fn sync_pulls_in_tabs(&self, cx: &mut Context<Self>) {
-        let project = self.project_folder(cx);
-        let numbers = self
-            .tabs
-            .places()
-            .filter_map(|place| match place {
-                Place::PullRequest(id) => Some(self.pulls.page(id).read(cx)),
-                _ => None,
-            })
-            .filter(|page| page.folder() == project)
-            .map(|page| page.pull().number)
-            .collect();
-        self.pulls
-            .list()
-            .update(cx, |page, cx| page.set_in_tabs(numbers, cx));
+        self.tabs.open_in_front(place);
+        self.finish_navigation(left, window, cx);
     }
 
     pub(super) fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -182,6 +163,7 @@ impl Shell {
                 self.sidebar.toggle_older(section);
             }
             SidebarAction::Point(pointer) => return self.point_in_sidebar(pointer, cx),
+            SidebarAction::NextWaiting => self.open_next_waiting(window, cx),
             SidebarAction::NewThreadInProject(folder) => {
                 self.new_thread_in_project(folder, window, cx);
             }
@@ -390,47 +372,32 @@ impl Shell {
                 active: self.panes.dock.is_terminal_open(),
                 action: Self::action(cx, Self::toggle_terminal),
             },
-            drop_pull: if cx.has_active_drag() {
-                let shell = cx.weak_entity();
-                let on_drop: OnDropPull = Rc::new(move |DraggedPull(pull), window, cx| {
-                    shell
-                        .update(cx, |shell, cx| {
-                            let folder = shell.project_folder(cx);
-                            shell.open_pull(folder, pull.clone(), Opening::InFront, window, cx);
-                        })
-                        .ok();
-                });
-                PullDrop::Active(on_drop)
-            } else {
-                PullDrop::Disabled
-            },
         }
     }
 
-    pub(super) fn render_sidebar(&self, width: f32, cx: &Context<Self>) -> impl IntoElement {
+    fn sidebar_rows(&self) -> Vec<ThreadRow> {
         let active_id = self.current().map(|thread| thread.id);
-        let rows = self
-            .threads
+        self.threads
             .listed()
-            .map(|thread| {
-                let agent = thread.in_charge().model.maker;
-                ThreadRow {
-                    id: thread.id,
-                    title: thread.title.clone(),
-                    activity: row_activity(thread, gpui::rgb(agent.color())),
-                    pinned: thread.pinned,
-                    selected: if self.deleting.is_fading(thread.id) {
-                        RowSelection::Leaving
-                    } else if active_id == Some(thread.id) {
-                        RowSelection::Active
-                    } else {
-                        RowSelection::Normal
-                    },
-                    folder: thread.workspace.folder().to_path_buf(),
-                    agent,
-                }
+            .map(|thread| ThreadRow {
+                id: thread.id,
+                title: thread.title.clone(),
+                activity: row_activity(thread),
+                pinned: thread.pinned,
+                selected: if self.deleting.is_fading(thread.id) {
+                    RowSelection::Leaving
+                } else if active_id == Some(thread.id) {
+                    RowSelection::Active
+                } else {
+                    RowSelection::Normal
+                },
+                folder: thread.workspace.folder().to_path_buf(),
+                agent: thread.in_charge().model.maker,
             })
-            .collect();
+            .collect()
+    }
+
+    pub(super) fn render_sidebar(&self, width: f32, cx: &Context<Self>) -> impl IntoElement {
         let mode = match &self.overlay {
             Overlay::ThreadMenu(id) => RowMode::Menu(*id),
             Overlay::Renaming(id, input) => RowMode::Renaming(*id, input),
@@ -440,10 +407,11 @@ impl Shell {
         sidebar::sidebar(
             &SidebarProps {
                 width,
-                rows,
+                rows: self.sidebar_rows(),
                 mode,
                 project_folder: self.project_folder(cx),
                 scroll: self.sidebar.scroll(),
+                blocks: self.sidebar.blocks(),
                 engine: self.engine.state().link_status(),
                 folded: self.sidebar.folded(),
                 expanded: self.sidebar.expanded(),
@@ -455,17 +423,23 @@ impl Shell {
     }
 }
 
-pub(super) fn row_activity(thread: &Thread, working: Rgba) -> RowActivity {
-    match thread.waiting_for() {
-        Some(WaitingFor::Permission(_)) => RowActivity::NeedsYou(Need::Approval),
-        Some(WaitingFor::Answer(_)) => RowActivity::NeedsYou(Need::Answer),
-        Some(WaitingFor::PlanApproval) => RowActivity::NeedsYou(Need::PlanReading),
-        None if thread.is_working() => RowActivity::Working(working),
-        None => match thread.unopened() {
-            Unopened::StoppedWithError => RowActivity::NeedsYou(Need::ErrorReading),
-            Unopened::Finished => RowActivity::Finished,
-            Unopened::Nothing => RowActivity::Resting,
-        },
+pub(super) fn row_activity(thread: &Thread) -> RowActivity {
+    let need = thread.waiting_for().map(|waiting| match waiting {
+        WaitingFor::Permission(_) => Need::Approval,
+        WaitingFor::Answer(_) => Need::Answer,
+        WaitingFor::PlanApproval => Need::PlanReading,
+    });
+    if let Some(need) = need {
+        return RowActivity::NeedsYou(need);
+    }
+    if let Some(doing) = thread.doing() {
+        let color = Shell::agent_color(thread);
+        return RowActivity::Working(Work { color, doing });
+    }
+    match thread.unopened() {
+        Unopened::StoppedWithError => RowActivity::NeedsYou(Need::ErrorReading),
+        Unopened::Finished => RowActivity::Finished,
+        Unopened::Nothing => RowActivity::Resting,
     }
 }
 
@@ -482,7 +456,67 @@ fn thread_tab_icon(thread: &Thread) -> TabIcon {
 
 #[cfg(test)]
 mod tests {
+    use gpui::{Modifiers, TestAppContext, VisualTestContext};
+    use kratos_protocol::ThreadEventBody;
+
     use super::*;
+    use crate::{
+        agent::Turn,
+        approval_box::sample_command,
+        live::sample_event,
+        shell::long_thread::{open_threads, settle},
+        sidebar::Section,
+        threads::Entry,
+    };
+
+    fn click(name: &'static str, cx: &mut VisualTestContext) {
+        press(name, cx);
+        settle(cx);
+    }
+
+    fn press(name: &'static str, cx: &mut VisualTestContext) {
+        let place = cx.debug_bounds(name).expect("it is drawn").center();
+        cx.simulate_click(place, Modifiers::none());
+    }
+
+    #[gpui::test]
+    fn the_pill_visits_each_waiting_chat_even_in_a_folded_section(cx: &mut TestAppContext) {
+        let (shell, cx) = open_threads(cx, [2, 2, 2, 2]);
+        assert!(cx.debug_bounds("next-waiting").is_none());
+        shell.update(cx, |shell, cx| {
+            for id in [1, 3] {
+                let thread = shell.thread_mut(id).expect("the chat");
+                thread.entries.push(Entry::Agent(Turn::live()));
+                let asks = ThreadEventBody::ApprovalRequested {
+                    approval: sample_command("npm run reset"),
+                };
+                shell.apply_live_events(id, vec![sample_event(asks)], cx);
+            }
+            shell.sidebar.toggle_section(Section::Threads);
+            cx.notify();
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("thread-1").is_none(), "it is folded away");
+        for next in [1, 3, 1] {
+            click("next-waiting", cx);
+            assert_eq!(
+                shell.read_with(cx, |shell, _| shell.place()),
+                Place::Thread(next)
+            );
+            assert!(cx.debug_bounds("thread-1").is_some(), "its section is open");
+        }
+    }
+
+    #[gpui::test]
+    fn pull_requests_are_coming_soon(cx: &mut TestAppContext) {
+        let (shell, cx) = open_threads(cx, [2]);
+        press("nav-Pull requests", cx);
+        assert_eq!(
+            shell.read_with(cx, |shell, _| shell.place()),
+            Place::PullRequests
+        );
+        assert!(cx.debug_bounds("pulls-coming-soon").is_some());
+    }
 
     #[gpui::test]
     fn the_same_pull_request_number_in_two_projects_is_two_pages(cx: &mut gpui::TestAppContext) {
@@ -490,7 +524,7 @@ mod tests {
         let open = |project: &'static str, cx: &mut gpui::VisualTestContext| {
             shell.update_in(cx, |shell, window, cx| {
                 let pull = crate::pulls::sample(12);
-                shell.open_pull(project.into(), pull, Opening::InFront, window, cx);
+                shell.open_pull(project.into(), pull, window, cx);
                 shell.place()
             })
         };

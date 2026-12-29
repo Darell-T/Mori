@@ -11,6 +11,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeStru
 use crate::{
     access::Access,
     effort::{self, Colors, Effort},
+    keys::Shortcuts,
     notifications::NoticeSwitches,
     provider::{Model, Provider},
     side_panel, sidebar, terminal_panel,
@@ -47,6 +48,8 @@ pub(crate) struct Saved {
     #[serde(flatten)]
     pub(crate) theme: ThemeChoice,
     pub(crate) text_size: TextSize,
+    #[serde(skip_serializing_if = "Shortcuts::is_empty")]
+    pub(crate) shortcuts: Shortcuts,
     pub(crate) notices: NoticeSwitches,
     #[serde(deserialize_with = "deserialize_closed_alerts")]
     pub(crate) closed_alerts: ClosedAlerts,
@@ -496,6 +499,7 @@ mod tests {
                 glass: Glass::Solid,
             },
             text_size: TextSize::Large,
+            shortcuts: serde_json::from_str(r#"{"newThread":"ctrl-shift-j"}"#).unwrap(),
             notices: ["sound".to_owned()].to_vec().into(),
             closed_alerts: serde_json::from_value(serde_json::json!([
                 { "provider": "claude", "period": "5-hour", "resetsAt": null }
@@ -525,6 +529,41 @@ mod tests {
                 TurnId::new("turn-1".into()),
             )]),
         }
+    }
+
+    #[test]
+    fn shortcuts_are_optional_and_only_valid_overrides_round_trip() {
+        let old: Saved = serde_json::from_str("{}").unwrap();
+        assert!(old.shortcuts.is_empty());
+        assert!(
+            serde_json::to_value(old)
+                .unwrap()
+                .get("shortcuts")
+                .is_none()
+        );
+        let saved: Saved = serde_json::from_value(serde_json::json!({
+            "shortcuts": {
+                "newThread": "shift-ctrl-j",
+                "openPalette": "alt-p",
+                "newTab": "secondary-t",
+                "closeTab": "ctrl-x ctrl-w",
+                "goBack": "shift",
+                "unknownAction": "alt-z"
+            }
+        }))
+        .unwrap();
+        let json = serde_json::to_value(&saved).unwrap();
+        assert_eq!(
+            json["shortcuts"],
+            serde_json::json!({
+                "newThread": "ctrl-shift-j",
+                "openPalette": "alt-p"
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<Saved>(json).unwrap().shortcuts,
+            saved.shortcuts
+        );
     }
 
     #[test]

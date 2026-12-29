@@ -514,6 +514,18 @@ impl Turn {
         })
     }
 
+    pub(crate) fn doing(&self, folder: &Path) -> SharedString {
+        let words = self.live_step(folder).map(|step| step.words);
+        words.filter(|words| !words.is_empty()).unwrap_or_else(|| {
+            let has_worked = self.live.parts.iter().any(|part| part.step_id().is_some());
+            if has_worked {
+                "Finishing up…".into()
+            } else {
+                "Thinking".into()
+            }
+        })
+    }
+
     pub(crate) fn text(&self) -> String {
         let said: Vec<SharedString> = self
             .progress(Path::new(""))
@@ -1201,6 +1213,26 @@ mod tests {
                 .filter(|shown| !matches!(shown, Shown::Thinking { .. }))
                 .map(described)
                 .collect()
+        }
+
+        #[test]
+        fn what_it_is_doing_always_has_words() {
+            let mut turn = Turn::live();
+            let writes = || {
+                Followed::Live(LiveUpdate::ReplyDelta {
+                    turn_id: turn_id(),
+                    item_id: "reply".into(),
+                    delta: "All done".into(),
+                })
+            };
+            turn.live.apply(writes());
+            assert_eq!(turn.doing(folder()), "Thinking");
+            let mut turn = Turn::live();
+            turn.live.apply(started(run("c1", ItemStatus::InProgress)));
+            assert_eq!(turn.doing(folder()), "Running python -m unittest");
+            turn.live.apply(finished(run("c1", ItemStatus::Completed)));
+            turn.live.apply(writes());
+            assert_eq!(turn.doing(folder()), "Finishing up…");
         }
 
         #[test]

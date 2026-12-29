@@ -11,7 +11,6 @@ use crate::{
     assets::Icon,
     loading_animation::sheen,
     provider::Provider,
-    pulls_page::DraggedPull,
     theme,
     ui::{WindowAction, hint},
 };
@@ -49,7 +48,6 @@ pub(crate) enum TabAction {
 }
 
 type OnTabAction = Rc<dyn Fn(usize, TabAction, &mut Window, &mut App)>;
-pub(crate) type OnDropPull = Rc<dyn Fn(&DraggedPull, &mut Window, &mut App)>;
 
 pub(crate) struct Toggle {
     pub(crate) active: bool,
@@ -64,11 +62,6 @@ pub(crate) enum NavButton {
 pub(crate) enum Waiting {
     Nothing,
     Threads { count: usize, jump: WindowAction },
-}
-
-pub(crate) enum PullDrop {
-    Disabled,
-    Active(OnDropPull),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -90,7 +83,6 @@ pub(crate) struct TitleBarProps {
     pub(crate) panel: Toggle,
     pub(crate) session_card: Option<Toggle>,
     pub(crate) terminal: Toggle,
-    pub(crate) drop_pull: PullDrop,
     pub(crate) tab_scroll: ScrollHandle,
 }
 
@@ -108,7 +100,6 @@ pub(crate) fn title_bar(props: TitleBarProps) -> impl IntoElement {
         panel,
         session_card,
         terminal,
-        drop_pull,
         tab_scroll,
     } = props;
     let left_padding = if cfg!(target_os = "macos") {
@@ -145,10 +136,6 @@ pub(crate) fn title_bar(props: TitleBarProps) -> impl IntoElement {
         })
         .mr(px(10.))
         .child(nav_pill);
-    let drop_target = match drop_pull {
-        PullDrop::Active(on_drop) => Some(on_drop),
-        PullDrop::Disabled => None,
-    };
     div()
         .size_full()
         .flex()
@@ -165,11 +152,6 @@ pub(crate) fn title_bar(props: TitleBarProps) -> impl IntoElement {
                 .items_center()
                 .gap(px(4.))
                 .rounded(px(8.))
-                .when_some(drop_target, |tabs, on_drop| {
-                    tabs.occlude()
-                        .drag_over::<DraggedPull>(|style, _, _, _| style.bg(theme::hover()))
-                        .on_drop(move |pull: &DraggedPull, window, cx| on_drop(pull, window, cx))
-                })
                 .child(
                     div()
                         .id("tab-strip")

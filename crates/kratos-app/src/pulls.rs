@@ -90,34 +90,12 @@ pub(crate) struct PullRequest {
     pub(crate) reviewers: Vec<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Group {
-    NeedsYou,
-    Yours,
-    Others,
-    Drafts,
-}
-
 impl PullRequest {
     pub(crate) fn count(&self, outcome: Outcome) -> usize {
         self.checks
             .iter()
             .filter(|check| check.outcome == outcome)
             .count()
-    }
-
-    pub(crate) fn group(&self, me: &str) -> Group {
-        let theirs = self.author == me;
-        let stuck = self.count(Outcome::Failed) > 0 || self.review == Review::ChangesRequested;
-        if self.draft {
-            Group::Drafts
-        } else if self.reviewers.iter().any(|reviewer| reviewer == me) || (theirs && stuck) {
-            Group::NeedsYou
-        } else if theirs {
-            Group::Yours
-        } else {
-            Group::Others
-        }
     }
 }
 
@@ -133,30 +111,6 @@ pub(crate) fn for_branch(folder: &Path, branch: &str) -> Result<Option<PullReque
         ],
     )?;
     Ok(parse(&json)?.into_iter().next())
-}
-
-const FINISHED_SHOWN: &str = "50";
-
-pub(crate) fn all(folder: &Path) -> Result<Vec<PullRequest>, CommandError> {
-    let list = |state, limit| {
-        let json = run(
-            "gh",
-            folder,
-            &[
-                "pr", "list", "--state", state, "--limit", limit, "--json", FIELDS,
-            ],
-        )?;
-        parse(&json)
-    };
-    let (open, finished) = std::thread::scope(|scope| {
-        let open = scope.spawn(|| list("open", "500"));
-        let finished = list("closed", FINISHED_SHOWN);
-        (
-            open.join().expect("reading gh's answer does not panic"),
-            finished,
-        )
-    });
-    Ok([open?, finished?].concat())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -773,28 +727,6 @@ mod tests {
                 reviewers: vec!["sam".into()],
             }]
         );
-    }
-
-    #[test]
-    fn what_needs_the_user_comes_first() {
-        let mut pull = parse(LISTED).unwrap().remove(0);
-        assert_eq!(
-            pull.group("darell"),
-            Group::NeedsYou,
-            "theirs, with a failed check"
-        );
-        assert_eq!(pull.group("sam"), Group::NeedsYou, "asked to review");
-        assert_eq!(pull.group("kim"), Group::Others);
-        pull.checks.retain(|check| check.outcome != Outcome::Failed);
-        pull.review = Review::Approved;
-        assert_eq!(pull.group("darell"), Group::Yours);
-        pull.draft = true;
-        assert_eq!(
-            pull.group("sam"),
-            Group::Drafts,
-            "a draft waits even with a request"
-        );
-        assert!(Group::NeedsYou < Group::Yours && Group::Others < Group::Drafts);
     }
 
     #[test]

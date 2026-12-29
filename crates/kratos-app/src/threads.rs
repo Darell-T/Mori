@@ -1377,6 +1377,11 @@ impl Thread {
         self.turns().next_back()?.live_step(folder)
     }
 
+    pub(crate) fn doing(&self) -> Option<SharedString> {
+        let turn = self.turns().next_back()?;
+        (turn.status() == Status::Working).then(|| turn.doing(self.workspace.working_folder()))
+    }
+
     pub(crate) fn last_prompt(&self) -> Option<String> {
         self.entries.iter().rev().find_map(|entry| match entry {
             Entry::You { text, files } => Some(attached::prompt(text, files)),

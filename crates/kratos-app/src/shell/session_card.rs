@@ -15,7 +15,6 @@ use crate::{
     git::Head,
     git_tab::GitTab,
     project_chip::{OnBranch, WorksOn},
-    pulls_page::Opening,
     saved::SessionCard,
     session_card::{
         Actions, Branch, Changed, Contents, ContextUse, Project, WorksIn, session_card,
@@ -168,7 +167,7 @@ impl Shell {
                 let found = shell.panes.branch_pull.read(cx).found().cloned();
                 if let Some(pull) = found {
                     let folder = shell.panes.folder.clone();
-                    shell.open_pull(folder, pull, Opening::InFront, window, cx);
+                    shell.open_pull(folder, pull, window, cx);
                 }
             }),
             show_changes: Self::action(cx, |shell, _, cx| shell.show_chat_changes(cx)),

@@ -60,6 +60,87 @@ fn is_typing(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> bool {
     })
 }
 
+#[gpui::test]
+fn settings_rebinds_the_sidebar_without_losing_input_or_the_palette_note(cx: &mut TestAppContext) {
+    let (shell, cx) = open_new_thread(cx);
+    let sidebar_open =
+        |cx: &VisualTestContext| shell.read_with(cx, |shell, _| shell.sidebar.is_open());
+    press("secondary-,", cx);
+    click("section-Shortcuts", cx);
+    click("shortcut-ToggleSidebar", cx);
+    press("secondary-shift-j", cx);
+    assert!(cx.debug_bounds("reset-ToggleSidebar").is_some());
+    press("secondary-n", cx);
+    assert!(is_typing(&shell, cx));
+    press("secondary-b", cx);
+    assert!(sidebar_open(cx));
+    press("secondary-shift-j", cx);
+    assert!(!sidebar_open(cx));
+    press("a", cx);
+    press("b", cx);
+    press("backspace", cx);
+    assert_eq!(typed(&shell, cx), "a");
+    press("secondary-k", cx);
+    shell.update(cx, |shell, cx| {
+        let commands = shell.filtered_commands(cx);
+        let sidebar = commands
+            .iter()
+            .find(|cmd| cmd.run == crate::palette::Run::ToggleSidebar)
+            .unwrap();
+        assert_eq!(
+            sidebar.note.as_ref(),
+            if cfg!(target_os = "macos") {
+                "⌘⇧J"
+            } else {
+                "Ctrl Shift J"
+            }
+        );
+    });
+    press("escape", cx);
+    press("secondary-,", cx);
+    click("reset-ToggleSidebar", cx);
+    assert!(cx.debug_bounds("reset-all-shortcuts").is_none());
+    press("secondary-shift-j", cx);
+    assert!(!sidebar_open(cx));
+    press("secondary-b", cx);
+    assert!(sidebar_open(cx));
+}
+
+#[gpui::test]
+fn settings_shortcut_conflicts_cancel_and_reset_all(cx: &mut TestAppContext) {
+    let (shell, cx) = open_new_thread(cx);
+    press("secondary-,", cx);
+    click("section-Shortcuts", cx);
+    click("shortcut-NewThread", cx);
+    press("shift", cx);
+    press("secondary-b", cx);
+    assert!(cx.debug_bounds("shortcut-conflict").is_some());
+    assert!(shell.read_with(cx, |shell, _| shell.sidebar.is_open()));
+    press("escape", cx);
+    assert!(cx.debug_bounds("shortcut-conflict").is_none());
+    assert!(shell.read_with(cx, |shell, _| shell.settings.recording.is_none()));
+    assert!(shell.read_with(cx, |shell, _| shell.settings.shortcuts.is_empty()));
+    click("shortcut-NewThread", cx);
+    press("alt-j", cx);
+    click("shortcut-NewTab", cx);
+    press("alt-j", cx);
+    assert!(cx.debug_bounds("shortcut-conflict").is_some());
+    press("alt-u", cx);
+    click("reset-all-shortcuts", cx);
+    assert!(shell.read_with(cx, |shell, _| shell.settings.shortcuts.is_empty()));
+    click("shortcut-NewThread", cx);
+    click("section-Agents", cx);
+    assert!(shell.read_with(cx, |shell, _| shell.settings.recording.is_none()));
+    click("section-Shortcuts", cx);
+    click("shortcut-NewThread", cx);
+    shell.update_in(cx, |shell, window, cx| {
+        shell.navigate_to(Place::Home, window, cx)
+    });
+    settle(cx);
+    press("x", cx);
+    assert_eq!(typed(&shell, cx), "x");
+}
+
 fn show_repo(shell: &Entity<Shell>, cx: &mut VisualTestContext) {
     shell.update(cx, |shell, cx| {
         shell.environment.update(cx, |environment, cx| {

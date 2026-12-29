@@ -20,6 +20,7 @@ impl Shell {
     }
 
     pub(super) fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.recording = None;
         if matches!(self.overlay, Overlay::Palette(_)) {
             self.close_palette(window, cx);
             return;
@@ -86,7 +87,11 @@ impl Shell {
             .map(|entry| Command {
                 mark: Mark::Icon(entry.icon),
                 label: entry.label.into(),
-                note: keys::label(entry.label).into(),
+                note: entry
+                    .shortcut
+                    .map(|id| self.settings.shortcuts.label(id))
+                    .unwrap_or_default()
+                    .into(),
                 run: entry.run,
             })
             .collect();
@@ -130,6 +135,11 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.record_shortcut(keystroke, cx) {
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if self.handle_plan_shortcut(keystroke, window, cx) || keystroke.modifiers.modified() {
             return;
         }

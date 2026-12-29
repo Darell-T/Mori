@@ -21,6 +21,7 @@ impl Shell {
         {
             thread.leave();
         }
+        self.settings.recording = None;
         self.new_thread.stop_waiting();
         self.close_find();
         self.panes.dock.leave_helpers();

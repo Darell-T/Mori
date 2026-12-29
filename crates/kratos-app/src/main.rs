@@ -71,6 +71,7 @@ mod picker;
 mod picture;
 mod plan;
 mod plan_tab;
+mod project_block;
 mod project_chip;
 mod project_search;
 mod projects;
