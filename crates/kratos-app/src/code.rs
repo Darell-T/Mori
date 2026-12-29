@@ -2,7 +2,8 @@ use std::{ops::Range, rc::Rc};
 
 use gpui::{
     Div, FontStyle, HighlightStyle, Hsla, InteractiveElement, ParentElement, ScrollHandle,
-    SharedString, Stateful, StatefulInteractiveElement, Styled, StyledText, div, px, rgb,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, StyledText, combine_highlights,
+    div, px, rgb,
 };
 
 use crate::{
@@ -80,7 +81,7 @@ const DARK: Colors = Colors {
         (0x7D786E, true),
         (0xC2A27E, false),
         (0x8F897E, false),
-        (0xCFC9BC, false),
+        (0x82A8E6, false),
         (0xD7A26E, true),
         (0xC9A0DC, false),
         (0xC9A0DC, false),
@@ -102,7 +103,7 @@ const LIGHT: Colors = Colors {
         (0x8C867A, true),
         (0x87643C, false),
         (0x7A7468, false),
-        (0x3E3A32, false),
+        (0x2F5DA8, false),
         (0x9C5A1A, true),
         (0x8346A0, false),
         (0x8346A0, false),
@@ -159,6 +160,11 @@ impl CodeStyle {
         }
     }
 
+    pub(crate) fn command(&self, text: SharedString) -> StyledText {
+        let tokens = language::highlight_command(&text);
+        StyledText::new(text).with_highlights(self.highlights(&tokens))
+    }
+
     pub(crate) fn line(&self, text: &str, mark: Option<(Range<usize>, Hsla)>) -> StyledText {
         self.next_line(text, mark, &mut Carry::Nothing)
     }
@@ -192,8 +198,20 @@ impl CodeStyle {
         })
     }
 
-    pub(crate) fn painted(&self, line: &CodeLine) -> StyledText {
-        StyledText::new(line.text.clone()).with_highlights(self.highlights(&line.tokens))
+    pub(crate) fn painted(&self, line: &CodeLine, fades: Vec<(Range<usize>, f32)>) -> StyledText {
+        let words = StyledText::new(line.text.clone());
+        let tokens = self.highlights(&line.tokens);
+        if fades.is_empty() {
+            return words.with_highlights(tokens);
+        }
+        let fades = fades.into_iter().map(|(range, shown)| {
+            let style = HighlightStyle {
+                fade_out: Some(1. - shown),
+                ..HighlightStyle::default()
+            };
+            (range, style)
+        });
+        words.with_highlights(combine_highlights(tokens, fades))
     }
 }
 
@@ -216,10 +234,9 @@ pub(crate) struct CodeLine {
 
 pub(crate) fn read_lines(
     text: &str,
-    language: Option<&'static Language>,
+    language: &'static Language,
     before: &[CodeLine],
 ) -> Vec<CodeLine> {
-    let language = language.unwrap_or(&PLAIN);
     fn shown(line: &str) -> &str {
         if line.is_empty() { " " } else { line }
     }
@@ -412,7 +429,7 @@ mod tests {
 
     #[test]
     fn code_read_in_one_theme_is_painted_in_the_colors_of_another() {
-        let lines = read_lines("let a = 1;", Language::named("rust"), &[]);
+        let lines = read_lines("let a = 1;", Language::named("rust").expect("Rust"), &[]);
         let colors = |appearance| {
             let style = CodeStyle::kratos(appearance);
             style
@@ -425,6 +442,26 @@ mod tests {
     }
 
     #[test]
+    fn command_flags_and_names_stand_out_in_both_palettes() {
+        let tokens = language::highlight_command("cargo test --locked");
+        for appearance in [Appearance::Dark, Appearance::Light] {
+            let style = CodeStyle::kratos(appearance);
+            let colors: Vec<_> = style
+                .highlights(&tokens)
+                .map(|(_, paint)| paint.color)
+                .collect();
+            assert_eq!(
+                colors,
+                [
+                    Some(style.paint(Token::Function).color),
+                    Some(style.paint(Token::Property).color)
+                ]
+            );
+            assert!(!colors.contains(&Some(style.plain)));
+        }
+    }
+
+    #[test]
     fn every_token_is_painted_in_its_own_color() {
         for (index, (token, _)) in Token::ALL.into_iter().enumerate() {
             assert_eq!(token as usize, index);
@@ -433,7 +470,7 @@ mod tests {
 
     #[test]
     fn code_that_grows_reads_only_its_new_lines_and_keeps_an_open_comment() {
-        let rust = Language::named("rust");
+        let rust = Language::named("rust").expect("Rust");
         let before = read_lines("let a = 1;\n/* open\nstill", rust, &[]);
         let grown = "let a = 1;\n/* open\nstill open */ let b\nfn c()";
         let read = crate::perf::work_done_by(|| {

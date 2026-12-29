@@ -1,12 +1,19 @@
 use gpui::{
     Anchor, AnimationExt as _, AnyElement, FontWeight, InteractiveElement, IntoElement,
     ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled, anchored, deferred,
-    div, point, px,
+    div, point, px, relative,
 };
 
 use super::{OnSidebarAction, Pointer, SidebarAction, ThreadAction};
 use crate::{
-    agent::Answer, frost::drop_shadow, menu, motion, provider::Provider, theme, threads::ThreadId,
+    agent::Answer,
+    approval_box::{Preview, Wish},
+    code::CodeStyle,
+    frost::drop_shadow,
+    menu, motion,
+    provider::Model,
+    theme,
+    threads::ThreadId,
     ui,
 };
 
@@ -17,21 +24,20 @@ const COMMAND_PADDING: f32 = 6.;
 const TALLEST_COMMAND: f32 = COMMAND_PADDING + LINE * 3.5;
 const GAP: f32 = 14.;
 const WINDOW_MARGIN: f32 = 8.;
+const MOST_FOR_THE_MODEL: f32 = 0.7;
 
-pub(crate) struct HoverCard {
+pub(crate) struct HoverCard<'a> {
+    pub(crate) style: &'a CodeStyle,
     pub(crate) id: ThreadId,
     pub(crate) title: SharedString,
-    pub(crate) agent: Provider,
+    pub(crate) model: Model,
     pub(crate) place: SharedString,
     pub(crate) news: News,
 }
 
 pub(crate) enum News {
     Nothing,
-    Approval {
-        exactly: SharedString,
-        why: Option<SharedString>,
-    },
+    Approval(Wish),
     Question {
         text: SharedString,
         choices: Vec<SharedString>,
@@ -93,7 +99,7 @@ fn heading(card: &HoverCard) -> impl IntoElement {
     div()
         .flex()
         .gap(px(8.))
-        .child(div().flex_none().pt(px(2.)).child(card.agent.logo(13.)))
+        .child(div().flex_none().pt(px(2.)).child(card.model.logo(13.)))
         .child(
             div()
                 .flex_1()
@@ -107,10 +113,26 @@ fn heading(card: &HoverCard) -> impl IntoElement {
                 )
                 .child(
                     div()
-                        .truncate()
+                        .flex()
+                        .gap(px(8.))
                         .text_size(px(12.))
                         .text_color(theme::text_muted())
-                        .child(card.place.clone()),
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(card.place.clone()),
+                        )
+                        .child(
+                            div()
+                                .debug_selector(|| "hover-card-model".to_owned())
+                                .flex_none()
+                                .max_w(relative(MOST_FOR_THE_MODEL))
+                                .truncate()
+                                .text_color(theme::text_faint())
+                                .child(card.model.label()),
+                        ),
                 ),
         )
 }
@@ -119,7 +141,7 @@ fn news(card: &HoverCard, on_action: &OnSidebarAction) -> Vec<AnyElement> {
     let id = card.id;
     match &card.news {
         News::Nothing => Vec::new(),
-        News::Approval { exactly, why } => {
+        News::Approval(wish) => {
             let answer = |label: &'static str, answer| {
                 let button = if label == "Allow" {
                     ui::primary_button(label, label).flex_1().justify_center()
@@ -132,9 +154,9 @@ fn news(card: &HoverCard, on_action: &OnSidebarAction) -> Vec<AnyElement> {
                     on_action,
                 )
             };
-            let mut parts = vec![command(id, exactly).into_any_element()];
-            parts.extend(why.clone().map(|why| {
-                peek(id, &why)
+            let mut parts = vec![command(id, wish, card.style).into_any_element()];
+            parts.extend(wish.why.as_ref().map(|why| {
+                peek(id, why)
                     .text_size(px(12.))
                     .text_color(theme::text_muted())
                     .into_any_element()
@@ -193,8 +215,8 @@ fn on_click(
     })
 }
 
-fn command(id: ThreadId, exactly: &SharedString) -> impl IntoElement {
-    div()
+fn command(id: ThreadId, wish: &Wish, style: &CodeStyle) -> impl IntoElement {
+    let preview = div()
         .id(("hover-command", id as usize))
         .debug_selector(move || format!("hover-command-{id}"))
         .max_h(px(TALLEST_COMMAND))
@@ -204,9 +226,15 @@ fn command(id: ThreadId, exactly: &SharedString) -> impl IntoElement {
         .rounded(px(7.))
         .bg(theme::ink(0.05))
         .font_family(theme::MONO_FONT)
-        .text_size(px(12.))
-        .text_color(theme::text())
-        .child(exactly.clone())
+        .text_size(px(12.));
+    match wish.preview {
+        Preview::Command => preview
+            .text_color(style.plain)
+            .child(style.command(wish.exactly.clone())),
+        Preview::Plain => preview
+            .text_color(theme::text())
+            .child(wish.exactly.clone()),
+    }
 }
 
 fn peek(id: ThreadId, text: &SharedString) -> gpui::Div {

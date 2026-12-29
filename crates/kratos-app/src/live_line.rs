@@ -6,8 +6,8 @@ use std::{
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, AppContext as _, Bounds, Context, Corners, Div, Entity, EventEmitter,
-    InteractiveElement, IntoElement, ParentElement, Render, RenderImage, Rgba, Styled, Task,
-    Window, canvas, div, ease_in_out, point, px, size,
+    InteractiveElement, IntoElement, ParentElement, Render, RenderImage, Rgba, SharedString,
+    Styled, Task, Window, canvas, div, ease_in_out, point, px, size,
 };
 
 use crate::{
@@ -19,7 +19,7 @@ use crate::{
     checklist::Checklist,
     compacting_blocks::Squeeze,
     loading_animation::swept,
-    motion,
+    motion::{self, Glide},
     theme::{self, Backing},
     threads::ThreadId,
 };
@@ -27,6 +27,7 @@ use crate::{
 const ROLL: f32 = 0.26;
 const DIGIT: (f32, f32) = (8.2, 19.);
 const FONT_SIZE: f32 = 14.;
+const LAST_ROW_SHOWS: f32 = 20.;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum WorkingIcon {
@@ -35,10 +36,27 @@ pub(crate) enum WorkingIcon {
     OnItsWay,
 }
 
+#[derive(Clone, Default)]
+pub(crate) enum Told {
+    #[default]
+    OnlyHere,
+    InChat(Glide),
+}
+
+impl Told {
+    fn is_in_view(&self) -> bool {
+        match self {
+            Self::OnlyHere => false,
+            Self::InChat(chat) => chat.is_near_end(LAST_ROW_SHOWS),
+        }
+    }
+}
+
 pub(crate) struct LiveLine {
     icon: WorkingIcon,
     icon_feet: Spot,
     step: Option<LiveStep>,
+    told: Told,
     color: Rgba,
     backing: Backing,
     blocks: Reel,
@@ -58,6 +76,7 @@ impl LiveLine {
             icon: WorkingIcon::Here,
             icon_feet: Spot::default(),
             step: None,
+            told: Told::OnlyHere,
             color: theme::text(),
             backing: Backing::Glass,
             blocks: Reel::default(),
@@ -91,6 +110,18 @@ impl LiveLine {
         self.checklist.update(cx, |list, _| {
             list.show(chat, steps.unwrap_or_default(), backing);
         });
+    }
+
+    pub(crate) fn told(&mut self, told: Told) {
+        self.told = told;
+    }
+
+    fn step_to_tell(&self) -> Option<LiveStep> {
+        let mut step = self.step.clone()?;
+        if step.pace == Pace::Working && self.told.is_in_view() {
+            step.words = SharedString::default();
+        }
+        Some(step)
     }
 
     pub(crate) fn icon_feet(&self) -> Spot {
@@ -148,7 +179,7 @@ impl Render for LiveLine {
 
 impl LiveLine {
     fn line(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let Some(step) = self.step.clone() else {
+        let Some(step) = self.step_to_tell() else {
             self.next_second = Task::ready(());
             return row().child(div().flex_1()).child(self.advisor.clone());
         };
@@ -189,7 +220,9 @@ impl LiveLine {
             .when(time.is_some() && !step.words.is_empty(), |line| {
                 line.child(div().flex_none().w(px(1.)).h(px(14.)).bg(theme::ink(0.16)))
             })
-            .child(words)
+            .when(!step.words.is_empty(), |line| {
+                line.child(words.debug_selector(|| "live-words".to_owned()))
+            })
             .child(div().flex_1())
             .child(self.advisor.clone())
             .when(!step.todos.is_empty(), |line| {

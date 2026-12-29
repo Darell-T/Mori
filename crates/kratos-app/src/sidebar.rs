@@ -25,8 +25,7 @@ use crate::{
     loading_animation::grid,
     menu,
     motion::{self, Glide},
-    project_block::ProjectBlocks,
-    provider::Provider,
+    provider::ModelIcon,
     text_box::TextBox,
     theme,
     threads::{Place, ThreadId},
@@ -98,7 +97,7 @@ pub(crate) struct ThreadRow {
     pub(crate) pinned: bool,
     pub(crate) selected: RowSelection,
     pub(crate) folder: PathBuf,
-    pub(crate) agent: Provider,
+    pub(crate) icon: ModelIcon,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -202,11 +201,10 @@ pub(crate) struct SidebarProps<'a> {
     pub(crate) mode: RowMode<'a>,
     pub(crate) project_folder: PathBuf,
     pub(crate) scroll: &'a Glide,
-    pub(crate) blocks: &'a ProjectBlocks,
     pub(crate) engine: EngineLink,
     pub(crate) folded: &'a [Section],
     pub(crate) expanded: &'a [Section],
-    pub(crate) card: Option<HoverCard>,
+    pub(crate) card: Option<HoverCard<'a>>,
     pub(crate) undo: Option<UndoCard>,
 }
 
@@ -365,7 +363,7 @@ fn group_of_rows(
     let folded = props.folded.contains(&group.section);
     let is_first_run = props.rows.is_empty();
     div()
-        .child(section_heading(group, folded, props.blocks, on_action))
+        .child(section_heading(group, folded, on_action))
         .when(!folded, |list| {
             list.children(group.shown.iter().enumerate().map(|(order, row)| {
                 motion::rise_in(
@@ -445,12 +443,7 @@ fn new_thread_button(folder: PathBuf, on_action: &OnSidebarAction) -> Stateful<D
         .child(Icon::PLUS.render(13., theme::text_faint()))
 }
 
-fn section_heading(
-    group: &Group<'_>,
-    folded: bool,
-    blocks: &ProjectBlocks,
-    on_action: &OnSidebarAction,
-) -> Stateful<Div> {
+fn section_heading(group: &Group<'_>, folded: bool, on_action: &OnSidebarAction) -> Stateful<Div> {
     let section = group.section.clone();
     let key = section.key();
     let toggle = on_action.clone();
@@ -485,7 +478,7 @@ fn section_heading(
         .text_color(theme::text_muted())
         .hover(|style| style.text_color(theme::text_soft()).bg(theme::ink(0.03)))
         .when(is_project, |heading| {
-            heading.child(blocks.block(group.state()))
+            heading.child(Icon::FOLDER.render(AGENT_ICON, theme::text_faint()))
         })
         .child(div().flex_1().min_w_0().truncate().child(section.title()))
         .children(new_thread)
@@ -575,7 +568,7 @@ fn agent_icon(thread: &ThreadRow) -> impl IntoElement {
     div()
         .flex_none()
         .when(thread.is_older(), |icon| icon.opacity(0.55))
-        .child(thread.agent.logo(AGENT_ICON))
+        .child(thread.icon.logo(AGENT_ICON))
 }
 
 fn thread_row(
@@ -815,7 +808,7 @@ fn sample_row(id: ThreadId, folder: &str, activity: RowActivity) -> ThreadRow {
         pinned: false,
         selected: RowSelection::Normal,
         folder: PathBuf::from(folder),
-        agent: Provider::Claude,
+        icon: crate::provider::Model::default().icon(),
     }
 }
 
@@ -827,7 +820,6 @@ mod tests {
 
     struct Host {
         scroll: Glide,
-        blocks: ProjectBlocks,
         rows: Vec<ThreadRow>,
         folded: Vec<Section>,
         did: Rc<std::cell::RefCell<Vec<SidebarAction>>>,
@@ -845,7 +837,6 @@ mod tests {
                     mode: RowMode::Normal,
                     project_folder: PathBuf::from("kratos"),
                     scroll: &self.scroll,
-                    blocks: &self.blocks,
                     engine: EngineLink::On,
                     folded: &self.folded,
                     expanded: &[],
@@ -865,7 +856,6 @@ mod tests {
         cx.update(gpui_base::init);
         let (host, cx) = cx.add_window_view(|_, _| Host {
             scroll: Glide::new(),
-            blocks: ProjectBlocks::default(),
             rows,
             folded,
             did: Rc::default(),

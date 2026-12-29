@@ -8,7 +8,7 @@ use crate::{
     engine,
     frost::{drop_shadow, floating_card},
     notifications::pill_words,
-    provider::{Model, Provider},
+    provider::{Model, ModelIcon},
     theme,
 };
 
@@ -17,20 +17,20 @@ const PILL_BUTTON_HEIGHT: f32 = 26.;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AgentName {
-    subscription: Provider,
+    icon: ModelIcon,
     name: SharedString,
 }
 
 impl AgentName {
     pub(crate) fn of(provider: EngineProvider, model: Option<&RequiredText>) -> Self {
-        let known = model.and_then(|model| engine::model_called(provider, model.as_str()));
-        known.map_or_else(
-            || {
-                let subscription = engine::subscription_of(provider);
-                Self {
-                    subscription,
-                    name: subscription.name().into(),
-                }
+        let harness = engine::subscription_of(provider);
+        let model = model.map(|model| harness.model_known_as(model.as_str()));
+        let says_more_than_the_company =
+            |model: &Model| model.is_listed() || Some(model.maker) != harness.native_maker();
+        model.filter(says_more_than_the_company).map_or_else(
+            || Self {
+                icon: harness.icon(),
+                name: harness.name().into(),
             },
             Self::from,
         )
@@ -40,8 +40,8 @@ impl AgentName {
 impl From<Model> for AgentName {
     fn from(model: Model) -> Self {
         Self {
-            subscription: model.subscription,
-            name: model.name.into(),
+            icon: model.icon(),
+            name: model.label(),
         }
     }
 }
@@ -60,7 +60,6 @@ impl Takeover {
 
 pub(crate) fn takeover_line(takeover: &Takeover) -> impl IntoElement + use<> {
     let rule = || div().flex_1().h(px(1.)).bg(theme::divider());
-    let new_agent = takeover.to.subscription;
     div()
         .debug_selector(|| "takeover".to_owned())
         .h(px(26.))
@@ -76,7 +75,7 @@ pub(crate) fn takeover_line(takeover: &Takeover) -> impl IntoElement + use<> {
                 .flex_none()
                 .items_center()
                 .gap(px(8.))
-                .child(new_agent.logo(13.))
+                .child(takeover.to.icon.logo(13.))
                 .child(takeover.headline()),
         )
         .child(rule())
@@ -92,12 +91,10 @@ pub(crate) fn next_agent_pill(
     next: NextAgent,
     on_press: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    let maker = next.model.subscription;
     let button = pill_button("takeover-button", next.button)
         .debug_selector(|| "takeover-button".to_owned())
         .on_click(move |_, window, cx| on_press(window, cx));
-    let mark = maker.logo(14.).into_any_element();
-    let words = pill_words(mark, next.model.name.into(), next.when);
+    let words = pill_words(next.model.logo(14.), next.model.label(), next.when);
     above_message_box(words.pr(px(4.)).child(button))
 }
 
@@ -138,6 +135,7 @@ fn above_message_box(words: Div) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::provider::Maker;
 
     #[test]
     fn a_model_kratos_does_not_know_goes_by_its_company() {
@@ -152,5 +150,20 @@ mod tests {
         );
         assert_eq!(name(EngineProvider::Codex, Some("gpt-2")), "ChatGPT");
         assert_eq!(name(EngineProvider::Claude, None), "Claude");
+    }
+
+    #[test]
+    fn a_takeover_names_the_harness_of_a_model_from_another_maker() {
+        let agent = |provider, model| AgentName::of(provider, RequiredText::new(model).as_ref());
+        let takeover = Takeover {
+            from: agent(EngineProvider::Antigravity, "claude-opus-5-5"),
+            to: agent(EngineProvider::Codex, "deepseek"),
+        };
+        assert_eq!(
+            takeover.headline(),
+            "DeepSeek in Codex took over from Opus 5.5 in Antigravity"
+        );
+        assert_eq!(takeover.to.icon, ModelIcon::Maker(Maker::DeepSeek));
+        assert_eq!(takeover.from.icon, ModelIcon::Maker(Maker::Claude));
     }
 }

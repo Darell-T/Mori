@@ -1,7 +1,4 @@
-use std::{
-    fmt::Display,
-    time::{Duration, Instant},
-};
+use std::time::Duration;
 
 use super::*;
 use crate::{
@@ -9,6 +6,7 @@ use crate::{
     file_icon::FileIcon,
     helper_line::talk_line,
     lift::lift_across,
+    loading_animation::shimmer_from,
     markdown::without_backticks,
     nearby::{Row, RowId, RowStretch},
     trouble::trouble_pill,
@@ -140,6 +138,7 @@ pub(crate) fn planned<'a>(
     turn.hold_back_new_words(&mut shown);
     let mut placed = steps::rows(turn, shown, entry, scope);
     placed.work_on_now(turn, entry, scope);
+    placed.thinking(turn, entry, scope);
     let still_stopping = is_last && turn.is_stopping();
     if status == Status::Stopped && !still_stopping {
         placed.row(RowId::Stopped, ROW_HEIGHT, || stopped().into_any_element());
@@ -203,8 +202,8 @@ pub(super) fn part(
     #[cfg(test)]
     crate::perf::count(crate::perf::Counted::TurnPart);
     match shown {
-        Shown::Thinking { done: false, .. } => thinking_since(turn.live.started),
-        Shown::Thinking { seconds, .. } => thought(seconds).into_any_element(),
+        Shown::Thinking { done: false, .. } => thinking(turn, entry, scope),
+        Shown::Thinking { seconds, .. } => thought(seconds, turn, entry),
         Shown::Answered { summary, answer } => answered(summary, answer),
         Shown::Decided {
             step,
@@ -364,18 +363,58 @@ fn step_name(target: SharedString) -> Div {
         .child(target)
 }
 
-fn thinking_since(started: Instant) -> AnyElement {
-    let draw = move |_: &mut Window, _: &mut App| {
-        let seconds = started.elapsed().as_secs().max(1);
-        thought(seconds).into_any_element()
+const LEAVES: f32 = 0.16;
+const SETTLES: Duration = Duration::from_millis(240);
+
+fn thinking_row(muted: Rgba) -> Div {
+    status_row(Icon::THOUGHT.render(ICON_SIDE, muted)).text_color(muted)
+}
+
+fn thinking(turn: &Turn, entry: usize, scope: &Scope) -> AnyElement {
+    let note = turn.live.thinking.clone();
+    let colors = (theme::text_muted(), scope.thread.color);
+    let draw = move |_: &mut Window, cx: &mut App| {
+        let row = thinking_row(colors.0)
+            .id(("thinking", entry))
+            .debug_selector(|| "thinking".to_owned());
+        let row = if cx.reduce_motion() {
+            row.child(div().min_w_0().truncate().child(note.words.clone()))
+        } else {
+            row.opacity(note.appeared())
+                .child(shimmer_from(note.words.clone(), colors))
+        };
+        row.into_any_element()
     };
     lift_across(px(ROW_HEIGHT), draw).into_any_element()
 }
 
-fn thought(seconds: impl Display) -> impl IntoElement {
-    status_row(Icon::THOUGHT.render(ICON_SIDE, theme::text_muted()))
-        .text_color(theme::text_muted())
-        .child(format!("Thought for {seconds}s"))
+pub(super) fn leaving_thinking(live: &Live) -> Option<Div> {
+    let left = 1. - live.since_first_word()? / LEAVES;
+    (left > 0.).then(|| {
+        thinking_row(theme::text_muted())
+            .opacity(left * live.thinking.appeared())
+            .child(live.thinking.words.clone())
+    })
+}
+
+fn thought(seconds: u32, turn: &Turn, entry: usize) -> AnyElement {
+    let took = steps::in_two_units(u64::from(seconds));
+    let words = div().child(format!("Thought for {took}"));
+    let words = if turn.live.end.is_some() {
+        words.into_any_element()
+    } else {
+        words
+            .with_animation(
+                ("thought", entry),
+                motion::appear(SETTLES),
+                |words, shown| words.opacity(shown),
+            )
+            .into_any_element()
+    };
+    thinking_row(theme::text_muted())
+        .debug_selector(|| "thought".to_owned())
+        .child(words)
+        .into_any_element()
 }
 
 fn answered(summary: SharedString, answer: Answer) -> AnyElement {

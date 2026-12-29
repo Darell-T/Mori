@@ -22,7 +22,7 @@ use crate::{
     lift::lift,
     live::{Lines, WorkClock},
     motion,
-    provider::Provider,
+    provider::{Model, ModelIcon, Provider},
     theme::{self, Backing},
     ui,
 };
@@ -50,7 +50,7 @@ pub(crate) struct Tile {
     pub(crate) id: HelperId,
     pub(crate) name: SharedString,
     pub(crate) agent: Provider,
-    pub(crate) model: SharedString,
+    pub(crate) model: Option<Model>,
     pub(crate) run: Run,
     pub(crate) clock: WorkClock,
     pub(crate) heard_at: SystemTime,
@@ -106,6 +106,10 @@ impl Tile {
         } else {
             self.words.now.clone()
         }
+    }
+
+    pub(crate) fn icon(&self) -> ModelIcon {
+        self.agent.icon_running(self.model)
     }
 
     fn is_building(&self) -> bool {
@@ -267,7 +271,7 @@ impl HelperTiles {
             .flex()
             .items_center()
             .gap(px(7.))
-            .child(agent_mark(tile.agent))
+            .child(agent_mark(tile.icon()))
             .child(tile_name(tile, Condition::NeedsApproval))
             .child(
                 div()
@@ -401,12 +405,12 @@ impl HelperTiles {
         let working = || self.tiles.iter().filter(|tile| tile.run == Run::Working);
         let kinds = [(false, "reading"), (true, "building")];
         let groups = kinds.into_iter().filter_map(|(is_building, word)| {
-            let mut agents: Vec<Provider> = Vec::new();
+            let mut icons: Vec<ModelIcon> = Vec::new();
             let mut count = 0;
             for tile in working().filter(|tile| tile.is_building() == is_building) {
                 count += 1;
-                if !agents.contains(&tile.agent) {
-                    agents.push(tile.agent);
+                if !icons.contains(&tile.icon()) {
+                    icons.push(tile.icon());
                 }
             }
             (count > 0).then(|| {
@@ -414,7 +418,7 @@ impl HelperTiles {
                     .flex()
                     .items_center()
                     .gap(px(7.))
-                    .children(agents.into_iter().map(agent_mark))
+                    .children(icons.into_iter().map(agent_mark))
                     .child(format!("{count} {word}"))
             })
         });
@@ -488,8 +492,8 @@ fn grid(columns: usize) -> Div {
         .pb(px(3.))
 }
 
-fn agent_mark(agent: Provider) -> AnyElement {
-    div().flex_none().child(agent.logo(13.)).into_any_element()
+fn agent_mark(icon: ModelIcon) -> AnyElement {
+    div().flex_none().child(icon.logo(13.)).into_any_element()
 }
 
 fn tile_box(tile: &Tile) -> Stateful<Div> {
@@ -554,7 +558,9 @@ fn big_tile(tile: &Tile, pulse: Pulse, now: SystemTime) -> Stateful<Div> {
         (Waits::Fixes { round, most }, _) => format!("Round {round} of {most}").into(),
         (_, Run::Failed { why }) => why.clone(),
         (_, Run::Done) => tile.found.clone(),
-        (_, Run::Working | Run::Stopped) => tile.model.clone(),
+        (_, Run::Working | Run::Stopped) => {
+            tile.model.map(|model| model.label()).unwrap_or_default()
+        }
     };
     let lines = match (condition, tile.edited) {
         (Condition::Working | Condition::Quiet { .. }, Some(Lines::Counted { added, removed })) => {
@@ -569,7 +575,7 @@ fn big_tile(tile: &Tile, pulse: Pulse, now: SystemTime) -> Stateful<Div> {
         .flex_col()
         .child(
             line()
-                .child(agent_mark(tile.agent))
+                .child(agent_mark(tile.icon()))
                 .child(tile_name(tile, condition).flex_1())
                 .child(
                     div()
@@ -624,7 +630,7 @@ fn small_tile(tile: &Tile, room: Room, pulse: Pulse, now: SystemTime) -> Statefu
         .flex()
         .items_center()
         .gap(px(6.))
-        .child(agent_mark(tile.agent))
+        .child(agent_mark(tile.icon()))
         .child(tile_name(tile, condition))
         .children(says)
         .child(div().flex_1())

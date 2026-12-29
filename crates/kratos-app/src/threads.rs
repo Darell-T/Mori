@@ -21,7 +21,7 @@ use crate::{
     compacted::{CompactEnd, ContextSize},
     effort::Effort,
     engine,
-    helpers::{Helpers, News, Talk, TalkKind},
+    helpers::{Helper, Helpers, News, Talk, TalkKind},
     live::{self, Live, Note, Part, QuestionStage},
     markdown::{Kept, without_backticks},
     motion::Glide,
@@ -478,7 +478,7 @@ pub(crate) enum ThreadKind {
     SideChatOf(kratos_protocol::ThreadId),
     HelperOf {
         parent: kratos_protocol::ThreadId,
-        main_agent: Provider,
+        main_agent: (Provider, Option<Model>),
     },
 }
 
@@ -489,7 +489,7 @@ impl ThreadKind {
             ThreadRelation::SideChatOf(parent) => Self::SideChatOf(parent.clone()),
             ThreadRelation::HelperOf(parent) => Self::HelperOf {
                 parent: parent.clone(),
-                main_agent: engine::subscription_of(agent),
+                main_agent: (engine::subscription_of(agent), None),
             },
         }
     }
@@ -698,6 +698,16 @@ impl Thread {
 
     pub(crate) fn is_revealing(&self) -> bool {
         self.newest_live().is_some_and(Live::is_revealing)
+    }
+
+    pub(crate) fn finish_writing(&self) {
+        if let Some(live) = self.newest_live() {
+            live.show_every_word();
+        }
+    }
+
+    pub(crate) fn thinks_in_chat(&self) -> bool {
+        self.turns().next_back().is_some_and(Turn::is_thinking)
     }
 
     fn newest_live(&self) -> Option<&Live> {
@@ -1049,7 +1059,11 @@ impl Thread {
 
     fn follow_helper(&mut self, event: &ThreadEvent) -> bool {
         let in_charge = self.in_charge().model.subscription;
-        match self.helpers.follow(event, in_charge) {
+        let news = self.helpers.follow(event, in_charge);
+        if let ThreadEventBody::HelperModelKnown { helper_id, .. } = &event.event {
+            self.show_helper_model(helper_id);
+        }
+        match news {
             News::NotAboutHelpers => false,
             News::Changed => true,
             News::Talked(talk) if self.is_reviewer(&talk.helper) => true,
@@ -1064,8 +1078,18 @@ impl Thread {
 
     pub(crate) fn helper_runs_on(&mut self, id: &HelperId, agent: Provider) {
         self.helpers.runs_on(id, agent);
+        self.show_helper(id, (agent, self.helpers.get(id).and_then(Helper::model)));
+    }
+
+    fn show_helper_model(&mut self, id: &HelperId) {
+        if let Some(runs_on) = self.helpers.get(id).map(Helper::runs_on) {
+            self.show_helper(id, runs_on);
+        }
+    }
+
+    fn show_helper(&mut self, id: &HelperId, runs_on: (Provider, Option<Model>)) {
         for turn in self.entries.iter_mut().filter_map(Entry::turn_mut) {
-            turn.live.helper_runs_on(id, agent);
+            turn.live.helper_runs_on(id, runs_on);
         }
     }
 
@@ -1095,6 +1119,7 @@ impl Thread {
                     helper,
                     name: ADVISOR.into(),
                     agent,
+                    model: self.advisor.model_on(agent),
                     kind: TalkKind::Advised(*weight),
                     text: words_in(input).into(),
                 };
@@ -1265,7 +1290,7 @@ impl Thread {
                     if compacting == CompactAsk::OnItsWay {
                         live.moment = live::Moment::Compacting;
                     }
-                    live.clock.start(event.at.instant());
+                    live.began(event.at.instant());
                     live.turn = Some(turn_id.clone());
                 }
                 Some(changed)
@@ -1835,6 +1860,7 @@ mod tests {
             outcome: TurnOutcome::Completed,
             changes: TurnChanges::default(),
             context: None,
+            thought_ms: 0,
         })
     }
 

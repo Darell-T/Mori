@@ -234,6 +234,8 @@ pub(crate) fn write_atomic(path: &Path, contents: impl AsRef<[u8]>) -> io::Resul
 struct ModelRef {
     subscription: String,
     name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
 }
 
 impl ModelRef {
@@ -241,12 +243,19 @@ impl ModelRef {
         Self {
             subscription: model.subscription.name().to_owned(),
             name: model.name.to_owned(),
+            id: model
+                .engine_name
+                .filter(|_| !model.is_listed())
+                .map(ToOwned::to_owned),
         }
     }
 
     fn resolve(self) -> Option<Model> {
         let subscription = find_by_name(&Provider::ALL, &self.subscription, Provider::name)?;
-        subscription.model_named(&self.name)
+        match self.id {
+            Some(id) => Some(subscription.custom_or_listed(&id, &self.name)),
+            None => subscription.model_named(&self.name),
+        }
     }
 }
 
@@ -457,7 +466,7 @@ fn find_by_name<T: Copy>(items: &[T], name: &str, label_of: fn(T) -> &'static st
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wallpaper::InChats;
+    use crate::{provider::Maker, wallpaper::InChats};
 
     fn sample_saved() -> Saved {
         let mut colors = Colors::default();
@@ -714,5 +723,52 @@ mod tests {
         )
         .unwrap();
         assert_eq!(saved.defaults.effort(), Effort::ExtraHigh);
+    }
+
+    #[test]
+    fn a_model_the_user_added_is_kept_with_its_maker() {
+        let added = [
+            Provider::OpenAi.model_known_as("deepseek"),
+            Provider::OpenAi.model_known_as("my-local-model"),
+            Provider::Claude.model_known_as("claude-opus-5-5"),
+            Provider::GrokBuild.model_known_as("qwen-3"),
+        ];
+        let saved = Saved {
+            defaults: ThreadDefaults::new(added[0], Effort::High, Access::Ask, false),
+            favorites: added.to_vec(),
+            recent_models: added.to_vec(),
+            ..Saved::default()
+        };
+        let json = serde_json::to_value(&saved).unwrap();
+        assert_eq!(json["model"]["id"], "deepseek");
+        let loaded: Saved = serde_json::from_value(json).unwrap();
+        assert_eq!(loaded, saved);
+        let labels: Vec<_> = loaded.favorites.iter().map(Model::label).collect();
+        assert_eq!(
+            labels,
+            [
+                "DeepSeek in Codex",
+                "my-local-model in Codex",
+                "Opus 5.5",
+                "qwen-3 in Grok Build"
+            ]
+        );
+        assert_eq!(loaded.favorites[0].maker, Maker::DeepSeek);
+        assert_eq!(loaded.favorites[1].maker, Maker::Unknown);
+    }
+
+    #[test]
+    fn a_listed_model_is_saved_without_an_id_and_an_added_one_that_is_listed_now_is_that_model() {
+        let saved = Saved {
+            favorites: vec![Provider::Claude.models()[0]],
+            ..Saved::default()
+        };
+        let json = serde_json::to_value(&saved).unwrap();
+        assert!(json["favorites"][0].get("id").is_none());
+        let loaded: Saved = serde_json::from_value(serde_json::json!({
+            "favorites": [{ "subscription": "Claude", "name": "My Opus", "id": "opus" }]
+        }))
+        .unwrap();
+        assert_eq!(loaded.favorites[0].name, "Opus 5.6");
     }
 }

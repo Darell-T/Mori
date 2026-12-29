@@ -280,6 +280,7 @@ mod tests {
                 outcome,
                 changes: TurnChanges::default(),
                 context: None,
+                thought_ms: 0,
             });
             shell.apply_live_events(0, vec![ended], cx);
         });

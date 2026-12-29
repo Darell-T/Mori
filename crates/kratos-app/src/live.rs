@@ -22,9 +22,10 @@ use crate::{
     helpers::{Talk, TalkKind},
     motion,
     plan::{PlanStage, Proposal},
-    provider::Provider,
-    reveal::Reveal,
+    provider::{Model, Provider},
+    reveal::{Fading, Reveal},
     test_runs::{AgentsTests, Counts, RunningTest, StartedBy, keep_end},
+    thinking::Thinking,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -338,6 +339,7 @@ pub(crate) struct Live {
     pub(crate) steps: HashMap<String, StepFacts>,
     pub(crate) todos: Arc<[Todo]>,
     pub(crate) end: Option<End>,
+    pub(crate) thinking: Thinking,
     reveal: Cell<Reveal>,
     hooks: Vec<ActiveHook>,
     tests: Box<AgentsTests>,
@@ -354,6 +356,7 @@ impl Live {
             steps: HashMap::new(),
             todos: Arc::default(),
             end: None,
+            thinking: Thinking::starting(),
             reveal: Cell::default(),
             hooks: Vec::new(),
             tests: Box::default(),
@@ -372,6 +375,7 @@ impl Live {
             return false;
         }
         self.note_step(&followed);
+        self.note_first_output(&followed);
         match followed {
             Followed::Live(update) => self.update(update),
             Followed::Event(event) => {
@@ -410,6 +414,58 @@ impl Live {
         self.time_step(item, reason.as_deref(), finished, at);
     }
 
+    fn note_first_output(&mut self, followed: &Followed) {
+        let thought = &mut self.thinking.thought;
+        match followed {
+            Followed::Live(LiveUpdate::ReplyDelta { delta, .. }) if delta.is_empty() => {}
+            Followed::Live(LiveUpdate::ReplyDelta { .. } | LiveUpdate::ItemStarted { .. }) => {
+                thought.ended(SystemTime::now());
+            }
+            Followed::Live(LiveUpdate::Snapshot { replies, .. }) if !replies.is_empty() => {
+                thought.missed();
+            }
+            Followed::Live(_) => {}
+            Followed::Event(event) => match &event.event {
+                ThreadEventBody::ItemCompleted { item, .. } => match moment_of(item, true) {
+                    Some(StepMove::Began(_)) => thought.ended(event.at.instant()),
+                    Some(StepMove::Ended(_)) | None => thought.missed(),
+                },
+                ThreadEventBody::TurnCompleted { thought_ms, .. } => thought.recorded(*thought_ms),
+                _ => {}
+            },
+        }
+    }
+
+    pub(crate) fn began(&mut self, at: SystemTime) {
+        self.clock.start(at);
+        self.thinking.thought.began(at);
+    }
+
+    fn think(&mut self, heading: Option<SharedString>) {
+        if !matches!(self.moment, Moment::Starting | Moment::Thinking { .. }) {
+            self.thinking.again();
+        }
+        self.thinking.about(heading.clone());
+        self.moment = Moment::Thinking { heading };
+    }
+
+    pub(crate) fn has_only_heard(&self) -> bool {
+        self.parts
+            .iter()
+            .all(|part| matches!(part, Part::Said(_) | Part::Talk(_)))
+    }
+
+    pub(crate) fn is_thinking(&self) -> bool {
+        match self.moment_now() {
+            Moment::Thinking { .. } => true,
+            Moment::Starting => self.has_only_heard(),
+            Moment::Compacting
+            | Moment::OnStep { .. }
+            | Moment::OnHook { .. }
+            | Moment::Replying => false,
+        }
+    }
+
     pub(crate) fn step(
         &mut self,
         item: AgentItem,
@@ -425,12 +481,18 @@ impl Live {
         id
     }
 
-    pub(crate) fn helper_runs_on(&mut self, id: &HelperId, agent: Provider) {
+    pub(crate) fn helper_runs_on(
+        &mut self,
+        id: &HelperId,
+        (agent, model): (Provider, Option<Model>),
+    ) {
         for part in &mut self.parts {
             if let Part::Talk(talk) = part
                 && talk.helper == *id
+                && talk.kind != TalkKind::Heard
             {
                 talk.agent = agent;
+                talk.model = model;
             }
         }
     }
@@ -596,9 +658,10 @@ impl Live {
             .find(|part| part.is_running())
             .and_then(Part::step_id)
             .map(str::to_owned);
-        self.moment = still_running.map_or(Moment::Thinking { heading: None }, |id| {
-            Moment::OnStep { id }
-        });
+        match still_running {
+            Some(id) => self.step_began(id),
+            None => self.think(None),
+        }
     }
 
     pub(crate) fn fail(&mut self, trouble: Trouble) {
@@ -632,7 +695,7 @@ impl Live {
         }
         self.parts.push(Part::Compacted(end));
         if matches!(self.moment, Moment::Compacting | Moment::Starting) {
-            self.moment = Moment::Thinking { heading: None };
+            self.think(None);
         }
     }
 
@@ -739,12 +802,19 @@ impl Live {
         }
     }
 
+    fn reply_grew(&mut self, item_id: String, delta: &str) {
+        if !self.is_thinking() && self.part_with_id(&item_id).is_none() {
+            self.thinking.again();
+        }
+        self.moment = Moment::Replying;
+        self.hooks.clear();
+        self.push_reply_delta(item_id, delta);
+    }
+
     fn update(&mut self, update: LiveUpdate) -> bool {
         match update {
             LiveUpdate::ReplyDelta { item_id, delta, .. } => {
-                self.moment = Moment::Replying;
-                self.hooks.clear();
-                self.push_reply_delta(item_id, &delta);
+                self.reply_grew(item_id, &delta);
                 true
             }
             LiveUpdate::Snapshot {
@@ -757,9 +827,7 @@ impl Live {
                 self.item(item, false)
             }
             LiveUpdate::Thinking { heading, .. } => {
-                self.moment = Moment::Thinking {
-                    heading: heading.map(SharedString::from),
-                };
+                self.think(heading.map(SharedString::from));
                 true
             }
             LiveUpdate::OutputDelta { item_id, delta, .. } => {
@@ -950,7 +1018,19 @@ impl Live {
     }
 
     pub(crate) fn is_revealing(&self) -> bool {
-        self.end.is_none() && self.reveal.get().is_behind(self.replies().last)
+        self.end.is_none() && self.reveal.get().is_moving(self.replies().last)
+    }
+
+    pub(crate) fn is_before_first_word(&self) -> bool {
+        self.moment_now() == Moment::Replying && self.reveal.get().is_before_first_word()
+    }
+
+    pub(crate) fn since_first_word(&self) -> Option<f32> {
+        self.reveal.get().since_first_word()
+    }
+
+    pub(crate) fn fading(&self) -> Option<Fading> {
+        self.reveal.get().fading()
     }
 
     pub(crate) fn shown_of(&self, text: &str) -> usize {
@@ -1076,10 +1156,10 @@ impl Live {
             ApprovalDecision::Accept | ApprovalDecision::AcceptForSession => item_id,
             ApprovalDecision::Decline | ApprovalDecision::Cancel => None,
         };
-        self.moment = match approved {
-            Some(id) if self.part_with_id(&id).is_some() => Moment::OnStep { id },
-            Some(_) | None => Moment::Thinking { heading: None },
-        };
+        match approved.filter(|id| self.part_with_id(id).is_some()) {
+            Some(id) => self.step_began(id),
+            None => self.think(None),
+        }
         true
     }
 }
@@ -1289,6 +1369,7 @@ mod tests {
             outcome: TurnOutcome::Completed,
             changes: kratos_protocol::TurnChanges::default(),
             context: Some(usage(150_000, Some(200_000))),
+            thought_ms: 0,
         });
         let no_window = Followed::Live(LiveUpdate::Context {
             turn_id: turn(),
@@ -1389,6 +1470,7 @@ mod tests {
             outcome: TurnOutcome::Completed,
             changes: kratos_protocol::TurnChanges::default(),
             context: None,
+            thought_ms: 0,
         }));
         assert_eq!(live.end, Some(End::Done));
         assert!(
@@ -1415,6 +1497,7 @@ mod tests {
             outcome: TurnOutcome::Completed,
             changes: kratos_protocol::TurnChanges::default(),
             context: None,
+            thought_ms: 0,
         })));
         assert_eq!(live.end, Some(End::Done));
     }

@@ -15,7 +15,7 @@ use crate::{
     engine,
     helper_tiles::{Tile, Waits},
     live::{End, Part, WorkClock},
-    provider::Provider,
+    provider::{Model, ModelIcon, Provider},
     trouble::Trouble,
 };
 
@@ -45,19 +45,28 @@ pub(crate) struct Talk {
     pub(crate) helper: HelperId,
     pub(crate) name: SharedString,
     pub(crate) agent: Provider,
+    pub(crate) model: Option<Model>,
     pub(crate) kind: TalkKind,
     pub(crate) text: SharedString,
 }
 
 impl Talk {
-    pub(crate) fn from_main_agent(agent: Provider, text: SharedString) -> Self {
+    pub(crate) fn from_main_agent(
+        (agent, model): (Provider, Option<Model>),
+        text: SharedString,
+    ) -> Self {
         Self {
             helper: HelperId::new(String::new()),
             name: MAIN_AGENT.into(),
             agent,
+            model,
             kind: TalkKind::Heard,
             text,
         }
+    }
+
+    pub(crate) fn icon(&self) -> ModelIcon {
+        self.agent.icon_running(self.model)
     }
 }
 
@@ -181,14 +190,19 @@ impl Helper {
             helper: self.id.clone(),
             name: self.name.clone(),
             agent: self.agent,
+            model: self.model(),
             kind,
             text,
         }
     }
 
-    fn message(&mut self, direction: HelperMessageDirection, text: String, from: &str) -> Talk {
-        let parts = &mut self.turn.live.parts;
-        let count = parts.len();
+    fn message(
+        &mut self,
+        direction: HelperMessageDirection,
+        text: String,
+        launcher: Option<Talk>,
+    ) -> Talk {
+        let count = self.turn.live.parts.len();
         match direction {
             HelperMessageDirection::ToHelper => {
                 let kind = if count == 0 {
@@ -197,15 +211,17 @@ impl Helper {
                     TalkKind::Told
                 };
                 let text = SharedString::from(text);
+                let main_agent = || Talk::from_main_agent((self.agent, None), text.clone());
                 let heard = Talk {
-                    name: from.to_owned().into(),
-                    ..self.talk(TalkKind::Heard, text.clone())
+                    helper: self.id.clone(),
+                    text: text.clone(),
+                    ..launcher.unwrap_or_else(main_agent)
                 };
                 self.turn.live.parts.push(Part::Talk(heard));
                 self.talk(kind, text)
             }
             HelperMessageDirection::FromHelper => {
-                parts.push(Part::Reply {
+                self.turn.live.parts.push(Part::Reply {
                     id: format!("helper-reply-{count}"),
                     text: text.clone(),
                 });
@@ -214,15 +230,17 @@ impl Helper {
         }
     }
 
-    pub(crate) fn model(&self) -> SharedString {
-        self.model
-            .as_ref()
-            .map(|model| shown_model(self.agent, model))
-            .unwrap_or_default()
+    pub(crate) fn model(&self) -> Option<Model> {
+        let model = self.model.as_ref()?;
+        Some(self.agent.model_known_as(model.as_str()))
     }
 
-    pub(crate) fn agent(&self) -> Provider {
-        self.agent
+    pub(crate) fn runs_on(&self) -> (Provider, Option<Model>) {
+        (self.agent, self.model())
+    }
+
+    pub(crate) fn icon(&self) -> ModelIcon {
+        self.agent.icon_running(self.model())
     }
 
     fn answer(&self) -> Option<&str> {
@@ -270,7 +288,9 @@ impl Helpers {
             ThreadEventBody::HelperModelKnown { helper_id, model } => {
                 self.with(helper_id, at, |helper| {
                     helper.model = Some(model.clone());
-                })
+                });
+                self.show_model_of(helper_id);
+                News::Changed
             }
             ThreadEventBody::HelperMessaged {
                 helper_id,
@@ -300,6 +320,15 @@ impl Helpers {
                 News::NotAboutHelpers
             }
             _ => News::NotAboutHelpers,
+        }
+    }
+
+    fn show_model_of(&mut self, id: &HelperId) {
+        let Some(runs_on) = self.get(id).map(Helper::runs_on) else {
+            return;
+        };
+        for helper in &mut self.list {
+            helper.turn.live.helper_runs_on(id, runs_on);
         }
     }
 
@@ -427,14 +456,14 @@ impl Helpers {
         };
         let from = match &launcher {
             Launcher::MainAgent => None,
-            Launcher::Helper(id) => self.get(id).map(|helper| helper.name.clone()),
+            Launcher::Helper(id) => self.get(id),
         };
-        let from = from.unwrap_or_else(|| MAIN_AGENT.into());
+        let from = from.map(|helper| helper.talk(TalkKind::Heard, SharedString::default()));
         let Some(helper) = self.get_mut(id) else {
             return News::Changed;
         };
         helper.heard_at = at;
-        let talk = helper.message(direction, text, &from);
+        let talk = helper.message(direction, text, from);
         self.said_to(&launcher, talk)
     }
 
@@ -504,28 +533,6 @@ pub(crate) fn first_line(text: &str) -> SharedString {
         .trim()
         .to_owned()
         .into()
-}
-
-pub(crate) fn shown_model(agent: Provider, model: &RequiredText) -> SharedString {
-    let raw = model.as_str();
-    if let Some(known) = agent.find_model(|known| known.engine_name == Some(raw)) {
-        return known.name.into();
-    }
-    claude_model(raw).unwrap_or_else(|| raw.to_owned()).into()
-}
-
-fn claude_model(raw: &str) -> Option<String> {
-    const DATE_DIGITS: usize = 8;
-    let mut words = raw.strip_prefix("claude-")?.split('-');
-    let family = words.next()?;
-    let is_version = |word: &&str| {
-        !word.is_empty()
-            && word.len() < DATE_DIGITS
-            && word.bytes().all(|byte| byte.is_ascii_digit())
-    };
-    let version: Vec<&str> = words.take_while(is_version).collect();
-    let (first, rest) = family.split_at_checked(1)?;
-    (!version.is_empty()).then(|| format!("{}{rest} {}", first.to_uppercase(), version.join(".")))
 }
 
 #[cfg(test)]
@@ -608,8 +615,7 @@ mod tests {
             ("claude-next", "claude-next"),
             ("some-model", "some-model"),
         ] {
-            let model = RequiredText::new(raw).expect("a model");
-            assert_eq!(shown_model(Provider::Claude, &model), shown);
+            assert_eq!(Provider::Claude.model_known_as(raw).name, shown);
         }
     }
 

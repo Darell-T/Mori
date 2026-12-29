@@ -184,6 +184,30 @@ pub(crate) fn on_card<T>(draw: impl FnOnce() -> T) -> T {
     drawn
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct Colors {
+    palette: Palette,
+    glass: Glass,
+}
+
+impl Colors {
+    pub(crate) fn here() -> Self {
+        Self {
+            palette: CURRENT.get(),
+            glass: GLASS.get(),
+        }
+    }
+
+    pub(crate) fn draw<T>(self, draw: impl FnOnce() -> T) -> T {
+        let palette = CURRENT.replace(self.palette);
+        let glass = GLASS.replace(self.glass);
+        let drawn = draw();
+        CURRENT.set(palette);
+        GLASS.set(glass);
+        drawn
+    }
+}
+
 pub(crate) fn current() -> Palette {
     CURRENT.get()
 }

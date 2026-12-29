@@ -204,8 +204,9 @@ fn turn_events_keep_their_stored_shape() {
                 total_tokens: 1300,
                 context_window: Some(258400),
             }),
+            thought_ms: 1234,
         },
-        r#"{"kind":"turn.completed","turnId":"turn-1","outcome":"failed","error":"model overloaded","changes":{"files":["a.rs"],"editedSinceCommand":true,"ranCommand":false},"context":{"inputTokens":1200,"cachedInputTokens":1000,"outputTokens":80,"reasoningOutputTokens":20,"totalTokens":1300,"contextWindow":258400}}"#,
+        r#"{"kind":"turn.completed","turnId":"turn-1","outcome":"failed","error":"model overloaded","changes":{"files":["a.rs"],"editedSinceCommand":true,"ranCommand":false},"context":{"inputTokens":1200,"cachedInputTokens":1000,"outputTokens":80,"reasoningOutputTokens":20,"totalTokens":1300,"contextWindow":258400},"thoughtMs":1234}"#,
     );
     assert_wire(
         ThreadEventBody::TurnCompleted {
@@ -216,6 +217,7 @@ fn turn_events_keep_their_stored_shape() {
                 activity: EditActivity::RanCommand,
             },
             context: None,
+            thought_ms: 0,
         },
         r#"{"kind":"turn.completed","turnId":"turn-1","outcome":"interrupted","changes":{"files":[],"editedSinceCommand":false,"ranCommand":true},"context":null}"#,
     );

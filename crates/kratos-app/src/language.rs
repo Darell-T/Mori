@@ -1,12 +1,19 @@
+mod command;
+
 use std::ops::Range;
 
-use crate::code::Token;
+use gpui::SharedString;
+
+use crate::{code::Token, file_icon::FileIcon};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Shape {
     Words,
     Code,
     Markup,
+    Diff,
+    Markdown,
+    Command,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,8 +67,11 @@ const THREE_SINGLE: Span = Span {
 };
 
 #[derive(Debug, PartialEq, Eq)]
+struct Label(&'static [&'static str], &'static str, Option<FileIcon>);
+
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Language {
-    names: &'static [&'static str],
+    labels: &'static [Label],
     shape: Shape,
     comments: &'static [&'static str],
     spans: &'static [Span],
@@ -73,7 +83,7 @@ pub(crate) struct Language {
 }
 
 const CODE: Language = Language {
-    names: &[],
+    labels: &[],
     shape: Shape::Code,
     comments: &["//"],
     spans: &[SLASH_COMMENT],
@@ -91,9 +101,80 @@ pub(crate) static PLAIN: Language = Language {
     ..CODE
 };
 
-static LANGUAGES: [Language; 21] = [
+const SHELL: Language = Language {
+    labels: &[Label(
+        &["bash", "sh", "shell", "zsh", "fish", "console"],
+        "Shell",
+        Some(FileIcon::CONSOLE),
+    )],
+    shape: Shape::Command,
+    comments: &[],
+    spans: &[],
+    quotes: "\"'`",
+    keywords: &[
+        "case",
+        "cd",
+        "do",
+        "done",
+        "echo",
+        "elif",
+        "else",
+        "esac",
+        "exit",
+        "export",
+        "fi",
+        "for",
+        "function",
+        "if",
+        "in",
+        "local",
+        "return",
+        "set",
+        "source",
+        "then",
+        "until",
+        "while",
+        "begin",
+        "break",
+        "catch",
+        "continue",
+        "elseif",
+        "end",
+        "finally",
+        "foreach",
+        "param",
+        "process",
+        "switch",
+        "throw",
+        "trap",
+        "try",
+        "Set-Location",
+        "Get-ChildItem",
+    ],
+    ..CODE
+};
+
+static LANGUAGES: [Language; 23] = [
     Language {
-        names: &["rust", "rs"],
+        labels: &[Label(
+            &["md", "markdown"],
+            "Markdown",
+            Some(FileIcon::MARKDOWN),
+        )],
+        shape: Shape::Markdown,
+        comments: &[],
+        spans: &[MARKUP_COMMENT],
+        ..CODE
+    },
+    Language {
+        labels: &[Label(&["diff", "patch"], "Diff", None)],
+        shape: Shape::Diff,
+        comments: &[],
+        spans: &[],
+        ..CODE
+    },
+    Language {
+        labels: &[Label(&["rust", "rs"], "Rust", Some(FileIcon::RUST))],
         keywords: &[
             "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum",
             "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub",
@@ -103,17 +184,19 @@ static LANGUAGES: [Language; 21] = [
         ..CODE
     },
     Language {
-        names: &[
-            "typescript",
-            "ts",
-            "tsx",
-            "mts",
-            "cts",
-            "javascript",
-            "js",
-            "jsx",
-            "mjs",
-            "cjs",
+        labels: &[
+            Label(
+                &["typescript", "ts", "mts", "cts"],
+                "TypeScript",
+                Some(FileIcon::TYPESCRIPT),
+            ),
+            Label(&["tsx"], "TSX", Some(FileIcon::REACT_TS)),
+            Label(
+                &["javascript", "js", "mjs", "cjs"],
+                "JavaScript",
+                Some(FileIcon::JAVASCRIPT),
+            ),
+            Label(&["jsx"], "JSX", Some(FileIcon::REACT)),
         ],
         spans: &[SLASH_COMMENT, TEMPLATE],
         quotes: "\"'",
@@ -175,7 +258,11 @@ static LANGUAGES: [Language; 21] = [
         ..CODE
     },
     Language {
-        names: &["python", "py", "pyi"],
+        labels: &[Label(
+            &["python", "py", "pyi"],
+            "Python",
+            Some(FileIcon::PYTHON),
+        )],
         comments: &["#"],
         spans: &[THREE_DOUBLE, THREE_SINGLE],
         quotes: "\"'",
@@ -188,7 +275,7 @@ static LANGUAGES: [Language; 21] = [
         ..CODE
     },
     Language {
-        names: &["go", "golang"],
+        labels: &[Label(&["go", "golang"], "Go", Some(FileIcon::GO))],
         spans: &[SLASH_COMMENT, TEMPLATE],
         keywords: &[
             "break",
@@ -220,7 +307,16 @@ static LANGUAGES: [Language; 21] = [
         ..CODE
     },
     Language {
-        names: &["c", "h", "cpp", "c++", "cc", "cxx", "hpp", "hlsl", "glsl"],
+        labels: &[
+            Label(&["c", "h"], "C", Some(FileIcon::C)),
+            Label(
+                &["cpp", "c++", "cc", "cxx", "hpp"],
+                "C++",
+                Some(FileIcon::CPP),
+            ),
+            Label(&["hlsl"], "HLSL", None),
+            Label(&["glsl"], "GLSL", None),
+        ],
         keywords: &[
             "auto",
             "bool",
@@ -279,7 +375,7 @@ static LANGUAGES: [Language; 21] = [
         ..CODE
     },
     Language {
-        names: &["csharp", "cs", "c#"],
+        labels: &[Label(&["csharp", "cs", "c#"], "C#", None)],
         keywords: &[
             "abstract",
             "as",
@@ -344,7 +440,7 @@ static LANGUAGES: [Language; 21] = [
         ..CODE
     },
     Language {
-        names: &["java"],
+        labels: &[Label(&["java"], "Java", Some(FileIcon::JAVA))],
         spans: &[SLASH_COMMENT, THREE_DOUBLE],
         keywords: &[
             "abstract",
@@ -396,7 +492,11 @@ static LANGUAGES: [Language; 21] = [
         ..CODE
     },
     Language {
-        names: &["kotlin", "kt", "kts"],
+        labels: &[Label(
+            &["kotlin", "kt", "kts"],
+            "Kotlin",
+            Some(FileIcon::KOTLIN),
+        )],
         spans: &[SLASH_COMMENT, THREE_DOUBLE],
         keywords: &[
             "as",
@@ -439,7 +539,7 @@ static LANGUAGES: [Language; 21] = [
         ..CODE
     },
     Language {
-        names: &["swift"],
+        labels: &[Label(&["swift"], "Swift", Some(FileIcon::SWIFT))],
         spans: &[SLASH_COMMENT, THREE_DOUBLE],
         keywords: &[
             "actor",
@@ -487,7 +587,7 @@ static LANGUAGES: [Language; 21] = [
         ..CODE
     },
     Language {
-        names: &["php"],
+        labels: &[Label(&["php"], "PHP", Some(FileIcon::PHP))],
         comments: &["//", "#"],
         quotes: "\"'",
         in_words: "_$",
@@ -537,7 +637,7 @@ static LANGUAGES: [Language; 21] = [
         ..CODE
     },
     Language {
-        names: &["ruby", "rb"],
+        labels: &[Label(&["ruby", "rb"], "Ruby", Some(FileIcon::RUBY))],
         comments: &["#"],
         spans: &[],
         quotes: "\"'",
@@ -550,7 +650,7 @@ static LANGUAGES: [Language; 21] = [
         ..CODE
     },
     Language {
-        names: &["lua"],
+        labels: &[Label(&["lua"], "Lua", Some(FileIcon::LUA))],
         comments: &["--"],
         spans: &[LUA_COMMENT],
         quotes: "\"'",
@@ -561,12 +661,16 @@ static LANGUAGES: [Language; 21] = [
         ..CODE
     },
     Language {
-        names: &["json", "jsonc", "json5"],
+        labels: &[
+            Label(&["json"], "JSON", Some(FileIcon::JSON)),
+            Label(&["jsonc"], "JSONC", Some(FileIcon::JSON)),
+            Label(&["json5"], "JSON5", Some(FileIcon::JSON)),
+        ],
         keys: Keys::Before(':'),
         ..CODE
     },
     Language {
-        names: &["yaml", "yml"],
+        labels: &[Label(&["yaml", "yml"], "YAML", Some(FileIcon::YAML))],
         comments: &["#"],
         spans: &[],
         quotes: "\"'",
@@ -575,7 +679,10 @@ static LANGUAGES: [Language; 21] = [
         ..CODE
     },
     Language {
-        names: &["toml", "ini"],
+        labels: &[
+            Label(&["toml"], "TOML", Some(FileIcon::TOML)),
+            Label(&["ini"], "INI", None),
+        ],
         comments: &["#", ";"],
         spans: &[THREE_DOUBLE, THREE_SINGLE],
         quotes: "\"'",
@@ -584,7 +691,11 @@ static LANGUAGES: [Language; 21] = [
         ..CODE
     },
     Language {
-        names: &["css", "scss", "less"],
+        labels: &[
+            Label(&["css"], "CSS", Some(FileIcon::CSS)),
+            Label(&["scss"], "SCSS", Some(FileIcon::CSS)),
+            Label(&["less"], "Less", Some(FileIcon::CSS)),
+        ],
         quotes: "\"'",
         in_words: "_-@",
         keys: Keys::Before(':'),
@@ -602,38 +713,22 @@ static LANGUAGES: [Language; 21] = [
         ],
         ..CODE
     },
+    SHELL,
     Language {
-        names: &["bash", "sh", "shell", "zsh", "fish", "console"],
-        comments: &["#"],
-        spans: &[],
-        quotes: "\"'",
-        in_words: "_-$",
-        keywords: &[
-            "case", "cd", "do", "done", "echo", "elif", "else", "esac", "exit", "export", "fi",
-            "for", "function", "if", "in", "local", "return", "set", "source", "then", "until",
-            "while",
-        ],
-        ..CODE
-    },
-    Language {
-        names: &["powershell", "ps1", "pwsh", "psm1"],
-        comments: &["#"],
+        labels: &[Label(
+            &["powershell", "ps1", "pwsh", "psm1"],
+            "PowerShell",
+            Some(FileIcon::CONSOLE),
+        )],
         spans: &[Span {
             token: Token::Comment,
             open: "<#",
             close: "#>",
         }],
-        quotes: "\"'",
-        in_words: "_-$",
-        keywords: &[
-            "begin", "break", "catch", "continue", "do", "else", "elseif", "end", "exit",
-            "finally", "for", "foreach", "function", "if", "in", "param", "process", "return",
-            "switch", "throw", "trap", "try", "until", "while",
-        ],
-        ..CODE
+        ..SHELL
     },
     Language {
-        names: &["sql"],
+        labels: &[Label(&["sql"], "SQL", None)],
         keyword_letters: Letters::AnyCase,
         comments: &["--"],
         quotes: "'\"",
@@ -696,7 +791,13 @@ static LANGUAGES: [Language; 21] = [
         ..CODE
     },
     Language {
-        names: &["html", "htm", "xml", "svg", "vue", "svelte"],
+        labels: &[
+            Label(&["html", "htm"], "HTML", Some(FileIcon::HTML)),
+            Label(&["xml"], "XML", None),
+            Label(&["svg"], "SVG", Some(FileIcon::SVG)),
+            Label(&["vue"], "Vue", Some(FileIcon::VUE)),
+            Label(&["svelte"], "Svelte", Some(FileIcon::SVELTE)),
+        ],
         shape: Shape::Markup,
         comments: &[],
         spans: &[MARKUP_COMMENT],
@@ -705,7 +806,7 @@ static LANGUAGES: [Language; 21] = [
         ..CODE
     },
     Language {
-        names: &["dockerfile", "docker"],
+        labels: &[Label(&["dockerfile", "docker"], "Dockerfile", None)],
         comments: &["#"],
         spans: &[],
         quotes: "\"'",
@@ -741,12 +842,54 @@ const NAMED_VALUES: [(&str, Token); 10] = [
     ("None", Token::Constant),
 ];
 
+#[derive(Debug, PartialEq)]
+pub(crate) struct Fence {
+    pub(crate) name: SharedString,
+    pub(crate) icon: Option<FileIcon>,
+    pub(crate) language: &'static Language,
+}
+
+impl Fence {
+    pub(crate) fn new(info: &str) -> Self {
+        let tag = info
+            .trim_start()
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .next()
+            .unwrap_or_default();
+        if let Some((language, Label(_, name, icon))) = Language::lookup(tag) {
+            return Self {
+                name: (*name).into(),
+                icon: *icon,
+                language,
+            };
+        }
+        let name = match tag.to_ascii_lowercase().as_str() {
+            "" => "Code".into(),
+            "text" | "plaintext" | "txt" => "Plain text".into(),
+            "pseudocode" => "Pseudocode".into(),
+            _ => tag.to_owned().into(),
+        };
+        Self {
+            name,
+            icon: None,
+            language: &PLAIN,
+        }
+    }
+}
+
 impl Language {
+    fn lookup(tag: &str) -> Option<(&'static Self, &'static Label)> {
+        LANGUAGES.iter().find_map(|language| {
+            language
+                .labels
+                .iter()
+                .find(|Label(tags, _, _)| tags.iter().any(|name| tag.eq_ignore_ascii_case(name)))
+                .map(|label| (language, label))
+        })
+    }
+
     pub(crate) fn named(name: &str) -> Option<&'static Self> {
-        let name = name.to_ascii_lowercase();
-        LANGUAGES
-            .iter()
-            .find(|language| language.names.contains(&name.as_str()))
+        Self::lookup(name).map(|(language, _)| language)
     }
 
     pub(crate) fn of_file(path: &str) -> Option<&'static Self> {
@@ -767,6 +910,11 @@ struct Reader<'a> {
     language: &'static Language,
     line: &'a str,
     carry: Carry,
+    position: command::Position,
+}
+
+pub(crate) fn highlight_command(text: &str) -> Vec<(Range<usize>, Token)> {
+    highlight(text, &SHELL, &mut Carry::Nothing)
 }
 
 pub(crate) fn highlight(
@@ -778,6 +926,7 @@ pub(crate) fn highlight(
         language,
         line,
         carry: *carry,
+        position: command::Position::Command,
     };
     let mut tokens = Vec::new();
     let mut cursor = 0;
@@ -802,10 +951,38 @@ impl Reader<'_> {
         if let Some(read) = self.span_or_comment(start) {
             return read;
         }
+        self.by_shape(start)
+    }
+
+    fn by_shape(&mut self, start: usize) -> Read {
         match self.language.shape {
             Shape::Words => (self.line.len(), None),
             Shape::Code => self.code(start),
             Shape::Markup => self.markup(start),
+            Shape::Diff => self.diff(),
+            Shape::Markdown => self.markdown(start),
+            Shape::Command => self.command(start),
+        }
+    }
+
+    fn diff(&self) -> Read {
+        let token = match self.line.as_bytes().first() {
+            Some(b'+') => Some(Token::String),
+            Some(b'-') => Some(Token::Keyword),
+            Some(b'@') => Some(Token::Type),
+            _ => None,
+        };
+        (self.line.len(), token)
+    }
+
+    fn markdown(&self, start: usize) -> Read {
+        if start == 0 && self.line.trim_start().starts_with('#') {
+            return (self.line.len(), Some(Token::Keyword));
+        }
+        match self.first(start) {
+            '`' => (self.quoted(start, '`'), Some(Token::String)),
+            '*' | '_' | '>' | '-' | '[' | ']' => (start + 1, Some(Token::Operator)),
+            first => (start + first.len_utf8(), None),
         }
     }
 
@@ -1122,12 +1299,55 @@ mod tests {
 
     #[test]
     fn a_file_name_or_a_code_blocks_label_picks_the_language() {
-        let of = |path| Language::of_file(path).map(|language| language.names[0]);
-        assert_eq!(of("src/App.TSX"), Some("typescript"));
-        assert_eq!(of("C:\\site\\main.css"), Some("css"));
-        assert_eq!(of("docker/Dockerfile"), Some("dockerfile"));
+        let of = |path| Language::of_file(path).map(|language| language.labels[0].1);
+        assert_eq!(of("src/App.TSX"), Some("TypeScript"));
+        assert_eq!(of("C:\\site\\main.css"), Some("CSS"));
+        assert_eq!(of("docker/Dockerfile"), Some("Dockerfile"));
         assert_eq!(of("notes.txt"), None);
         assert_eq!(Language::named(""), None);
+    }
+
+    #[test]
+    fn fence_aliases_keep_their_own_name_and_icon_when_they_share_syntax() {
+        for (info, name, icon, syntax) in [
+            ("  RuSt,no_run", "Rust", FileIcon::RUST, "rs"),
+            ("ts title=main.ts", "TypeScript", FileIcon::TYPESCRIPT, "ts"),
+            ("TSX", "TSX", FileIcon::REACT_TS, "ts"),
+            ("js", "JavaScript", FileIcon::JAVASCRIPT, "js"),
+            ("jsx", "JSX", FileIcon::REACT, "js"),
+            ("cpp", "C++", FileIcon::CPP, "hpp"),
+            ("SVG", "SVG", FileIcon::SVG, "xml"),
+            ("py", "Python", FileIcon::PYTHON, "python"),
+            ("console", "Shell", FileIcon::CONSOLE, "sh"),
+            ("pwsh", "PowerShell", FileIcon::CONSOLE, "ps1"),
+            ("markdown", "Markdown", FileIcon::MARKDOWN, "md"),
+        ] {
+            let fence = Fence::new(info);
+            assert_eq!(fence.name, name);
+            assert_eq!(fence.icon, Some(icon));
+            assert_eq!(Some(fence.language), Language::named(syntax));
+        }
+        assert_eq!(kinds("md", "# Title"), [("# Title", Token::Keyword)]);
+        assert_eq!(kinds("patch", "+added"), [("+added", Token::String)]);
+        assert_eq!(kinds("diff", "-gone"), [("-gone", Token::Keyword)]);
+    }
+
+    #[test]
+    fn plain_fences_never_guess_from_their_contents() {
+        for (info, label) in [
+            ("", "Code"),
+            ("text", "Plain text"),
+            ("TXT", "Plain text"),
+            ("plaintext", "Plain text"),
+            ("Pseudocode", "Pseudocode"),
+            ("OddLang", "OddLang"),
+        ] {
+            let fence = Fence::new(info);
+            assert_eq!(fence.name, label);
+            assert_eq!(fence.icon, None);
+            assert_eq!(fence.language, &PLAIN);
+            assert!(highlight("fn main() {}", fence.language, &mut Carry::Nothing).is_empty());
+        }
     }
 
     #[test]

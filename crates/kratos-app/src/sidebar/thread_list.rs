@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
-use super::{RowActivity, RowSelection, Section, ThreadRow, Work};
-use crate::{project_block::ProjectState, threads::ThreadId};
+use super::{RowActivity, RowSelection, Section, ThreadRow};
+use crate::threads::ThreadId;
 
 const OLDER_SHOWN: usize = 1;
 
@@ -93,20 +93,6 @@ impl<'a> Group<'a> {
             .copied()
             .filter(|row| row.activity != RowActivity::Resting)
     }
-
-    pub(super) fn state(&self) -> ProjectState {
-        let needs_you = self.shown.iter().any(|row| row.needs_you());
-        let working = self.shown.iter().find_map(|row| match &row.activity {
-            RowActivity::Working(Work { color, .. }) => Some(*color),
-            _ => None,
-        });
-        match (needs_you, working) {
-            (true, Some(_)) => ProjectState::NeedsYouWhileWorking,
-            (true, None) => ProjectState::NeedsYou,
-            (false, Some(color)) => ProjectState::Working(color),
-            (false, None) => ProjectState::Resting,
-        }
-    }
 }
 
 impl Section {
@@ -147,7 +133,7 @@ impl ThreadRow {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sidebar::{Need, sample_row};
+    use crate::sidebar::{Need, Work, sample_row};
 
     fn shape(groups: &[Group<'_>]) -> Vec<(Section, Vec<usize>, usize)> {
         groups
@@ -190,31 +176,6 @@ mod tests {
                 (project("app"), vec![0, 1, 2, 3, 4], 0),
                 (project("site"), vec![5], 0)
             ]
-        );
-    }
-
-    #[test]
-    fn a_project_turns_for_work_and_is_amber_when_you_are_needed() {
-        let state = |activities: &[RowActivity]| {
-            let rows: Vec<_> = activities
-                .iter()
-                .map(|activity| sample_row(0, "app", activity.clone()))
-                .collect();
-            groups(&rows, Path::new(""), &[])[0].state()
-        };
-        let needs = RowActivity::NeedsYou(Need::Answer);
-        assert_eq!(
-            state(&[RowActivity::Resting, RowActivity::Finished]),
-            ProjectState::Resting
-        );
-        assert_eq!(
-            state(&[RowActivity::Resting, working(1), working(2)]),
-            ProjectState::Working(gpui::rgb(1))
-        );
-        assert_eq!(state(std::slice::from_ref(&needs)), ProjectState::NeedsYou);
-        assert_eq!(
-            state(&[working(1), needs]),
-            ProjectState::NeedsYouWhileWorking
         );
     }
 

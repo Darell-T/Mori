@@ -9,9 +9,8 @@ use kratos_protocol::{AdvisorLooks, AdvisorStatus, ChatAdvisor, RequiredText};
 use crate::{
     engine,
     escape::back_to_typing,
-    helpers::shown_model,
     menu::{self, MenuState},
-    provider::Provider,
+    provider::{Model, ModelIcon, Provider},
     theme,
     threads::ThreadId,
     usage,
@@ -87,6 +86,20 @@ impl AdvisorInChat {
             AdvisorStatus::Away => None,
         }
     }
+
+    pub(crate) fn model_on(&self, agent: Provider) -> Option<Model> {
+        match &self.status {
+            AdvisorStatus::Watching {
+                provider,
+                model: Some(model),
+            } if engine::subscription_of(*provider) == agent => {
+                Some(agent.model_known_as(model.as_str()))
+            }
+            AdvisorStatus::Watching { .. }
+            | AdvisorStatus::CannotWatch { .. }
+            | AdvisorStatus::Away => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,7 +117,7 @@ enum AdvisorIndicator {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AdvisorDisplay {
     indicator: AdvisorIndicator,
-    agent: Provider,
+    icon: ModelIcon,
     words: SharedString,
     runs_on: SharedString,
     about: SharedString,
@@ -139,7 +152,11 @@ pub(crate) fn advisor_display(
             let agent = engine::subscription_of(*provider);
             Some(AdvisorDisplay {
                 indicator: AdvisorIndicator::Watching,
-                agent,
+                icon: agent.icon_running(
+                    model
+                        .as_ref()
+                        .map(|model| agent.model_known_as(model.as_str())),
+                ),
                 words: "Advisor is watching".into(),
                 runs_on: model_name(agent, model.as_ref()),
                 about: "Reads along and speaks up only when something looks wrong.".into(),
@@ -164,7 +181,7 @@ pub(crate) fn advisor_display(
             };
             Some(AdvisorDisplay {
                 indicator: AdvisorIndicator::CannotWatch,
-                agent,
+                icon: agent.icon(),
                 words,
                 runs_on: agent.name().into(),
                 about: why.clone().into(),
@@ -184,7 +201,7 @@ pub(crate) fn mark(display: &AdvisorDisplay) -> Div {
         .items_center()
         .gap(px(6.))
         .text_color(color)
-        .child(display.agent.logo(12.))
+        .child(display.icon.logo(12.))
         .child(display.words.clone())
 }
 
@@ -219,7 +236,10 @@ impl AdvisorLabel {
 }
 
 fn model_name(agent: Provider, model: Option<&RequiredText>) -> SharedString {
-    model.map_or_else(|| agent.name().into(), |model| shown_model(agent, model))
+    model.map_or_else(
+        || agent.name().into(),
+        |model| agent.model_known_as(model.as_str()).label(),
+    )
 }
 
 fn about(display: &AdvisorDisplay) -> Div {
@@ -296,6 +316,7 @@ mod tests {
     use kratos_protocol::Timestamp;
 
     use super::*;
+    use crate::provider::Maker;
 
     fn cannot_watch(until: Option<&DateTime<Local>>) -> AdvisorStatus {
         AdvisorStatus::CannotWatch {
@@ -347,5 +368,18 @@ mod tests {
             "gpt-9-unheard-of"
         );
         assert_eq!(model_name(Provider::OpenAi, None), Provider::OpenAi.name());
+    }
+
+    #[test]
+    fn it_shows_who_made_the_model_it_runs_on() {
+        let now = Local.with_ymd_and_hms(2026, 12, 26, 13, 0, 0).unwrap();
+        let status = AdvisorStatus::Watching {
+            provider: kratos_protocol::Provider::Antigravity,
+            model: RequiredText::new("claude-opus-5-5"),
+        };
+        let shown = advisor_display(&status, AdvisorLooks::AfterEveryStep, Work::Running, &now)
+            .expect("it watches");
+        assert_eq!(shown.icon, ModelIcon::Maker(Maker::Claude));
+        assert_eq!(shown.runs_on, "Opus 5.5 in Antigravity");
     }
 }

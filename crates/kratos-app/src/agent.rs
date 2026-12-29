@@ -1,4 +1,4 @@
-use std::{cmp::Ordering, path::Path, rc::Rc, sync::Arc};
+use std::{cmp::Ordering, path::Path, rc::Rc, sync::Arc, time::Duration};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -180,9 +180,27 @@ enum Shown {
 }
 
 impl Shown {
+    fn still_thinking(live: &Live) -> Self {
+        Self::Thinking {
+            seconds: whole_seconds(live.started.elapsed()),
+            done: false,
+        }
+    }
+
+    fn thought_for(took: Duration) -> Self {
+        Self::Thinking {
+            seconds: whole_seconds(took),
+            done: true,
+        }
+    }
+
     fn is_work(&self) -> bool {
         matches!(self, Self::Thinking { .. } | Self::Call(_))
     }
+}
+
+fn whole_seconds(took: Duration) -> u32 {
+    u32::try_from(took.as_secs().max(1)).unwrap_or(u32::MAX)
 }
 
 fn happened(tool: Tool, end: StepEnd) -> bool {
@@ -316,6 +334,14 @@ impl Turn {
 
     pub(crate) fn is_working(&self) -> bool {
         self.status() == Status::Working
+    }
+
+    pub(crate) fn is_thinking(&self) -> bool {
+        self.is_working() && self.live.is_thinking()
+    }
+
+    fn holds_back_first_word(&self) -> bool {
+        self.is_working() && self.live.is_before_first_word()
     }
 
     pub(crate) fn status(&self) -> Status {
@@ -620,7 +646,7 @@ impl Now {
 fn working_line(live: &Live, folder: &Path) -> Option<Now> {
     match live.moment_now() {
         Moment::Replying => None,
-        Moment::Starting if !live.parts.is_empty() && live.step_on_now().is_none() => None,
+        Moment::Starting if !live.has_only_heard() && live.step_on_now().is_none() => None,
         Moment::Thinking {
             heading: Some(words),
         }
@@ -722,11 +748,7 @@ fn shown_parts(live: &Live, status: Status, folder: &Path) -> Vec<Shown> {
         .map(|shown| settled(shown, status))
         .collect();
     if shown.is_empty() && status == Status::Working {
-        let seconds = live.started.elapsed().as_secs().max(1);
-        return vec![Shown::Thinking {
-            seconds: u32::try_from(seconds).unwrap_or(u32::MAX),
-            done: false,
-        }];
+        return vec![Shown::still_thinking(live)];
     }
     shown
 }
@@ -1169,6 +1191,7 @@ mod tests {
                 outcome: TurnOutcome::Completed,
                 changes: kratos_protocol::TurnChanges::default(),
                 context: None,
+                thought_ms: 0,
             })
         }
 
@@ -1554,6 +1577,7 @@ mod tests {
                     },
                     changes: kratos_protocol::TurnChanges::default(),
                     context: None,
+                    thought_ms: 0,
                 }),
             ]);
             let (shown, _) = turn.progress(folder());

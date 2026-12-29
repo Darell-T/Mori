@@ -63,7 +63,7 @@ impl Shell {
     }
 
     pub(super) fn agent_color(thread: &Thread) -> gpui::Rgba {
-        gpui::rgb(thread.in_charge().model.maker.color())
+        gpui::rgb(thread.in_charge().model.color())
     }
 
     fn with_helper(&self, id: &HelperId) -> Option<(&Thread, &Helper)> {

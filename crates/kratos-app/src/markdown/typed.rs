@@ -1,4 +1,4 @@
-use super::{Block, Inline, Mark};
+use super::{Block, Fence, Inline, Mark};
 
 const FENCE: &str = "```";
 
@@ -16,7 +16,7 @@ pub(super) fn blocks(text: &str) -> Vec<Block> {
         found.extend(paragraph(&words));
         words.clear();
         found.push(Block::Code {
-            language: language.to_owned(),
+            fence: Fence::new(language),
             text: lines[at + 1..end].join("\n"),
         });
         at = end + 1;
@@ -37,7 +37,7 @@ fn fenced<'a>(lines: &[&'a str], at: usize) -> Option<(&'a str, usize)> {
         line.len() >= marks.len() && line.chars().all(|letter| letter == '`')
     };
     let end = at + 1 + lines[at + 1..].iter().position(closes)?;
-    Some((language.split_whitespace().next().unwrap_or_default(), end))
+    Some((language, end))
 }
 
 fn paragraph(lines: &[&str]) -> Option<Block> {
@@ -94,7 +94,7 @@ mod tests {
             [
                 words("From the terminal:"),
                 Block::Code {
-                    language: "text".to_owned(),
+                    fence: Fence::new("text"),
                     text: "2 failed\n\nsee `log`".to_owned(),
                 },
                 words("Why?"),

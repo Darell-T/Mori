@@ -9,6 +9,7 @@ use super::{
 use crate::{
     access::Access,
     agent::Turn,
+    dictation::{Backend, Event},
     git::RepoState,
     side_panel::PanelTab,
     terminal_panel::TerminalEvent,
@@ -221,6 +222,131 @@ fn beside_microphone(main: &'static str) -> Vec<&'static str> {
     microphone.into_iter().chain([main]).collect()
 }
 
+type Speech = (async_channel::Sender<Event>, async_channel::Receiver<()>);
+
+fn scripted_speech(
+    shell: &Entity<Shell>,
+    cx: &mut VisualTestContext,
+) -> async_channel::Receiver<Speech> {
+    let (start, sessions) = async_channel::unbounded();
+    change(shell, cx, |shell| shell.speech = Backend::Scripted(start));
+    sessions
+}
+
+#[gpui::test]
+fn dictation_previews_then_appends_at_the_end_and_enables_send(cx: &mut TestAppContext) {
+    let (shell, cx) = open_threads(cx, [2]);
+    let sessions = scripted_speech(&shell, cx);
+    for place in [Place::Home, Place::Thread(0)] {
+        shell.update_in(cx, |shell, window, cx| shell.navigate_to(place, window, cx));
+        settle(cx);
+        let input = shell.read_with(cx, |shell, _| shell.active_input().clone());
+        click("dictate", cx);
+        let (speech, stop) = sessions.try_recv().expect("microphone starts");
+        speech.try_send(Event::Listening).unwrap();
+        speech.try_send(Event::Interim("hel".into())).unwrap();
+        settle(cx);
+        assert!(cx.debug_bounds("dictation-listening").is_some());
+        assert!(shell.read_with(cx, |shell, _| matches!(
+            &shell.dictation, super::Dictation::Listening { preview, .. } if preview == "hel"
+        )));
+        assert!(cx.debug_bounds("send-dimmed").is_some());
+        assert_eq!(input.read_with(cx, |input, _| input.value()), "");
+        speech.try_send(Event::Final("Héllo".into())).unwrap();
+        settle(cx);
+        assert!(cx.debug_bounds("send").is_some());
+        input.update(cx, |state, cx| state.set_selected_range(0..0, cx));
+        speech.try_send(Event::Final(" world ".into())).unwrap();
+        settle(cx);
+        cx.simulate_input("!");
+        assert_eq!(
+            input.read_with(cx, |input, _| input.value()),
+            "Héllo world!"
+        );
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert!(stop.is_closed());
+        assert!(cx.debug_bounds("dictation-listening").is_none());
+    }
+}
+
+#[gpui::test]
+fn dictation_stops_on_toggle_send_and_navigation(cx: &mut TestAppContext) {
+    let (shell, cx) = open_threads(cx, [2, 2]);
+    let sessions = scripted_speech(&shell, cx);
+    click("dictate", cx);
+    let (_speech, stop) = sessions.try_recv().unwrap();
+    click("dictate", cx);
+    assert!(stop.is_closed());
+    click("dictate", cx);
+    let (speech, stop) = sessions.try_recv().unwrap();
+    speech.try_send(Event::Final("Send this".into())).unwrap();
+    settle(cx);
+    click("send", cx);
+    assert!(stop.is_closed());
+    click("dictate", cx);
+    let (speech, stop) = sessions.try_recv().unwrap();
+    shell.update_in(cx, |shell, window, cx| {
+        speech.try_send(Event::Final("late".into())).unwrap();
+        shell.navigate_to(Place::Thread(1), window, cx);
+    });
+    settle(cx);
+    assert!(stop.is_closed());
+    assert_eq!(
+        shell.read_with(cx, |shell, cx| shell.reply.read(cx).value()),
+        ""
+    );
+}
+
+#[gpui::test]
+fn dictation_errors_clear_on_edit_or_retry_and_completion_releases_the_mic(
+    cx: &mut TestAppContext,
+) {
+    let (shell, cx) = open_threads(cx, [2]);
+    let sessions = scripted_speech(&shell, cx);
+    for edit in [true, false] {
+        click("dictate", cx);
+        let (speech, stop) = sessions.try_recv().unwrap();
+        speech.try_send(Event::Failed("Microphone off")).unwrap();
+        settle(cx);
+        assert!(stop.is_closed());
+        assert!(cx.debug_bounds("dictation-error").is_some());
+        if edit {
+            cx.simulate_input("typed");
+            settle(cx);
+            assert!(cx.debug_bounds("dictation-error").is_none());
+        }
+    }
+    click("dictate", cx);
+    assert!(cx.debug_bounds("dictation-error").is_none());
+    let (speech, stop) = sessions.try_recv().unwrap();
+    speech.try_send(Event::Stopped).unwrap();
+    settle(cx);
+    assert!(stop.is_closed());
+    assert!(cx.debug_bounds("dictation-listening").is_none());
+}
+
+#[gpui::test]
+fn dictation_in_the_side_chat_stays_there_and_stops_when_hidden(cx: &mut TestAppContext) {
+    let (shell, cx) = open_threads(cx, [2]);
+    let sessions = scripted_speech(&shell, cx);
+    shell.update_in(cx, |shell, window, cx| {
+        shell.open_side_chat(window, cx);
+        shell.panes.dock.toggle_panel_full();
+    });
+    settle(cx);
+    click("dictate", cx);
+    let (speech, stop) = sessions.try_recv().unwrap();
+    speech.try_send(Event::Final("Aside".into())).unwrap();
+    settle(cx);
+    shell.read_with(cx, |shell, cx| {
+        assert_eq!(shell.side_reply.read(cx).value(), "Aside");
+        assert_eq!(shell.reply.read(cx).value(), "");
+    });
+    change(&shell, cx, Shell::toggle_panel);
+    assert!(stop.is_closed());
+}
+
 fn places(main: &'static str, cx: &mut VisualTestContext) -> Vec<Bounds<Pixels>> {
     let mut place = |button| cx.debug_bounds(button).expect("the button is drawn");
     beside_microphone(main)
@@ -287,6 +413,64 @@ fn the_message_box_has_one_action_at_a_time(cx: &mut TestAppContext) {
         assert!(shell.thread(0).is_some_and(|thread| !thread.is_busy()));
     });
     assert_eq!(actions(cx), dimmed);
+}
+
+#[gpui::test]
+fn home_has_the_glass_box_and_an_open_chat_the_compact_one(cx: &mut TestAppContext) {
+    let (shell, cx) = open_threads(cx, [2]);
+    let holds = |outer: Bounds<Pixels>, inner: Bounds<Pixels>| {
+        outer.contains(&inner.origin) && outer.contains(&inner.center())
+    };
+    let drawn = |name: &'static str, cx: &mut VisualTestContext| cx.debug_bounds(name).expect(name);
+    assert!(cx.debug_bounds("message-box").is_none());
+    assert!(cx.debug_bounds("tray").is_none());
+    let reply_box = drawn("reply-box", cx);
+    let field = drawn("reply-field", cx);
+    let tray = drawn("reply-tray", cx);
+    assert_eq!(field.size.height, px(46.));
+    assert!(reply_box.size.height <= px(82.), "{reply_box:?}");
+    assert_eq!(tray.left(), reply_box.left(), "no narrower shelf");
+    assert!(holds(tray, drawn("model-picker", cx)));
+    assert!(holds(tray, drawn("access", cx)));
+    assert!(holds(tray, drawn("reply-context", cx)));
+    for action in places("send-dimmed", cx) {
+        assert!(holds(field, action), "{action:?} is not in {field:?}");
+    }
+
+    shell.update_in(cx, |shell, window, cx| {
+        shell.navigate_to(Place::Home, window, cx);
+    });
+    settle(cx);
+    assert!(cx.debug_bounds("reply-box").is_none());
+    assert!(cx.debug_bounds("reply-tray").is_none());
+    let message_box = drawn("message-box", cx);
+    let shelf = drawn("tray", cx);
+    assert!(message_box.size.height > field.size.height * 2.);
+    assert!(shelf.left() > message_box.left() && shelf.right() < message_box.right());
+    assert!(holds(message_box, drawn("model-picker", cx)));
+    assert!(holds(shelf, drawn("access", cx)));
+    for action in places("send-dimmed", cx) {
+        assert!(holds(message_box, action));
+    }
+}
+
+#[gpui::test]
+fn files_wait_above_the_compact_box_and_it_stops_growing(cx: &mut TestAppContext) {
+    let (shell, cx) = open_threads(cx, [2]);
+    assert!(cx.debug_bounds("reply-attachments").is_none());
+    let before = cx.debug_bounds("reply-field").expect("the box");
+    change(&shell, cx, |shell| {
+        shell.attached_files_mut().push("stats.py:3".into());
+    });
+    let files = cx.debug_bounds("reply-attachments").expect("the file");
+    assert_eq!(cx.debug_bounds("reply-field"), Some(before));
+    assert!(files.bottom() <= before.top(), "{files:?} {before:?}");
+
+    let reply = shell.read_with(cx, |shell, _| shell.reply.clone());
+    add("one\ntwo\nthree\nfour\nfive\nsix", &reply, cx);
+    let six_lines = text_height(cx);
+    add("\nseven\neight", &reply, cx);
+    assert_eq!(text_height(cx), six_lines);
 }
 
 #[gpui::test]

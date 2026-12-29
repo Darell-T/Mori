@@ -1,14 +1,19 @@
-use std::{path::Path, rc::Rc, sync::Arc};
+use std::{path::Path, rc::Rc};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnimationExt as _, AnyElement, App, ClipboardItem, Div, FocusHandle, Image, ImageFormat,
-    InteractiveElement as _, IntoElement, MouseButton, ObjectFit, ParentElement as _, Pixels,
-    RenderImage, Rgba, SharedString, Size, Stateful, StatefulInteractiveElement as _, Styled as _,
-    StyledImage as _, Task, Window, div, img, px, rgba, size,
+    InteractiveElement as _, IntoElement, MouseButton, ObjectFit, ParentElement as _, Pixels, Rgba,
+    SharedString, Size, Stateful, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
+    SvgRenderer, Task, Window, div, img, px, rgba, size,
 };
 
-use crate::{assets::Icon, attached, motion, picture::is_picture, ui::hint};
+use crate::{
+    assets::Icon,
+    attached, motion,
+    picture::{self, Seen, opens_bigger},
+    ui::hint,
+};
 
 const COVER: u32 = 0x060605e6;
 const WORDS: u32 = 0xefece4ff;
@@ -37,10 +42,10 @@ impl Pictures {
     pub(crate) fn opened_at(clicked: usize, files: &[SharedString]) -> Self {
         let before = files.iter().take(clicked);
         Self {
-            at: before.filter(|file| is_picture(file)).count(),
+            at: before.filter(|file| opens_bigger(file)).count(),
             files: files
                 .iter()
-                .filter(|file| is_picture(file))
+                .filter(|file| opens_bigger(file))
                 .cloned()
                 .collect(),
         }
@@ -69,7 +74,7 @@ impl Pictures {
 
 pub(crate) enum Shown {
     Loading { _reading: Task<()> },
-    Picture(Arc<RenderImage>),
+    Picture(Seen),
     Unreadable,
 }
 
@@ -99,7 +104,17 @@ pub(crate) struct Viewer {
 
 type OnView = Rc<dyn Fn(ViewerAction, &mut Window, &mut App)>;
 
-pub(crate) fn clipboard_picture(file: &Path) -> Option<ClipboardItem> {
+pub(crate) fn clipboard_picture(file: &Path, svgs: &SvgRenderer) -> Option<ClipboardItem> {
+    let picture = if picture::is_svg(&file.to_string_lossy()) {
+        let png = picture::whole(file, svgs)?.as_png()?;
+        Image::from_bytes(ImageFormat::Png, png)
+    } else {
+        picture_file(file)?
+    };
+    Some(ClipboardItem::new_image(&picture))
+}
+
+fn picture_file(file: &Path) -> Option<Image> {
     let bytes = std::fs::read(file).ok()?;
     let format = match image::guess_format(&bytes).ok()? {
         image::ImageFormat::Png => ImageFormat::Png,
@@ -109,7 +124,7 @@ pub(crate) fn clipboard_picture(file: &Path) -> Option<ClipboardItem> {
         image::ImageFormat::Bmp => ImageFormat::Bmp,
         _ => return None,
     };
-    Some(ClipboardItem::new_image(&Image::from_bytes(format, bytes)))
+    Some(Image::from_bytes(format, bytes))
 }
 
 fn fitted(picture: Size<f32>, window: Size<Pixels>) -> Size<Pixels> {
@@ -167,14 +182,15 @@ fn picture(shown: &Shown, window: Size<Pixels>) -> AnyElement {
             .text_color(rgba(QUIET_WORDS))
             .child("This picture can't be shown. The file may have been moved or deleted.")
             .into_any_element(),
-        Shown::Picture(image) => {
-            let whole = image.size(0);
+        Shown::Picture(seen) => {
+            let whole = seen.image.size(0);
             let fitted = fitted(size(whole.width.0 as f32, whole.height.0 as f32), window);
             div()
                 .debug_selector(|| "bigger-picture".into())
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
-                    img(image.clone())
+                    img(seen.image.clone())
+                        .when_some(seen.paper.color(), gpui::Styled::bg)
                         .w(fitted.width)
                         .h(fitted.height)
                         .object_fit(ObjectFit::Fill)
@@ -348,12 +364,13 @@ mod tests {
         image::RgbaImage::new(2, 2)
             .save_with_format(&path, image::ImageFormat::Png)
             .unwrap();
-        let item = clipboard_picture(&path).expect("a picture to copy");
+        let svgs = SvgRenderer::new(std::sync::Arc::new(()));
+        let item = clipboard_picture(&path, &svgs).expect("a picture to copy");
         assert!(matches!(
             item.entries(),
             [gpui::ClipboardEntry::Image(image)] if image.format == ImageFormat::Png
         ));
         std::fs::write(&path, "words").unwrap();
-        assert!(clipboard_picture(&path).is_none());
+        assert!(clipboard_picture(&path, &svgs).is_none());
     }
 }

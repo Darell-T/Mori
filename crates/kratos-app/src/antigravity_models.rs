@@ -7,12 +7,12 @@ use std::{
 use crate::{
     agent_check,
     effort::Effort,
-    provider::{Model, Provider},
+    provider::{Maker, Model, Provider},
 };
 
 pub(crate) const AGY_PICKS: Model = Model {
     subscription: Provider::Antigravity,
-    maker: Provider::Antigravity,
+    maker: Maker::Unknown,
     name: "Default model",
     engine_name: None,
     context: "",
@@ -52,15 +52,6 @@ pub(crate) fn load_cached(path: &Path) {
     }
 }
 
-pub(crate) fn unlisted(engine_name: &str, effort: Option<Effort>) -> Model {
-    let row = Row {
-        engine_name: engine_name.to_owned(),
-        name: engine_name.to_owned(),
-        efforts: effort.into_iter().collect(),
-    };
-    row.into_model()
-}
-
 pub(crate) fn refresh(program: &Path, cache: Option<&Path>) -> io::Result<()> {
     let answer = agent_check::said_by(program, &["models"])?;
     if list(&answer)
@@ -93,6 +84,7 @@ impl Row {
 
     fn into_model(self) -> Model {
         Model {
+            maker: Maker::from_model_name(&self.name, Some(&self.engine_name)),
             name: self.name.leak(),
             engine_name: Some(self.engine_name.leak()),
             efforts: self.efforts.leak(),
@@ -176,5 +168,26 @@ mod tests {
     fn an_answer_with_no_models_keeps_the_list_that_was_there() {
         assert!(!list("Please sign in to view available models."));
         assert_eq!(usual(), listed().first().copied().unwrap_or(AGY_PICKS));
+    }
+
+    #[test]
+    fn each_model_antigravity_lists_shows_who_made_it() {
+        let answer = "gemini-4-neon-high\tGemini Neon (High)\n\
+                      claude-sonnet-5-5-low\tClaude Sonnet 5.5 (Low)\n\
+                      deepseek-r1\tDeepSeek R1\n\
+                      my-own-model\tMy own model\n";
+        let shown: Vec<_> = rows(answer)
+            .into_iter()
+            .map(Row::into_model)
+            .map(|model| (model.subscription, model.maker, model.label().to_string()))
+            .collect();
+        let expected = [
+            (Maker::Gemini, "Gemini Neon in Antigravity"),
+            (Maker::Claude, "Claude Sonnet 5.5 in Antigravity"),
+            (Maker::DeepSeek, "DeepSeek R1 in Antigravity"),
+            (Maker::Unknown, "My own model in Antigravity"),
+        ]
+        .map(|(maker, label)| (Provider::Antigravity, maker, label.to_owned()));
+        assert_eq!(shown, expected);
     }
 }

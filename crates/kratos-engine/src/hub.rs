@@ -221,7 +221,10 @@ fn write_and_notify<T, F>(
 where
     F: FnOnce(&mut ThreadWrite<'_>) -> Result<T, StoreError>,
 {
+    let measure =
+        |turn: &TurnId, pending: &[ThreadEvent]| hub.channels.thought_ms(thread_id, turn, pending);
     let mut write = store.write_thread(thread_id)?;
+    write.set_thought_ms(&measure);
     let value = job(&mut write)?;
     let events = write.commit()?;
     hub.channels.after_commit(thread_id, &events);
@@ -251,6 +254,52 @@ struct ThreadChannel {
     bell: watch::Sender<()>,
     followers: usize,
     live: Option<LiveState>,
+    timing: TurnTiming,
+}
+
+enum TurnTiming {
+    Idle,
+    Active {
+        turn_id: TurnId,
+        started_at: Instant,
+        frozen: Option<u64>,
+    },
+}
+
+impl TurnTiming {
+    fn first_output(&mut self, turn: &TurnId) {
+        if let Self::Active {
+            turn_id,
+            started_at,
+            frozen,
+        } = self
+            && turn_id == turn
+        {
+            frozen.get_or_insert_with(|| elapsed_ms(*started_at));
+        }
+    }
+
+    fn committed(&mut self, event: &ThreadEventBody) {
+        match event {
+            ThreadEventBody::TurnStarted { turn_id, .. } => {
+                *self = Self::Active {
+                    turn_id: turn_id.clone(),
+                    started_at: Instant::now(),
+                    frozen: None,
+                };
+            }
+            ThreadEventBody::ItemCompleted { turn_id, .. } => self.first_output(turn_id),
+            ThreadEventBody::TurnCompleted { turn_id, .. } if matches!(self, Self::Active { turn_id: active, .. } if active == turn_id) =>
+            {
+                *self = Self::Idle;
+            }
+            _ => {}
+        }
+    }
+}
+
+fn elapsed_ms(started_at: Instant) -> u64 {
+    started_at.elapsed().as_millis().min(u64::MAX as u128) as u64
 }
 
 impl Default for ThreadChannel {
@@ -259,6 +308,7 @@ impl Default for ThreadChannel {
             bell: watch::channel(()).0,
             followers: 0,
             live: None,
+            timing: TurnTiming::Idle,
         }
     }
 }
@@ -266,6 +316,7 @@ impl Default for ThreadChannel {
 impl ThreadChannel {
     fn has_activity(&self) -> bool {
         self.followers > 0
+            || matches!(self.timing, TurnTiming::Active { .. })
             || self
                 .live
                 .as_ref()
@@ -322,9 +373,40 @@ impl RunningTurn {
 }
 
 impl Channels {
+    fn thought_ms(&self, id: &ThreadId, turn: &TurnId, pending: &[ThreadEvent]) -> u64 {
+        let channels = self.lock();
+        let Some(TurnTiming::Active {
+            turn_id,
+            started_at,
+            frozen,
+        }) = channels.get(id).map(|channel| &channel.timing)
+        else {
+            return 0;
+        };
+        if turn_id != turn {
+            return 0;
+        }
+        if let Some(ms) = frozen {
+            return *ms;
+        }
+        if pending.iter().any(|event| {
+            matches!(&event.event, ThreadEventBody::ItemCompleted { turn_id, .. } if turn_id == turn)
+        }) {
+            return elapsed_ms(*started_at);
+        }
+        0
+    }
+
     fn publish(&self, thread_id: &ThreadId, update: LiveUpdate) {
         let mut channels = self.lock();
         let channel = channels.entry(thread_id.clone()).or_default();
+        match &update {
+            LiveUpdate::ReplyDelta { turn_id, delta, .. } if !delta.is_empty() => {
+                channel.timing.first_output(turn_id);
+            }
+            LiveUpdate::ItemStarted { turn_id, .. } => channel.timing.first_output(turn_id),
+            _ => {}
+        }
         let live = channel.live.get_or_insert_with(LiveState::new);
         if let Some(deadline) = live.publish(update) {
             self.flush_at(thread_id.clone(), deadline);
@@ -353,9 +435,10 @@ impl Channels {
             return;
         }
         let mut channels = self.lock();
-        let Some(channel) = channels.get_mut(thread_id) else {
-            return;
-        };
+        let channel = channels.entry(thread_id.clone()).or_default();
+        for event in events {
+            channel.timing.committed(&event.event);
+        }
         if let Some(live) = &mut channel.live {
             live.finish_stream();
             for event in events {
@@ -619,7 +702,9 @@ mod tests {
     use std::time::Duration;
 
     use futures_util::StreamExt;
-    use kratos_protocol::{CreateThread, CreateWorkspace};
+    use kratos_protocol::{
+        AgentItem, CreateThread, CreateWorkspace, TurnChanges, TurnOrigin, TurnOutcome,
+    };
     use kratos_store::{NewPlace, Store};
     use serde_json::json;
 
@@ -706,6 +791,7 @@ mod tests {
                 outcome: kratos_protocol::TurnOutcome::Completed,
                 changes: kratos_protocol::TurnChanges::default(),
                 context: None,
+                thought_ms: 0,
             },
         )
         .await
@@ -738,6 +824,84 @@ mod tests {
         (Hub::new(store_thread), thread.id)
     }
 
+    #[tokio::test]
+    async fn first_reply_freezes_thought_time_for_listeners_and_history() {
+        let home = tempfile::tempdir().unwrap();
+        let (hub, id) = hub_with_a_thread(home.path());
+        let turn = TurnId::new("turn".into());
+        let started = turn.clone();
+        hub.write(id.clone(), move |write| {
+            write.start_turn(started, TurnOrigin::Messages)
+        })
+        .await
+        .unwrap();
+        hub.publish(&id, delta("turn", "reply", ""));
+        tokio::time::sleep(DELTA_WINDOW).await;
+        hub.publish(&id, delta("turn", "reply", "first"));
+        let first = hub.channels.thought_ms(&id, &turn, &[]);
+        assert!(first > 0);
+        tokio::time::sleep(DELTA_WINDOW).await;
+        hub.publish(&id, delta("turn", "reply", " more"));
+        let mut listener = hub.listen_to_every_thread();
+        hub.write(id.clone(), move |write| {
+            write.complete_turn(turn, TurnOutcome::Completed, TurnChanges::default(), None)
+        })
+        .await
+        .unwrap();
+        let event = listener.try_recv().unwrap();
+        assert!(
+            matches!(event.event, ThreadEventBody::TurnCompleted { thought_ms, .. } if thought_ms == first)
+        );
+        let history = hub
+            .store
+            .call(move |store| store.events_after(&id, Seq::BEFORE_FIRST, PAGE_BYTES))
+            .await
+            .unwrap();
+        assert_eq!(history.last(), Some(&event));
+        assert!(hub.channels.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_item_and_completion_in_one_write_record_thought_time() {
+        let home = tempfile::tempdir().unwrap();
+        let (hub, id) = hub_with_a_thread(home.path());
+        let turn_id = TurnId::new("turn".into());
+        hub.append(
+            id.clone(),
+            ThreadEventBody::TurnStarted {
+                turn_id: turn_id.clone(),
+                origin: TurnOrigin::Messages,
+            },
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(DELTA_WINDOW).await;
+        let written = hub
+            .write(id, move |write| {
+                write.append(ThreadEventBody::ItemCompleted {
+                    turn_id,
+                    item: AgentItem::Message {
+                        id: "reply".into(),
+                        text: "done".into(),
+                    },
+                    reason: None,
+                })?;
+                write.append(ThreadEventBody::TurnCompleted {
+                    turn_id: TurnId::new("turn".into()),
+                    outcome: TurnOutcome::Completed,
+                    changes: TurnChanges::default(),
+                    context: None,
+                    thought_ms: 0,
+                })?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(written.events[1].event, ThreadEventBody::TurnCompleted { thought_ms, .. } if thought_ms > 0)
+        );
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn a_committed_completion_clears_its_live_reply_even_if_the_writer_is_cancelled() {
         let home = tempfile::tempdir().unwrap();
@@ -757,6 +921,7 @@ mod tests {
                 outcome: kratos_protocol::TurnOutcome::Completed,
                 changes: kratos_protocol::TurnChanges::default(),
                 context: None,
+                thought_ms: 0,
             },
         ));
         assert!(poll_once(&mut append).await.is_pending());
@@ -853,6 +1018,7 @@ mod tests {
                 outcome: kratos_protocol::TurnOutcome::Completed,
                 changes: kratos_protocol::TurnChanges::default(),
                 context: None,
+                thought_ms: 0,
             },
         )
         .await
@@ -942,6 +1108,7 @@ mod tests {
             outcome: kratos_protocol::TurnOutcome::Interrupted,
             changes: kratos_protocol::TurnChanges::default(),
             context: None,
+            thought_ms: 0,
         }
     }
 

@@ -205,14 +205,14 @@ impl Shell {
             return;
         };
         parent.helper_runs_on(&helper, agent);
-        let main_agent = parent.in_charge().model.subscription;
+        let main_agent = parent.in_charge().model;
         let id = self.threads.new_id();
         let mut thread = engine::saved_thread(id, saved);
         if let ThreadKind::HelperOf {
             main_agent: from, ..
         } = &mut thread.kind
         {
-            *from = main_agent;
+            *from = (main_agent.subscription, Some(main_agent));
         }
         self.threads.add_last(thread);
         self.ask_about_advisor(id, cx);
@@ -674,6 +674,7 @@ mod tests {
                     outcome: TurnOutcome::Completed,
                     changes: TurnChanges::default(),
                     context: None,
+                    thought_ms: 0,
                 },
             ];
             let events = said.into_iter().zip(1..).map(|(event, seq)| ThreadEvent {
@@ -814,6 +815,7 @@ mod tests {
                 outcome: kratos_protocol::TurnOutcome::Completed,
                 changes: kratos_protocol::TurnChanges::default(),
                 context: None,
+                thought_ms: 0,
             },
         });
         thread.follow(finished);

@@ -118,6 +118,7 @@ fn turn_ends() -> ThreadEventBody {
         outcome: TurnOutcome::Completed,
         changes: kratos_protocol::TurnChanges::default(),
         context: None,
+        thought_ms: 0,
     }
 }
 
@@ -515,6 +516,31 @@ fn tiles_fold_behind_the_message_box_while_you_are_asked(cx: &mut TestAppContext
     assert!(!has("helpers-tucked", cx), "no helper works any more");
 }
 
+fn see_the_end(shell: &Entity<Shell>, cx: &mut VisualTestContext) {
+    shell.update(cx, |shell, cx| {
+        let chat = shell.thread(0).expect("the chat");
+        chat.transcript.scroll_to_bottom();
+        cx.notify();
+    });
+    settle(cx);
+}
+
+#[gpui::test]
+fn the_live_line_says_thinking_once_an_opened_message_pushes_the_note_away(
+    cx: &mut TestAppContext,
+) {
+    let (shell, cx) = working(cx);
+    let asked = told("Widths", "Find them.\n\nAll of them.");
+    hear(&shell, [started("Widths"), asked], cx);
+    assert!(has("thinking", cx) && !has("live-words", cx));
+    click("talk-2-0", cx);
+    crate::motion::let_a_beat_pass(cx);
+    assert!(has("live-words", cx), "the note is below the view");
+    see_the_end(&shell, cx);
+    crate::motion::let_a_beat_pass(cx);
+    assert!(has("thinking", cx) && !has("live-words", cx));
+}
+
 #[gpui::test]
 fn a_line_opens_its_whole_message_and_the_helper(cx: &mut TestAppContext) {
     let (shell, cx) = working(cx);
@@ -529,6 +555,10 @@ fn a_line_opens_its_whole_message_and_the_helper(cx: &mut TestAppContext) {
     assert!(has("talk-words-2-0", cx) && !has("talk-whole-2-0", cx));
     click("talk-2-0", cx);
     assert!(!has("talk-words-2-0", cx) && has("talk-whole-2-0", cx));
+    see_the_end(&shell, cx);
+    let link = cx.debug_bounds("open-helper-2-0").expect("the link");
+    let line = cx.debug_bounds("live-line").expect("the live line");
+    assert!(link.bottom() < line.top(), "{link:?} is in view");
     click("open-helper-2-0", cx);
     assert!(has("helper-talk", cx));
     click("talk-2-0", cx);

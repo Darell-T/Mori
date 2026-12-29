@@ -895,6 +895,7 @@ diff --git a/web/app.test.ts b/web/app.test.ts
                 activity: EditActivity::EditedOnly,
             },
             context: None,
+            thought_ms: 0,
         }
     }
 

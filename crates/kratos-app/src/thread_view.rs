@@ -161,6 +161,12 @@ pub(crate) fn thread(
         planned.insert(index, turn);
         Some(rows)
     });
+    if messages
+        .last_turn
+        .is_none_or(|turn| !planned.contains_key(&turn))
+    {
+        thread.finish_writing();
+    }
     let started = Instant::now();
     let unmeasured: Vec<(usize, AnyElement)> = stretch
         .to_measure
@@ -263,7 +269,7 @@ fn review_under(thread: &Thread, turn: &Turn, entry: usize, scope: &Scope) -> Op
         } else {
             Newest::No
         },
-        runs_on: reviewer.map(Helper::agent),
+        runs_on: reviewer.map(Helper::icon),
         act: scope.act,
     };
     review_line(review, &place)
@@ -400,7 +406,7 @@ pub(crate) fn heard(talk: &Talk, at: (usize, usize), scope: &Scope) -> impl Into
         .gap(px(7.))
         .text_size(px(scaled(13.)))
         .text_color(theme::text_muted())
-        .child(talk.agent.logo(13.))
+        .child(talk.icon().logo(13.))
         .child(sender(talk.name.clone()))
         .when(talk.kind == TalkKind::Advised(AdviceWeight::Stop), |from| {
             from.child(

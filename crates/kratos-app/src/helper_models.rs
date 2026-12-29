@@ -93,8 +93,8 @@ fn summary(model: &HelperModel) -> AnyElement {
         .flex()
         .items_center()
         .gap(px(7.))
-        .child(model.subscription.logo(14.))
-        .child(model.name)
+        .child(model.logo(14.))
+        .child(model.label())
         .children(effort)
         .into_any_element()
 }

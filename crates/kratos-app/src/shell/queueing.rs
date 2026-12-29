@@ -143,6 +143,7 @@ mod tests {
             outcome: TurnOutcome::Completed,
             changes: TurnChanges::default(),
             context: None,
+            thought_ms: 0,
         }
     }
 

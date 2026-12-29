@@ -8,7 +8,7 @@ use gpui::{
 use crate::{
     agent::{Act, ICON_SIDE, OnAct, status_row},
     assets::Icon,
-    provider::Provider,
+    provider::ModelIcon,
     review::{Below, Fate, FoundProblem, ReviewAct, ReviewLine, ShownReview, problems_words},
     text_size::scaled,
     theme, ui,
@@ -28,7 +28,7 @@ pub(crate) enum Newest {
 pub(crate) struct ReviewPlace<'a> {
     pub(crate) entry: usize,
     pub(crate) newest: Newest,
-    pub(crate) runs_on: Option<Provider>,
+    pub(crate) runs_on: Option<ModelIcon>,
     pub(crate) act: &'a OnAct,
 }
 
@@ -72,7 +72,7 @@ fn on(
 fn head(line: &ReviewLine, place: &ReviewPlace) -> Stateful<Div> {
     let entry = place.entry;
     let mark = match place.runs_on {
-        Some(agent) => agent.logo(ICON_SIDE).into_any_element(),
+        Some(icon) => icon.logo(ICON_SIDE),
         None => Icon::ALERT
             .render(ICON_SIDE, theme::text_muted())
             .into_any_element(),

@@ -9,7 +9,7 @@ use gpui_base::input::TextareaState;
 
 use crate::{
     assets::Icon, file_icon::FileIcon, frost::frosted, menu, motion, motion::Glide,
-    provider::Provider, text_box::TextBox, theme, threads::ThreadId, ui::WindowAction,
+    provider::ModelIcon, text_box::TextBox, theme, threads::ThreadId, ui::WindowAction,
 };
 
 const WIDTH: f32 = 600.;
@@ -35,7 +35,7 @@ pub(crate) enum Run {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Mark {
     Icon(Icon),
-    Provider(Provider),
+    Model(ModelIcon),
     File,
 }
 
@@ -126,7 +126,7 @@ pub(crate) fn render(
                 .on_click(move |_, window, cx| run(what.clone(), window, cx))
                 .child(match command.mark {
                     Mark::Icon(icon) => icon.render(15., theme::text_muted()).into_any_element(),
-                    Mark::Provider(provider) => provider.logo(14.).into_any_element(),
+                    Mark::Model(icon) => icon.logo(14.),
                     Mark::File => FileIcon::file(&command.label)
                         .render(15.)
                         .into_any_element(),

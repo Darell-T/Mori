@@ -6,7 +6,7 @@ use gpui::{
 };
 
 use crate::{
-    engine::{Saved, subscription_of},
+    engine::{Saved, chosen_model},
     settings_page::{Change, OnChange, label, on_pick, section},
     sidebar::{OnSidebarAction, SidebarAction},
     theme, ui,
@@ -205,13 +205,18 @@ fn deleted_row(
     now: DateTime<Local>,
     on_change: &OnChange,
 ) -> AnyElement {
-    let agent = subscription_of(chat.saved.details.thread.provider);
+    let details = &chat.saved.details;
+    let model = chosen_model(
+        details.thread.provider,
+        details.settings.model.as_ref(),
+        None,
+    );
     div()
         .debug_selector(move || format!("deleted-{row}"))
         .flex()
         .items_center()
         .gap(px(12.))
-        .child(agent.logo(16.))
+        .child(model.logo(16.))
         .child(
             label(chat.title.clone(), chat.detail(now))
                 .flex_1()

@@ -12,6 +12,8 @@ pub(crate) enum RowId {
     Part(usize),
     Block(usize, usize),
     WorkOnNow,
+    Thinking,
+    Thought,
     Stopped,
     Checks,
     Actions,

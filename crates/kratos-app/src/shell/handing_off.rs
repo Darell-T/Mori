@@ -93,7 +93,7 @@ fn next_message_pill(thread: &Thread, current: Model, cx: &Context<Shell>) -> An
     let when = if thread.reply_mode.queued().is_empty() {
         "takes over when you send".to_owned()
     } else {
-        format!("takes over when {} finishes", current.name)
+        format!("takes over when {} finishes", current.label())
     };
     let id = thread.id;
     let stay = Shell::action(cx, move |shell, _, _| {
@@ -105,7 +105,7 @@ fn next_message_pill(thread: &Thread, current: Model, cx: &Context<Shell>) -> An
         NextAgent {
             model: thread.defaults.model,
             when: when.into(),
-            button: format!("Stay with {}", current.name).into(),
+            button: format!("Stay with {}", current.label()).into(),
         },
         move |window, cx| stay(window, cx),
     )
@@ -271,6 +271,7 @@ mod tests {
                 outcome: kratos_protocol::TurnOutcome::Completed,
                 changes: kratos_protocol::TurnChanges::default(),
                 context: None,
+                thought_ms: 0,
             }],
             cx,
         );

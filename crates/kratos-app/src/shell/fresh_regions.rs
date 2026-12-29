@@ -102,6 +102,23 @@ fn a_live_line_tick_draws_only_the_live_line(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_thinking_note_moves_in_the_chat_without_drawing_the_chat(cx: &mut TestAppContext) {
+    let (shell, cx) = open_threads(cx, [30, 4]);
+    start_turn(&shell, 0, cx);
+    let _kept = kept(cx);
+    changed(&shell, cx, |_| {});
+    let_fades_end(cx);
+    assert!(cx.debug_bounds("thinking").is_some());
+    for _ in 0..5 {
+        let tick = a_beat(cx);
+        tick.report("one tick of the thinking note");
+        assert_eq!(tick.of(Counted::LiveLineRender), 1);
+        assert_eq!(tick.of(Counted::ShimmerShaped), 0);
+        assert_only_animations(&tick);
+    }
+}
+
+#[gpui::test]
 fn a_hidden_window_rests_and_moves_again_once_you_see_it(cx: &mut TestAppContext) {
     let (_shell, cx) = works(cx);
     let _kept = kept(cx);
@@ -219,9 +236,9 @@ fn typing_grows_the_message_box_and_shrinks_the_chat(cx: &mut TestAppContext) {
     settle(cx);
     let typed = work_done_by(|| cx.simulate_input("a"));
     drew(&typed, &[Counted::ComposerRender]);
-    let one_line = cx.debug_bounds("message-text").expect("the message box");
+    let one_line = cx.debug_bounds("reply-field").expect("the message box");
     cx.simulate_input(&"many words that need several lines ".repeat(8));
-    let several = cx.debug_bounds("message-text").expect("the message box");
+    let several = cx.debug_bounds("reply-field").expect("the message box");
     assert!(several.size.height > one_line.size.height);
     assert_eq!(several.bottom(), one_line.bottom(), "it grows upward");
 }

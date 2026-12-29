@@ -1,6 +1,8 @@
 Provider marks from Zeron (https://github.com/zeronsh/zeron, crates/ui/assets/icons/*-mark.svg), unchanged,
 except antigravity-color.svg, whose shape is from Lobe Icons (https://github.com/lobehub/lobe-icons, MIT, Copyright (c) 2023 LobeHub),
-with gradients matched to the colors of Antigravity's own icon.
+with gradients matched to the colors of Antigravity's own icon,
+and deepseek.svg and gemini.svg, whose shapes are from Lobe Icons too.
+model.svg is Kratos's own and stands for a model whose maker isn't known.
 The marks are trademarks of their companies and only label which provider a model belongs to.
 
 MIT License
