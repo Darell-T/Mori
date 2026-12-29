@@ -12,20 +12,20 @@ pub(crate) use view::{
     unified,
 };
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Diff {
     pub(crate) path: Cow<'static, str>,
     pub(crate) hunks: Cow<'static, [Hunk]>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Hunk {
     pub(crate) old_start: u32,
     pub(crate) new_start: u32,
     pub(crate) lines: Cow<'static, [Line]>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Line {
     Same(Cow<'static, str>),
     Removed(Cow<'static, str>),

@@ -19,7 +19,6 @@ use crate::{
     session_card::{
         Actions, Branch, Changed, Contents, ContextUse, Project, WorksIn, session_card,
     },
-    side_panel::PanelTab,
     threads::{ProjectPlace, Thread, ThreadId, WorkspaceTarget},
     usage,
 };
@@ -116,7 +115,7 @@ impl Shell {
                 .into(),
             branch: branch_name(head).map(|name| OnBranch {
                 name,
-                show_changes: Self::action(cx, |shell, _, _| shell.show_tab(PanelTab::Changes)),
+                show_changes: Self::action(cx, |shell, _, cx| shell.show_changes(cx)),
             }),
         }
     }
@@ -248,6 +247,7 @@ pub(super) mod tests {
         perf::Counted,
         pulls::sample_pull,
         shell::long_thread::{open_threads, settle},
+        side_panel::PanelTab,
         threads::{ContextLevel, Place},
         usage::{Limit, Subscription},
     };
@@ -381,6 +381,106 @@ pub(super) mod tests {
         let shown = Some("mine.txt".to_owned());
         assert_eq!(on_changes_tab(&shell, cx), (true, shown));
         assert!(cx.debug_bounds("changed-0").is_some());
+    }
+
+    #[gpui::test]
+    fn the_closed_panels_button_tells_of_edits_until_you_look(cx: &mut TestAppContext) {
+        let folder = repo_on("side-work");
+        let (shell, engine, cx) = in_dirty_repo(&folder, cx);
+        assert!(cx.debug_bounds("panel-toggle").is_some());
+        assert!(cx.debug_bounds("panel-news").is_none(), "nothing is new");
+
+        agent_edits(&shell, &engine, vec![edited("src/one.rs")], cx);
+        let toggle = cx.debug_bounds("panel-toggle").expect("the button");
+        let dot = cx.debug_bounds("panel-news").expect("a dot");
+        assert!(toggle.contains(&dot.center()));
+
+        shell.update(cx, |shell, cx| {
+            shell.show_tab(PanelTab::Files);
+            cx.notify();
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("panel-news").is_none(), "tabs tell it now");
+        shell.read_with(cx, |shell, cx| {
+            assert!(shell.panes.git.read(cx).has_unseen_edits());
+            let look = shell.look_of(&PanelTab::Changes, shell.edits(cx));
+            assert_eq!(look.status, crate::side_panel::strip::Status::NeedsYou);
+        });
+        shell.update(cx, |shell, cx| {
+            shell.show_changes(cx);
+            cx.notify();
+        });
+        settle(cx);
+        press("resize-panel", cx);
+        shell.update(cx, |shell, cx| {
+            shell.toggle_panel();
+            cx.notify();
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("panel-news").is_none(), "you saw it");
+        shell.read_with(cx, |shell, cx| {
+            let look = shell.look_of(&PanelTab::Changes, shell.edits(cx));
+            assert_ne!(look.status, crate::side_panel::strip::Status::NeedsYou);
+        });
+    }
+
+    #[gpui::test]
+    fn a_peek_counts_the_lines_that_changed(cx: &mut TestAppContext) {
+        let folder = repo_on("side-work");
+        let (shell, _engine, cx) = in_dirty_repo(&folder, cx);
+        let reply = crate::live::Part::Reply {
+            id: "r".into(),
+            text: "[your own file](mine.txt)".into(),
+        };
+        crate::shell::long_thread::say(&shell, reply, cx);
+        settle(cx);
+        let words = cx.debug_bounds("links").expect("the link");
+        let link = words.origin + gpui::point(gpui::px(30.), gpui::px(8.));
+        cx.simulate_mouse_move(link, None, Modifiers::none());
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(260));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("file-peek").is_some());
+        assert!(cx.debug_bounds("file-peek-counts").is_some());
+    }
+
+    #[gpui::test]
+    fn the_changes_tab_leaves_with_its_receipt(cx: &mut TestAppContext) {
+        let folder = repo_on("side-work");
+        let (shell, _engine, cx) = in_dirty_repo(&folder, cx);
+        shell.update(cx, |shell, cx| {
+            shell.show_tab(PanelTab::Files);
+            shell.show_changes(cx);
+            cx.notify();
+        });
+        settle(cx);
+        let shown = Some("mine.txt".to_owned());
+        assert_eq!(
+            on_changes_tab(&shell, cx),
+            (true, shown),
+            "not an empty page"
+        );
+
+        shell.update_in(cx, |shell, window, cx| {
+            shell.panes.git.update(cx, |git, cx| {
+                git.commit_everything("Keep mine", window, cx);
+            });
+        });
+        settle(cx);
+        settle(cx);
+        assert!(cx.debug_bounds("commit-receipt").is_some());
+        assert_eq!(on_changes_tab(&shell, cx), (true, None), "it stays open");
+        shell.update(cx, |shell, cx| {
+            shell.show_tab(PanelTab::Files);
+            cx.notify();
+        });
+        settle(cx);
+        settle(cx);
+        shell.read_with(cx, |shell, _| {
+            let tabs: Vec<_> = shell.panes.panel.tabs().cloned().collect();
+            assert_eq!(tabs, [PanelTab::Files]);
+        });
     }
 
     #[gpui::test]

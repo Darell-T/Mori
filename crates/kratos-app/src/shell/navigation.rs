@@ -6,6 +6,7 @@ use super::{Overlay, Shell, panes::CardOverChat, regions::Region};
 use crate::{
     agent::WaitingFor,
     assets::Icon,
+    file_peek::FilePeek,
     pull_page::PullPage,
     pulls::PullRequest,
     saved::{Look, WaitingMessage},
@@ -61,7 +62,7 @@ impl Shell {
         if let Some(parent) = self.threads.parent_of(id).map(|parent| parent.id) {
             self.navigate_to(Place::Thread(parent), window, cx);
             match self.helper_id_of(id) {
-                Some(helper) => self.show_helpers(PanelTab::Helper(helper), cx),
+                Some(helper) => self.show_helpers(PanelTab::Helper(helper), window, cx),
                 None => self.open_side_chat(window, cx),
             }
         } else {
@@ -88,6 +89,7 @@ impl Shell {
         self.arrive_from(left, window, cx);
         self.tabs.scroll_to_front();
         self.close_hover_card();
+        self.file_peek.update(cx, FilePeek::leave);
         self.close_pictures(window, cx);
         if matches!(self.overlay, Overlay::ThreadMenu(_)) {
             self.overlay = Overlay::None;
@@ -364,6 +366,7 @@ impl Shell {
                 active: self.panes.dock.is_panel_open(),
                 action: Self::action(cx, Self::press_panel_toggle),
             },
+            panel_news: self.panel_news(cx),
             session_card: self.current().map(|_| Toggle {
                 active: self.is_session_card_open(window),
                 action: Self::action(cx, Self::toggle_session_card),

@@ -13,6 +13,7 @@ use gpui_base::input::Position;
 
 use super::{
     Shell,
+    helping::Steering,
     launcher::Launching,
     regions::{Region, Regions},
     side_chat::SideBox,
@@ -21,6 +22,7 @@ use super::{
 use crate::{
     branch_pull::BranchPull,
     code::CodeStyle,
+    composer::{PILL_ABOVE_EDGE, PromptSlot, ROOM_FOR_PILL, floating_reply},
     file_link::{FileLink, LinksByFolder},
     files_tab::{self, Document, FileView},
     frost,
@@ -239,6 +241,7 @@ pub(super) struct PaneState {
     pub(super) plan_scroll: ScrollHandle,
     follow_scroll: ScrollHandle,
     pub(super) side_box: SideBox,
+    pub(super) steering: Steering,
     pub(super) helper_scroll: [Glide; 2],
     pub(super) card_over_chat: CardOverChat,
     card_motion: Presence,
@@ -357,6 +360,7 @@ impl PaneState {
             plan_scroll: ScrollHandle::new(),
             follow_scroll: ScrollHandle::new(),
             side_box: SideBox::default(),
+            steering: Steering::default(),
             helper_scroll: [Glide::new(), Glide::new()],
             card_over_chat: CardOverChat::default(),
             card_motion: Presence::new(true),
@@ -628,6 +632,7 @@ impl Shell {
             change_to: &|path| git.counts_of(path),
             search: self.panes.search.read(cx),
             width,
+            room_below: self.room_for_reply(),
         };
         let actions = Self::file_actions(tab, cx);
         if reader_only {
@@ -681,14 +686,15 @@ impl Shell {
         let panel = &self.panes.panel;
         let actions = side_panel::Actions {
             act: Self::callback(cx, Self::panel_act),
-            toggle_full: Self::action(cx, |shell, _, _| {
+            toggle_full: Self::action(cx, |shell, window, cx| {
                 shell.panes.dock.toggle_panel_full();
+                shell.take_back_lost_focus(window, cx);
             }),
         };
-        let changed = self.changed_files(cx);
+        let edits = self.edits(cx);
         let strip = Strip {
             panel,
-            look: &|tab| self.look_of(tab, changed),
+            look: &|tab| self.look_of(tab, edits),
             size: content.panel().copied().unwrap_or(PanelSize::Beside),
             width,
             scroll: &self.panes.strip_scroll,
@@ -707,8 +713,48 @@ impl Shell {
                     .flex_1()
                     .min_h_0()
                     .children(self.tabs_on_show(&actions, width, window, cx))
-                    .children(self.launcher_on_top(&actions, window, cx)),
+                    .children(self.launcher_on_top(&actions, window, cx))
+                    .children(self.floating_reply(window, cx)),
             )
+            .child(self.helper_bar.clone())
+    }
+
+    pub(super) fn reply_floats(&self) -> bool {
+        let panel = &self.panes.panel;
+        let holds_a_chat = panel
+            .current()
+            .is_some_and(|slot| slot.tabs().any(PanelTab::is_a_chat));
+        self.panes.dock.is_full_panel()
+            && self.current().is_some()
+            && panel.shows_its_tabs()
+            && !holds_a_chat
+    }
+
+    pub(super) fn room_for_reply(&self) -> f32 {
+        if self.reply_floats() {
+            ROOM_FOR_PILL
+        } else {
+            0.
+        }
+    }
+
+    fn floating_reply(&self, window: &Window, cx: &Context<Self>) -> Option<Div> {
+        let chat = self.current().filter(|_| self.reply_floats())?;
+        let prompt = self
+            .request_at_composer(chat.id, window, cx)
+            .map_or(PromptSlot::Empty, PromptSlot::Request);
+        let controls = self.composer_controls(window, cx);
+        Some(
+            div()
+                .absolute()
+                .bottom(px(PILL_ABOVE_EDGE))
+                .left_0()
+                .w_full()
+                .px(px(PILL_ABOVE_EDGE))
+                .flex()
+                .justify_center()
+                .child(floating_reply(&self.reply, controls, prompt)),
+        )
     }
 
     fn tabs_on_show(
@@ -1012,9 +1058,10 @@ impl Shell {
         } else {
             width
         };
+        let room_below = self.room_for_reply();
         self.panes
             .git
-            .update(cx, |git, cx| git.set_width(changes_width, cx));
+            .update(cx, |git, cx| git.fit(changes_width, room_below, cx));
         let covers = Coverage::of(width, panel_width);
         let breathing = match covers {
             Coverage::InView => PANE_GAP,
@@ -1263,6 +1310,85 @@ mod tests {
             cx.debug_bounds("panel-seam").is_none(),
             "full needs no line"
         );
+    }
+
+    #[gpui::test]
+    fn a_full_panel_keeps_your_reply_at_hand(cx: &mut TestAppContext) {
+        let (shell, cx) = open_threads(cx, [2]);
+        cx.simulate_resize(gpui::size(px(1400.), px(900.)));
+        shell.update_in(cx, |shell, window, cx| {
+            shell.show_tab(PanelTab::Changes);
+            shell.focus_typing(window, cx);
+            cx.notify();
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("reply-box").is_some());
+        assert!(cx.debug_bounds("reply-pill").is_none(), "the chat is there");
+
+        click("resize-panel", cx);
+        let pill = cx.debug_bounds("reply-pill").expect("the pill");
+        let panel = cx.debug_bounds("side-panel").expect("the panel");
+        assert!(cx.debug_bounds("reply-box").is_none(), "one box, not two");
+        assert!((pill.center().x - panel.center().x).abs() < px(1.));
+        assert!(pill.bottom() < panel.bottom() && pill.top() > panel.center().y);
+        assert!(pill.size.width <= px(480.));
+
+        cx.simulate_input("narrower please");
+        settle(cx);
+        click("send", cx);
+        let words = |shell: &Shell| {
+            let chat = shell.current().expect("the chat");
+            chat.entries.iter().rev().find_map(|entry| match entry {
+                crate::threads::Entry::You { text, .. } => Some(text.to_string()),
+                _ => None,
+            })
+        };
+        shell.read_with(cx, |shell, _| {
+            assert_eq!(words(shell).as_deref(), Some("narrower please"));
+            assert!(shell.panes.dock.is_full_panel(), "you stay in the diff");
+        });
+        assert_keyboard_works(&shell, "sending from the pill", cx);
+
+        click("resize-panel", cx);
+        assert!(cx.debug_bounds("reply-pill").is_none());
+        assert!(cx.debug_bounds("reply-box").is_some());
+        assert_keyboard_works(&shell, "leaving the full panel", cx);
+    }
+
+    #[gpui::test]
+    fn the_pill_covers_no_button_and_leaves_chats_to_their_own_box(cx: &mut TestAppContext) {
+        let folder = crate::shell::session_card::tests::repo_on("side-work");
+        std::fs::write(folder.path().join("mine.txt"), "one\n").expect("a new file");
+        let (shell, cx) = open_threads(cx, [2]);
+        cx.executor().allow_parking();
+        cx.simulate_resize(gpui::size(px(1400.), px(900.)));
+        shell.update(cx, |shell, cx| {
+            shell.thread_mut(0).expect("the chat").workspace =
+                crate::threads::WorkspaceTarget::Project {
+                    name: "Kratos".into(),
+                    folder: folder.path().to_path_buf(),
+                    place: crate::threads::ProjectPlace::LocalCheckout,
+                };
+            cx.notify();
+        });
+        settle(cx);
+        shell.update(cx, |shell, cx| {
+            shell.show_changes(cx);
+            cx.notify();
+        });
+        settle(cx);
+        settle(cx);
+        click("resize-panel", cx);
+        let pill = cx.debug_bounds("reply-pill").expect("the pill");
+        let commit = cx.debug_bounds("commit").expect("the commit button");
+        assert!(commit.bottom() <= pill.top());
+
+        shell.update(cx, |shell, cx| {
+            shell.show_tab(PanelTab::SideChat);
+            cx.notify();
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("reply-pill").is_none());
     }
 
     #[gpui::test]

@@ -30,6 +30,9 @@ pub(crate) const ROWS: (usize, usize) = (2, 8);
 pub(crate) const REPLY_ROWS: (usize, usize) = (1, 6);
 const REPLY_HEIGHT: f32 = 46.;
 const REPLY_BUTTON: f32 = 32.;
+const PILL_WIDTH: f32 = 480.;
+pub(crate) const PILL_ABOVE_EDGE: f32 = 16.;
+pub(crate) const ROOM_FOR_PILL: f32 = REPLY_HEIGHT + PILL_ABOVE_EDGE * 2.;
 const REPLY_TRAY: f32 = 34.;
 const SHELF_HEIGHT: f32 = 36.;
 const SHELF_INSET: f32 = 16.;
@@ -610,6 +613,34 @@ pub(crate) fn side_reply_composer(
             .bg(theme::composer_surface())
             .shadow(vec![floating_shadow()]),
     ))
+}
+
+pub(crate) fn floating_reply(
+    reply: &Entity<TextareaState>,
+    mut controls: ComposerControls,
+    prompt: PromptSlot,
+) -> impl IntoElement {
+    let attachments = attached_above(mem::take(&mut controls.attachments));
+    let above = AboveReply {
+        prompt,
+        ..AboveReply::default()
+    };
+    div()
+        .id("reply-pill")
+        .debug_selector(|| "reply-pill".to_owned())
+        .occlude()
+        .w_full()
+        .max_w(px(PILL_WIDTH))
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .children(attachments)
+        .child(side_reply_composer(reply, controls, above))
+        .with_animation(
+            "reply-pill-in",
+            motion::appear(motion::QUICK_DURATION),
+            |pill, shown| pill.opacity(shown),
+        )
 }
 
 fn controls_row(controls: &ComposerControls, works_on: WorksOn) -> Div {

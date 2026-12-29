@@ -4,7 +4,7 @@ use std::{
     time::Duration,
 };
 
-use gpui::{AppContext as _, Context, Entity, EventEmitter, SharedString, Task, Window};
+use gpui::{App, AppContext as _, Context, Entity, EventEmitter, SharedString, Task, Window};
 use gpui_base::input::TextareaState;
 
 use crate::{
@@ -20,19 +20,26 @@ use crate::{
     ui,
 };
 
+mod aiming;
 mod chat;
 mod comments;
+mod minimap;
 mod open_change;
 #[cfg(test)]
 mod tests;
 mod unfinished_comment;
+mod unseen;
 mod view;
 
+use aiming::Aiming;
 use chat::{AFTER_AN_EDIT, ChatChanges, Wanted};
 pub(crate) use chat::{ChatFile, ChatSource, Showing, lines_changed};
 use comments::{Comment, Comments};
+use minimap::FileList;
 use open_change::{OpenChange, Undo};
 use unfinished_comment::{UnfinishedComment, UnfinishedComments};
+use unseen::Unseen;
+pub(crate) use unseen::{Afterwards, Sight};
 use view::Size;
 pub(crate) use view::status_badge;
 
@@ -42,6 +49,10 @@ pub(crate) struct GitTab {
     wanted: Option<Wanted>,
     unfinished_elsewhere: HashMap<PathBuf, Unfinished>,
     showing: Showing,
+    aiming: Aiming,
+    unseen: Unseen,
+    sight: Sight,
+    file_list: FileList,
     shape: Shape,
     comments: Comments,
     style: CodeStyle,
@@ -127,6 +138,16 @@ impl CommitForm {
             || !self.message.read(cx).value().is_empty()
     }
 
+    fn summary(&self, cx: &App) -> String {
+        self.message.read(cx).value().trim().to_owned()
+    }
+
+    fn put_receipt_away(&mut self) {
+        if matches!(self.activity, Activity::Done(Said::Committed(_))) {
+            self.activity = Activity::Idle;
+        }
+    }
+
     fn clear_if_unchanged(&self, submitted: &str, window: &mut Window, cx: &mut Context<GitTab>) {
         self.message.update(cx, |message, cx| {
             if message.value().trim() == submitted {
@@ -156,6 +177,7 @@ impl Doing {
 }
 
 enum Said {
+    Committed(SharedString),
     Done(SharedString),
     CommittedButNotPushed(SharedString),
     Failed(SharedString),
@@ -172,11 +194,10 @@ enum Activity {
 }
 
 impl Said {
-    fn is_commit_saved(&self, doing: Doing) -> bool {
+    fn is_commit_saved(&self) -> bool {
         match self {
-            Self::Done(_) => matches!(doing, Doing::Commit | Doing::CommitAndPush),
-            Self::CommittedButNotPushed(_) => true,
-            Self::Failed(_) | Self::Opened(_) => false,
+            Self::Committed(_) | Self::CommittedButNotPushed(_) => true,
+            Self::Done(_) | Self::Failed(_) | Self::Opened(_) => false,
         }
     }
 }
@@ -260,12 +281,19 @@ impl GitTab {
             wanted: None,
             unfinished_elsewhere: HashMap::new(),
             showing: Showing::default(),
+            aiming: Aiming::default(),
+            unseen: Unseen::default(),
+            sight: Sight::default(),
+            file_list: FileList::default(),
             shape: Shape::default(),
             comments: Comments::default(),
             style: style.clone(),
             open_in: cx.new(|_| OpenIn::new()),
             scroll: Glide::new(),
-            size: Size { width: 0. },
+            size: Size {
+                width: 0.,
+                room_below: 0.,
+            },
             watching: Watch::default(),
             edition: 0,
         }
@@ -319,8 +347,26 @@ impl GitTab {
         self.style = style.clone();
     }
 
-    pub(crate) fn set_width(&mut self, width: f32, cx: &mut Context<Self>) {
-        let size = Size { width };
+    #[cfg(test)]
+    pub(crate) fn commit_everything(
+        &mut self,
+        words: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let message = self.project.unfinished.commit.message.clone();
+        message.update(cx, |message, cx| message.set_value(words, window, cx));
+        let files = self
+            .snapshot()
+            .map(|snapshot| snapshot.status.files.clone());
+        for file in files.unwrap_or_default() {
+            self.set_tick(file.path, Tick::Included, cx);
+        }
+        self.run(Doing::Commit, window, cx);
+    }
+
+    pub(crate) fn fit(&mut self, width: f32, room_below: f32, cx: &mut Context<Self>) {
+        let size = Size { width, room_below };
         if self.size != size {
             self.size = size;
             cx.notify();
@@ -453,6 +499,7 @@ impl GitTab {
                     if tab.settle_look(look, cx) && on_news == OnNews::ReadChatToo {
                         tab.refresh_chat(Duration::ZERO, cx);
                     }
+                    tab.keep_aiming(cx);
                     if matches!(tab.showing, Showing::Repo(_)) {
                         tab.open_wanted(cx);
                     }
@@ -460,6 +507,17 @@ impl GitTab {
                 .ok();
             }),
         };
+    }
+
+    fn settle_look_at(
+        &mut self,
+        (folder, scope): (&Path, Scope),
+        look: Result<Look, CommandError>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.project.folder == folder && self.showing.scope() == scope {
+            self.settle_look(look, cx);
+        }
     }
 
     fn settle_look(&mut self, look: Result<Look, CommandError>, cx: &mut Context<Self>) -> bool {
@@ -495,6 +553,7 @@ impl GitTab {
         self.project.read = Reading::Read(Looked { snapshot, seen });
         self.edition += 1;
         self.keep_open_change();
+        self.see_open_file();
         let open = self.project.open.as_ref().map(|open| &*open.diff.path);
         self.project.unfinished.forget_blank_comments(open, cx);
         self.aim_editor(cx);
@@ -589,6 +648,7 @@ impl GitTab {
             return;
         };
         self.project.open = Some(open);
+        self.see_open_file();
         self.project.unfinished.forget_blank_comments(None, cx);
         self.aim_editor(cx);
         self.scroll.jump_to(0.);
@@ -686,15 +746,7 @@ impl GitTab {
         if self.project.unfinished.commit.activity.is_busy() {
             return;
         }
-        let message = self
-            .project
-            .unfinished
-            .commit
-            .message
-            .read(cx)
-            .value()
-            .trim()
-            .to_owned();
+        let message = self.project.unfinished.commit.summary(cx);
         if matches!(doing, Doing::Commit | Doing::CommitAndPush) && message.is_empty() {
             self.project.unfinished.commit.activity =
                 Activity::Done(Said::Failed("Write a message first.".into()));
@@ -711,13 +763,24 @@ impl GitTab {
         };
         self.project.unfinished.commit.activity = Activity::Running(doing);
         cx.notify();
+        let scope = self.showing.scope();
         cx.spawn_in(window, async move |tab, cx| {
-            let said = cx.background_spawn(async move { job.perform() }).await;
+            let (said, look) = cx
+                .background_spawn(async move {
+                    let folder = job.folder.clone();
+                    let said = job.perform();
+                    let look = said
+                        .is_commit_saved()
+                        .then(|| git::look(&folder, scope, None));
+                    (said, look)
+                })
+                .await;
             tab.update_in(cx, |tab, window, cx| {
-                if said.is_commit_saved(doing)
-                    && let Some(commit) = tab.commit_in(&folder)
-                {
-                    commit.clear_if_unchanged(&message, window, cx);
+                if let Some(look) = look {
+                    if let Some(commit) = tab.commit_in(&folder) {
+                        commit.clear_if_unchanged(&message, window, cx);
+                    }
+                    tab.settle_look_at((&folder, scope), look, cx);
                 }
                 tab.finish(&folder, Activity::Done(said), cx);
             })
@@ -767,11 +830,11 @@ impl Job {
         let paths: Vec<&str> = self.paths.iter().map(String::as_str).collect();
         let done = match self.doing {
             Doing::Commit => {
-                git::commit(folder, &paths, &self.message).map(|()| Said::Done("Committed.".into()))
+                git::commit(folder, &paths, &self.message).map(|()| self.receipt("Committed"))
             }
             Doing::CommitAndPush => git::commit(folder, &paths, &self.message).map(|()| {
                 match git::push(folder, &self.branch) {
-                    Ok(()) => Said::Done("Committed and pushed.".into()),
+                    Ok(()) => self.receipt("Committed and pushed"),
                     Err(error) => Said::CommittedButNotPushed(why(&error).into()),
                 }
             }),
@@ -779,6 +842,11 @@ impl Job {
             Doing::CreatePr => self.open_pull(),
         };
         done.unwrap_or_else(|error| Said::Failed(why(&error).into()))
+    }
+
+    fn receipt(&self, done: &str) -> Said {
+        let summary = self.message.lines().next().unwrap_or_default();
+        Said::Committed(format!("{done} · {summary}").into())
     }
 
     fn open_pull(&self) -> Result<Said, CommandError> {

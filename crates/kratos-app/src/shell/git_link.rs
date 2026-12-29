@@ -1,10 +1,10 @@
-use gpui::{Context, Window};
+use gpui::{App, Context, Window};
 use kratos_api_client::Followed;
 
 use super::{Shell, panes::Following};
 use crate::{
     files_tab::Document,
-    git_tab::{Attention, ChatSource, GitEvent, GitTab, Showing},
+    git_tab::{Afterwards, Attention, ChatSource, GitEvent, GitTab, Showing, Sight},
     live, motion,
     side_panel::PanelTab,
     threads::{Place, ThreadId},
@@ -43,23 +43,47 @@ impl Shell {
     }
 
     pub(super) fn watch_git(&mut self, cx: &mut Context<Self>) {
-        let is_showing_changes =
-            self.panes.dock.is_panel_open() && self.panes.panel.shows(PanelTab::Changes);
-        let attention = if motion::is_out_of_sight(cx) {
+        let sight = self.sight_of_changes();
+        let attention = self.attention(sight, cx);
+        let chat = self.current().map(|thread| thread.id);
+        let source = self.chat_source();
+        let followed = match &self.panes.following {
+            Following::File(doc) if self.is_on_show(&PanelTab::Follow) => {
+                Some(doc.view.path.clone())
+            }
+            _ => None,
+        };
+        let afterwards = self.panes.git.update(cx, |git, cx| {
+            git.show_chat(chat, source, cx);
+            git.watch(attention, cx);
+            if let Some(path) = followed {
+                git.saw_elsewhere(&path, cx);
+            }
+            git.come_into(sight, cx)
+        });
+        if afterwards == Afterwards::HasNothingLeft {
+            self.panes.panel.close(&PanelTab::Changes);
+        }
+    }
+
+    fn sight_of_changes(&self) -> Sight {
+        if self.panes.dock.is_panel_open() && self.panes.panel.shows(PanelTab::Changes) {
+            Sight::InFront
+        } else {
+            Sight::Away
+        }
+    }
+
+    fn attention(&self, sight: Sight, cx: &App) -> Attention {
+        if motion::is_out_of_sight(cx) {
             Attention::Elsewhere
-        } else if is_showing_changes {
+        } else if sight == Sight::InFront {
             Attention::OnChanges
         } else if self.current().is_some() || self.is_launcher_showing() {
             Attention::OnChat
         } else {
             Attention::Elsewhere
-        };
-        let chat = self.current().map(|thread| thread.id);
-        let source = self.chat_source();
-        self.panes.git.update(cx, |git, cx| {
-            git.show_chat(chat, source, cx);
-            git.watch(attention, cx);
-        });
+        }
     }
 
     fn chat_source(&self) -> ChatSource {

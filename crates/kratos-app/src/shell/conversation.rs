@@ -172,8 +172,9 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         match action {
-            Act::OpenLink(link) => self.open_link(link, cx),
-            Act::SeePictures(pictures) => self.see_pictures(pictures, window, cx),
+            Act::OpenLink(_) | Act::SeePictures(_) | Act::OpenHelper(_) => {
+                self.open_from_chat(action, window, cx);
+            }
             Act::CopyText { key, text } => self.copy_text(id, key, text.to_string(), cx),
             Act::Copy => self.copy_entry(id, entry_index, cx),
             Act::Edit => self.edit_message(id, entry_index, window, cx),
@@ -181,14 +182,20 @@ impl Shell {
             Act::TakeBack(question) => self.take_back_answer(id, &question, cx),
             Act::Answer(Answer::Deny) => self.deny_with_note(id, entry_index, window, cx),
             Act::Proof(act) => self.act_on_proof(id, entry_index, act, window, cx),
-            Act::OpenPlan
-            | Act::OpenHelper(_)
-            | Act::Review(_)
-            | Act::Toggle(_)
-            | Act::Fold
-            | Act::Answer(_) => self.act_on_turn(id, entry_index, action, cx),
+            Act::OpenPlan | Act::Review(_) | Act::Toggle(_) | Act::Fold | Act::Answer(_) => {
+                self.act_on_turn(id, entry_index, action, cx)
+            }
         }
         cx.notify();
+    }
+
+    fn open_from_chat(&mut self, action: Act, window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            Act::OpenLink(link) => self.open_link(link, cx),
+            Act::SeePictures(pictures) => self.see_pictures(pictures, window, cx),
+            Act::OpenHelper(helper) => self.show_helpers(PanelTab::Helper(helper), window, cx),
+            _ => {}
+        }
     }
 
     pub(super) fn copy_selection(&self, cx: &mut Context<Self>) -> bool {
@@ -262,7 +269,6 @@ impl Shell {
         match (action, turn) {
             (Act::OpenPlan, _) => self.show_tab(PanelTab::Plan),
             (Act::Review(act), _) => self.act_on_review(id, entry_index, act, cx),
-            (Act::OpenHelper(helper), _) => self.show_helpers(PanelTab::Helper(helper), cx),
             (Act::Toggle(step), Some(Entry::Agent(turn))) => turn.toggle(step),
             (Act::Fold, Some(Entry::Agent(turn))) => turn.fold_or_unfold(),
             (Act::Answer(answer), Some(Entry::Agent(turn))) => {

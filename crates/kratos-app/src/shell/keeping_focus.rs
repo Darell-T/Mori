@@ -56,7 +56,7 @@ impl Shell {
             return;
         }
         let shows_message_box = matches!(self.place(), Place::Home | Place::Thread(_))
-            && !self.panes.dock.is_full_panel();
+            && (!self.panes.dock.is_full_panel() || self.reply_floats());
         if shows_message_box {
             self.focus_typing(window, cx);
         } else {

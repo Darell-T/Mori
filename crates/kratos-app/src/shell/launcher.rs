@@ -11,8 +11,8 @@ use super::{Overlay, ProjectFiles, Shell, panes::RightDock};
 use crate::{
     assets::Icon,
     files_tab::Document,
-    git::{Head, Scope},
-    git_tab::Showing,
+    git::Head,
+    git_tab::GitTab,
     helper_tiles::Tile,
     helpers::Condition,
     palette,
@@ -26,6 +26,7 @@ use crate::{
         strip::{Status, TabLook},
     },
     threads::{Entry, ProjectPlace, Thread, WorkspaceTarget},
+    title_bar::News,
     ui,
 };
 
@@ -81,7 +82,7 @@ fn counted(count: usize, one: &str, many: &str) -> SharedString {
 fn helpers_note(tiles: &[Tile], now: SystemTime) -> Note {
     let conditions: Vec<Condition> = tiles.iter().map(|tile| tile.condition(now)).collect();
     let how_many = |is: fn(Condition) -> bool| conditions.iter().filter(|at| is(**at)).count();
-    let waiting = how_many(needs_you);
+    let waiting = how_many(Condition::needs_you);
     let running = how_many(Condition::is_running);
     if waiting > 0 {
         Note::NeedsYou(counted(waiting, "needs you", "need you"))
@@ -92,15 +93,25 @@ fn helpers_note(tiles: &[Tile], now: SystemTime) -> Note {
     }
 }
 
-fn needs_you(condition: Condition) -> bool {
-    matches!(condition, Condition::NeedsApproval | Condition::HasQuestion)
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Edits {
+    files: usize,
+    news: News,
 }
 
 fn helper_status(condition: Condition) -> Status {
-    if needs_you(condition) {
+    if condition.needs_you() {
         Status::NeedsYou
     } else if condition.is_running() {
         Status::Working
+    } else {
+        Status::Quiet
+    }
+}
+
+fn waits_for_you(waits: bool) -> Status {
+    if waits {
+        Status::NeedsYou
     } else {
         Status::Quiet
     }
@@ -523,14 +534,7 @@ impl Shell {
     }
 
     fn aim_changes(&self, cx: &mut Context<Self>) {
-        let git = self.panes.git.read(cx);
-        let chat_changed = git.chat_files().is_some_and(|files| !files.is_empty());
-        let is_only_in_repo = !chat_changed && !git.uncommitted().is_empty();
-        if self.current().is_none() || is_only_in_repo {
-            self.panes.git.update(cx, |git, cx| {
-                git.show(Showing::Repo(Scope::Uncommitted), cx);
-            });
-        }
+        self.panes.git.update(cx, GitTab::aim_at_first_files);
     }
 
     fn open_terminal_from_launcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -765,7 +769,7 @@ impl Shell {
             .filter(|tab| matches!(tab, PanelTab::File { .. } | PanelTab::Helper(_)))
             .filter(|tab| !panel.shows((*tab).clone()))
             .map(|tab| {
-                let look = self.look_of(tab, 0);
+                let look = self.look_of(tab, Edits::default());
                 self.besides(Offer {
                     mark: look.mark,
                     name: look.name,
@@ -775,38 +779,68 @@ impl Shell {
             .collect()
     }
 
-    pub(super) fn changed_files(&self, cx: &Context<Self>) -> usize {
+    pub(super) fn edits(&self, cx: &App) -> Edits {
         let git = self.panes.git.read(cx);
-        match self.current() {
-            Some(_) => git.count().unwrap_or(0),
-            None => git.uncommitted().len(),
+        Edits {
+            files: match self.current() {
+                Some(_) => git.count().unwrap_or(0),
+                None => git.uncommitted().len(),
+            },
+            news: if git.has_unseen_edits() {
+                News::Unseen
+            } else {
+                News::Nothing
+            },
         }
     }
 
-    pub(super) fn look_of(&self, tab: &PanelTab, changed: usize) -> TabLook {
-        if let PanelTab::Helper(id) = tab
-            && let Some(tile) = self.helper_here(id)
-        {
-            return helper_look(tile);
-        }
-        TabLook {
-            mark: tab.mark(),
-            name: tab.label(),
-            status: self.status_of(tab, changed),
-        }
+    pub(super) fn panel_news(&self, cx: &App) -> News {
+        let edits = self.edits(cx);
+        let waits = !self.panes.dock.is_panel_open()
+            && [
+                PanelTab::Changes,
+                PanelTab::Plan,
+                PanelTab::SideChat,
+                PanelTab::Helpers,
+            ]
+            .iter()
+            .any(|tab| self.status_of(tab, edits) == Status::NeedsYou);
+        if waits { News::Unseen } else { News::Nothing }
     }
 
-    fn status_of(&self, tab: &PanelTab, changed: usize) -> Status {
+    pub(super) fn is_on_show(&self, tab: &PanelTab) -> bool {
+        let panel = &self.panes.panel;
+        self.panes.dock.is_panel_open() && panel.shows_its_tabs() && panel.shows(tab.clone())
+    }
+
+    pub(super) fn look_of(&self, tab: &PanelTab, edits: Edits) -> TabLook {
+        let helper = match tab {
+            PanelTab::Helper(id) => self.helper_here(id),
+            _ => None,
+        };
+        let mut look = helper.map_or_else(
+            || TabLook {
+                mark: tab.mark(),
+                name: tab.label(),
+                status: self.status_of(tab, edits),
+            },
+            helper_look,
+        );
+        if look.status == Status::NeedsYou && self.is_on_show(tab) {
+            look.status = Status::Quiet;
+        }
+        look
+    }
+
+    fn status_of(&self, tab: &PanelTab, edits: Edits) -> Status {
         let chat = self.current();
         match tab {
-            PanelTab::Changes => Status::of_count(changed),
+            PanelTab::Changes if edits.news == News::Unseen && !self.is_on_show(tab) => {
+                Status::NeedsYou
+            }
+            PanelTab::Changes => Status::of_count(edits.files),
             PanelTab::Plan => {
-                let waits = chat.and_then(Thread::plan_work) == Some(PlanWork::WaitsForYou);
-                if waits {
-                    Status::NeedsYou
-                } else {
-                    Status::Quiet
-                }
+                waits_for_you(chat.and_then(Thread::plan_work) == Some(PlanWork::WaitsForYou))
             }
             PanelTab::SideChat => self.side_chat().map_or(Status::Quiet, chat_status),
             PanelTab::Follow => {
@@ -817,10 +851,10 @@ impl Shell {
                     Status::Quiet
                 }
             }
-            PanelTab::Helpers => match helpers_note(&self.helpers_here(), SystemTime::now()) {
-                Note::NeedsYou(_) => Status::NeedsYou,
-                Note::Quiet(_) | Note::Nothing => Status::Quiet,
-            },
+            PanelTab::Helpers => {
+                let note = helpers_note(&self.helpers_here(), SystemTime::now());
+                waits_for_you(matches!(note, Note::NeedsYou(_)))
+            }
             PanelTab::Files | PanelTab::File { .. } | PanelTab::Helper(_) => Status::Quiet,
         }
     }
@@ -894,7 +928,7 @@ impl Shell {
             .filter(|_| self.panes.panel.launcher == Launcher::Half);
         let (context, pinned, title) = match half_of {
             Some(slot) => {
-                let beside = self.look_of(slot.first(), 0).name;
+                let beside = self.look_of(slot.first(), Edits::default()).name;
                 (Vec::new(), None, format!("Open beside {beside}").into())
             }
             None => (

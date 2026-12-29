@@ -11,6 +11,7 @@ use crate::{
     assets::Icon,
     loading_animation::sheen,
     provider::Model,
+    side_panel::needs_you_dot,
     theme,
     ui::{WindowAction, hint},
 };
@@ -64,6 +65,13 @@ pub(crate) enum Waiting {
     Threads { count: usize, jump: WindowAction },
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum News {
+    #[default]
+    Nothing,
+    Unseen,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WindowChrome {
     Windowed,
@@ -81,6 +89,7 @@ pub(crate) struct TitleBarProps {
     pub(crate) notice: Option<AnyElement>,
     pub(crate) waiting: Waiting,
     pub(crate) panel: Toggle,
+    pub(crate) panel_news: News,
     pub(crate) session_card: Option<Toggle>,
     pub(crate) terminal: Toggle,
     pub(crate) tab_scroll: ScrollHandle,
@@ -98,6 +107,7 @@ pub(crate) fn title_bar(props: TitleBarProps) -> impl IntoElement {
         notice,
         waiting,
         panel,
+        panel_news,
         session_card,
         terminal,
         tab_scroll,
@@ -211,7 +221,21 @@ pub(crate) fn title_bar(props: TitleBarProps) -> impl IntoElement {
                 panel,
             )
             .debug_selector(|| "panel-toggle".to_owned())
-            .tooltip(hint("Side panel")),
+            .relative()
+            .when(panel_news == News::Unseen, |button| {
+                button.child(
+                    needs_you_dot()
+                        .debug_selector(|| "panel-news".to_owned())
+                        .size(px(6.))
+                        .absolute()
+                        .top(px(4.))
+                        .right(px(4.)),
+                )
+            })
+            .tooltip(hint(match panel_news {
+                News::Nothing => "Side panel",
+                News::Unseen => "Side panel. Something there is new to you",
+            })),
         )
         .child(div().w(px(6.)))
 }

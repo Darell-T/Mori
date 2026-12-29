@@ -2,10 +2,11 @@ use std::{iter::Peekable, ops::Range, rc::Rc};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, ClickEvent, CursorStyle, Div, FontStyle, FontWeight, HitboxBehavior, Hsla,
-    InteractiveElement, InteractiveText, IntoElement, ParentElement, Pixels, Point, SharedString,
-    Stateful, StatefulInteractiveElement, StrikethroughStyle, Styled, StyledText, TextLayout,
-    TextRun, UnderlineStyle, canvas, div, font, point, px, size,
+    AnyElement, Bounds, ClickEvent, CursorStyle, Div, Entity, FontStyle, FontWeight,
+    HitboxBehavior, Hsla, InteractiveElement, InteractiveText, IntoElement, MouseMoveEvent,
+    ParentElement, Pixels, Point, SharedString, Stateful, StatefulInteractiveElement,
+    StrikethroughStyle, Styled, StyledText, TextLayout, TextRun, UnderlineStyle, canvas, div, font,
+    point, px, size,
 };
 use pulldown_cmark::{
     CodeBlockKind, Event, HeadingLevel, OffsetIter, Options, Parser, Tag, TagEnd,
@@ -18,6 +19,7 @@ use crate::{
     code::{self, CodeLine, CodeStyle},
     file_icon::FileIcon,
     file_link::{FileLink, ProjectFileLinks},
+    file_peek::{FilePeek, Spot},
     language::Fence,
     picture::{Written, is_whole_svg},
     selection::{TextId, TextSelection},
@@ -54,6 +56,7 @@ pub(crate) struct Scope<'a> {
     pub(crate) thread: ThreadRules<'a>,
     pub(crate) selection: Option<&'a TextSelection>,
     pub(crate) kept: &'a Kept,
+    pub(crate) peek: Option<&'a Entity<FilePeek>>,
 }
 
 struct Page<'a> {
@@ -820,6 +823,10 @@ fn paragraph(
     let icons = file_icons(&links, &fades, layout.clone(), (text_size, line_height));
     let hand = hand_over_links(links.clone(), layout.clone());
     let explained = links.clone();
+    let peek = scope
+        .peek
+        .map(|peek| peek_over_links(links.clone(), layout.clone(), peek));
+    let is_peeked = peek.is_some();
     let act = scope.act.clone();
     let id = SharedString::from(id);
     text.id(id.clone())
@@ -842,10 +849,14 @@ fn paragraph(
         .child(
             InteractiveText::new(id, styled).tooltip(move |index, window, cx| {
                 let (_, target) = explained.iter().find(|(range, _)| range.contains(&index))?;
+                if is_peeked && matches!(target, Target::File(_)) {
+                    return None;
+                }
                 Some(hint(target.explained())(window, cx))
             }),
         )
         .child(hand)
+        .children(peek)
         .child(icons)
         .into_any_element()
 }
@@ -866,6 +877,60 @@ fn link_at<'a>(
         .map(|(range, target)| (range.start, target))
 }
 
+fn peek_over_links(
+    links: Rc<[(Range<usize>, Target)]>,
+    layout: TextLayout,
+    peek: &Entity<FilePeek>,
+) -> impl IntoElement + use<> {
+    let peek = peek.downgrade();
+    canvas(
+        |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+        move |_, hitbox, window, _| {
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                if !phase.bubble() || event.pressed_button.is_some() || !hitbox.is_hovered(window) {
+                    return;
+                }
+                if let Some(spot) = spot_at(&links, &layout, event.position) {
+                    peek.update(cx, |peek, cx| peek.point_at(spot, cx)).ok();
+                }
+            });
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
+fn spot_at(
+    links: &[(Range<usize>, Target)],
+    layout: &TextLayout,
+    mouse: Point<Pixels>,
+) -> Option<Spot> {
+    let index = layout.index_for_position(mouse).ok()?;
+    let (range, target) = links.iter().find(|(range, _)| range.contains(&index))?;
+    let Target::File(link) = target else {
+        return None;
+    };
+    let (start, end) = (
+        layout.position_for_index(range.start)?,
+        layout.position_for_index(range.end)?,
+    );
+    let (text, height) = (layout.bounds(), layout.line_height());
+    let row = ((mouse.y - start.y) / height).floor().max(0.);
+    let top = start.y + height * row;
+    let left = if row > 0. { text.left() } else { start.x };
+    let right = if top + height > end.y {
+        end.x
+    } else {
+        text.right()
+    };
+    Some(Spot {
+        link: link.clone(),
+        place: Bounds::from_corners(point(left, top), point(right, top + height)),
+    })
+}
+
 fn hand_over_links(
     links: Rc<[(Range<usize>, Target)]>,
     layout: TextLayout,
@@ -879,6 +944,8 @@ fn hand_over_links(
         },
     )
     .absolute()
+    .top_0()
+    .left_0()
     .size_full()
 }
 

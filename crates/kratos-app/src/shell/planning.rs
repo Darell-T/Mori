@@ -35,6 +35,7 @@ impl Shell {
             work: thread.plan_work()?,
             decisions: &thread.decisions(),
             scroll,
+            room_below: self.room_for_reply(),
         };
         let act = Self::callback(cx, Self::act_on_plan);
         Some(plan_tab(&contents, &scope, &act).into_any_element())

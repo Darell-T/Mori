@@ -116,7 +116,12 @@ impl Shell {
         self.select_side_box(wanted, window, cx);
     }
 
-    fn select_side_box(&mut self, wanted: SideBox, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn select_side_box(
+        &mut self,
+        wanted: SideBox,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if wanted != self.panes.side_box {
             self.panes.side_box = wanted;
             self.fill_side_box(window, cx);

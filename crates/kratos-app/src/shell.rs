@@ -121,6 +121,8 @@ use crate::{
     connect::ConnectAgents,
     context_panel::{ContextAsk, ContextMeter},
     environment::{Environment, EnvironmentEvent},
+    file_peek::FilePeek,
+    helper_bar::HelperBar,
     helper_panel::HelperPanel,
     helper_tiles::{HelperTiles, Room},
     home::home,
@@ -236,6 +238,8 @@ pub(crate) struct Shell {
     review_menu: Entity<ReviewMenu>,
     helper_tiles: Entity<HelperTiles>,
     helper_panels: [Entity<HelperPanel>; 2],
+    helper_bar: Entity<HelperBar>,
+    file_peek: Entity<FilePeek>,
     environment: Entity<Environment>,
     copied: CopyFeedback,
     project_files: ProjectFiles,
@@ -358,14 +362,22 @@ impl Shell {
             row
         });
         let helper_tiles = cx.new(|_| HelperTiles::new());
-        cx.subscribe(&helper_tiles, |shell, _, act, cx| {
-            shell.hear_helpers(act, cx)
+        cx.subscribe_in(&helper_tiles, window, |shell, _, act, window, cx| {
+            shell.hear_helpers(act, window, cx);
+        })
+        .detach();
+        let file_peek = cx.new(|_| FilePeek::new(panes.git.clone(), &code_style));
+        let helper_bar = cx.new(|_| HelperBar::new());
+        cx.subscribe_in(&helper_bar, window, |shell, _, act, window, cx| {
+            shell.hear_helpers(act, window, cx);
         })
         .detach();
         let helper_panels = [(); 2].map(|()| {
             let panel = cx.new(|_| HelperPanel::new());
-            cx.subscribe(&panel, |shell, _, act, cx| shell.hear_helpers(act, cx))
-                .detach();
+            cx.subscribe_in(&panel, window, |shell, _, act, window, cx| {
+                shell.hear_helpers(act, window, cx);
+            })
+            .detach();
             panel
         });
         cx.subscribe(&context_meter, |shell, meter, ask: &ContextAsk, cx| {
@@ -416,6 +428,8 @@ impl Shell {
             review_menu: reviewing::review_menu(cx),
             helper_tiles,
             helper_panels,
+            helper_bar,
+            file_peek,
             environment,
             copied: CopyFeedback::None,
             project_files: ProjectFiles::Unloaded,
@@ -746,6 +760,9 @@ impl Shell {
     fn chat_composer(&self, window: &Window, cx: &Context<Self>) -> Option<AnyElement> {
         let current = self.current()?;
         current.transcript.forget_boxes_in(window.current_view());
+        if self.reply_floats() {
+            return None;
+        }
         let composer = theme::on_card(|| {
             reply_composer(
                 &self.reply,
@@ -759,6 +776,16 @@ impl Shell {
         Some(current.transcript.holding(composer).into_any_element())
     }
 
+    fn request_at_composer(
+        &self,
+        id: ThreadId,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        self.approval_at_composer(id, cx)
+            .or_else(|| self.question_at_composer(id, window, cx))
+    }
+
     fn above_reply(
         &self,
         thread: &Thread,
@@ -766,10 +793,7 @@ impl Shell {
         window: &Window,
         cx: &Context<Self>,
     ) -> AboveReply {
-        let ask = self
-            .approval_at_composer(thread.id, cx)
-            .or_else(|| self.question_at_composer(thread.id, window, cx));
-        let prompt = match ask {
+        let prompt = match self.request_at_composer(thread.id, window, cx) {
             Some(ask) => PromptSlot::Request(ask),
             None if live_line.read(cx).is_shown(cx) => {
                 PromptSlot::WorkingLine(lift_view(live_line, Tall::AsDrawn).into_any_element())
@@ -812,6 +836,7 @@ impl Shell {
             },
             selection: Some(&thread.selection),
             kept: &thread.kept,
+            peek: Some(&self.file_peek),
         }
     }
 

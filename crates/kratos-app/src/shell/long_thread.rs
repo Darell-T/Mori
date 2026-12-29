@@ -739,3 +739,65 @@ fn links_answer_a_press_and_release_within_one_frame(cx: &mut TestAppContext) {
         assert!(shell.panes.panel.shows(PanelTab::Plan));
     });
 }
+
+#[gpui::test]
+fn resting_on_a_file_link_peeks_into_the_file(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().expect("a temp folder");
+    std::fs::write(folder.path().join("notes.md"), "line\n".repeat(40)).expect("a file");
+    let (shell, cx) = open_threads(cx, [2]);
+    shell.update_in(cx, |shell, window, cx| {
+        shell.thread_mut(0).expect("the thread").workspace = WorkspaceTarget::Project {
+            name: "Kratos".into(),
+            folder: folder.path().to_path_buf(),
+            place: ProjectPlace::LocalCheckout,
+        };
+        shell.sync_panes_folder(window, cx);
+    });
+    let reply = Part::Reply {
+        id: "r".into(),
+        text: "[the notes](notes.md:30)".into(),
+    };
+    say(&shell, reply, cx);
+    settle(cx);
+    let wait = |milliseconds: u64, cx: &mut VisualTestContext| {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(milliseconds));
+        cx.run_until_parked();
+    };
+    let point_at = |place: Point<Pixels>, cx: &mut VisualTestContext| {
+        cx.simulate_mouse_move(place, None, Modifiers::none());
+        cx.run_until_parked();
+    };
+    let words = cx.debug_bounds("links").expect("the link");
+    let link = point(words.left() + px(30.), words.top() + px(8.));
+    let away = point(words.left() + px(30.), words.bottom() + px(200.));
+
+    point_at(link, cx);
+    wait(200, cx);
+    assert!(cx.debug_bounds("file-peek").is_none(), "you only passed by");
+    point_at(away, cx);
+    wait(300, cx);
+    assert!(cx.debug_bounds("file-peek").is_none());
+
+    point_at(link, cx);
+    wait(260, cx);
+    let card = cx.debug_bounds("file-peek").expect("a look inside");
+    assert!(!card.contains(&link), "it covers no part of the link");
+    assert!(
+        cx.debug_bounds("file-peek-line").is_some(),
+        "line 30 is lit"
+    );
+    point_at(away, cx);
+    assert!(cx.debug_bounds("file-peek").is_none());
+
+    point_at(link, cx);
+    wait(260, cx);
+    assert!(cx.debug_bounds("file-peek").is_some());
+    cx.simulate_click(link, Modifiers::none());
+    settle(cx);
+    assert!(cx.debug_bounds("file-peek").is_none());
+    shell.read_with(cx, |shell, _| {
+        let tab = shell.panes.panel.current().map(|slot| slot.first());
+        assert!(tab.is_some_and(crate::side_panel::PanelTab::is_preview));
+    });
+}
