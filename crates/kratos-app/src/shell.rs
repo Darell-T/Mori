@@ -19,6 +19,7 @@ mod connect_cards;
 mod connecting;
 mod conversation;
 mod deleting;
+mod dictating;
 mod editing;
 mod engine_connection;
 mod engine_watch;
@@ -81,6 +82,8 @@ mod testing;
 #[cfg(test)]
 mod tests_in_a_chat;
 mod text_sizing;
+#[cfg(test)]
+mod thinking_in_chat;
 mod viewing;
 mod wallpapering;
 
@@ -97,6 +100,7 @@ use self::{
     asking::QuestionBox,
     connecting::{MESSAGE_HINT, ModelPick},
     conversation::composer_input,
+    dictating::Dictation,
     engine_connection::EngineConnection,
     mentioning::Mentions,
     new_thread::NewThread,
@@ -121,7 +125,7 @@ use crate::{
     home::home,
     keys::{self, AppCommand, HistoryStep, PaneCommand, TabCommand},
     lift::{Tall, lift_view},
-    live_line::{LiveLine, LoopOver},
+    live_line::{LiveLine, LoopOver, Told},
     markdown::{InlineCode, Scope},
     palette::Palette,
     picker::{ChipPlace, ModelPicker, PickerEvent},
@@ -201,6 +205,8 @@ pub(crate) struct Shell {
     reply: Entity<TextareaState>,
     folded_approvals: HashSet<ApprovalId>,
     side_reply: Entity<TextareaState>,
+    dictation: Dictation,
+    speech: crate::dictation::Backend,
     question_box: QuestionBox,
     updates: Entity<UpdateBanner>,
     engine: EngineConnection,
@@ -264,7 +270,7 @@ impl Shell {
             cx.set_global(crate::usage::Subscriptions(cached));
         }
         let message = composer_input(composer::ROWS, MESSAGE_HINT, window, cx);
-        let reply = composer_input(composer::ROWS, conversation::REPLY_HINT, window, cx);
+        let reply = composer_input(composer::REPLY_ROWS, conversation::REPLY_HINT, window, cx);
         let side_reply = side_chat::composer_input(window, cx);
         message.update(cx, |state, cx| crate::text_box::type_in(state, window, cx));
         let system_appearance = map_window_appearance(window.appearance());
@@ -314,6 +320,9 @@ impl Shell {
         let weak = cx.weak_entity();
         let intercept = cx.intercept_keystrokes(move |event, window, cx| {
             weak.update(cx, |shell, cx| {
+                if shell.stop_dictation_on_escape(&event.keystroke, cx) {
+                    return;
+                }
                 shell.intercept_key(&event.keystroke, window, cx);
             })
             .ok();
@@ -375,6 +384,8 @@ impl Shell {
             reply,
             folded_approvals: HashSet::new(),
             side_reply,
+            dictation: Dictation::Idle,
+            speech: crate::dictation::Backend::default(),
             question_box: QuestionBox::new(window, cx),
             updates: cx.new(|cx| UpdateBanner::new(mode, cx)),
             engine: EngineConnection::new(),
@@ -435,6 +446,8 @@ impl Shell {
                 shell
                     .connect
                     .update(cx, |connect, cx| connect.look_again(cx));
+            } else {
+                shell.dictation = Dictation::Idle;
             }
             cx.notify();
         })
@@ -615,7 +628,12 @@ impl Shell {
             let chat = thread.map(|thread| thread.id);
             let is_asking = thread.is_some_and(|thread| self.asks_at_composer(thread));
             let advisor = thread.and_then(|thread| self.advisor_on_the_line(thread));
+            let thinks = thread.filter(|thread| thread.thinks_in_chat());
+            let told = thinks.map_or(Told::OnlyHere, |thread| {
+                Told::InChat(thread.transcript.clone())
+            });
             line.update(cx, |line, cx| {
+                line.told(told);
                 line.show(chat, step, (color, backing), cx);
                 line.show_advisor(advisor, cx);
                 if is_asking {
@@ -729,7 +747,7 @@ impl Shell {
                 &self.reply,
                 self.composer_controls(window, cx),
                 self.above_reply(current, (&self.live_line, &self.test_row), window, cx),
-                self.works_on(current, cx),
+                self.works_on(current, window, cx),
                 self.wallpaper.dim_in_chats(),
             )
         });
@@ -786,6 +804,7 @@ impl Shell {
                 folder: &self.panes.folder,
                 access: thread.defaults.access,
                 agent: thread.in_charge().model.subscription,
+                color: Self::agent_color(thread),
             },
             selection: Some(&thread.selection),
             kept: &thread.kept,

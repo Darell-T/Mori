@@ -31,6 +31,8 @@ const COPIED_FEEDBACK_DURATION: Duration = Duration::from_millis(1500);
 
 impl Shell {
     pub(super) fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dictation = super::Dictation::Idle;
+        cx.notify();
         if let Some(question) = self.asked_aside(cx) {
             self.ask_from_composer(question, window, cx);
             return;
@@ -58,7 +60,6 @@ impl Shell {
             self.end_edit(id, window, cx);
         }
         self.show_newest();
-        cx.notify();
     }
 
     pub(super) fn send_new_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -343,7 +344,7 @@ impl Shell {
 
     fn picked_color(&self) -> Rgba {
         let defaults = self.current().map_or(self.defaults, |chat| chat.defaults);
-        rgb(defaults.model.maker.color())
+        rgb(defaults.model.color())
     }
 
     pub(super) fn sync_blocks(&self, cx: &mut Context<Self>) {
@@ -404,6 +405,7 @@ impl Shell {
         let paste_shell = cx.weak_entity();
         ComposerControls {
             focused: input.focus_handle(cx).is_focused(window),
+            microphone: self.microphone(input, cx),
             button,
             send: Self::action(cx, Self::send),
             agent: self.picked_color(),
@@ -557,6 +559,7 @@ pub(super) fn composer_input(
         |shell, input, event: &InputEvent, window, cx| match event {
             InputEvent::PressEnter { shift: false, .. } => shell.send(window, cx),
             InputEvent::Change => {
+                shell.dictation.edited(input);
                 shell.look_for_mention(input, cx);
                 shell.keep_draft(cx);
                 shell.get_agent_ready(cx);

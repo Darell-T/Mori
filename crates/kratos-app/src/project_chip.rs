@@ -15,6 +15,7 @@ const HEIGHT: f32 = 26.;
 
 pub(crate) enum WorksOn {
     NoProject,
+    ShownOnTheCard,
     Project {
         name: SharedString,
         path: SharedString,
@@ -39,6 +40,7 @@ impl WorksOn {
             .flex_wrap()
             .gap_x(px(4.));
         match self {
+            Self::ShownOnTheCard => row,
             Self::NoProject => row.child(folder("No project".into())),
             Self::Project { name, path, branch } => row
                 .child(folder(name).tooltip(hint(path)))

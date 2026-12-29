@@ -245,6 +245,18 @@ impl Icon {
         path: "icons/providers/cursor.svg",
         bytes: include_bytes!("../assets/icons/providers/cursor.svg"),
     };
+    pub(crate) const DEEPSEEK: Self = Self {
+        path: "icons/providers/deepseek.svg",
+        bytes: include_bytes!("../assets/icons/providers/deepseek.svg"),
+    };
+    pub(crate) const GEMINI: Self = Self {
+        path: "icons/providers/gemini.svg",
+        bytes: include_bytes!("../assets/icons/providers/gemini.svg"),
+    };
+    pub(crate) const MODEL: Self = Self {
+        path: "icons/providers/model.svg",
+        bytes: include_bytes!("../assets/icons/providers/model.svg"),
+    };
     pub(crate) const GROK: Self = Self {
         path: "icons/providers/grok.svg",
         bytes: include_bytes!("../assets/icons/providers/grok.svg"),
@@ -275,7 +287,7 @@ impl Icon {
         bytes: include_bytes!("../assets/icons/question.svg"),
     };
 
-    const ALL: [Self; 59] = [
+    const ALL: [Self; 62] = [
         Self::ALERT,
         Self::QUESTION,
         Self::ARROW_UP,
@@ -323,6 +335,9 @@ impl Icon {
         Self::PLAN,
         Self::CLAUDE,
         Self::CURSOR,
+        Self::DEEPSEEK,
+        Self::GEMINI,
+        Self::MODEL,
         Self::GROK,
         Self::OPENAI,
         Self::VSCODE,

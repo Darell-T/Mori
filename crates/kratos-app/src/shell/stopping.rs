@@ -167,6 +167,7 @@ mod tests {
                 outcome: TurnOutcome::Interrupted,
                 changes: TurnChanges::default(),
                 context: None,
+                thought_ms: 0,
             },
         ]
     }

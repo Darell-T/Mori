@@ -22,7 +22,7 @@ use crate::{
     helpers::{Run, TalkKind},
     kept::Kept,
     live::{Part, sample_event},
-    provider::Provider,
+    provider::{Maker, ModelIcon, Provider},
     side_panel::PanelView,
     threads::{Entry, Place, ThreadId},
 };
@@ -564,5 +564,37 @@ fn a_helper_handed_to_another_provider_shows_its_new_agent_and_model(cx: &mut Te
     hear(&shell, helper, [moved], cx);
     let tile = tile(&shell, cx);
     assert_eq!(tile.agent, Provider::Claude);
-    assert_eq!(tile.model, "Sonnet 5.6");
+    assert_eq!(
+        tile.model.map(|model| model.label()),
+        Some("Sonnet 5.6".into())
+    );
+}
+
+#[gpui::test]
+fn a_helper_shows_who_made_its_model_once_that_is_known(cx: &mut TestAppContext) {
+    let (shell, _engine, _helper, cx) = with_helper(cx);
+    let icons = |cx: &mut VisualTestContext| {
+        let tile = tile(&shell, cx).icon();
+        let asked = shell.update(cx, |shell, _| {
+            let chat = shell.thread_mut(CHAT).expect("the chat");
+            match &chat.last_turn().expect("a turn").live.parts[0] {
+                Part::Talk(talk) => talk.icon(),
+                other => panic!("{other:?} is no talk"),
+            }
+        });
+        (tile, asked)
+    };
+    let known = |model| ThreadEventBody::HelperModelKnown {
+        helper_id: id(),
+        model: RequiredText::new(model).expect("a model"),
+    };
+    let antigravity = ModelIcon::Harness(Provider::Antigravity);
+    assert_eq!(icons(cx), (antigravity, antigravity));
+    hear(&shell, CHAT, [known("claude-opus-5-5")], cx);
+    let claude = ModelIcon::Maker(Maker::Claude);
+    assert_eq!(icons(cx), (claude, claude));
+    let tile = tile(&shell, cx);
+    assert_eq!(tile.agent, Provider::Antigravity);
+    let label = tile.model.map(|model| model.label());
+    assert_eq!(label, Some("Opus 5.5 in Antigravity".into()));
 }

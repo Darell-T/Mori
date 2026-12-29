@@ -63,6 +63,7 @@ fn turn_ends() -> ThreadEventBody {
         outcome: TurnOutcome::Completed,
         changes: TurnChanges::default(),
         context: None,
+        thought_ms: 0,
     }
 }
 

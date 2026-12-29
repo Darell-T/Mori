@@ -850,20 +850,15 @@ pub(crate) fn chosen_model(
     name: Option<&RequiredText>,
     effort: Option<EngineEffort>,
 ) -> Model {
+    let harness = subscription_of(provider);
     let Some(name) = name else {
         return match provider {
             EngineProvider::Antigravity => antigravity_models::AGY_PICKS,
-            EngineProvider::Claude | EngineProvider::Codex => {
-                subscription_of(provider).default_model()
-            }
+            EngineProvider::Claude | EngineProvider::Codex => harness.default_model(),
         };
     };
-    model_called(provider, name.as_str()).unwrap_or_else(|| match provider {
-        EngineProvider::Antigravity => {
-            antigravity_models::unlisted(name.as_str(), effort.map(Effort::from))
-        }
-        EngineProvider::Claude | EngineProvider::Codex => subscription_of(provider).default_model(),
-    })
+    model_called(provider, name.as_str())
+        .unwrap_or_else(|| harness.unlisted(name.as_str(), effort.map(Effort::from)))
 }
 
 pub(crate) fn model_called(provider: EngineProvider, name: &str) -> Option<Model> {
@@ -934,6 +929,20 @@ mod tests {
         assert!(!Provider::OpenAi.models().contains(&model));
         let order = order(&Thread::new(0, "Check".into(), model)).expect("it still runs");
         assert_eq!(order.settings.model, Some(name));
+    }
+
+    #[test]
+    fn a_chat_on_a_model_the_user_added_keeps_it_and_its_effort() {
+        let name = RequiredText::new("deepseek-r1").expect("a name");
+        let model = chosen_model(EngineProvider::Codex, Some(&name), Some(EngineEffort::High));
+        assert_eq!(model.label(), "DeepSeek R1 in Codex");
+        assert_eq!(model.subscription, Provider::OpenAi);
+        let mut thread = Thread::new(0, "Check".into(), model);
+        thread.defaults.set_effort(Effort::High);
+        let order = order(&thread).expect("Codex runs in the engine");
+        assert_eq!(order.provider, EngineProvider::Codex);
+        assert_eq!(order.settings.model, Some(name));
+        assert_eq!(order.settings.effort, Some(EngineEffort::High));
     }
 
     #[test]

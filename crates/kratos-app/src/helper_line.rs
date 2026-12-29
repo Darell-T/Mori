@@ -32,7 +32,7 @@ pub(crate) fn talk_line(
     let words = first_line(&talk.text);
     let is_named_after_its_task =
         talk.kind == TalkKind::Asked && words.starts_with(talk.name.as_ref());
-    let line = status_row(talk.agent.logo(ICON_SIDE))
+    let line = status_row(talk.icon().logo(ICON_SIDE))
         .id((SharedString::from(format!("talk-{entry}")), step))
         .debug_selector(|| format!("talk-{entry}-{step}"))
         .tab_index(0)

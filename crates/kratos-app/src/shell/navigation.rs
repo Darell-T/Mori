@@ -266,7 +266,7 @@ impl Shell {
         match place {
             Place::Home => (
                 "New thread".into(),
-                TabIcon::Provider(self.defaults.model.subscription, ThreadActivity::Idle),
+                TabIcon::Model(self.defaults.model, ThreadActivity::Idle),
             ),
             Place::Settings => ("Settings".into(), TabIcon::Icon(Icon::SETTINGS)),
             Place::PullRequests => ("Pull requests".into(), TabIcon::Icon(Icon::PULL_REQUEST)),
@@ -281,7 +281,7 @@ impl Shell {
                 || {
                     (
                         "New thread".into(),
-                        TabIcon::Provider(self.defaults.model.subscription, ThreadActivity::Idle),
+                        TabIcon::Model(self.defaults.model, ThreadActivity::Idle),
                     )
                 },
                 |thread| (thread.title.clone(), thread_tab_icon(thread)),
@@ -375,7 +375,7 @@ impl Shell {
         }
     }
 
-    fn sidebar_rows(&self) -> Vec<ThreadRow> {
+    pub(super) fn sidebar_rows(&self) -> Vec<ThreadRow> {
         let active_id = self.current().map(|thread| thread.id);
         self.threads
             .listed()
@@ -392,7 +392,7 @@ impl Shell {
                     RowSelection::Normal
                 },
                 folder: thread.workspace.folder().to_path_buf(),
-                agent: thread.in_charge().model.maker,
+                icon: thread.in_charge().model.icon(),
             })
             .collect()
     }
@@ -411,7 +411,6 @@ impl Shell {
                 mode,
                 project_folder: self.project_folder(cx),
                 scroll: self.sidebar.scroll(),
-                blocks: self.sidebar.blocks(),
                 engine: self.engine.state().link_status(),
                 folded: self.sidebar.folded(),
                 expanded: self.sidebar.expanded(),
@@ -451,7 +450,7 @@ fn thread_tab_icon(thread: &Thread) -> TabIcon {
     } else {
         ThreadActivity::Idle
     };
-    TabIcon::Provider(thread.in_charge().model.subscription, activity)
+    TabIcon::Model(thread.in_charge().model, activity)
 }
 
 #[cfg(test)]

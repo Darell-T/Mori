@@ -507,6 +507,7 @@ impl ThreadWrite<'_> {
             outcome,
             changes,
             context,
+            thought_ms: 0,
         })?;
         Ok(())
     }

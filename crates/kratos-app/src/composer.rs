@@ -1,4 +1,4 @@
-use std::{fs, rc::Rc};
+use std::{fs, mem, rc::Rc};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -13,7 +13,6 @@ use crate::{
     assets::Icon,
     attached,
     context_panel::ContextMeter,
-    dictation,
     environment::Environment,
     frost::{drop_shadow, floating_shadow, frosted, hanging_glass, thick_glass},
     motion,
@@ -28,8 +27,10 @@ use crate::{
 };
 
 pub(crate) const ROWS: (usize, usize) = (2, 8);
+pub(crate) const REPLY_ROWS: (usize, usize) = (1, 6);
 const REPLY_HEIGHT: f32 = 46.;
 const REPLY_BUTTON: f32 = 32.;
+const REPLY_TRAY: f32 = 34.;
 const SHELF_HEIGHT: f32 = 36.;
 const SHELF_INSET: f32 = 16.;
 const SHELF_RADIUS: f32 = 14.;
@@ -100,6 +101,7 @@ pub(crate) enum ReviewSlot {
 
 pub(crate) struct ComposerControls {
     pub(crate) focused: bool,
+    pub(crate) microphone: Microphone,
     pub(crate) button: SendButton,
     pub(crate) send: WindowAction,
     pub(crate) stop: WindowAction,
@@ -139,7 +141,7 @@ pub(crate) fn composer(
     backdrop_dim: f32,
 ) -> impl IntoElement {
     let menu = controls.mentions.menu.take();
-    let row = shelf("tray")
+    let row = shelf()
         .child(div().flex_1().min_w_0().child(environment))
         .child(
             div()
@@ -175,9 +177,9 @@ fn message_box(message: &Entity<TextareaState>, controls: ComposerControls) -> D
         .child(outline(focused, agent))
 }
 
-fn shelf(name: &'static str) -> Div {
+fn shelf() -> Div {
     div()
-        .debug_selector(move || name.to_owned())
+        .debug_selector(|| "tray".to_owned())
         .mx(px(SHELF_INSET))
         .h(px(SHELF_HEIGHT))
         .px(px(6.))
@@ -241,6 +243,10 @@ fn outline(focused: bool, agent: Rgba) -> impl IntoElement {
         )
 }
 
+fn raised_card_shadow() -> BoxShadow {
+    drop_shadow(6., 18., 0.32)
+}
+
 fn backdrop_dim_shadow(color: Rgba) -> BoxShadow {
     BoxShadow {
         color: color.into(),
@@ -269,6 +275,7 @@ fn composer_body(message: &Entity<TextareaState>, controls: ComposerControls) ->
                     .children(controls.attachments),
             )
         })
+        .children(controls.microphone.indicator())
         .child(
             div()
                 .debug_selector(|| "message-text".to_owned())
@@ -297,7 +304,7 @@ fn composer_body(message: &Entity<TextareaState>, controls: ComposerControls) ->
                 .child(div().flex_1())
                 .children(actions(
                     ACTION_SIZE,
-                    message,
+                    controls.microphone,
                     (controls.button, controls.send, controls.stop),
                 )),
         )
@@ -305,12 +312,12 @@ fn composer_body(message: &Entity<TextareaState>, controls: ComposerControls) ->
 
 fn actions(
     size: f32,
-    message: &Entity<TextareaState>,
+    microphone: Microphone,
     (button, send, stop): (SendButton, WindowAction, WindowAction),
 ) -> Vec<AnyElement> {
-    let microphone = dictation::AVAILABLE.then(|| dictation_button(size, message.clone()));
     let main = send_button(SendLook::message(size), button, send, stop).into_any_element();
     microphone
+        .button(size)
         .map(IntoElement::into_any_element)
         .into_iter()
         .chain([main])
@@ -336,15 +343,64 @@ fn attach_button(
     }
 }
 
-fn dictation_button(size: f32, message: Entity<TextareaState>) -> Stateful<Div> {
-    icon_button("dictate", size, size / 2.)
-        .debug_selector(|| "dictate".to_owned())
-        .child(Icon::MIC.render(16., theme::text()))
-        .tooltip(hint("Dictate"))
-        .on_click(move |_, window, cx| {
-            message.update(cx, |state, cx| crate::text_box::type_in(state, window, cx));
-            dictation::start();
-        })
+pub(crate) enum Microphone {
+    Hidden,
+    Ready(WindowAction),
+    Listening(WindowAction, SharedString),
+    Trouble(WindowAction, &'static str),
+}
+
+impl Microphone {
+    fn indicator(&self) -> Option<Div> {
+        let line = div()
+            .px(px(12.))
+            .text_size(px(scaled(13.)))
+            .line_height(px(scaled(20.)));
+        match self {
+            Self::Hidden | Self::Ready(_) => None,
+            Self::Trouble(_, message) => Some(
+                line.debug_selector(|| "dictation-error".to_owned())
+                    .text_color(theme::coral())
+                    .child(*message),
+            ),
+            Self::Listening(_, preview) => Some(
+                line.debug_selector(|| "dictation-listening".to_owned())
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_color(theme::text_soft())
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(px(6.))
+                            .rounded_full()
+                            .bg(theme::coral()),
+                    )
+                    .child(div().min_w_0().truncate().child(preview.clone())),
+            ),
+        }
+    }
+
+    fn button(self, size: f32) -> Option<Stateful<Div>> {
+        let listening = matches!(self, Self::Listening(..));
+        let (toggle, label, color) = match self {
+            Self::Hidden => return None,
+            Self::Ready(toggle) | Self::Trouble(toggle, _) => (toggle, "Dictate", theme::text()),
+            Self::Listening(toggle, _) => (toggle, "Stop dictation", theme::coral()),
+        };
+        Some(
+            icon_button("dictate", size, size / 2.)
+                .debug_selector(|| "dictate".to_owned())
+                .role(Role::Button)
+                .aria_label(label)
+                .when(listening, |button| {
+                    button.bg(theme::with_alpha(color, 0.16))
+                })
+                .child(Icon::MIC.render(16., color))
+                .tooltip(hint(label))
+                .on_click(move |_, window, cx| toggle(window, cx)),
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -485,26 +541,60 @@ pub(crate) fn reply_composer(
     backdrop_dim: f32,
 ) -> impl IntoElement {
     let mut controls = controls;
-    let menu = controls.mentions.menu.take();
     let row = controls_row(&controls, works_on);
-    let (above, behind) = above_the_box(above);
-    let dim = theme::with_alpha(theme::current().panel, backdrop_dim);
-    let shown = div()
-        .debug_selector(|| "reply-field".to_owned())
+    let attachments = attached_above(mem::take(&mut controls.attachments));
+    let (above, behind) = above_the_box(above, &controls.microphone);
+    let field = reply_field(reply, controls)
+        .bg(theme::floating())
+        .shadow(vec![raised_card_shadow()]);
+    let card = div()
+        .debug_selector(|| "reply-box".to_owned())
         .relative()
-        .rounded(px(CORNER_RADIUS))
-        .when(backdrop_dim > 0., |shown| {
-            shown.shadow(vec![backdrop_dim_shadow(dim)])
+        .w_full()
+        .flex()
+        .flex_col()
+        .rounded(px(REPLY_HEIGHT / 2.))
+        .bg(theme::composer_surface())
+        .shadow(vec![floating_shadow()])
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .rounded(px(REPLY_HEIGHT / 2.))
+                .border_1()
+                .border_color(theme::ink(0.06)),
+        )
+        .child(field)
+        .child(row);
+    let dim = theme::with_alpha(theme::current().panel, backdrop_dim);
+    div()
+        .relative()
+        .when(backdrop_dim > 0., |composer| {
+            composer.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(REPLY_HEIGHT / 2.))
+                    .shadow(vec![backdrop_dim_shadow(dim)]),
+            )
         })
-        .children(menu.map(|menu| div().absolute().top_0().left_0().child(menu)))
-        .child(thick_glass(CORNER_RADIUS, message_box(reply, controls)));
-    above.children(behind).child(
-        div()
+        .child(
+            above
+                .children(attachments)
+                .children(behind)
+                .child(frosted(REPLY_HEIGHT / 2., card)),
+        )
+}
+
+fn attached_above(attachments: Vec<AnyElement>) -> Option<Div> {
+    (!attachments.is_empty()).then(|| {
+        above_box_inset()
+            .debug_selector(|| "reply-attachments".to_owned())
             .flex()
-            .flex_col()
-            .child(shown)
-            .child(hanging_glass(SHELF_RADIUS, row)),
-    )
+            .flex_wrap()
+            .gap(px(9.))
+            .children(attachments)
+    })
 }
 
 pub(crate) fn side_reply_composer(
@@ -512,7 +602,7 @@ pub(crate) fn side_reply_composer(
     controls: ComposerControls,
     above: AboveReply,
 ) -> impl IntoElement {
-    let (above, behind) = above_the_box(above);
+    let (above, behind) = above_the_box(above, &controls.microphone);
     above.children(behind).child(frosted(
         REPLY_HEIGHT / 2.,
         reply_field(reply, controls)
@@ -527,8 +617,19 @@ fn controls_row(controls: &ComposerControls, works_on: WorksOn) -> Div {
         ReviewSlot::Hidden => None,
         ReviewSlot::Shown(menu) => Some(menu.clone()),
     };
-    shelf("reply-tray")
+    div()
+        .debug_selector(|| "reply-tray".to_owned())
+        .flex_none()
+        .h(px(REPLY_TRAY))
+        .flex()
+        .items_center()
+        .gap(px(CONTROL_GAP))
+        .pl(px(10.))
+        .pr(px(14.))
+        .text_size(px(12.))
+        .text_color(theme::text_soft())
         .child(works_on.render())
+        .child(div().min_w_0().child(controls.picker.clone()))
         .children(review)
         .child(div().flex_none().child(controls.access.clone()))
         .child(
@@ -541,12 +642,15 @@ fn controls_row(controls: &ComposerControls, works_on: WorksOn) -> Div {
         )
 }
 
-fn above_the_box(above: AboveReply) -> (Div, Option<AnyElement>) {
-    let inset = || div().w_full().px(px(14.));
+fn above_box_inset() -> Div {
+    div().w_full().px(px(14.))
+}
+
+fn above_the_box(above: AboveReply, microphone: &Microphone) -> (Div, Option<AnyElement>) {
     let prompt = match above.prompt {
         PromptSlot::Empty => None,
         PromptSlot::WorkingLine(line) => Some(div().w_full().px(px(16.)).child(line)),
-        PromptSlot::Request(request) => Some(inset().child(request)),
+        PromptSlot::Request(request) => Some(above_box_inset().child(request)),
     };
     let (above_box, behind_box) = match above.helpers {
         HelperSlot::Empty => (None, None),
@@ -558,9 +662,10 @@ fn above_the_box(above: AboveReply) -> (Div, Option<AnyElement>) {
         .flex_col()
         .gap(px(6.))
         .children(prompt)
-        .children(above.tests.map(|tests| inset().child(tests)))
+        .children(above.tests.map(|tests| above_box_inset().child(tests)))
         .children(above_box)
-        .children(above.banner.map(|banner| inset().child(banner)));
+        .children(above.banner.map(|banner| above_box_inset().child(banner)))
+        .children(microphone.indicator());
     (shown, behind_box)
 }
 
@@ -608,7 +713,11 @@ fn reply_field(reply: &Entity<TextareaState>, controls: ComposerControls) -> Div
                 .debug_selector(|| "message-text".to_owned())
                 .child(TextBox::new(reply).tags(mentions.tags)),
         )
-        .children(actions(REPLY_BUTTON, reply, (button, send, stop)))
+        .children(actions(
+            REPLY_BUTTON,
+            controls.microphone,
+            (button, send, stop),
+        ))
 }
 
 fn with_file_drop_and_paste(surface: Div, drop: OnDropFiles, paste: OnPasteFiles) -> Div {

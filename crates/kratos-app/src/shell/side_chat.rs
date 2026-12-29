@@ -43,6 +43,7 @@ pub(super) fn composer_input(
         |shell, input, event: &InputEvent, window, cx| match event {
             InputEvent::PressEnter { shift: false, .. } => shell.send_side_chat(window, cx),
             InputEvent::Change => {
+                shell.dictation.edited(input);
                 shell.look_for_mention(input, cx);
                 shell.keep_side_chat_draft(cx);
                 if let Some(id) = shell.chat_in_panel().map(|chat| chat.id) {
@@ -69,10 +70,13 @@ impl Shell {
     }
 
     fn side_chat_on_screen(&self) -> Option<&Thread> {
-        let is_on_screen = self.panes.dock.is_panel_open()
+        self.side_chat().filter(|_| self.shows_side_chat())
+    }
+
+    pub(super) fn shows_side_chat(&self) -> bool {
+        self.panes.dock.is_panel_open()
             && self.panes.panel.shows(PanelTab::SideChat)
-            && !self.is_showing_helpers();
-        self.side_chat().filter(|_| is_on_screen)
+            && !self.is_showing_helpers()
     }
 
     pub(super) fn chat_in_panel(&self) -> Option<&Thread> {
@@ -124,6 +128,9 @@ impl Shell {
     }
 
     fn fill_side_box(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dictation.input() == Some(&self.side_reply) {
+            self.dictation = super::Dictation::Idle;
+        }
         let draft = self.side_box_draft().cloned().unwrap_or_default();
         self.side_reply
             .update(cx, |reply, cx| reply.set_value(draft, window, cx));
@@ -209,6 +216,7 @@ impl Shell {
     }
 
     fn send_side_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dictation = super::Dictation::Idle;
         let chat = self.chat_in_panel().map(|chat| chat.id);
         let denied = chat.is_some_and(|id| self.deny_with_message(id, window, cx));
         if !denied && let Some(message) = self.take_side_chat_text(window, cx) {
@@ -259,6 +267,7 @@ impl Shell {
     }
 
     fn start_over(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dictation = super::Dictation::Idle;
         if let Some(id) = self.side_chat().map(|side_chat| side_chat.id) {
             self.archive(id, cx);
             self.keep_side_chat_draft(cx);
@@ -316,6 +325,7 @@ impl Shell {
         let id = chat.map(|chat| chat.id);
         ComposerControls {
             focused: self.side_reply.focus_handle(cx).is_focused(window),
+            microphone: self.microphone(&self.side_reply, cx),
             button: send_button(has_text, chat),
             send: Self::action(cx, Self::send_side_chat),
             stop: Self::action(cx, move |shell, _, cx| {

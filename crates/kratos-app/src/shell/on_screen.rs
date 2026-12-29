@@ -16,6 +16,7 @@ impl Shell {
         if left == place {
             return;
         }
+        self.dictation = super::Dictation::Idle;
         if let Place::Thread(id) = left
             && let Some(thread) = self.thread_mut(id)
         {

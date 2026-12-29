@@ -8,13 +8,17 @@ use std::{
 use gpui::{AnyElement, SharedString};
 
 use super::{
-    Block, Events, Inline, Mark, Page, Scope, Target, block_element, links::with_file_links,
-    next_block, typed,
+    Block, Events, Fades, Inline, Mark, Page, Place, Scope, Target, block_element,
+    links::with_file_links,
+    next_block,
+    pictures::{PICTURE_HEIGHT, Picture, SVG_HEIGHT},
+    typed,
 };
 use crate::{
     code::{self, CodeLine},
     file_link::ProjectFileLinks,
     language::Language,
+    reveal::Fading,
     selection::TextId,
 };
 
@@ -28,6 +32,9 @@ const HEADING_ROOM: f32 = 6.;
 const CODE_ROOM: f32 = 54.;
 const TABLE_ROW_ROOM: f32 = 14.;
 const RULE_ROOM: f32 = 9.;
+const CODE_TITLE_ROOM: f32 = 34.;
+const SMALL_CARD_ROOM: f32 = 54.;
+const PICTURE_WORDS_ROOM: f32 = 24.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Written {
@@ -139,6 +146,21 @@ impl Room {
             .fold(gaps, Self::and)
     }
 
+    fn just(around: f32) -> Self {
+        Self {
+            around,
+            ..Self::default()
+        }
+    }
+
+    fn of_picture(alt: &str, src: &Picture) -> Self {
+        Self::just(match src {
+            Picture::Web(_) | Picture::TooLarge => SMALL_CARD_ROOM,
+            Picture::DataUri(_) | Picture::File(_) if alt.is_empty() => PICTURE_HEIGHT,
+            Picture::DataUri(_) | Picture::File(_) => PICTURE_HEIGHT + PICTURE_WORDS_ROOM,
+        })
+    }
+
     fn of(block: &Block) -> Self {
         match block {
             Block::Paragraph(inline) => Self::of_words(inline, 0.),
@@ -149,16 +171,15 @@ impl Room {
                 around: CODE_ROOM,
             },
             Block::List { items, .. } => Self::of_items(items),
-            Block::Quote(inner) => Self::of_blocks(inner, BLOCK_GAP),
+            Block::Quote(inner) | Block::Pieces(inner) => Self::of_blocks(inner, BLOCK_GAP),
+            Block::Svg { .. } => Self::just(CODE_TITLE_ROOM + SVG_HEIGHT),
+            Block::Image { alt, src } => Self::of_picture(alt, src),
             Block::Table(rows) => Self {
                 lines: rows.len(),
                 code_lines: 0,
                 around: rows.len() as f32 * TABLE_ROW_ROOM,
             },
-            Block::Rule => Self {
-                around: RULE_ROOM,
-                ..Self::default()
-            },
+            Block::Rule => Self::just(RULE_ROOM),
         }
     }
 }
@@ -168,13 +189,14 @@ struct Top {
     first: usize,
     start: usize,
     room: Room,
+    places: Vec<Place>,
 }
 
 fn blocks_in(block: &Block) -> usize {
     let inside = |blocks: &[Block]| blocks.iter().map(blocks_in).sum::<usize>();
     1 + match block {
         Block::List { items, .. } => items.iter().map(|item| inside(item)).sum(),
-        Block::Quote(inner) => inside(inner),
+        Block::Quote(inner) | Block::Pieces(inner) => inside(inner),
         _ => 0,
     }
 }
@@ -212,6 +234,7 @@ impl Reading {
                     block,
                     first,
                     start: from + start,
+                    places: events.take_places(from),
                 });
                 first += count;
             }
@@ -228,6 +251,7 @@ impl Reading {
                     block,
                     first: index + 1,
                     start: 0,
+                    places: Vec::new(),
                 })
                 .collect(),
             definitions: Definitions::None,
@@ -257,7 +281,7 @@ impl Words {
 }
 
 struct KeptCode {
-    language: Option<&'static Language>,
+    language: &'static Language,
     lines: Rc<[CodeLine]>,
 }
 
@@ -362,12 +386,25 @@ impl Doc {
         self.tops.iter().map(|top| &top.block)
     }
 
-    pub(crate) fn draw(&self, index: usize, at: (usize, usize), scope: &Scope) -> AnyElement {
+    pub(crate) fn draw(
+        &self,
+        index: usize,
+        at: (usize, usize),
+        scope: &Scope,
+        fading: Option<&Fading>,
+    ) -> AnyElement {
         let top = &self.tops[index];
+        let end = self
+            .tops
+            .get(index + 1)
+            .map_or(usize::MAX, |next| next.start);
         let page = Page {
             doc: self,
             at,
             scope,
+            fades: fading
+                .filter(|fading| fading.from() < end)
+                .map(|fading| Fades::new(fading, &top.places)),
         };
         block_element(&top.block, &mut (top.first - 1), &page)
     }
@@ -385,12 +422,16 @@ impl Doc {
             .clone()
     }
 
-    pub(super) fn code(&self, block: usize, language: &str, text: &str) -> Rc<[CodeLine]> {
+    pub(super) fn code(
+        &self,
+        block: usize,
+        language: &'static Language,
+        text: &str,
+    ) -> Rc<[CodeLine]> {
         let mut drawn = self.drawn.borrow_mut();
         if let Some(code) = drawn.code.get(&block) {
             return code.lines.clone();
         }
-        let language = Language::named(language);
         let before = drawn
             .growing
             .remove(&block)
@@ -417,6 +458,10 @@ mod tests {
         # Head\n\n> quoted\n> more\n\n> again\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n\n    indented\n\n\
         1. one\n\n2. two\n\nplain\n---\n\n<div>\nhtml\n</div>\n\n***\n\nend\n#tag [x](y)\n\n<!-- a\n\nb -->\n\nlast";
 
+    const REPLY_WITH_PICTURES: &str = "Two:\n\nsee ![a b](a.png) and ![](b.png)\nmore\n\n\
+        - ![c](c.png) c\n\n![d](https://example.com/d.png)\n\n\
+        ```svg\n<svg>\n<g/>\n</svg>\n```\n\nlast";
+
     fn shape(doc: &Doc) -> Vec<(usize, usize, &Block)> {
         doc.tops
             .iter()
@@ -437,6 +482,11 @@ mod tests {
     #[test]
     fn a_reply_that_grows_letter_by_letter_reads_like_the_whole_text() {
         grows_like_a_whole_read(LONG_REPLY);
+    }
+
+    #[test]
+    fn a_reply_with_pictures_that_grows_letter_by_letter_reads_like_the_whole_text() {
+        grows_like_a_whole_read(REPLY_WITH_PICTURES);
     }
 
     #[test]
@@ -467,8 +517,8 @@ mod tests {
         let highlight = |text: &str| {
             let doc = kept.reply(AT, text);
             for top in &doc.tops {
-                if let Block::Code { language, text } = &top.block {
-                    doc.code(top.first, language, text);
+                if let Block::Code { fence, text } = &top.block {
+                    doc.code(top.first, fence.language, text);
                 }
             }
         };
@@ -516,5 +566,119 @@ mod tests {
         };
         assert_eq!(parses((1, 0), "seen"), 0);
         assert_eq!(parses((0, 0), "old"), 1);
+    }
+
+    fn eased_in(source: &str, from: usize) -> Vec<(String, usize)> {
+        let ends = source.match_indices(' ').map(|(at, _)| at);
+        let ends = ends.chain([source.len()]).filter(|end| *end > from);
+        let words: Vec<(usize, f32)> = ends
+            .enumerate()
+            .map(|(number, end)| (end, 0.5_f32.powi(number as i32 + 1)))
+            .collect();
+        let fading = Fading::sample(from, &words);
+        let doc = Doc::new(source, Written::ByAgent);
+        let mut found = Vec::new();
+        for top in &doc.tops {
+            let fades = Fades::new(&fading, &top.places);
+            for text in texts_of(&top.block) {
+                for (range, shown) in fades.of_next_text(text, &[]) {
+                    let number = words.iter().position(|(_, own)| *own == shown);
+                    found.push((text[range].to_owned(), number.expect("a word")));
+                }
+            }
+        }
+        found
+    }
+
+    fn texts_of(block: &Block) -> Vec<&str> {
+        match block {
+            Block::Paragraph(inline) | Block::Heading(_, inline) => vec![&inline.text],
+            Block::Code { text, .. } | Block::Svg { text, .. } => vec![text],
+            Block::Image { .. } => vec![" "],
+            Block::List { items, .. } => items.iter().flatten().flat_map(texts_of).collect(),
+            Block::Quote(inner) | Block::Pieces(inner) => inner.iter().flat_map(texts_of).collect(),
+            Block::Table(rows) => rows.iter().flatten().map(|cell| &*cell.text).collect(),
+            Block::Rule => Vec::new(),
+        }
+    }
+
+    fn said(words: &[(&str, usize)]) -> Vec<(String, usize)> {
+        words
+            .iter()
+            .map(|(word, number)| ((*word).to_owned(), *number))
+            .collect()
+    }
+
+    #[test]
+    fn new_words_are_found_behind_their_marks() {
+        let source = "One **two three** `cargo test` [the site](https://example.com/c) end";
+        assert_eq!(
+            eased_in(source, 3),
+            said(&[
+                (" two", 0),
+                (" three", 1),
+                (" cargo", 2),
+                (" test", 3),
+                (" the", 4),
+                (" site", 5),
+                (" end", 6),
+            ])
+        );
+        assert_eq!(eased_in(source, source.len()), []);
+    }
+
+    #[test]
+    fn new_words_are_found_in_lists_tables_and_code() {
+        assert_eq!(
+            eased_in("- one\n- two\n  - three", 5),
+            said(&[("two", 1), ("three", 4)]),
+        );
+        let table = "| a | b |\n| --- | --- |\n| c | d |";
+        let cells = eased_in(table, table.len() - 7);
+        assert_eq!(cells, said(&[("c", 0), ("d", 2)]));
+        let code = "```rust\nlet a = 1;\nlet b = 2;\n```";
+        assert_eq!(
+            eased_in(code, 18),
+            said(&[("\nlet", 0), (" b", 1), (" =", 2), (" 2;", 3)])
+        );
+    }
+
+    #[test]
+    fn a_picture_eases_in_with_the_end_of_its_address_and_moves_no_other_words() {
+        assert_eq!(
+            eased_in("Now see ![the chart](a.png) and more", 3),
+            said(&[(" see", 0), (" ", 2), ("and", 3), (" more", 4)])
+        );
+        assert_eq!(
+            eased_in("![a](a.png)\n\nand ![b](b.png)", 11),
+            said(&[("and", 0), (" ", 1)])
+        );
+    }
+
+    #[test]
+    fn a_picture_and_a_drawing_are_guessed_as_tall_as_they_are_drawn() {
+        let around = |text: &str| Doc::new(text, Written::ByAgent).tops[0].room.around;
+        assert_eq!(around("![](a.png)"), PICTURE_HEIGHT);
+        assert!(around("![a](a.png)") > PICTURE_HEIGHT);
+        assert!(around("![a](https://example.com/a.png)") < 100.);
+        assert!(around("```svg\n<svg></svg>\n```") > SVG_HEIGHT);
+        assert!(around("see ![](a.png) and ![](b.png)") > PICTURE_HEIGHT * 2.);
+    }
+
+    #[test]
+    fn every_new_letter_eases_in_once_however_the_reply_is_cut() {
+        for reply in [LONG_REPLY, REPLY_WITH_PICTURES] {
+            for (from, _) in reply.char_indices().step_by(7) {
+                for end in [reply.len(), reply.len() - 40] {
+                    if from < end && reply.is_char_boundary(end) {
+                        let numbers: Vec<usize> = eased_in(&reply[..end], from)
+                            .into_iter()
+                            .map(|(_, number)| number)
+                            .collect();
+                        assert!(numbers.is_sorted(), "from {from}: {numbers:?}");
+                    }
+                }
+            }
+        }
     }
 }

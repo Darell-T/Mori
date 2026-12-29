@@ -7,99 +7,99 @@ pub(crate) struct FileIcon {
 }
 
 impl FileIcon {
-    const RUST: Self = Self {
+    pub(crate) const RUST: Self = Self {
         path: "icons/files/rust.svg",
         bytes: include_bytes!("../assets/icons/files/rust.svg"),
     };
-    const TYPESCRIPT: Self = Self {
+    pub(crate) const TYPESCRIPT: Self = Self {
         path: "icons/files/typescript.svg",
         bytes: include_bytes!("../assets/icons/files/typescript.svg"),
     };
-    const REACT_TS: Self = Self {
+    pub(crate) const REACT_TS: Self = Self {
         path: "icons/files/react_ts.svg",
         bytes: include_bytes!("../assets/icons/files/react_ts.svg"),
     };
-    const JAVASCRIPT: Self = Self {
+    pub(crate) const JAVASCRIPT: Self = Self {
         path: "icons/files/javascript.svg",
         bytes: include_bytes!("../assets/icons/files/javascript.svg"),
     };
-    const REACT: Self = Self {
+    pub(crate) const REACT: Self = Self {
         path: "icons/files/react.svg",
         bytes: include_bytes!("../assets/icons/files/react.svg"),
     };
-    const JSON: Self = Self {
+    pub(crate) const JSON: Self = Self {
         path: "icons/files/json.svg",
         bytes: include_bytes!("../assets/icons/files/json.svg"),
     };
-    const TOML: Self = Self {
+    pub(crate) const TOML: Self = Self {
         path: "icons/files/toml.svg",
         bytes: include_bytes!("../assets/icons/files/toml.svg"),
     };
-    const MARKDOWN: Self = Self {
+    pub(crate) const MARKDOWN: Self = Self {
         path: "icons/files/markdown.svg",
         bytes: include_bytes!("../assets/icons/files/markdown.svg"),
     };
-    const PYTHON: Self = Self {
+    pub(crate) const PYTHON: Self = Self {
         path: "icons/files/python.svg",
         bytes: include_bytes!("../assets/icons/files/python.svg"),
     };
-    const HTML: Self = Self {
+    pub(crate) const HTML: Self = Self {
         path: "icons/files/html.svg",
         bytes: include_bytes!("../assets/icons/files/html.svg"),
     };
-    const CSS: Self = Self {
+    pub(crate) const CSS: Self = Self {
         path: "icons/files/css.svg",
         bytes: include_bytes!("../assets/icons/files/css.svg"),
     };
-    const YAML: Self = Self {
+    pub(crate) const YAML: Self = Self {
         path: "icons/files/yaml.svg",
         bytes: include_bytes!("../assets/icons/files/yaml.svg"),
     };
-    const GO: Self = Self {
+    pub(crate) const GO: Self = Self {
         path: "icons/files/go.svg",
         bytes: include_bytes!("../assets/icons/files/go.svg"),
     };
-    const C: Self = Self {
+    pub(crate) const C: Self = Self {
         path: "icons/files/c.svg",
         bytes: include_bytes!("../assets/icons/files/c.svg"),
     };
-    const CPP: Self = Self {
+    pub(crate) const CPP: Self = Self {
         path: "icons/files/cpp.svg",
         bytes: include_bytes!("../assets/icons/files/cpp.svg"),
     };
-    const JAVA: Self = Self {
+    pub(crate) const JAVA: Self = Self {
         path: "icons/files/java.svg",
         bytes: include_bytes!("../assets/icons/files/java.svg"),
     };
-    const KOTLIN: Self = Self {
+    pub(crate) const KOTLIN: Self = Self {
         path: "icons/files/kotlin.svg",
         bytes: include_bytes!("../assets/icons/files/kotlin.svg"),
     };
-    const SWIFT: Self = Self {
+    pub(crate) const SWIFT: Self = Self {
         path: "icons/files/swift.svg",
         bytes: include_bytes!("../assets/icons/files/swift.svg"),
     };
-    const LUA: Self = Self {
+    pub(crate) const LUA: Self = Self {
         path: "icons/files/lua.svg",
         bytes: include_bytes!("../assets/icons/files/lua.svg"),
     };
-    const RUBY: Self = Self {
+    pub(crate) const RUBY: Self = Self {
         path: "icons/files/ruby.svg",
         bytes: include_bytes!("../assets/icons/files/ruby.svg"),
     };
-    const PHP: Self = Self {
+    pub(crate) const PHP: Self = Self {
         path: "icons/files/php.svg",
         bytes: include_bytes!("../assets/icons/files/php.svg"),
     };
-    const VUE: Self = Self {
+    pub(crate) const VUE: Self = Self {
         path: "icons/files/vue.svg",
         bytes: include_bytes!("../assets/icons/files/vue.svg"),
     };
-    const SVELTE: Self = Self {
+    pub(crate) const SVELTE: Self = Self {
         path: "icons/files/svelte.svg",
         bytes: include_bytes!("../assets/icons/files/svelte.svg"),
     };
-    const SVG: Self = Self {
+    pub(crate) const SVG: Self = Self {
         path: "icons/files/svg.svg",
         bytes: include_bytes!("../assets/icons/files/svg.svg"),
     };
@@ -111,7 +111,7 @@ impl FileIcon {
         path: "icons/files/lock.svg",
         bytes: include_bytes!("../assets/icons/files/lock.svg"),
     };
-    const CONSOLE: Self = Self {
+    pub(crate) const CONSOLE: Self = Self {
         path: "icons/files/console.svg",
         bytes: include_bytes!("../assets/icons/files/console.svg"),
     };

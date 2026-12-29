@@ -133,14 +133,25 @@ pub(crate) fn shimmer(words: impl Into<SharedString>, color: Rgba) -> Div {
     swept(words, color, |window, cx| motion::beat(window, cx))
 }
 
+pub(crate) fn shimmer_from(words: impl Into<SharedString>, colors: (Rgba, Rgba)) -> Div {
+    swept_from(words, colors, |window, cx| motion::beat(window, cx))
+}
+
 pub(crate) fn swept(
     words: impl Into<SharedString>,
     color: Rgba,
     clock: fn(&mut Window, &mut App) -> f32,
 ) -> Div {
+    swept_from(words, (theme::text_muted(), color), clock)
+}
+
+fn swept_from(
+    words: impl Into<SharedString>,
+    colors: (Rgba, Rgba),
+    clock: fn(&mut Window, &mut App) -> f32,
+) -> Div {
     let words = words.into();
     let painted = words.clone();
-    let colors = (theme::text_muted(), color);
     div()
         .relative()
         .min_w_0()

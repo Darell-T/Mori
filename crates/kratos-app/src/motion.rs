@@ -415,6 +415,11 @@ impl Glide {
         self.resting.get() == Resting::AtEnd
     }
 
+    pub(crate) fn is_near_end(&self, distance: f32) -> bool {
+        let is_on_its_way = self.is_at_end() && (self.is_moving() || self.is_behind_end());
+        is_on_its_way || f32::from(self.handle.offset().y) - self.end() <= distance
+    }
+
     pub(crate) fn glide_to_end(&self) {
         self.set_target_y(f32::NEG_INFINITY);
     }

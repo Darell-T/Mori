@@ -32,7 +32,8 @@ impl Shell {
     fn load_picture(pictures: &Pictures, cx: &Context<Self>) -> Shown {
         let file = pictures.current();
         let path = PathBuf::from(file.as_ref());
-        let read = cx.background_spawn(async move { picture::whole(&path) });
+        let svgs = cx.svg_renderer();
+        let read = cx.background_spawn(async move { picture::whole(&path, &svgs) });
         Shown::Loading {
             _reading: cx.spawn(async move |shell, cx| {
                 let read = read.await;
@@ -59,8 +60,8 @@ impl Shell {
     }
 
     fn let_go(shown: Shown, window: &mut Window, cx: &mut Context<Self>) {
-        if let Shown::Picture(image) = shown {
-            cx.drop_image(image, Some(window));
+        if let Shown::Picture(seen) = shown {
+            cx.drop_image(seen.image, Some(window));
         }
     }
 
@@ -95,7 +96,8 @@ impl Shell {
         };
         let file = viewer.pictures.current();
         let path = PathBuf::from(file.as_ref());
-        let read = cx.background_spawn(async move { clipboard_picture(&path) });
+        let svgs = cx.svg_renderer();
+        let read = cx.background_spawn(async move { clipboard_picture(&path, &svgs) });
         cx.spawn(async move |shell, cx| {
             let copied = read.await;
             shell
@@ -156,7 +158,7 @@ mod tests {
     use super::*;
     use crate::{
         shell::long_thread::{open_threads, settle},
-        threads::Entry,
+        threads::{Entry, ProjectPlace, WorkspaceTarget},
     };
 
     fn save(folder: &Path, name: &str) -> SharedString {
@@ -259,5 +261,48 @@ mod tests {
         cx.simulate_keystrokes("secondary-k");
         settle(cx);
         assert_eq!(viewing(&shell, cx), None, "search takes its place");
+    }
+
+    #[gpui::test]
+    fn a_picture_in_a_reply_opens_bigger(cx: &mut TestAppContext) {
+        let folder = tempfile::tempdir().unwrap();
+        save(folder.path(), "chart.png");
+        let svg = r#"<svg width="60" height="40"><rect width="9" height="9"/></svg>"#;
+        std::fs::write(folder.path().join("plan.svg"), svg).unwrap();
+        let (shell, cx) = open_threads(cx, [2]);
+        for name in ["chart.png", "plan.svg"] {
+            shell.update(cx, |shell, cx| {
+                let mut turn = crate::agent::Turn::live();
+                turn.live.parts = vec![crate::live::Part::Reply {
+                    id: name.into(),
+                    text: format!("Here it is:\n\n![The chart]({name})"),
+                }];
+                turn.live.end = Some(crate::live::End::Done);
+                let thread = shell.current_mut().expect("a chat is open");
+                thread.workspace = WorkspaceTarget::Project {
+                    name: "Charts".into(),
+                    folder: folder.path().to_path_buf(),
+                    place: ProjectPlace::LocalCheckout,
+                };
+                thread.entries.truncate(2);
+                thread.entries.push(Entry::Agent(turn));
+                thread.transcript.scroll_to_bottom();
+                cx.notify();
+            });
+            for _ in 0..3 {
+                settle(cx);
+            }
+            click("reply-picture", cx);
+            assert_eq!(viewing(&shell, cx).as_deref(), Some(name));
+            assert!(cx.debug_bounds("bigger-picture").is_some(), "{name}");
+            click("copy-picture", cx);
+            let copied = cx.read_from_clipboard().expect("something was copied");
+            assert!(matches!(
+                copied.entries(),
+                [gpui::ClipboardEntry::Image(image)] if image.format == gpui::ImageFormat::Png
+            ));
+            cx.simulate_keystrokes("escape");
+            settle(cx);
+        }
     }
 }

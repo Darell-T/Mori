@@ -5,8 +5,8 @@ use std::{
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, px,
+    AnyElement, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, Rgba,
+    SharedString, StatefulInteractiveElement, Styled, div, px,
 };
 use kratos_protocol::{
     Approval, ApprovalRequest, AskReason, ExtraAccess, FileChange, NetworkAccess, PathAccess,
@@ -44,6 +44,7 @@ pub(crate) struct ThreadRules<'a> {
     pub(crate) folder: &'a Path,
     pub(crate) access: Access,
     pub(crate) agent: Provider,
+    pub(crate) color: Rgba,
 }
 
 impl ThreadRules<'static> {
@@ -52,6 +53,7 @@ impl ThreadRules<'static> {
             folder: Path::new(""),
             access: Access::default(),
             agent: Provider::default(),
+            color: theme::text(),
         }
     }
 }
@@ -72,8 +74,15 @@ pub(crate) fn summary(request: &ApprovalRequest, folder: &Path) -> SharedString 
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Preview {
+    Command,
+    Plain,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Wish {
+    pub(crate) preview: Preview,
     pub(crate) wants: SharedString,
     pub(crate) exactly: SharedString,
     pub(crate) why: Option<SharedString>,
@@ -99,6 +108,7 @@ pub(crate) fn wish(approval: &Approval, folder: &Path, place: &SharedString) -> 
                         .map_or_else(|| place.clone(), short_folder)
                 )
                 .into(),
+                preview: Preview::Command,
                 exactly: as_shown::command(command),
                 why: also
                     .into_iter()
@@ -109,6 +119,7 @@ pub(crate) fn wish(approval: &Approval, folder: &Path, place: &SharedString) -> 
         }
         ApprovalRequest::FileChanges { changes, .. } => Wish {
             wants: format!("Wants to edit in {place}").into(),
+            preview: Preview::Plain,
             exactly: changes
                 .iter()
                 .map(|change| as_shown::path(&change.path, folder).to_string())
@@ -121,6 +132,7 @@ pub(crate) fn wish(approval: &Approval, folder: &Path, place: &SharedString) -> 
             let lines = access_lines(access);
             Wish {
                 wants: format!("Wants permission in {place}").into(),
+                preview: Preview::Plain,
                 exactly: if lines.is_empty() {
                     reason
                         .clone()
@@ -386,9 +398,10 @@ fn body(
         .max_h(px(TALLEST_BODY))
         .overflow_y_scroll();
     let shown = match request {
-        ApprovalRequest::Command { command, .. } => {
-            shown.child(mono(format!("$ {}", as_shown::command(command))))
-        }
+        ApprovalRequest::Command { command, .. } => shown.child(
+            mono(style.command(format!("$ {}", as_shown::command(command)).into()))
+                .text_color(style.plain),
+        ),
         ApprovalRequest::FileChanges { changes, .. } => shown.children(
             changes
                 .iter()
@@ -407,7 +420,7 @@ fn body(
     motion::scrolls_inside(shown)
 }
 
-fn mono(text: String) -> Div {
+fn mono(text: impl IntoElement) -> Div {
     div()
         .px(px(14.))
         .pt(px(11.))
@@ -567,6 +580,26 @@ mod tests {
         };
         assert_eq!(summary(&permission, nowhere), "Read and change /data");
         assert_eq!(agents_reason(&permission), Some("To read the data"));
+    }
+
+    #[test]
+    fn only_command_previews_use_shell_syntax() {
+        let mut approval = sample_command("bash -lc 'cargo test'");
+        let folder = Path::new("");
+        let place = SharedString::default();
+        let command = wish(&approval, folder, &place);
+        assert_eq!(command.preview, Preview::Command);
+        assert_eq!(command.exactly, "cargo test");
+        approval.request = ApprovalRequest::FileChanges {
+            changes: vec![change("cargo")],
+            reason: None,
+        };
+        assert_eq!(wish(&approval, folder, &place).preview, Preview::Plain);
+        approval.request = ApprovalRequest::Permissions {
+            reason: Some("Run tests".into()),
+            access: ExtraAccess::default(),
+        };
+        assert_eq!(wish(&approval, folder, &place).preview, Preview::Plain);
     }
 
     #[test]

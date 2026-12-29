@@ -107,7 +107,10 @@ impl Render for AccessPicker {
         let open = self.menu == MenuState::Open;
         let current = self.current;
         let provider = self.provider;
-        let (height, padding, radius) = (28., 8., 8.);
+        let (height, padding, radius, color) = match self.place {
+            ChipPlace::Thread => (24., 8., 6., current.color()),
+            ChipPlace::NewThread | ChipPlace::Settings => (28., 8., 8., theme::text_soft()),
+        };
         let items = Access::ALL.into_iter().map(|access| {
             menu::described(
                 access.name(),
@@ -185,7 +188,7 @@ impl Render for AccessPicker {
                         .gap(px(8.))
                         .rounded(px(radius))
                         .cursor_pointer()
-                        .text_color(theme::text_soft())
+                        .text_color(color)
                         .when(open, |button| button.bg(theme::hover()))
                         .hover(|style| style.bg(theme::hover())),
                     open,

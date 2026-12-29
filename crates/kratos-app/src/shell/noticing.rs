@@ -400,6 +400,7 @@ mod tests {
                 outcome: TurnOutcome::Completed,
                 changes: TurnChanges::default(),
                 context: None,
+                thought_ms: 0,
             };
             shell.apply_live_events(id, vec![sample_event(ended)], cx);
             cx.notify();

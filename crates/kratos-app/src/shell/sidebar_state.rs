@@ -2,14 +2,12 @@ use gpui::Window;
 
 use crate::{
     motion::{Glide, Presence},
-    project_block::ProjectBlocks,
     sidebar::Section,
     ui,
 };
 
 pub(super) struct SidebarState {
     scroll: Glide,
-    blocks: ProjectBlocks,
     shown: Presence,
     folded: Vec<Section>,
     expanded: Vec<Section>,
@@ -19,7 +17,6 @@ impl SidebarState {
     pub(super) fn new(is_open: bool) -> Self {
         Self {
             scroll: Glide::new(),
-            blocks: ProjectBlocks::default(),
             shown: Presence::new(is_open),
             folded: Vec::new(),
             expanded: Vec::new(),
@@ -40,10 +37,6 @@ impl SidebarState {
 
     pub(super) fn scroll(&self) -> &Glide {
         &self.scroll
-    }
-
-    pub(super) fn blocks(&self) -> &ProjectBlocks {
-        &self.blocks
     }
 
     pub(super) fn folded(&self) -> &[Section] {

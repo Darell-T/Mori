@@ -37,7 +37,7 @@ impl Shell {
         InChat {
             chat: thread.id,
             provider: answering_model(thread).subscription,
-            agent: answering_model(thread).name.into(),
+            agent: answering_model(thread).label(),
             size: thread.context,
             own_limit: thread.backend.own_limit.tokens(),
             compact: compact_now(thread),
@@ -52,7 +52,7 @@ impl Shell {
         }
         let window = self.window_seen_for(picked)?;
         (tokens > window).then(|| NextModel::TooSmall {
-            name: picked.name.into(),
+            name: picked.label(),
             window,
         })
     }
@@ -250,6 +250,7 @@ mod tests {
             outcome,
             changes: TurnChanges::default(),
             context: None,
+            thought_ms: 0,
         }
     }
 
@@ -592,6 +593,7 @@ mod tests {
                     outcome: TurnOutcome::Interrupted,
                     changes: TurnChanges::default(),
                     context: None,
+                    thought_ms: 0,
                 },
             ],
             cx,

@@ -7,7 +7,7 @@ use gpui::{
     Anchor, AnimationExt as _, AnyElement, App, AppContext as _, Bounds, Context, DispatchPhase,
     Div, ElementId, Entity, EventEmitter, Focusable as _, FontWeight, InteractiveElement,
     IntoElement, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, Render, ScrollHandle, SharedString, Stateful,
+    ParentElement, Pixels, Render, Rgba, ScrollHandle, SharedString, Stateful,
     StatefulInteractiveElement, Styled, Window, canvas, div, point, px,
 };
 use gpui_base::input::{InputEvent, TextareaState};
@@ -53,6 +53,7 @@ enum RowHighlight {
 struct ModelRow {
     index: usize,
     model: Model,
+    name: SharedString,
     highlight: RowHighlight,
 }
 
@@ -87,6 +88,38 @@ pub(crate) enum ChipPlace {
     Settings,
     NewThread,
     Thread,
+}
+
+struct ChipLook {
+    height: f32,
+    radius: f32,
+    mark: f32,
+    weight: FontWeight,
+    effort: Rgba,
+    arrow: Option<Icon>,
+}
+
+impl ChipPlace {
+    fn look(self) -> ChipLook {
+        match self {
+            Self::Settings | Self::NewThread => ChipLook {
+                height: 30.,
+                radius: 8.,
+                mark: 15.,
+                weight: FontWeight::MEDIUM,
+                effort: theme::text_hint(),
+                arrow: Some(Icon::CHEVRON_DOWN),
+            },
+            Self::Thread => ChipLook {
+                height: 24.,
+                radius: 6.,
+                mark: 13.,
+                weight: FontWeight::NORMAL,
+                effort: theme::text_muted(),
+                arrow: None,
+            },
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -244,6 +277,15 @@ impl ModelPicker {
                     models: provider.models().to_vec(),
                 },
             ]),
+        }
+    }
+
+    fn row_name(&self, model: Model, tab: ModelTab, cx: &App) -> SharedString {
+        let is_under_its_harness = tab == ModelTab::Subscription(model.subscription);
+        if is_under_its_harness && self.query(cx).is_empty() {
+            model.name.into()
+        } else {
+            model.label()
         }
     }
 
@@ -417,8 +459,9 @@ impl Render for ModelPicker {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (model, effort) = self.current;
         let open = self.menu.is_some();
-        let subscription = model.subscription;
+        let picked: SharedString = format!("picked-{:?}", model.icon()).into();
         let shows_effort = self.chip == Chip::Picked && !model.efforts.is_empty();
+        let look = self.place.look();
         let opening = cx.weak_entity();
         div()
             .relative()
@@ -429,12 +472,12 @@ impl Render for ModelPicker {
                         .id("model-picker")
                         .group("model-picker")
                         .debug_selector(|| "model-picker".to_owned())
-                        .h(px(30.))
+                        .h(px(look.height))
                         .px(px(8.))
                         .flex()
                         .items_center()
                         .gap(px(6.))
-                        .rounded(px(8.))
+                        .rounded(px(look.radius))
                         .cursor_pointer()
                         .when(open, |button| button.bg(theme::hover()))
                         .hover(|style| style.bg(theme::hover())),
@@ -454,44 +497,42 @@ impl Render for ModelPicker {
                         .gap(px(6.))
                         .map(|label| match self.chip {
                             Chip::Picked => label
-                                .child(div().flex_none().child(subscription.logo(15.)))
+                                .child(div().flex_none().child(model.logo(look.mark)))
                                 .child(
                                     div()
                                         .min_w_0()
                                         .truncate()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .child(model.name),
+                                        .font_weight(look.weight)
+                                        .child(model.label()),
                                 ),
                             Chip::NothingPicked => {
                                 label.text_color(theme::text_muted()).child("Pick a model")
                             }
                         })
-                        .with_animation(
-                            ("picked-subscription", subscription as usize),
-                            motion::appear(SWITCH),
-                            |label, shown| label.opacity(shown).ml(px((1. - shown) * -4.)),
-                        ),
+                        .with_animation(picked, motion::appear(SWITCH), |label, shown| {
+                            label.opacity(shown).ml(px((1. - shown) * -4.))
+                        }),
                 )
                 .when(shows_effort, |button| {
                     button.child(
                         div()
                             .flex_none()
-                            .text_color(theme::text_hint())
+                            .text_color(look.effort)
                             .child(effort.within(model).name()),
                     )
                 })
-                .child(
+                .children(look.arrow.map(|arrow| {
                     div()
                         .opacity(if open { 1. } else { 0. })
                         .group_hover("model-picker", |arrow| arrow.opacity(1.))
-                        .child(Icon::CHEVRON_DOWN.render(10., theme::text_muted())),
-                ),
+                        .child(arrow.render(10., theme::text_muted()))
+                })),
             )
             .when(open, |picker| {
                 let corner = div().absolute().top_0();
                 let corner = match self.place {
-                    ChipPlace::Settings => corner.right_0(),
-                    ChipPlace::NewThread | ChipPlace::Thread => corner.left_0(),
+                    ChipPlace::Settings | ChipPlace::Thread => corner.right_0(),
+                    ChipPlace::NewThread => corner.left_0(),
                 };
                 picker.child(corner.child(self.menu(cx)))
             })
@@ -532,7 +573,7 @@ impl ModelPicker {
         let (corner, offset) = match self.place {
             ChipPlace::Settings => (Anchor::TopRight, point(px(0.), px(BELOW_NEW_THREAD_BUTTON))),
             ChipPlace::NewThread => (Anchor::TopLeft, point(px(0.), px(BELOW_NEW_THREAD_BUTTON))),
-            ChipPlace::Thread => (Anchor::BottomLeft, point(px(0.), px(-8.))),
+            ChipPlace::Thread => (Anchor::BottomRight, point(px(0.), px(-8.))),
         };
         menu::popover(
             "model-menu",
@@ -633,7 +674,7 @@ impl ModelPicker {
                         let slot = rail_slot(ModelTab::Subscription(provider)).unwrap_or_default();
                         format!("tab-{slot}")
                     })
-                    .tooltip(ui::hint(provider.name()))
+                    .tooltip(ui::hint(provider.harness_name()))
                     .on_click(cx.listener(move |picker, _, window, cx| {
                         picker.show_tab(ModelTab::Subscription(provider), window, cx);
                     }))
@@ -707,6 +748,7 @@ impl ModelPicker {
                             ModelRow {
                                 index,
                                 model,
+                                name: self.row_name(model, tab, cx),
                                 highlight,
                             },
                             cx,
@@ -720,6 +762,7 @@ impl ModelPicker {
         let ModelRow {
             index,
             model,
+            name,
             highlight,
         } = row;
         let selected = model == self.current.0;
@@ -753,9 +796,9 @@ impl ModelPicker {
             .child(
                 div()
                     .when(!can_run, |mark| mark.opacity(0.4))
-                    .child(model.subscription.logo(14.)),
+                    .child(model.logo(14.)),
             )
-            .child(div().min_w_0().truncate().child(model.name))
+            .child(div().min_w_0().truncate().child(name))
             .child(
                 div()
                     .flex_none()
@@ -868,7 +911,7 @@ impl ModelPicker {
                         div()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme::text())
-                            .child(model.name),
+                            .child(model.label()),
                     )
                     .child(div().text_color(theme::text_muted()).child("Effort"))
                     .child(div().flex_1())
@@ -991,7 +1034,14 @@ fn tab_top(slot: usize) -> f32 {
 }
 
 fn matches_query(model: &Model, query: &str) -> bool {
-    let label = format!("{} {}", model.name, model.subscription.name()).to_lowercase();
+    let harness = model.subscription;
+    let label = format!(
+        "{} {} {}",
+        model.name,
+        harness.name(),
+        harness.harness_name()
+    )
+    .to_lowercase();
     query
         .to_lowercase()
         .split_whitespace()
@@ -1003,6 +1053,7 @@ mod tests {
     use gpui::TestAppContext;
 
     use super::*;
+    use crate::provider::Maker;
 
     #[gpui::test]
     fn the_highlight_sits_behind_each_tab(cx: &mut TestAppContext) {
@@ -1326,7 +1377,7 @@ mod tests {
     ) {
         let cached = Model {
             subscription: Provider::Antigravity,
-            maker: Provider::Antigravity,
+            maker: Maker::Gemini,
             name: "Gemini Neon",
             engine_name: Some("gemini-4-neon"),
             context: "",
@@ -1354,5 +1405,57 @@ mod tests {
                 "recent did not filter out the current model"
             );
         });
+    }
+
+    fn opus_in_antigravity() -> Model {
+        Provider::Antigravity.model_known_as("claude-opus-5-5")
+    }
+
+    #[gpui::test]
+    fn a_row_names_its_harness_unless_it_sits_under_it(cx: &mut TestAppContext) {
+        let (picker, cx) = open_picker(cx);
+        let model = opus_in_antigravity();
+        let name = |tab, cx: &mut gpui::VisualTestContext| {
+            picker.read_with(cx, |picker, cx| picker.row_name(model, tab, cx))
+        };
+        let own_tab = ModelTab::Subscription(Provider::Antigravity);
+        let other_tab = ModelTab::Subscription(Provider::Claude);
+        assert_eq!(name(own_tab, cx), "Opus 5.5");
+        assert_eq!(name(ModelTab::Favorites, cx), "Opus 5.5 in Antigravity");
+        assert_eq!(
+            name(other_tab, cx),
+            "Opus 5.5 in Antigravity",
+            "a recent model can come from another harness"
+        );
+        cx.simulate_input("opus");
+        assert_eq!(name(own_tab, cx), "Opus 5.5 in Antigravity");
+    }
+
+    #[gpui::test]
+    fn a_claude_model_in_antigravity_uses_antigravitys_limits(cx: &mut TestAppContext) {
+        let (picker, cx) = open_picker(cx);
+        let model = opus_in_antigravity();
+        assert_eq!(model.maker, Maker::Claude);
+        report_usage(&picker, cx);
+        assert!(cx.debug_bounds("plan-limit-0").is_some(), "Claude's own");
+        picker.update_in(cx, |picker, window, cx| {
+            picker.close(cx);
+            picker.current.0 = model;
+            picker.open(window, cx);
+        });
+        cx.run_until_parked();
+        picker.read_with(cx, |picker, _| {
+            let tab = picker.menu.as_ref().expect("the menu is open").tab;
+            assert_eq!(tab, ModelTab::Subscription(Provider::Antigravity));
+        });
+        assert!(cx.debug_bounds("plan-limit-0").is_none());
+    }
+
+    #[test]
+    fn search_finds_a_model_by_its_harness() {
+        let model = Provider::OpenAi.model_known_as("deepseek");
+        assert!(matches_query(&model, "deepseek codex"));
+        assert!(matches_query(&model, "chatgpt"));
+        assert!(!matches_query(&model, "deepseek antigravity"));
     }
 }

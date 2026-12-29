@@ -263,6 +263,17 @@ impl TextSelection {
         self.0.borrow_mut().finding.current = current;
     }
 
+    pub(crate) fn seeks(&self, id: TextId) -> bool {
+        let state = self.0.borrow();
+        let sought = state.finding.current.as_ref();
+        sought.is_some_and(|hit| {
+            TextId {
+                line: 0,
+                ..hit.text
+            } == id
+        })
+    }
+
     fn bring_into_view(&self, view: Bounds<Pixels>, glide: &Glide, window: &mut Window) {
         let mut state = self.0.borrow_mut();
         let BringIntoView::Drawn(line) = state.finding.into_view else {

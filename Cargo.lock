@@ -3327,6 +3327,7 @@ version = "0.1.0"
 dependencies = [
  "alacritty_terminal",
  "async-channel",
+ "base64",
  "chrono",
  "embed-resource",
  "gpui",
@@ -3340,6 +3341,7 @@ dependencies = [
  "kratos-process",
  "kratos-protocol",
  "kratos-test-runs",
+ "percent-encoding",
  "pulldown-cmark",
  "reqwest_client",
  "serde",

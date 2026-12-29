@@ -80,17 +80,21 @@ impl Shell {
         self.hovering = Hovering::default();
     }
 
-    pub(super) fn hover_card(&self) -> Option<HoverCard> {
+    pub(super) fn hover_card(&self) -> Option<HoverCard<'_>> {
         let id = self.hovering.open?;
         matches!(self.overlay, Overlay::None).then_some(())?;
         let thread = self.thread(id)?;
-        let place = thread.workspace.place_label();
         let news = news(thread);
+        let place = match &news {
+            News::Approval(wish) => wish.wants.clone(),
+            _ => thread.workspace.place_label(),
+        };
         Some(HoverCard {
             id,
             title: thread.title.clone(),
-            agent: thread.in_charge().model.maker,
-            place: thread.wish().map_or(place, |wish| wish.wants),
+            model: thread.in_charge().model,
+            place,
+            style: &self.code_style,
             news,
         })
     }
@@ -111,11 +115,9 @@ impl Shell {
 }
 
 fn news(thread: &Thread) -> News {
-    if let Some(wish) = thread.wish() {
-        return News::Approval {
-            exactly: wish.exactly,
-            why: wish.why.as_deref().map(sneak_peek),
-        };
+    if let Some(mut wish) = thread.wish() {
+        wish.why = wish.why.as_deref().map(sneak_peek);
+        return News::Approval(wish);
     }
     if let Some((_, sheet)) = thread.open_question() {
         let choices = sheet
@@ -189,6 +191,7 @@ mod tests {
         approval_box::sample_command,
         engine::fake::FakeEngine,
         live::sample_event,
+        provider::{Maker, ModelIcon, Provider},
         shell::long_thread::open_threads,
         threads::{Entry, Place},
     };
@@ -218,6 +221,7 @@ mod tests {
             outcome,
             changes: TurnChanges::default(),
             context: None,
+            thought_ms: 0,
         }
     }
 
@@ -427,6 +431,29 @@ mod tests {
             thread.follow(kratos_api_client::Followed::Event(event));
             assert!(!thread.is_busy());
             assert_eq!(thread.unopened(), Unopened::Nothing);
+        });
+    }
+
+    #[gpui::test]
+    fn the_row_shows_the_maker_and_the_card_names_the_harness(cx: &mut TestAppContext) {
+        let (shell, cx) = open_threads(cx, [2, 2]);
+        let model = Provider::Antigravity.model_known_as("claude-opus-5-5");
+        shell.update(cx, |shell, cx| {
+            let thread = shell.thread_mut(1).expect("the other chat");
+            thread.defaults.set_model(model);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        move_to("thread-1", cx);
+        wait(FIRST_CARD, cx);
+        assert!(cx.debug_bounds("hover-card-model").is_some());
+        shell.read_with(cx, |shell, _| {
+            let card = shell.hover_card().expect("the card is open");
+            assert_eq!(card.model.icon(), ModelIcon::Maker(Maker::Claude));
+            assert_eq!(card.model.label(), "Opus 5.5 in Antigravity");
+            let rows = shell.sidebar_rows();
+            let row = rows.iter().find(|row| row.id == 1).expect("its row");
+            assert_eq!(row.icon, card.model.icon());
         });
     }
 }

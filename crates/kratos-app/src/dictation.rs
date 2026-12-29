@@ -1,38 +1,84 @@
-pub(crate) const AVAILABLE: bool = cfg!(windows);
+use async_channel::{Receiver, Sender};
 
 #[cfg(windows)]
-pub(crate) fn start() {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_H, VK_LWIN,
-    };
+mod windows;
 
-    let key = |key, up| INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: key,
-                wScan: 0,
-                dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
-                time: 0,
-                dwExtraInfo: 0,
-            },
-        },
-    };
-    let presses = [
-        key(VK_LWIN, false),
-        key(VK_H, false),
-        key(VK_H, true),
-        key(VK_LWIN, true),
-    ];
-    #[allow(unsafe_code, reason = "SendInput has no safe wrapper")]
-    unsafe {
-        SendInput(
-            presses.len() as u32,
-            presses.as_ptr(),
-            size_of::<INPUT>() as i32,
-        );
+pub(crate) const AVAILABLE: bool = cfg!(windows);
+const FAILED: &str = "Dictation couldn't start";
+
+#[cfg_attr(
+    not(any(windows, test)),
+    expect(dead_code, reason = "Only Windows produces speech events")
+)]
+pub(crate) enum Event {
+    Listening,
+    Interim(String),
+    Final(String),
+    Stopped,
+    Failed(&'static str),
+}
+
+#[derive(Default)]
+pub(crate) enum Backend {
+    #[default]
+    System,
+    #[cfg(test)]
+    Scripted(Sender<(Sender<Event>, Receiver<()>)>),
+}
+
+impl Backend {
+    pub(crate) fn available(&self) -> bool {
+        match self {
+            Self::System => AVAILABLE,
+            #[cfg(test)]
+            Self::Scripted(_) => true,
+        }
+    }
+
+    pub(crate) fn start(&self) -> (Receiver<Event>, Sender<()>) {
+        let (events, stream) = async_channel::unbounded();
+        let (stop, stopped) = async_channel::bounded(1);
+        match self {
+            #[cfg(windows)]
+            Self::System => windows::start(events, stopped),
+            #[cfg(not(windows))]
+            Self::System => {
+                drop(stopped);
+                let _ = events.try_send(Event::Failed(FAILED));
+            }
+            #[cfg(test)]
+            Self::Scripted(sessions) => {
+                let _ = sessions.try_send((events, stopped));
+            }
+        }
+        (stream, stop)
     }
 }
 
-#[cfg(not(windows))]
-pub(crate) fn start() {}
+pub(crate) fn dictated_suffix(current: &str, spoken: &str) -> String {
+    let phrase = spoken.trim();
+    if phrase.is_empty() || current.is_empty() || current.ends_with(char::is_whitespace) {
+        phrase.to_owned()
+    } else {
+        format!(" {phrase}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dictated_phrases_preserve_the_draft_and_add_only_missing_spaces() {
+        for (draft, spoken, suffix) in [
+            ("", "  Hello ", "Hello"),
+            ("Bonjour", " monde ", " monde"),
+            ("Hello ", "world", "world"),
+            ("a\n", "next", "next"),
+            ("a\u{2003}", "next", "next"),
+            ("Hello", "  ", ""),
+        ] {
+            assert_eq!(dictated_suffix(draft, spoken), suffix);
+        }
+    }
+}

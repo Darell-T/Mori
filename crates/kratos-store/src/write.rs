@@ -1,4 +1,4 @@
-use kratos_protocol::{Seq, ThreadEvent, ThreadEventBody, ThreadId, Timestamp};
+use kratos_protocol::{Seq, ThreadEvent, ThreadEventBody, ThreadId, Timestamp, TurnId};
 use rusqlite::{Transaction, TransactionBehavior, params};
 
 use crate::columns::{timestamp_now, to_column};
@@ -11,6 +11,7 @@ pub struct ThreadWrite<'a> {
     at: Timestamp,
     last_seq: u64,
     appended: Vec<ThreadEvent>,
+    thought_ms: &'a dyn Fn(&TurnId, &[ThreadEvent]) -> u64,
 }
 
 impl Store {
@@ -28,11 +29,16 @@ impl Store {
             at,
             last_seq,
             appended: Vec::new(),
+            thought_ms: &|_, _| 0,
         })
     }
 }
 
-impl ThreadWrite<'_> {
+impl<'a> ThreadWrite<'a> {
+    pub fn set_thought_ms(&mut self, measure: &'a dyn Fn(&TurnId, &[ThreadEvent]) -> u64) {
+        self.thought_ms = measure;
+    }
+
     pub fn thread_id(&self) -> &ThreadId {
         &self.thread_id
     }
@@ -41,7 +47,16 @@ impl ThreadWrite<'_> {
         &self.at
     }
 
-    pub fn append(&mut self, body: ThreadEventBody) -> Result<&ThreadEvent, StoreError> {
+    pub fn append(&mut self, mut body: ThreadEventBody) -> Result<&ThreadEvent, StoreError> {
+        if let ThreadEventBody::TurnCompleted {
+            turn_id,
+            thought_ms,
+            ..
+        } = &mut body
+            && *thought_ms == 0
+        {
+            *thought_ms = (self.thought_ms)(turn_id, &self.appended);
+        }
         let seq = self.last_seq + 1;
         self.transaction.execute(
             "INSERT INTO thread_events (thread_id, seq, at, event) VALUES (?1, ?2, ?3, ?4)",

@@ -62,6 +62,8 @@ pub enum ThreadEventBody {
         outcome: TurnOutcome,
         changes: TurnChanges,
         context: Option<ContextUsage>,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        thought_ms: u64,
     },
     #[serde(rename = "work.proof")]
     WorkProven { proof: WorkProof },
@@ -160,6 +162,10 @@ pub enum ThreadEventBody {
         #[serde(flatten)]
         end: HelperEnd,
     },
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

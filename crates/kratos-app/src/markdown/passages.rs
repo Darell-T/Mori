@@ -96,16 +96,19 @@ impl<'a> Reader<'a> {
             self.counter += 1;
             match block {
                 Block::Paragraph(inline) | Block::Heading(_, inline) => self.words(0, inline),
-                Block::Code { text, .. } => {
-                    for (line, text) in text.lines().enumerate() {
-                        self.push(line, text.to_owned(), Vec::new());
-                    }
-                }
+                Block::Code { text, .. } | Block::Svg { text, .. } => self.lines(text),
+                Block::Image { alt, .. } => self.lines(alt),
                 Block::List { start, items } => self.items(*start, items, depth),
-                Block::Quote(inner) => self.blocks(inner, between, depth),
+                Block::Quote(inner) | Block::Pieces(inner) => self.blocks(inner, between, depth),
                 Block::Table(rows) => self.rows(rows),
                 Block::Rule => {}
             }
+        }
+    }
+
+    fn lines(&mut self, text: &str) {
+        for (line, text) in text.lines().enumerate() {
+            self.push(line, text.to_owned(), Vec::new());
         }
     }
 

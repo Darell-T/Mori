@@ -360,7 +360,6 @@ fn new_threads_section(settings: &Settings, on_change: &OnChange) -> Div {
         .chain(kept)
         .enumerate()
         .map(|(index, &model)| {
-            let maker_icon = (model.maker != model.subscription).then(|| model.maker.logo(12.));
             option_button(
                 ("model", index),
                 model == settings.defaults.model,
@@ -368,8 +367,8 @@ fn new_threads_section(settings: &Settings, on_change: &OnChange) -> Div {
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .children(maker_icon)
-                    .child(model.name),
+                    .child(model.logo(12.))
+                    .child(model.label()),
             )
             .on_click(on_pick(on_change, Change::Model(model)))
             .into_any_element()

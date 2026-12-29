@@ -1351,6 +1351,7 @@ mod tests {
             outcome: kratos_protocol::TurnOutcome::Completed,
             changes: kratos_protocol::TurnChanges::default(),
             context: None,
+            thought_ms: 0,
         });
         shell.update(cx, |shell, cx| {
             shell.apply_live_events(0, vec![copy, Followed::Event(asked), ended], cx);

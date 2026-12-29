@@ -10,7 +10,7 @@ use gpui::{
 use crate::{
     assets::Icon,
     loading_animation::sheen,
-    provider::Provider,
+    provider::Model,
     theme,
     ui::{WindowAction, hint},
 };
@@ -31,7 +31,7 @@ pub(crate) enum ThreadActivity {
 
 #[derive(Clone, Copy)]
 pub(crate) enum TabIcon {
-    Provider(Provider, ThreadActivity),
+    Model(Model, ThreadActivity),
     Icon(Icon),
 }
 
@@ -317,22 +317,27 @@ fn tab_element(index: usize, item: TabItem, on_tab: &OnTabAction) -> impl IntoEl
     let select = on_tab.clone();
     let close_middle = on_tab.clone();
     let title_color = match item.icon {
-        TabIcon::Provider(_, ThreadActivity::NeedsYou) => theme::text(),
-        TabIcon::Provider(..) | TabIcon::Icon(_) => theme::text_muted(),
+        TabIcon::Model(_, ThreadActivity::NeedsYou) => theme::text(),
+        TabIcon::Model(..) | TabIcon::Icon(_) => theme::text_muted(),
     };
     let icon = match item.icon {
-        TabIcon::Provider(provider, ThreadActivity::Idle | ThreadActivity::NeedsYou) => {
-            provider.logo(TAB_ICON_SIZE).into_any_element()
+        TabIcon::Model(model, ThreadActivity::Idle | ThreadActivity::NeedsYou) => {
+            model.logo(TAB_ICON_SIZE)
         }
-        TabIcon::Provider(provider, ThreadActivity::Working) => {
-            sheen(move || provider.logo(TAB_ICON_SIZE), TAB_ICON_SIZE).into_any_element()
+        TabIcon::Model(model, ThreadActivity::Working) => {
+            sheen(move || model.logo(TAB_ICON_SIZE), TAB_ICON_SIZE).into_any_element()
         }
         TabIcon::Icon(icon) => icon
             .render(TAB_ICON_SIZE, theme::text_muted())
             .into_any_element(),
     };
+    let model = match item.icon {
+        TabIcon::Model(model, _) => Some(model),
+        TabIcon::Icon(_) => None,
+    };
     div()
         .id(("tab", index))
+        .when_some(model, |tab, model| tab.tooltip(hint(model.label())))
         .group(group.clone())
         .occlude()
         .h(px(30.))

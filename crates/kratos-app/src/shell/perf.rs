@@ -255,6 +255,7 @@ fn a_burst_of_words_is_written_calmly_and_the_chat_glides_along(cx: &mut TestApp
         outcome: TurnOutcome::Completed,
         changes: TurnChanges::default(),
         context: None,
+        thought_ms: 0,
     });
     shell.update(cx, |shell, cx| {
         shell.apply_live_events(0, vec![ends], cx);
@@ -347,6 +348,7 @@ fn a_chat_off_screen_that_ends_or_shows_its_words_beside_the_sidebar_is_drawn(
         outcome: TurnOutcome::Completed,
         changes: TurnChanges::default(),
         context: None,
+        thought_ms: 0,
     });
     let ended = hearing(&news, [word("streaming", " Done."), ends], cx);
     assert!(ended.of(Counted::ShellRender) > 0, "its row changes");
@@ -666,6 +668,7 @@ fn git_rests_while_a_chat_is_idle_and_never_runs_while_hidden(cx: &mut TestAppCo
                 outcome: TurnOutcome::Completed,
                 changes: TurnChanges::default(),
                 context: None,
+                thought_ms: 0,
             });
             shell.follow_edits(0, &[ends], cx);
             cx.notify();

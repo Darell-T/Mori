@@ -43,6 +43,9 @@ image = { version = "0.25.10", default-features = false, features = ["gif", "jpe
 alacritty_terminal = "0.26.0"
 # Carries the terminal's wakeups from its reader thread to the window. The version GPUI already builds.
 async-channel = "2.5.0"
+# Reads pictures written into an agent's reply as data: addresses, and file:// paths. The versions GPUI already builds.
+base64 = "0.22.1"
+percent-encoding = "2.3.2"
 # Local dates for GitHub times, so a day heading matches the user's calendar.
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 # Reads Markdown in an agent's replies. No HTML output, so none of its default features.

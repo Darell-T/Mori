@@ -14,6 +14,7 @@ use crate::{
     helpers::{Condition, Helper, Run},
     markdown::Scope,
     motion::Glide,
+    provider::Model,
     theme, ui,
 };
 
@@ -86,7 +87,7 @@ impl HelperPanel {
             .items_center()
             .gap(px(8.))
             .child(back)
-            .child(tile.agent.logo(14.))
+            .child(tile.icon().logo(14.))
             .child(name(tile, theme::text()))
             .child(
                 div()
@@ -232,7 +233,7 @@ fn row(tile: &Tile, pulse: Pulse, now: SystemTime) -> Stateful<Div> {
         .line_height(px(18.))
         .cursor_pointer()
         .hover(|style| style.bg(theme::hover()))
-        .child(div().flex_none().child(tile.agent.logo(14.)))
+        .child(div().flex_none().child(tile.icon().logo(14.)))
         .child(
             div()
                 .flex_1()
@@ -253,13 +254,13 @@ fn row(tile: &Tile, pulse: Pulse, now: SystemTime) -> Stateful<Div> {
         .child(pulse.mark(condition))
 }
 
-fn model_line(model: SharedString) -> Option<Div> {
-    (!model.is_empty()).then(|| {
+fn model_line(model: Option<Model>) -> Option<Div> {
+    model.map(|model| {
         div()
             .flex_none()
             .text_size(px(13.))
             .text_color(theme::text_muted())
-            .child(model)
+            .child(model.label())
     })
 }
 

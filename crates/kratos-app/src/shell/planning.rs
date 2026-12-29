@@ -177,6 +177,7 @@ mod tests {
                 outcome: TurnOutcome::Completed,
                 changes: TurnChanges::default(),
                 context: None,
+                thought_ms: 0,
             },
         ]
     }
@@ -297,6 +298,7 @@ mod tests {
                 outcome,
                 changes: TurnChanges::default(),
                 context: None,
+                thought_ms: 0,
             },
         ]
     }

@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use super::{view::Piece, *};
-use crate::{diff, nearby::RowId};
+use crate::{code::CodeStyle, diff, nearby::RowId, reveal::Fading};
 use gpui::{ClickEvent, Svg};
 
 const KEPT: usize = 4;
@@ -152,6 +152,15 @@ enum Row {
     Part(usize, Shown),
 }
 
+impl Row {
+    fn is_from_the_agent(&self) -> bool {
+        matches!(
+            self,
+            Self::Steps(_) | Self::Part(_, Shown::Text(_) | Shown::Plan { .. })
+        )
+    }
+}
+
 fn laid_out(shown: Vec<Shown>) -> Vec<Row> {
     let mut rows = Vec::new();
     for (start, run) in runs(shown) {
@@ -162,7 +171,7 @@ fn laid_out(shown: Vec<Shown>) -> Vec<Row> {
         rows.extend(
             others
                 .into_iter()
-                .filter(|(_, step)| !matches!(step, Shown::Thinking { done: false, .. }))
+                .filter(|(_, step)| !matches!(step, Shown::Thinking { .. }))
                 .map(|(offset, step)| Row::Part(start + offset, step)),
         );
         let lines = joined(calls.into_iter().filter_map(|(_, step)| match step {
@@ -212,6 +221,13 @@ impl Folding {
         });
         Self { away, heading }
     }
+
+    fn hidden_after(&self, before: usize, turn: &Turn) -> usize {
+        match turn.steps_are_open() {
+            true => 0,
+            false => self.away.saturating_sub(before),
+        }
+    }
 }
 
 fn is_over(turn: &Turn) -> bool {
@@ -227,26 +243,49 @@ pub(super) fn rows<'a>(
     let laid_out = laid_out(shown);
     let mut folding = Folding::of(turn, &laid_out);
     let mut before = 0;
-    let mut placed = Placed::default();
+    let mut placed = Placed {
+        newest: newest_words(turn, &laid_out),
+        ..Placed::default()
+    };
+    let mut thought = turn.live.thinking.thought.worth_a_line();
+    let is_over = is_over(turn);
+    let has_thought_in_fold = is_over && folding.heading.is_some();
+    let at = (turn, entry, scope);
     for row in laid_out {
+        if !has_thought_in_fold && row.is_from_the_agent() {
+            placed.thought(thought.take(), at);
+        }
         match row {
-            Row::Part(index, shown) => placed.part(shown, index, (turn, entry, scope)),
+            Row::Part(index, shown) => placed.part(shown, index, at),
             Row::Steps(lines) => {
                 if let Some(heading) = folding.heading.take() {
                     placed.row(RowId::Fold, view::ROW_HEIGHT, move || {
                         fold_row(heading, turn, entry, scope)
                     });
                 }
-                let hidden = match turn.steps_are_open() {
-                    true => 0,
-                    false => folding.away.saturating_sub(before),
-                };
+                let hidden = folding.hidden_after(before, turn);
+                if hidden == 0 {
+                    placed.thought(thought.take(), at);
+                }
                 before += lines.len();
-                placed.steps(lines, hidden, (turn, entry, scope));
+                placed.steps(lines, hidden, at);
             }
         }
     }
+    placed.thought(thought.filter(|_| !is_over), at);
     placed
+}
+
+fn newest_words(turn: &Turn, laid_out: &[Row]) -> Option<Newest> {
+    let fading = turn.live.fading()?;
+    let part = laid_out.iter().rev().find_map(|row| match row {
+        Row::Part(index, Shown::Text(_)) => Some(*index),
+        Row::Part(..) | Row::Steps(_) => None,
+    })?;
+    Some(Newest {
+        part,
+        fading: Rc::new(fading),
+    })
 }
 
 fn is_a_line(shown: &Shown) -> bool {
@@ -261,10 +300,16 @@ enum Last {
     Row,
 }
 
+struct Newest {
+    part: usize,
+    fading: Rc<Fading>,
+}
+
 #[derive(Default)]
 pub(super) struct Placed<'a> {
     pub(super) pieces: Vec<Piece<'a>>,
     last: Last,
+    newest: Option<Newest>,
 }
 
 impl<'a> Placed<'a> {
@@ -285,10 +330,35 @@ impl<'a> Placed<'a> {
         }
     }
 
+    pub(super) fn thinking(&mut self, turn: &'a Turn, entry: usize, scope: &'a Scope<'a>) {
+        let waits_for_words = turn.holds_back_first_word() && !self.ends_with_thought();
+        if turn.is_thinking() || waits_for_words {
+            let still = Shown::still_thinking(&turn.live);
+            self.row(RowId::Thinking, view::ROW_HEIGHT, move || {
+                view::part(still, 0, turn, entry, scope)
+            });
+        }
+    }
+
+    fn thought(&mut self, took: Option<Duration>, at: (&'a Turn, usize, &'a Scope<'a>)) {
+        let (turn, entry, scope) = at;
+        if let Some(took) = took {
+            self.row(RowId::Thought, view::ROW_HEIGHT, move || {
+                view::part(Shown::thought_for(took), 0, turn, entry, scope)
+            });
+        }
+    }
+
+    fn ends_with_thought(&self) -> bool {
+        self.pieces
+            .last()
+            .is_some_and(|piece| piece.id == RowId::Thought)
+    }
+
     fn part(&mut self, shown: Shown, index: usize, at: (&'a Turn, usize, &'a Scope<'a>)) {
         let (turn, entry, scope) = at;
         if let Shown::Text(text) = &shown {
-            self.text(text, (entry, index), scope);
+            self.text(text, index, at);
             return;
         }
         let is_line = is_a_line(&shown);
@@ -300,7 +370,15 @@ impl<'a> Placed<'a> {
         }
     }
 
-    fn text(&mut self, text: &str, at: (usize, usize), scope: &'a Scope<'a>) {
+    fn text(&mut self, text: &str, index: usize, at: (&'a Turn, usize, &'a Scope<'a>)) {
+        let (turn, entry, scope) = at;
+        let at = (entry, index);
+        let newest = self.newest.as_ref().filter(|newest| newest.part == index);
+        let fading = newest.map(|newest| newest.fading.clone());
+        let mut leaving = match &fading {
+            Some(_) if !self.ends_with_thought() => view::leaving_thinking(&turn.live),
+            Some(_) | None => None,
+        };
         let doc = scope.kept.reply(at, text);
         for block in 0..doc.len() {
             let above = match block {
@@ -313,11 +391,19 @@ impl<'a> Placed<'a> {
                 0.
             };
             let doc = doc.clone();
+            let fading = fading.clone();
+            let leaving = leaving.take();
             self.pieces.push(Piece {
                 id: RowId::Block(at.1, doc.first_id(block)),
                 around: (above, below),
                 guess: doc.guessed_height(block, scope),
-                draw: Box::new(move || doc.draw(block, at, scope)),
+                draw: Box::new(move || {
+                    let words = doc.draw(block, at, scope, fading.as_deref());
+                    match leaving {
+                        Some(row) => over_first_words(row, words),
+                        None => words,
+                    }
+                }),
             });
         }
     }
@@ -346,6 +432,11 @@ impl<'a> Placed<'a> {
             draw: Box::new(draw),
         });
     }
+}
+
+fn over_first_words(leaving: Div, words: AnyElement) -> AnyElement {
+    let row = div().absolute().top(px(-TEXT_ROOM)).left_0().child(leaving);
+    div().relative().child(words).child(row).into_any_element()
 }
 
 fn appearing(row: Div, line: &Line, (entry, order): (usize, usize)) -> AnyElement {
@@ -442,6 +533,14 @@ pub(crate) fn lines_changed(lines: Lines) -> Option<Div> {
     }
 }
 
+fn line_shows(boxes: &[Work<'_>], is_open: bool) -> LineShows {
+    match boxes.first() {
+        Some(Work { ending: None, .. }) if is_open => LineShows::ItsFiles,
+        Some(_) if is_open => LineShows::ItsCommands,
+        _ => LineShows::OnlyItself,
+    }
+}
+
 fn step_line(line: &Line, turn: &Turn, entry: usize, scope: &Scope) -> Div {
     #[cfg(test)]
     crate::perf::count(crate::perf::Counted::TurnPart);
@@ -456,11 +555,7 @@ fn step_line(line: &Line, turn: &Turn, entry: usize, scope: &Scope) -> Div {
         .collect();
     let can_open = boxes.len() > 1 || boxes.iter().any(|work| work.body != Body::Nothing);
     let is_open = can_open && turn.is_step_open(step);
-    let shows = match boxes.first() {
-        Some(Work { ending: None, .. }) if is_open => LineShows::ItsFiles,
-        Some(_) if is_open => LineShows::ItsCommands,
-        _ => LineShows::OnlyItself,
-    };
+    let shows = line_shows(&boxes, is_open);
     let outcome = line.outcome(shows);
     let details = line.details(shows);
     let group = SharedString::from(format!("step-{entry}-{step}"));
@@ -516,7 +611,7 @@ fn step_line(line: &Line, turn: &Turn, entry: usize, scope: &Scope) -> Div {
                     .gap(px(6.))
                     .children(boxes.iter().enumerate().map(|(at, work)| {
                         let id = format!("output-{entry}-{step}-{at}");
-                        opened_work(work, id)
+                        theme::on_card(|| work_box(box_heading(work, scope.style), work, id))
                     })),
             )
         })
@@ -602,6 +697,15 @@ impl Ending {
 }
 
 impl Work<'_> {
+    fn heading(&self, row: Div, style: &CodeStyle) -> Div {
+        if self.tool == Tool::Run || matches!(self.body, Body::Output(_)) {
+            row.text_color(style.plain)
+                .child(style.command(self.what.clone()))
+        } else {
+            row.child(self.what.clone())
+        }
+    }
+
     fn ended(mut self, call: &Call) -> Self {
         self.ending = matches!(self.body, Body::Output(_)).then(|| Ending {
             end: call.end,
@@ -654,7 +758,7 @@ fn work_on_now(turn: &Turn, entry: usize, scope: &Scope) -> Option<AnyElement> {
             });
         }
         let shown = theme::on_card(|| {
-            let heading = box_heading(&work)
+            let heading = box_heading(&work, scope.style)
                 .id(("close-work", entry))
                 .debug_selector(|| "close-work".to_owned())
                 .tab_index(0)
@@ -672,18 +776,20 @@ fn work_on_now(turn: &Turn, entry: usize, scope: &Scope) -> Option<AnyElement> {
         });
         on_now.pt(px(4.)).pb(px(2.)).child(shown)
     } else {
-        on_now.child(closed_work(&work, entry).when(can_open, |row| {
-            row.tab_index(0)
-                .cursor_pointer()
-                .hover(|style| style.text_color(theme::text()))
-                .on_click(toggle)
-                .child(chevron(Icon::CHEVRON_RIGHT))
-        }))
+        on_now.child(
+            closed_work(&work, entry, scope.style).when(can_open, |row| {
+                row.tab_index(0)
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(theme::text()))
+                    .on_click(toggle)
+                    .child(chevron(Icon::CHEVRON_RIGHT))
+            }),
+        )
     };
     Some(on_now.into_any_element())
 }
 
-fn closed_work(work: &Work<'_>, entry: usize) -> Stateful<Div> {
+fn closed_work(work: &Work<'_>, entry: usize, style: &CodeStyle) -> Stateful<Div> {
     let icon = work.tool.icon();
     view::status_row(icon.render(view::ICON_SIDE, theme::text_muted()))
         .id(("open-work", entry))
@@ -696,7 +802,7 @@ fn closed_work(work: &Work<'_>, entry: usize) -> Stateful<Div> {
                 .truncate()
                 .font_family(theme::MONO_FONT)
                 .text_size(px(scaled(BOX_TEXT)))
-                .child(work.what.clone()),
+                .map(|row| work.heading(row, style)),
         )
 }
 
@@ -711,7 +817,7 @@ pub(crate) fn newest_lines(output: &str) -> SharedString {
         .into()
 }
 
-fn box_heading(work: &Work<'_>) -> Div {
+fn box_heading(work: &Work<'_>, style: &CodeStyle) -> Div {
     div()
         .flex()
         .items_start()
@@ -732,7 +838,7 @@ fn box_heading(work: &Work<'_>) -> Div {
                 .flex_1()
                 .min_w_0()
                 .line_clamp(6)
-                .child(work.what.clone()),
+                .map(|row| work.heading(row, style)),
         )
 }
 
@@ -749,10 +855,6 @@ fn box_foot(ending: &Ending) -> Div {
         .text_color(theme::text_muted())
         .child(div().text_color(ending.color()).child(ending.word()))
         .child(ending.took.clone())
-}
-
-fn opened_work(work: &Work<'_>, id: String) -> Div {
-    theme::on_card(|| work_box(box_heading(work), work, id))
 }
 
 fn work_box(heading: impl IntoElement, work: &Work<'_>, id: String) -> Div {

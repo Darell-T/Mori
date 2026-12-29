@@ -98,10 +98,13 @@ impl Shell {
         )
     }
 
-    pub(super) fn works_on(&self, thread: &Thread, cx: &Context<Self>) -> WorksOn {
+    pub(super) fn works_on(&self, thread: &Thread, window: &Window, cx: &Context<Self>) -> WorksOn {
         let WorkspaceTarget::Project { name, .. } = &thread.workspace else {
             return WorksOn::NoProject;
         };
+        if self.is_session_card_open(window) {
+            return WorksOn::ShownOnTheCard;
+        }
         let head = self.panes.git.read(cx).branch().map(|branch| &branch.head);
         WorksOn::Project {
             name: name.clone(),
@@ -308,6 +311,7 @@ pub(super) mod tests {
             outcome: TurnOutcome::Completed,
             changes: TurnChanges::default(),
             context: None,
+            thought_ms: 0,
         });
         shell.update(cx, |shell, cx| {
             shell.apply_live_events(0, vec![ended], cx);
@@ -516,7 +520,14 @@ pub(super) mod tests {
             cx.notify();
         });
         cx.run_until_parked();
+        let picker = cx.debug_bounds("model-picker").expect("the model shows");
+        assert!(cx.debug_bounds("card-project").is_some());
+        assert!(cx.debug_bounds("reply-folder").is_none(), "the card has it");
+        assert!(cx.debug_bounds("reply-branch").is_none());
+        press("session-card-toggle", cx);
         let wide = cx.debug_bounds("reply-folder").expect("the project shows");
+        let moved = cx.debug_bounds("model-picker").expect("the model shows");
+        assert_eq!(moved.size, picker.size);
         cx.simulate_resize(size(px(640.), px(700.)));
         settle(cx);
         let tray = cx.debug_bounds("reply-tray").expect("the row");
@@ -553,6 +564,7 @@ pub(super) mod tests {
                 ));
             let thread = shell.thread_mut(0).expect("the thread");
             thread.defaults.set_model(model);
+            thread.session_card = SessionCard::Hidden;
             thread.workspace = WorkspaceTarget::Project {
                 name: "number-tools".into(),
                 folder: folder.path().to_path_buf(),
@@ -578,13 +590,20 @@ pub(super) mod tests {
             let folder = drawn("reply-folder", cx);
             let branch = drawn("reply-branch", cx);
             let review = drawn("review-choice", cx);
-            let message_box = drawn("message-box", cx);
-            assert!(model.bottom() <= message_box.bottom() && message_box.bottom() <= tray.top());
-            let action = drawn(if AVAILABLE { "dictate" } else { "send-dimmed" }, cx);
-            assert!(model.right() <= action.left(), "at {width}");
-            assert!(action.right() <= message_box.right(), "at {width}");
-            assert!(model.size.width > px(150.), "at {width}: {model:?}");
-            assert!(left.right() <= review.left(), "at {width}");
+            let field = drawn("reply-field", cx);
+            let text = drawn("message-text", cx);
+            let send = drawn("send-dimmed", cx);
+            let first_action = if AVAILABLE {
+                drawn("dictate", cx)
+            } else {
+                send
+            };
+            assert!(text.right() <= first_action.left(), "at {width}");
+            assert!(first_action.left() <= send.left(), "at {width}");
+            assert!(send.right() <= field.right(), "at {width}");
+            assert!(left.right() <= model.left(), "at {width}");
+            assert!(model.right() <= review.left(), "at {width}");
+            assert!(model.size.width > px(100.), "at {width}: {model:?}");
             assert!(folder.right() <= left.right(), "at {width}");
             assert!(drawn("reply-context", cx).right() <= tray.right());
             let is_hidden = branch.top() >= left.bottom();
