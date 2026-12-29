@@ -1,15 +1,6 @@
 use gpui::ScrollHandle;
 
-use crate::{
-    pulls_page::Opening,
-    threads::{Place, Tab, ThreadId},
-};
-
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum ScreenChange {
-    Changed,
-    Unchanged,
-}
+use crate::threads::{Place, Tab, ThreadId};
 
 pub(crate) struct Tabs {
     open: Vec<Tab>,
@@ -66,18 +57,11 @@ impl Tabs {
         self.in_front = self.open.len() - 1;
     }
 
-    pub(crate) fn open(&mut self, place: Place, opening: Opening) -> ScreenChange {
-        match (opening, self.index_of(place)) {
-            (Opening::Here, _) => self.front_mut().go(place),
-            (Opening::Behind, Some(_)) => return ScreenChange::Unchanged,
-            (Opening::Behind, None) => {
-                self.open.push(Tab::new(place));
-                return ScreenChange::Unchanged;
-            }
-            (Opening::InFront, Some(index)) => self.in_front = index,
-            (Opening::InFront, None) => self.add_in_front(place),
+    pub(crate) fn open_in_front(&mut self, place: Place) {
+        match self.index_of(place) {
+            Some(index) => self.in_front = index,
+            None => self.add_in_front(place),
         }
-        ScreenChange::Changed
     }
 
     pub(crate) fn select(&mut self, index: usize) {
@@ -124,10 +108,9 @@ mod tests {
     }
 
     #[test]
-    fn opening_here_navigates_active_tab_and_preserves_back_history() {
+    fn going_somewhere_navigates_active_tab_and_preserves_back_history() {
         let mut tabs = tabs_at(&[Place::Home, Place::PullRequests]);
-        let change = tabs.open(Place::PullRequest(PullPageId(7)), Opening::Here);
-        assert_eq!(change, ScreenChange::Changed);
+        tabs.go_to(Place::PullRequest(PullPageId(7)));
         assert_eq!(
             all(&tabs),
             (vec![Place::Home, Place::PullRequest(PullPageId(7))], 1)
@@ -137,33 +120,12 @@ mod tests {
     }
 
     #[test]
-    fn opening_behind_deduplicates_tabs_without_switching_focus() {
-        let mut tabs = Tabs::new(Place::PullRequests);
-        for number in [3, 4, 3] {
-            let change = tabs.open(Place::PullRequest(PullPageId(number)), Opening::Behind);
-            assert_eq!(change, ScreenChange::Unchanged);
-        }
-        assert_eq!(
-            all(&tabs),
-            (
-                vec![
-                    Place::PullRequests,
-                    Place::PullRequest(PullPageId(3)),
-                    Place::PullRequest(PullPageId(4)),
-                ],
-                0
-            )
-        );
-    }
-
-    #[test]
     fn opening_in_front_reuses_existing_tab_or_appends_one() {
         let mut tabs = tabs_at(&[Place::PullRequests, Place::PullRequest(PullPageId(3))]);
         tabs.select(0);
-        tabs.open(Place::PullRequest(PullPageId(3)), Opening::InFront);
+        tabs.open_in_front(Place::PullRequest(PullPageId(3)));
         assert_eq!((tabs.places().count(), tabs.front_index()), (2, 1));
-        let change = tabs.open(Place::PullRequest(PullPageId(9)), Opening::InFront);
-        assert_eq!(change, ScreenChange::Changed);
+        tabs.open_in_front(Place::PullRequest(PullPageId(9)));
         assert_eq!(
             (tabs.place(), tabs.front_index()),
             (Place::PullRequest(PullPageId(9)), 2)

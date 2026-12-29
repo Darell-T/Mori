@@ -389,10 +389,7 @@ impl Shell {
 
     fn hear(&mut self, id: ThreadId, batch: Vec<Followed>, cx: &mut Context<Self>) -> Heard {
         let is_only_text = batch.iter().all(is_streamed_text);
-        let row = |shell: &Self| {
-            let thread = shell.thread(id)?;
-            Some(row_activity(thread, Self::agent_color(thread)))
-        };
+        let row = |shell: &Self| shell.thread(id).map(row_activity);
         let before = row(self);
         self.engine.has_heard(id, &batch);
         self.apply_live_events(id, batch, cx);

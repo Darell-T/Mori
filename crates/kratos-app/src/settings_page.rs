@@ -84,6 +84,7 @@ impl Section {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Change {
     Section(Section),
+    Shortcut(ShortcutChange),
     Notice(NoticeSwitch),
     Model(Model),
     Effort(Effort),
@@ -121,7 +122,21 @@ pub(crate) enum WallpaperChange {
 
 pub(crate) type OnChange = Rc<dyn Fn(Change, &mut Window, &mut App)>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ShortcutChange {
+    Record(keys::ShortcutId),
+    Reset(keys::ShortcutId),
+    ResetAll,
+}
+
+pub(crate) struct Recording {
+    pub(crate) target: keys::ShortcutId,
+    pub(crate) problem: Option<keys::ShortcutId>,
+}
+
 pub(crate) struct SettingsState {
+    pub(crate) shortcuts: keys::Shortcuts,
+    pub(crate) recording: Option<Recording>,
     pub(crate) section: Section,
     pub(crate) scroll: Glide,
     pub(crate) tool_rules: ToolRuleList,
@@ -264,7 +279,7 @@ fn chosen_section(settings: &Settings, on_change: &OnChange) -> Vec<Div> {
         ],
         Section::Terminal => vec![terminal_section(settings, on_change)],
         Section::DeletedThreads => vec![deleted_section(&settings.state.deleted_chats, on_change)],
-        Section::Shortcuts => vec![shortcuts_section()],
+        Section::Shortcuts => vec![shortcuts_section(settings.state, on_change)],
     }
 }
 
@@ -288,18 +303,39 @@ fn notices_section(notices: &NoticeSwitches, on_change: &OnChange) -> Div {
     )
 }
 
-fn shortcuts_section() -> Div {
+fn shortcuts_section(state: &SettingsState, on_change: &OnChange) -> Div {
     let rows = keys::SHORTCUTS
         .iter()
-        .map(|(_, _, description)| (keys::label(description), *description))
-        .chain(keys::COMPOSER_SHORTCUTS)
-        .map(|(binding, description)| shortcut_row(binding, description));
+        .map(|&id| shortcut_row(id, state, on_change));
+    let hints = keys::COMPOSER_SHORTCUTS.map(|(binding, description)| {
+        shortcut_line().child(row(description, "", key_label(binding)))
+    });
+    let header = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .child(heading(
+            "Shortcuts",
+            "Select a shortcut to change it. Press Esc to cancel.",
+        ))
+        .when(!state.shortcuts.is_empty(), |header| {
+            header.child(
+                option_button(("reset-all-shortcuts", 0), false, div().child("Reset all"))
+                    .debug_selector(|| "reset-all-shortcuts".into())
+                    .on_click(on_pick(
+                        on_change,
+                        Change::Shortcut(ShortcutChange::ResetAll),
+                    )),
+            )
+        });
     div()
         .flex()
         .flex_col()
         .gap(px(10.))
-        .child(heading("Shortcuts", ""))
+        .child(header)
         .child(div().text_size(px(13.5)).children(rows))
+        .child(heading("Composer", ""))
+        .child(div().text_size(px(13.5)).children(hints))
 }
 
 fn new_threads_section(settings: &Settings, on_change: &OnChange) -> Div {
@@ -736,22 +772,70 @@ fn wallpaper_section(settings: &Settings, on_change: &OnChange) -> Div {
     )
 }
 
-fn shortcut_row(binding: &'static str, description: &'static str) -> AnyElement {
+fn key_label(binding: impl Into<SharedString>) -> Div {
     div()
-        .h(px(42.))
+        .font_family(theme::MONO_FONT)
+        .text_size(px(12.))
+        .child(binding.into())
+}
+
+fn shortcut_line() -> Div {
+    div()
+        .min_h(px(42.))
+        .py(px(6.))
         .flex()
-        .items_center()
+        .flex_col()
+        .justify_center()
         .border_b_1()
         .border_color(theme::divider())
-        .child(div().flex_1().child(description))
-        .child(
-            div()
-                .font_family(theme::MONO_FONT)
-                .text_size(px(12.))
-                .text_color(theme::text_muted())
-                .child(binding),
-        )
-        .into_any_element()
+}
+
+fn shortcut_row(id: keys::ShortcutId, state: &SettingsState, on_change: &OnChange) -> Div {
+    let recording = state.recording.as_ref().filter(|r| r.target == id);
+    let active = recording.is_some();
+    let binding = if active {
+        "Press keys…".into()
+    } else {
+        state.shortcuts.label(id)
+    };
+    let pill = option_button(("shortcut", id as usize), active, key_label(binding))
+        .debug_selector(move || format!("shortcut-{id:?}"))
+        .border_1()
+        .border_color(if active {
+            theme::accent()
+        } else {
+            theme::rule()
+        })
+        .on_click(on_pick(
+            on_change,
+            Change::Shortcut(ShortcutChange::Record(id)),
+        ));
+    let controls = div()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .when(state.shortcuts.is_custom(id), |controls| {
+            controls.child(
+                option_button(("reset", id as usize), false, div().child("Reset"))
+                    .debug_selector(move || format!("reset-{id:?}"))
+                    .on_click(on_pick(
+                        on_change,
+                        Change::Shortcut(ShortcutChange::Reset(id)),
+                    )),
+            )
+        })
+        .child(pill);
+    shortcut_line()
+        .child(row(id.description(), "", controls))
+        .when_some(recording.and_then(|r| r.problem), |line, other| {
+            line.child(
+                div()
+                    .debug_selector(|| "shortcut-conflict".into())
+                    .text_size(px(12.))
+                    .text_color(theme::orange())
+                    .child(format!("Already used by {}", other.description())),
+            )
+        })
 }
 
 fn color_swatch(color: u32) -> Div {

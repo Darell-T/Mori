@@ -10,8 +10,11 @@ use crate::{
     ui,
 };
 
-const WIDTH: f32 = 288.;
-const LONGEST_COMMAND: f32 = 180.;
+const WIDTH: f32 = 248.;
+const LINE: f32 = 17.;
+const PEEK_LINES: usize = 3;
+const COMMAND_PADDING: f32 = 6.;
+const TALLEST_COMMAND: f32 = COMMAND_PADDING + LINE * 3.5;
 const GAP: f32 = 14.;
 const WINDOW_MARGIN: f32 = 8.;
 
@@ -33,6 +36,7 @@ pub(crate) enum News {
         text: SharedString,
         choices: Vec<SharedString>,
     },
+    Doing(SharedString),
     Said(SharedString),
     Trouble(SharedString),
 }
@@ -42,12 +46,13 @@ pub(super) fn beside_row(card: &HoverCard, on_action: &OnSidebarAction) -> impl 
     let point_at = on_action.clone();
     let content = div()
         .w(px(WIDTH))
-        .p(px(12.))
+        .px(px(12.))
+        .py(px(10.))
         .flex()
         .flex_col()
-        .gap(px(8.))
+        .gap(px(7.))
         .text_size(px(13.))
-        .line_height(px(17.))
+        .line_height(px(LINE))
         .text_color(theme::text_soft())
         .child(heading(card))
         .children(news(card, on_action));
@@ -61,7 +66,7 @@ pub(super) fn beside_row(card: &HoverCard, on_action: &OnSidebarAction) -> impl 
         })
         .child(
             content
-                .rounded(px(12.))
+                .rounded(px(14.))
                 .border_1()
                 .border_color(theme::glass_rim())
                 .bg(menu::surface())
@@ -129,10 +134,9 @@ fn news(card: &HoverCard, on_action: &OnSidebarAction) -> Vec<AnyElement> {
             };
             let mut parts = vec![command(id, exactly).into_any_element()];
             parts.extend(why.clone().map(|why| {
-                div()
+                peek(id, &why)
                     .text_size(px(12.))
                     .text_color(theme::text_muted())
-                    .child(why)
                     .into_any_element()
             }));
             parts.push(
@@ -146,7 +150,7 @@ fn news(card: &HoverCard, on_action: &OnSidebarAction) -> Vec<AnyElement> {
             parts
         }
         News::Question { text, choices } => {
-            let mut parts = vec![paragraph(text, 6).into_any_element()];
+            let mut parts = vec![peek(id, text).into_any_element()];
             let numbered: Vec<_> = choices.iter().enumerate().collect();
             parts.extend(numbered.chunks(2).map(|pair| {
                 div()
@@ -167,12 +171,13 @@ fn news(card: &HoverCard, on_action: &OnSidebarAction) -> Vec<AnyElement> {
             }));
             parts
         }
-        News::Said(text) => vec![paragraph(text, 5).into_any_element()],
-        News::Trouble(text) => vec![
-            paragraph(text, 6)
-                .text_color(theme::coral())
+        News::Said(text) => vec![peek(id, text).into_any_element()],
+        News::Doing(words) => vec![
+            peek(id, words)
+                .text_color(theme::text_muted())
                 .into_any_element(),
         ],
+        News::Trouble(text) => vec![peek(id, text).text_color(theme::coral()).into_any_element()],
     }
 }
 
@@ -192,10 +197,10 @@ fn command(id: ThreadId, exactly: &SharedString) -> impl IntoElement {
     div()
         .id(("hover-command", id as usize))
         .debug_selector(move || format!("hover-command-{id}"))
-        .max_h(px(LONGEST_COMMAND))
+        .max_h(px(TALLEST_COMMAND))
         .overflow_y_scroll()
         .px(px(9.))
-        .py(px(6.))
+        .py(px(COMMAND_PADDING))
         .rounded(px(7.))
         .bg(theme::ink(0.05))
         .font_family(theme::MONO_FONT)
@@ -204,6 +209,12 @@ fn command(id: ThreadId, exactly: &SharedString) -> impl IntoElement {
         .child(exactly.clone())
 }
 
-fn paragraph(text: &SharedString, lines: usize) -> gpui::Div {
-    div().line_clamp(lines).child(text.clone())
+fn peek(id: ThreadId, text: &SharedString) -> gpui::Div {
+    div()
+        .debug_selector(move || format!("peek-{id}"))
+        .max_h(px(LINE * PEEK_LINES as f32))
+        .overflow_hidden()
+        .text_ellipsis()
+        .line_clamp(PEEK_LINES)
+        .child(text.clone())
 }

@@ -1,13 +1,12 @@
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, AppContext as _, Context, Div, Entity, EventEmitter, InteractiveElement as _,
-    IntoElement, KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement as _,
-    Render, Stateful, Styled as _, Window, div, px,
+    IntoElement, KeyDownEvent, ParentElement as _, Render, Stateful, Styled as _, Window, div, px,
 };
 
 use super::{
     Overlay, RunMode, Shell, bind_commands,
-    panes::{Coverage, DragState, FRAME_MARGIN},
+    panes::{Coverage, FRAME_MARGIN},
     regions::{ChatOverComposer, Region, Regions},
 };
 use crate::{
@@ -133,7 +132,6 @@ impl Shell {
         self.show_message_hints(window, cx);
         self.settle_question_box(window, cx);
         self.sync_pickers(cx);
-        self.sync_pulls_in_tabs(cx);
         self.follow_active_chats(cx);
         self.watch_git(cx);
         self.watch_branch_pull(cx);
@@ -349,21 +347,7 @@ impl Shell {
             .on_key_down(cx.listener(|shell, event: &KeyDownEvent, window, cx| {
                 shell.on_key(event, window, cx);
             }))
-            .on_mouse_move(cx.listener(|shell, event: &MouseMoveEvent, window, cx| {
-                if !matches!(shell.panes.drag, DragState::Idle) {
-                    shell.resize_pane(event.position, window);
-                    cx.notify();
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|shell, _: &MouseUpEvent, _, cx| {
-                    if !matches!(shell.panes.drag, DragState::Idle) {
-                        shell.panes.drag = DragState::Idle;
-                        shell.schedule_save(cx);
-                    }
-                }),
-            )
+            .child(Self::resize_follower(cx))
     }
 
     fn main_panel(

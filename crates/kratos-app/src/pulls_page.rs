@@ -1,132 +1,16 @@
-use std::path::{Path, PathBuf};
-
-use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, AppContext as _, ClickEvent, ClipboardItem, Context, Div, Entity, EventEmitter,
-    FontWeight, InteractiveElement, IntoElement, ParentElement, Pixels, Point, Render, Rgba,
-    ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, Task, Window, div,
-    px,
+    Context, Div, FontWeight, InteractiveElement as _, IntoElement, ParentElement, Render, Rgba,
+    SharedString, Styled, Window, div, px,
 };
-use gpui_base::input::{InputEvent, TextareaState};
 
 use crate::{
     assets::Icon,
-    cli::CommandError,
-    frost::frosted,
-    github::{self, Account, Gh, SignIn},
-    menu,
-    pulls::{self, Group, Outcome, PullRequest, Review, State},
-    theme, ui,
-};
-
-const CHECKS_WIDTH: f32 = 128.;
-const SIZE_WIDTH: f32 = 92.;
-const UPDATED_WIDTH: f32 = 40.;
-const MOST_BLOCKS: usize = 12;
-
-const NEW_TAB_CLICK: &str = if cfg!(target_os = "macos") {
-    "Cmd+Click"
-} else {
-    "Ctrl+Click"
+    pulls::{Outcome, PullRequest, State},
+    theme,
 };
 
 mod view;
 pub(crate) use view::*;
-
-const SIGNED_OUT: &str = "Sign in to GitHub to see this project's pull requests.";
-const EXPIRED: &str = "Your GitHub sign-in has expired. Sign in again to see pull requests.";
-
-struct Listed {
-    pull: PullRequest,
-    group: Group,
-    asked_me: bool,
-}
-
-enum Shown {
-    Unread,
-    Loading {
-        what: &'static str,
-        work: Task<()>,
-    },
-    SignedOut(&'static str),
-    SigningIn {
-        code: SharedString,
-        url: String,
-        gh: Gh,
-        _work: Task<()>,
-    },
-    Failed(SharedString),
-    Listed(Vec<Listed>),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Filter {
-    Open,
-    Failed,
-    Running,
-    Ready,
-    Drafts,
-    Merged,
-    Closed,
-}
-
-impl Filter {
-    const ALL: [Self; 7] = [
-        Self::Open,
-        Self::Failed,
-        Self::Running,
-        Self::Ready,
-        Self::Drafts,
-        Self::Merged,
-        Self::Closed,
-    ];
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::Open => "All open",
-            Self::Failed => "Checks failed",
-            Self::Running => "Checks running",
-            Self::Ready => "Ready to merge",
-            Self::Drafts => "Drafts",
-            Self::Merged => "Merged",
-            Self::Closed => "Closed",
-        }
-    }
-
-    fn mark(self) -> (Icon, Rgba) {
-        match self {
-            Self::Open => (Icon::PR_OPEN, theme::green()),
-            Self::Failed => (Icon::CHECK_FAILED, theme::coral()),
-            Self::Running => (Icon::CHECK_RUNNING, running_color()),
-            Self::Ready => (Icon::CHECK_PASSED, theme::green()),
-            Self::Drafts => (Icon::PR_DRAFT, theme::text_muted()),
-            Self::Merged => (Icon::PR_MERGED, merged_color()),
-            Self::Closed => (Icon::PR_CLOSED, theme::coral()),
-        }
-    }
-
-    fn holds(self, pull: &PullRequest) -> bool {
-        match pull.state {
-            State::Merged => self == Self::Merged,
-            State::Closed => self == Self::Closed,
-            State::Open => self == Self::Open || Some(self) == Self::standing(pull),
-        }
-    }
-
-    fn standing(pull: &PullRequest) -> Option<Self> {
-        if pull.draft {
-            Some(Self::Drafts)
-        } else if pull.count(Outcome::Failed) > 0 {
-            Some(Self::Failed)
-        } else if pull.count(Outcome::Running) > 0 {
-            Some(Self::Running)
-        } else if matches!(pull.review, Review::ChangesRequested | Review::Required) {
-            None
-        } else {
-            Some(Self::Ready)
-        }
-    }
-}
 
 pub(crate) fn running_color() -> Rgba {
     theme::dark_or_light(0x8FB3E8, 0x3366B0)
@@ -136,486 +20,45 @@ pub(crate) fn merged_color() -> Rgba {
     theme::dark_or_light(0xB39DEB, 0x7A52C7)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Opening {
-    Here,
-    Behind,
-    InFront,
-}
+pub(crate) struct PullsPage;
 
-pub(crate) struct OpenPull {
-    pub(crate) pull: PullRequest,
-    pub(crate) opening: Opening,
-}
-
-impl EventEmitter<OpenPull> for PullsPage {}
-
-#[derive(Clone)]
-pub(crate) struct DraggedPull(pub(crate) PullRequest);
-
-impl Render for DraggedPull {
+impl Render for PullsPage {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        let (icon, color) = state_mark(&self.0);
         div()
-            .max_w(px(320.))
-            .h(px(30.))
-            .px(px(10.))
+            .debug_selector(|| "pulls-coming-soon".to_owned())
+            .size_full()
             .flex()
+            .flex_col()
             .items_center()
-            .gap(px(8.))
-            .rounded(px(8.))
-            .border_1()
-            .border_color(theme::glass_rim())
-            .bg(theme::floating())
-            .text_size(px(12.5))
-            .text_color(theme::text())
-            .child(icon.render(14., color))
-            .child(div().min_w_0().truncate().child(self.0.title.clone()))
-    }
-}
-
-#[derive(Default)]
-enum ContextMenu {
-    #[default]
-    Closed,
-    Open(Box<PullRequest>, Point<Pixels>),
-}
-
-pub(crate) struct PullsPage {
-    folder: PathBuf,
-    shown: Shown,
-    filter: Filter,
-    in_tabs: Vec<u32>,
-    menu: ContextMenu,
-    table_scroll: ScrollHandle,
-    search: Entity<TextareaState>,
-}
-
-enum Read {
-    SignedOut(&'static str),
-    Listed(Vec<Listed>),
-}
-
-fn read(folder: &Path) -> Result<Read, CommandError> {
-    let me = match github::account()? {
-        Account::SignedIn(me) => me,
-        Account::SignedOut => return Ok(Read::SignedOut(SIGNED_OUT)),
-        Account::Expired(_) => return Ok(Read::SignedOut(EXPIRED)),
-    };
-    let mut listed: Vec<Listed> = pulls::all(folder)?
-        .into_iter()
-        .map(|pull| Listed {
-            group: pull.group(&me),
-            asked_me: pull.reviewers.contains(&me),
-            pull,
-        })
-        .collect();
-    sort(&mut listed);
-    Ok(Read::Listed(listed))
-}
-
-fn sort(listed: &mut [Listed]) {
-    listed.sort_by(|one, other| {
-        let waits = |each: &Listed| (each.pull.state == State::Open).then_some(each.group);
-        waits(one)
-            .cmp(&waits(other))
-            .then_with(|| other.pull.updated.cmp(&one.pull.updated))
-    });
-}
-
-fn matches(pull: &PullRequest, query: &str) -> bool {
-    let query = query.trim().to_lowercase();
-    let number = query.strip_prefix('#').unwrap_or(&query);
-    [&pull.title, &pull.branch, &pull.author]
-        .iter()
-        .any(|field| field.to_lowercase().contains(&query))
-        || pull.number.to_string() == number
-}
-
-impl PullsPage {
-    pub(crate) fn new(folder: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(1, 1)
-                .placeholder("Search pull requests")
-        });
-        cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                cx.notify();
-            }
-        })
-        .detach();
-        Self {
-            folder,
-            shown: Shown::Unread,
-            filter: Filter::Open,
-            in_tabs: Vec::new(),
-            menu: ContextMenu::Closed,
-            table_scroll: ScrollHandle::new(),
-            search,
-        }
-    }
-
-    fn query(&self, cx: &Context<Self>) -> String {
-        self.search.read(cx).value().to_string()
-    }
-
-    pub(crate) fn set_in_tabs(&mut self, numbers: Vec<u32>, cx: &mut Context<Self>) {
-        if self.in_tabs != numbers {
-            self.in_tabs = numbers;
-            cx.notify();
-        }
-    }
-
-    fn open(&mut self, pull: PullRequest, opening: Opening, cx: &mut Context<Self>) {
-        self.menu = ContextMenu::Closed;
-        cx.emit(OpenPull { pull, opening });
-    }
-
-    fn menu(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let ContextMenu::Open(pull, at) = &self.menu else {
-            return None;
-        };
-        let (pull, at) = ((**pull).clone(), *at);
-        let item = |id: &'static str, name: &'static str, keys: Option<&'static str>, opening| {
-            let pull = pull.clone();
-            menu::item(id)
-                .on_click(cx.listener(move |page, _, _, cx| page.open(pull.clone(), opening, cx)))
-                .child(div().flex_1().child(name))
-                .children(keys.map(menu::shortcut))
-                .into_any_element()
-        };
-        Some(menu::at_pointer(
-            "pull-menu",
-            at,
-            220.,
-            cx.listener(|page, _, _, cx| {
-                page.menu = ContextMenu::Closed;
-                cx.notify();
-            }),
-            [
-                item("open-here", "Open", None, Opening::Here),
-                item(
-                    "open-in-new-tab",
-                    "Open in new tab",
-                    Some(NEW_TAB_CLICK),
-                    Opening::Behind,
-                ),
-            ],
-        ))
-    }
-
-    pub(crate) fn opened(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.shown, Shown::Unread) {
-            self.load(cx);
-        }
-    }
-
-    pub(crate) fn set_folder(&mut self, folder: PathBuf) {
-        self.cancel_sign_in();
-        self.folder = folder;
-        self.shown = Shown::Unread;
-    }
-
-    fn load(&mut self, cx: &mut Context<Self>) {
-        self.cancel_sign_in();
-        let folder = self.folder.clone();
-        let work = cx.spawn(async move |page, cx| {
-            let found = cx.background_spawn(async move { read(&folder) }).await;
-            page.update(cx, |page, cx| {
-                page.shown = match found {
-                    Ok(Read::SignedOut(why)) => Shown::SignedOut(why),
-                    Ok(Read::Listed(listed)) => Shown::Listed(listed),
-                    Err(error) => Shown::Failed(pulls::explain(&error).into()),
-                };
-                cx.notify();
-            })
-            .ok();
-        });
-        self.shown = Shown::Loading {
-            what: "Reading pull requests…",
-            work,
-        };
-        cx.notify();
-    }
-
-    fn sign_in(&mut self, cx: &mut Context<Self>) {
-        let work = cx.spawn(async move |page, cx| {
-            let started = cx.background_spawn(async { SignIn::start() }).await;
-            let sign_in = match started {
-                Ok(sign_in) => sign_in,
-                Err(error) => {
-                    page.update(cx, |page, cx| page.fail(&error, cx)).ok();
-                    return;
-                }
-            };
-            page.update(cx, |page, cx| page.show_code(&sign_in, cx))
-                .ok();
-            let finished = cx.background_spawn(async move { sign_in.finish() }).await;
-            page.update(cx, |page, cx| match finished {
-                Ok(()) => page.load(cx),
-                Err(error) => page.fail(&error, cx),
-            })
-            .ok();
-        });
-        self.shown = Shown::Loading {
-            what: "Asking GitHub for a code…",
-            work,
-        };
-        cx.notify();
-    }
-
-    fn show_code(&mut self, sign_in: &SignIn, cx: &mut Context<Self>) {
-        self.shown = match std::mem::replace(&mut self.shown, Shown::Unread) {
-            Shown::Loading { work, .. } => Shown::SigningIn {
-                code: sign_in.code.clone().into(),
-                url: sign_in.url.clone(),
-                gh: sign_in.gh(),
-                _work: work,
-            },
-            other => other,
-        };
-        cx.notify();
-    }
-
-    fn fail(&mut self, error: &CommandError, cx: &mut Context<Self>) {
-        self.shown = Shown::Failed(pulls::explain(error).into());
-        cx.notify();
-    }
-
-    fn cancel_sign_in(&mut self) {
-        if let Shown::SigningIn { gh, .. } = &self.shown {
-            gh.cancel();
-        }
-    }
-
-    fn stop_signing_in(&mut self, cx: &mut Context<Self>) {
-        self.cancel_sign_in();
-        self.shown = Shown::SignedOut(SIGNED_OUT);
-        cx.notify();
-    }
-
-    fn header(&self, cx: &mut Context<Self>) -> Div {
-        div()
-            .flex()
-            .items_center()
-            .gap(px(2.))
+            .justify_center()
+            .gap(px(3.))
             .child(
                 div()
-                    .mr(px(14.))
-                    .text_size(px(15.))
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(17.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::text())
                     .child("Pull requests"),
             )
-            .when_some(self.listed(), |header, listed| {
-                header.child(self.filters(listed, cx))
-            })
-            .child(div().flex_1())
-            .when(self.listed().is_some(), |header| {
-                header.child(ui::search_box(&self.search).w(px(220.)).mr(px(8.)))
-            })
             .child(
-                button("refresh", Some(Icon::RETRY), "Refresh")
-                    .on_click(cx.listener(|page, _, _, cx| page.load(cx))),
+                div()
+                    .text_size(px(14.))
+                    .text_color(theme::text_muted())
+                    .child("Coming soon"),
             )
-    }
-
-    fn body(&self, cx: &mut Context<Self>) -> AnyElement {
-        match &self.shown {
-            Shown::Unread => div().into_any_element(),
-            Shown::Loading { what, .. } => notice(*what).into_any_element(),
-            Shown::SignedOut(why) => notice(*why)
-                .child(
-                    button("sign-in", None, "Sign in to GitHub")
-                        .on_click(cx.listener(|page, _, _, cx| page.sign_in(cx))),
-                )
-                .into_any_element(),
-            Shown::SigningIn { code, url, .. } => {
-                code_card(code.clone(), url.clone(), cx).into_any_element()
-            }
-            Shown::Failed(why) => notice(why)
-                .child(
-                    button("retry", Some(Icon::RETRY), "Try again")
-                        .on_click(cx.listener(|page, _, _, cx| page.load(cx))),
-                )
-                .into_any_element(),
-            Shown::Listed(listed) => frosted(12., self.table(listed, cx)).into_any_element(),
-        }
-    }
-
-    fn listed(&self) -> Option<&[Listed]> {
-        match &self.shown {
-            Shown::Listed(listed) => Some(listed),
-            _ => None,
-        }
-    }
-
-    fn filters(&self, listed: &[Listed], cx: &mut Context<Self>) -> Div {
-        let query = self.query(cx);
-        let item = |filter: Filter| {
-            let count = listed
-                .iter()
-                .filter(|each| filter.holds(&each.pull) && matches(&each.pull, &query))
-                .count();
-            let chosen = filter == self.filter;
-            if count == 0 && !chosen && filter != Filter::Open {
-                return None;
-            }
-            let (icon, color) = filter.mark();
-            let item = div()
-                .id(filter.name())
-                .h(px(28.))
-                .px(px(8.))
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .rounded(px(7.))
-                .cursor_pointer()
-                .text_color(theme::text_muted())
-                .map(|item| {
-                    if chosen {
-                        item.bg(theme::hover()).text_color(theme::text())
-                    } else {
-                        item.hover(|style| style.bg(theme::on_glass()))
-                    }
-                })
-                .on_click(cx.listener(move |page, _, _, cx| {
-                    page.filter = filter;
-                    cx.notify();
-                }))
-                .child(icon.render(14., color))
-                .child(filter.name())
-                .child(
-                    div()
-                        .text_color(theme::text_faint())
-                        .child(count.to_string()),
-                );
-            Some(item.into_any_element())
-        };
-        let [open, failed, running, ready, drafts, merged, closed] = Filter::ALL;
-        let finished: Vec<AnyElement> = [merged, closed].into_iter().filter_map(item).collect();
-        div()
-            .flex()
-            .items_center()
-            .gap(px(2.))
-            .children(
-                [open, failed, running, ready, drafts]
-                    .into_iter()
-                    .filter_map(item),
-            )
-            .when(!finished.is_empty(), |filters| {
-                filters
-                    .child(div().w(px(1.)).h(px(16.)).mx(px(6.)).bg(theme::divider()))
-                    .children(finished)
-            })
-    }
-
-    fn table(&self, listed: &[Listed], cx: &mut Context<Self>) -> Stateful<Div> {
-        let now = now();
-        let query = self.query(cx);
-        let shown: Vec<&Listed> = listed
-            .iter()
-            .filter(|each| self.filter.holds(&each.pull) && matches(&each.pull, &query))
-            .collect();
-        let mut rows = Vec::new();
-        let mut last = None;
-        for each in &shown {
-            if self.filter == Filter::Open && last != Some(each.group) {
-                rows.push(group_heading(each.group).into_any_element());
-                last = Some(each.group);
-            }
-            let in_tab = self.in_tabs.contains(&each.pull.number);
-            rows.push(row(each, now, in_tab, cx).into_any_element());
-        }
-        if shown.is_empty() {
-            let empty = if query.trim().is_empty() {
-                "No pull requests here.".to_owned()
-            } else {
-                format!("No pull requests here match “{}”.", query.trim())
-            };
-            rows.push(notice(empty).p(px(12.)).into_any_element());
-        }
-        div()
-            .id("pull-table")
-            .flex_1()
-            .min_h_0()
-            .mx(px(-12.))
-            .overflow_y_scroll()
-            .track_scroll(&self.table_scroll)
-            .child(table_heading())
-            .children(rows)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use gpui::TestAppContext;
+
     use super::*;
-    use crate::pulls::Check;
+    use crate::pulls::{Check, sample};
 
-    fn pull(state: State, checks: &[(&str, Outcome)], review: Review) -> PullRequest {
-        PullRequest {
-            number: 1,
-            title: "Theme dropdown".into(),
-            author: "sam".into(),
-            branch: "theme-dropdown".into(),
-            base: "main".into(),
-            state,
-            draft: false,
-            review,
-            checks: checks
-                .iter()
-                .map(|&(name, outcome)| Check {
-                    name: name.into(),
-                    outcome,
-                })
-                .collect(),
-            added: 0,
-            removed: 0,
-            updated: String::new(),
-            url: String::new(),
-            reviewers: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn search_finds_a_pull_request_by_title_number_branch_or_author_in_any_case() {
-        let theme = pull(State::Open, &[], Review::None);
-        for query in ["", "  ", "DROPDOWN", "#1", "1", "theme-drop", "Sam"] {
-            assert!(matches(&theme, query), "{query:?} finds it");
-        }
-        for query in ["#12", "11", "kim", "dark mode"] {
-            assert!(!matches(&theme, query), "{query:?} does not");
-        }
-    }
-
-    fn listed(pull: PullRequest, asked_me: bool) -> Listed {
-        Listed {
-            pull,
-            group: Group::Others,
-            asked_me,
-        }
-    }
-
-    #[test]
-    fn open_pull_requests_go_by_group_and_finished_ones_newest_first() {
-        let at = |number, state, group, updated: &str| Listed {
-            pull: PullRequest {
-                number,
-                updated: updated.into(),
-                ..pull(state, &[], Review::None)
-            },
-            group,
-            asked_me: false,
-        };
-        let mut listed = vec![
-            at(1, State::Merged, Group::NeedsYou, "2026-11-20T00:00:00Z"),
-            at(2, State::Merged, Group::Others, "2026-11-28T00:00:00Z"),
-            at(3, State::Open, Group::Others, "2026-11-30T00:00:00Z"),
-            at(4, State::Open, Group::NeedsYou, "2026-11-01T00:00:00Z"),
-        ];
-        sort(&mut listed);
-        let numbers: Vec<u32> = listed.iter().map(|each| each.pull.number).collect();
-        assert_eq!(numbers, [2, 1, 4, 3]);
+    #[gpui::test]
+    fn the_page_says_it_is_coming_soon(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| PullsPage);
+        assert!(cx.debug_bounds("pulls-coming-soon").is_some());
     }
 
     #[test]
@@ -643,73 +86,29 @@ mod tests {
     }
 
     #[test]
-    fn each_filter_holds_only_its_state() {
+    fn the_note_names_the_checks_a_pull_request_waits_on() {
         use Outcome::{Failed, Passed, Running};
-        let failing = pull(
-            State::Open,
-            &[("Rust", Passed), ("Lint", Failed)],
-            Review::None,
-        );
-        let running = pull(State::Open, &[("Rust", Running)], Review::None);
-        let ready = pull(State::Open, &[("Rust", Passed)], Review::Approved);
-        let waiting = pull(State::Open, &[("Rust", Passed)], Review::Required);
-        let merged = pull(State::Merged, &[("Rust", Passed)], Review::Approved);
-        let held_by = |each: &PullRequest| -> Vec<Filter> {
-            Filter::ALL
-                .into_iter()
-                .filter(|filter| filter.holds(each))
-                .collect()
+        let note_of = |checks: &[(&str, Outcome)]| {
+            let checks = checks.iter().map(|&(name, outcome)| Check {
+                name: name.into(),
+                outcome,
+            });
+            let pull = PullRequest {
+                checks: checks.collect(),
+                ..sample(1)
+            };
+            checks_note(&pull).map(|(note, _)| note)
         };
-        assert_eq!(held_by(&failing), [Filter::Open, Filter::Failed]);
-        assert_eq!(held_by(&running), [Filter::Open, Filter::Running]);
-        assert_eq!(held_by(&ready), [Filter::Open, Filter::Ready]);
-        assert_eq!(held_by(&waiting), [Filter::Open], "a review is still owed");
-        assert_eq!(held_by(&merged), [Filter::Merged]);
-    }
-
-    #[test]
-    fn the_note_names_what_a_pull_request_waits_on() {
-        use Outcome::{Failed, Passed, Running};
-        let note_of = |pull, asked_me| note(&listed(pull, asked_me)).map(|(note, _)| note);
         assert_eq!(
-            note_of(
-                pull(
-                    State::Open,
-                    &[("Lint", Failed), ("Rust", Passed), ("macOS", Failed)],
-                    Review::None
-                ),
-                false
-            ),
+            note_of(&[("Lint", Failed), ("Rust", Passed), ("macOS", Failed)]),
             Some("Lint and macOS failed".into())
         );
         assert_eq!(
-            note_of(
-                pull(
-                    State::Open,
-                    &[("Rust", Passed), ("macOS", Running)],
-                    Review::None
-                ),
-                false
-            ),
+            note_of(&[("Rust", Passed), ("macOS", Running)]),
             Some("1 of 2 checks running".into())
         );
-        assert_eq!(
-            note_of(
-                pull(State::Open, &[("Rust", Passed)], Review::Required),
-                true
-            ),
-            Some("Waiting for your review".into())
-        );
-        assert_eq!(
-            note_of(pull(State::Merged, &[], Review::Approved), false),
-            None,
-            "its merged mark already says it"
-        );
-        assert_eq!(
-            note_of(pull(State::Open, &[], Review::None), false),
-            None,
-            "the checks column already says it"
-        );
+        assert_eq!(note_of(&[("Rust", Passed)]), None);
+        assert_eq!(note_of(&[]), None);
         assert_eq!(
             listing(&["Lint", "macOS", "Docs", "Linux"]),
             "Lint, macOS and 2 more"

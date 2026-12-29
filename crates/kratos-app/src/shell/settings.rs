@@ -5,7 +5,8 @@ use std::{
 };
 
 use gpui::{
-    App, AppContext, Context, Entity, PathPromptOptions, ScrollHandle, Window, WindowAppearance,
+    App, AppContext, Context, Entity, Keystroke, PathPromptOptions, ScrollHandle, Window,
+    WindowAppearance,
 };
 use gpui_base::input::{InputEvent, TextareaState};
 use kratos_protocol::HelperModel;
@@ -17,11 +18,14 @@ use crate::{
     deleted::DeletedChats,
     desktop,
     effort::{self, Colors, Slot},
+    keys::{self, ShortcutId},
     motion::Glide,
     projects::Projects,
     reviewer_settings::ReviewerSettings,
     saved::{self, Layout, Saved},
-    settings_page::{Change, Section, SettingsState, ThemeChange, WallpaperChange},
+    settings_page::{
+        Change, Recording, Section, SettingsState, ShortcutChange, ThemeChange, WallpaperChange,
+    },
     text_size::TextSize,
     theme,
     theme_catalog::{self, Theme, ThemeChoice},
@@ -108,9 +112,12 @@ impl AppearanceState {
 }
 
 impl SettingsState {
-    pub(super) fn new(window: &mut Window, cx: &mut Context<Shell>) -> Self {
+    pub(super) fn new(saved: &Saved, window: &mut Window, cx: &mut Context<Shell>) -> Self {
         let example = "Exact name, like mcp__github__create_issue";
+        saved.shortcuts.bind(cx);
         Self {
+            shortcuts: saved.shortcuts.clone(),
+            recording: None,
             section: Section::default(),
             scroll: Glide::new(),
             tool_rules: ToolRuleList::NotRead,
@@ -186,10 +193,6 @@ impl Shell {
 
     pub(super) fn follow_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.new_thread.stop_waiting();
-        let folder = self.project_folder(cx);
-        self.pulls
-            .list()
-            .update(cx, |pulls, _| pulls.set_folder(folder));
         self.sync_panes_folder(window, cx);
         cx.notify();
     }
@@ -270,6 +273,8 @@ impl Shell {
             if section == Section::Projects {
                 self.load_projects(window, cx);
             }
+        } else if let Change::Shortcut(change) = change {
+            self.change_shortcut(change, cx);
         } else if let Change::Reviewer(change) = change {
             self.handle_reviewer_change(change, cx);
         } else if let Change::Advisor(change) = change {
@@ -281,9 +286,61 @@ impl Shell {
     }
 
     pub(super) fn show_section(&mut self, section: Section) {
+        self.settings.recording = None;
         self.settings.section = section;
         self.appearance.theme_menu_open = false;
         self.settings.scroll.jump_to(0.);
+    }
+
+    fn change_shortcut(&mut self, change: ShortcutChange, cx: &mut Context<Self>) {
+        match change {
+            ShortcutChange::Record(target) => {
+                self.settings.recording = Some(Recording {
+                    target,
+                    problem: None,
+                });
+            }
+            ShortcutChange::Reset(target) => {
+                self.set_shortcut(target, target.default_binding(), cx)
+            }
+            ShortcutChange::ResetAll => {
+                self.settings.shortcuts = keys::Shortcuts::default();
+                self.apply_shortcuts(cx);
+            }
+        }
+    }
+
+    pub(super) fn record_shortcut(&mut self, key: &Keystroke, cx: &mut Context<Self>) -> bool {
+        let Some(recording) = &self.settings.recording else {
+            return false;
+        };
+        if key.key == "escape" {
+            self.settings.recording = None;
+        } else {
+            self.set_shortcut(recording.target, &key.unparse(), cx);
+        }
+        true
+    }
+
+    fn set_shortcut(&mut self, target: ShortcutId, binding: &str, cx: &mut Context<Self>) {
+        let Some(key) = keys::recordable(binding) else {
+            return;
+        };
+        match self.settings.shortcuts.assign(target, &key) {
+            Ok(()) => self.apply_shortcuts(cx),
+            Err(other) => {
+                self.settings.recording = Some(Recording {
+                    target,
+                    problem: Some(other),
+                })
+            }
+        }
+    }
+
+    fn apply_shortcuts(&mut self, cx: &mut Context<Self>) {
+        self.settings.recording = None;
+        self.settings.shortcuts.bind(cx);
+        self.schedule_save(cx);
     }
 
     fn apply_default_change(&mut self, change: Change, cx: &mut Context<Self>) -> bool {
@@ -311,6 +368,7 @@ impl Shell {
                 return true;
             }
             Change::Palette(_)
+            | Change::Shortcut(_)
             | Change::ColorSlot(_)
             | Change::Theme(_)
             | Change::TextSize(_)
@@ -348,6 +406,7 @@ impl Shell {
             Change::ToolRule(change) => self.handle_tool_rule_change(change, window, cx),
             Change::Project(change) => self.handle_project_change(change, window, cx),
             Change::Model(_)
+            | Change::Shortcut(_)
             | Change::Effort(_)
             | Change::Access(_)
             | Change::Plan(_)
@@ -456,6 +515,7 @@ impl Shell {
                 .map(|name| (*name).to_owned()),
             theme: self.appearance.theme_choice.clone(),
             text_size: self.appearance.text_size,
+            shortcuts: self.settings.shortcuts.clone(),
             notices: self.notices.switches.clone(),
             closed_alerts: self.closed_alerts.clone(),
             window: Some(self.window_place),

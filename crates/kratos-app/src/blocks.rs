@@ -2,7 +2,7 @@ use std::{f32::consts::PI, fmt::Write as _, mem::replace, sync::Arc};
 
 use gpui::{App, RenderImage, Rgba, Window};
 
-use crate::{compacting_blocks, theme};
+use crate::{compacting_blocks, project_block, theme};
 
 const FRAMES_PER_SECOND: f32 = 60.;
 pub(crate) const SIZE: (f32, f32) = (22.5, 27.5);
@@ -10,6 +10,16 @@ const LOOP: f32 = 1.2;
 pub(crate) const BLOCKS: usize = 3;
 const EACH_LATER: f32 = 0.1;
 const TURNING: f32 = 0.8;
+const ALONE_LOOP: f32 = 1.8;
+const ALONE_TURNING: f32 = 0.7;
+const ALONE_VIEW: f32 = 24.;
+const ALONE: Block = Block {
+    top: 8.5,
+    tall: 8.,
+    wide: 0.75,
+    aside: 0.,
+    angle: 0.,
+};
 pub(crate) const MIDDLE: f32 = 16.;
 pub(crate) const ICON_SCALE: f32 = 0.625;
 const ICON_CENTER: f32 = 20.;
@@ -24,6 +34,7 @@ pub(crate) enum Move {
     #[default]
     Working,
     Compacting,
+    Alone,
 }
 
 impl Move {
@@ -31,6 +42,7 @@ impl Move {
         let seconds = match self {
             Self::Working => LOOP,
             Self::Compacting => compacting_blocks::LOOP,
+            Self::Alone => ALONE_LOOP,
         };
         (seconds * FRAMES_PER_SECOND).round() as usize
     }
@@ -44,6 +56,7 @@ impl Move {
         let picture = match self {
             Self::Working => svg(seconds, paint),
             Self::Compacting => compacting_blocks::svg(seconds, paint),
+            Self::Alone => alone_svg(seconds, paint),
         };
         paint.picture_of(&picture, cx)
     }
@@ -53,7 +66,7 @@ impl Move {
 pub(crate) struct Paint {
     pub(crate) agent: Rgba,
     pub(crate) rest: Rgba,
-    scale: f32,
+    pub(crate) scale: f32,
 }
 
 impl Paint {
@@ -127,7 +140,15 @@ pub(crate) fn feet_below_icon_center() -> f32 {
 
 pub(crate) fn twist(seconds: f32, block: usize) -> Twist {
     let along = (seconds / LOOP - block as f32 * EACH_LATER).rem_euclid(1.);
-    let turned = (along / TURNING).min(1.);
+    turned_by((along / TURNING).min(1.))
+}
+
+fn twist_alone(seconds: f32) -> Twist {
+    let along = (seconds / ALONE_LOOP).rem_euclid(1.);
+    turned_by((along / ALONE_TURNING).min(1.))
+}
+
+fn turned_by(turned: f32) -> Twist {
     Twist {
         angle: turned * turned * (3. - 2. * turned) * PI / 2.,
         color: (turned * PI).sin(),
@@ -158,6 +179,19 @@ fn svg(seconds: f32, paint: &Paint) -> String {
         };
         push_block(&mut svg, block, tint);
     }
+    svg.push_str("</svg>");
+    svg
+}
+
+fn alone_svg(seconds: f32, paint: &Paint) -> String {
+    let Twist { angle, color } = twist_alone(seconds);
+    let left = MIDDLE - ALONE_VIEW / 2.;
+    let mut svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{side}" height="{side}" viewBox="{left} 0 {ALONE_VIEW} {ALONE_VIEW}">"#,
+        side = project_block::SIDE,
+    );
+    let tint = theme::mix(paint.rest, paint.agent, color);
+    push_block(&mut svg, Block { angle, ..ALONE }, tint);
     svg.push_str("</svg>");
     svg
 }
@@ -232,13 +266,23 @@ mod tests {
     }
 
     #[test]
+    fn a_block_alone_turns_a_quarter_then_rests_in_grey() {
+        assert!(twist_alone(0.).angle.abs() < 1e-3 && twist_alone(0.).color.abs() < 1e-3);
+        let halfway = twist_alone(ALONE_LOOP * ALONE_TURNING / 2.);
+        assert!((halfway.angle - PI / 4.).abs() < 1e-3 && halfway.color > 0.99);
+        let resting = twist_alone(ALONE_LOOP * 0.9);
+        assert!((resting.angle - PI / 2.).abs() < 1e-3 && resting.color.abs() < 1e-3);
+        const { assert!(ACROSS * ALONE.wide <= ALONE_VIEW / 2.) };
+    }
+
+    #[test]
     fn the_loop_replays_its_frames_sixty_times_a_second() {
         assert_eq!(Move::Working.frame_at(0.), 0);
         assert_eq!(Move::Working.frame_at(0.51), 30);
         assert_eq!(Move::Working.frame_at(LOOP + 0.01), 0);
         assert_eq!(
-            [Move::Working, Move::Compacting].map(Move::frames),
-            [72, 168]
+            [Move::Working, Move::Compacting, Move::Alone].map(Move::frames),
+            [72, 168, 108]
         );
     }
 
@@ -249,7 +293,7 @@ mod tests {
             rest: theme::hex(0x80_8080),
             scale: 1.,
         };
-        for moves in [Move::Working, Move::Compacting] {
+        for moves in [Move::Working, Move::Compacting, Move::Alone] {
             let mut frames = 0..moves.frames();
             assert!(cx.update(|cx| frames.all(|at| moves.draw(at, &paint, cx).is_some())));
         }

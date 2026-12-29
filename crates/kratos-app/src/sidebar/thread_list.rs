@@ -1,22 +1,14 @@
 use std::path::{Path, PathBuf};
 
-use super::{RowActivity, RowSelection, Section, ThreadRow};
+use super::{RowActivity, RowSelection, Section, ThreadRow, Work};
+use crate::{project_block::ProjectState, threads::ThreadId};
 
-const NEEDS_YOU_SHOWN: usize = 3;
 const OLDER_SHOWN: usize = 1;
 
 pub(super) struct Group<'a> {
     pub(super) section: Section,
     pub(super) shown: Vec<&'a ThreadRow>,
     pub(super) hidden: usize,
-    pub(super) total: usize,
-    pub(super) finished: FinishedInside,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum FinishedInside {
-    Nothing,
-    NotOpenedYet,
 }
 
 pub(super) fn groups<'a>(
@@ -24,10 +16,8 @@ pub(super) fn groups<'a>(
     active_project: &Path,
     expanded: &[Section],
 ) -> Vec<Group<'a>> {
-    let (needs_you, others): (Vec<&ThreadRow>, Vec<&ThreadRow>) =
-        rows.iter().partition(|row| row.needs_you());
     let (pinned, others): (Vec<&ThreadRow>, Vec<&ThreadRow>) =
-        others.into_iter().partition(|row| row.pinned);
+        rows.iter().partition(|row| row.pinned);
     let mut folders = Vec::new();
     if !active_project.as_os_str().is_empty()
         && !rows.iter().any(|row| row.folder == active_project)
@@ -47,9 +37,6 @@ pub(super) fn groups<'a>(
         folders.push(PathBuf::new());
     }
     let mut groups = Vec::new();
-    if !needs_you.is_empty() {
-        groups.push(Group::new(Section::NeedsYou, needs_you, expanded));
-    }
     if !pinned.is_empty() {
         groups.push(Group::new(Section::Pinned, pinned, expanded));
     }
@@ -64,12 +51,30 @@ pub(super) fn groups<'a>(
     groups
 }
 
+pub(crate) fn next_waiting(
+    rows: &[ThreadRow],
+    active_project: &Path,
+) -> Option<(Section, ThreadId)> {
+    let groups = groups(rows, active_project, &[]);
+    let order: Vec<(&Section, &ThreadRow)> = groups
+        .iter()
+        .flat_map(|group| group.shown.iter().map(|&row| (&group.section, row)))
+        .collect();
+    let after_open_chat = order
+        .iter()
+        .position(|(_, row)| row.selected == RowSelection::Active)
+        .map_or(0, |at| at + 1);
+    let (before, after) = order.split_at(after_open_chat);
+    after
+        .iter()
+        .chain(before)
+        .find(|(_, row)| row.needs_you())
+        .map(|&(section, row)| (section.clone(), row.id))
+}
+
 impl<'a> Group<'a> {
     fn new(section: Section, rows: Vec<&'a ThreadRow>, expanded: &[Section]) -> Self {
         let total = rows.len();
-        let has_news = rows
-            .iter()
-            .any(|row| matches!(row.activity, RowActivity::Finished));
         let shown = if expanded.contains(&section) {
             rows
         } else {
@@ -79,12 +84,27 @@ impl<'a> Group<'a> {
             hidden: total - shown.len(),
             section,
             shown,
-            total,
-            finished: if has_news {
-                FinishedInside::NotOpenedYet
-            } else {
-                FinishedInside::Nothing
-            },
+        }
+    }
+
+    pub(super) fn news(&self) -> impl Iterator<Item = &'a ThreadRow> {
+        self.shown
+            .iter()
+            .copied()
+            .filter(|row| row.activity != RowActivity::Resting)
+    }
+
+    pub(super) fn state(&self) -> ProjectState {
+        let needs_you = self.shown.iter().any(|row| row.needs_you());
+        let working = self.shown.iter().find_map(|row| match &row.activity {
+            RowActivity::Working(Work { color, .. }) => Some(*color),
+            _ => None,
+        });
+        match (needs_you, working) {
+            (true, Some(_)) => ProjectState::NeedsYouWhileWorking,
+            (true, None) => ProjectState::NeedsYou,
+            (false, Some(color)) => ProjectState::Working(color),
+            (false, None) => ProjectState::Resting,
         }
     }
 }
@@ -101,7 +121,6 @@ impl Section {
     fn first_rows<'a>(&self, rows: Vec<&'a ThreadRow>) -> Vec<&'a ThreadRow> {
         match self {
             Self::Pinned => rows,
-            Self::NeedsYou => rows.into_iter().take(NEEDS_YOU_SHOWN).collect(),
             Self::Threads | Self::Project(_) => {
                 let mut older = 0;
                 rows.into_iter()
@@ -116,7 +135,7 @@ impl Section {
 }
 
 impl ThreadRow {
-    fn needs_you(&self) -> bool {
+    pub(super) fn needs_you(&self) -> bool {
         matches!(self.activity, RowActivity::NeedsYou(_))
     }
 
@@ -144,23 +163,99 @@ mod tests {
         Section::Project(name.into())
     }
 
+    fn working(color: u32) -> RowActivity {
+        RowActivity::Working(Work {
+            color: gpui::rgb(color),
+            doing: "Thinking".into(),
+        })
+    }
+
     #[test]
-    fn chats_that_need_you_leave_their_folder_and_only_three_show() {
+    fn chats_that_need_you_stay_where_they_are_and_all_show() {
         let mut rows: Vec<_> = (0..5)
-            .map(|id| sample_row(id, "app", RowActivity::NeedsYou(Need::Approval)))
+            .map(|id| sample_row(id, "app", RowActivity::Resting))
             .collect();
-        rows.push(sample_row(5, "app", RowActivity::Resting));
+        rows.push(sample_row(5, "site", RowActivity::Resting));
+        let calm = shape(&groups(&rows, Path::new(""), &[project("app")]));
+        for id in [1, 2, 3, 4] {
+            rows[id].activity = RowActivity::NeedsYou(Need::Approval);
+        }
+        assert_eq!(
+            shape(&groups(&rows, Path::new(""), &[project("app")])),
+            calm
+        );
         assert_eq!(
             shape(&groups(&rows, Path::new(""), &[])),
             [
-                (Section::NeedsYou, vec![0, 1, 2], 2),
-                (project("app"), vec![5], 0)
+                (project("app"), vec![0, 1, 2, 3, 4], 0),
+                (project("site"), vec![5], 0)
             ]
         );
+    }
+
+    #[test]
+    fn a_project_turns_for_work_and_is_amber_when_you_are_needed() {
+        let state = |activities: &[RowActivity]| {
+            let rows: Vec<_> = activities
+                .iter()
+                .map(|activity| sample_row(0, "app", activity.clone()))
+                .collect();
+            groups(&rows, Path::new(""), &[])[0].state()
+        };
+        let needs = RowActivity::NeedsYou(Need::Answer);
         assert_eq!(
-            shape(&groups(&rows, Path::new(""), &[Section::NeedsYou]))[0],
-            (Section::NeedsYou, vec![0, 1, 2, 3, 4], 0)
+            state(&[RowActivity::Resting, RowActivity::Finished]),
+            ProjectState::Resting
         );
+        assert_eq!(
+            state(&[RowActivity::Resting, working(1), working(2)]),
+            ProjectState::Working(gpui::rgb(1))
+        );
+        assert_eq!(state(std::slice::from_ref(&needs)), ProjectState::NeedsYou);
+        assert_eq!(
+            state(&[working(1), needs]),
+            ProjectState::NeedsYouWhileWorking
+        );
+    }
+
+    #[test]
+    fn the_next_waiting_chat_is_the_one_below_the_open_one_and_starts_over() {
+        let needs = || RowActivity::NeedsYou(Need::Approval);
+        let mut rows = [
+            sample_row(0, "app", needs()),
+            sample_row(1, "site", needs()),
+            sample_row(2, "app", RowActivity::Resting),
+            sample_row(3, "app", needs()),
+            sample_row(4, "", needs()),
+        ];
+        rows[3].pinned = true;
+        let visited: Vec<_> = (0..5)
+            .map(|_| {
+                let (section, id) = next_waiting(&rows, Path::new("")).expect("one waits");
+                for row in &mut rows {
+                    row.selected = if row.id == id {
+                        RowSelection::Active
+                    } else {
+                        RowSelection::Normal
+                    };
+                }
+                (section, id)
+            })
+            .collect();
+        assert_eq!(
+            visited,
+            [
+                (Section::Pinned, 3),
+                (project("app"), 0),
+                (project("site"), 1),
+                (Section::Threads, 4),
+                (Section::Pinned, 3),
+            ]
+        );
+        for row in &mut rows {
+            row.activity = RowActivity::Resting;
+        }
+        assert_eq!(next_waiting(&rows, Path::new("")), None);
     }
 
     #[test]
@@ -171,13 +266,14 @@ mod tests {
             sample_row(0, "app", RowActivity::Finished),
             sample_row(1, "app", RowActivity::Resting),
             sample_row(2, "app", RowActivity::Resting),
-            sample_row(3, "app", RowActivity::Working(gpui::rgb(0))),
+            sample_row(3, "app", working(0)),
             open,
             sample_row(5, "app", RowActivity::Resting),
         ];
         let groups = groups(&rows, Path::new(""), &[]);
         assert_eq!(shape(&groups), [(project("app"), vec![0, 1, 3, 4], 2)]);
-        assert_eq!(groups[0].finished, FinishedInside::NotOpenedYet);
+        let news: Vec<_> = groups[0].news().map(|row| row.id).collect();
+        assert_eq!(news, [0, 3]);
     }
 
     #[test]
@@ -191,7 +287,6 @@ mod tests {
             groups(rows, Path::new(""), &[])
                 .into_iter()
                 .map(|group| group.section)
-                .filter(|section| *section != Section::NeedsYou)
                 .collect()
         };
         let before = folders(&rows);
@@ -200,13 +295,13 @@ mod tests {
     }
 
     #[test]
-    fn a_pinned_chat_that_needs_you_shows_once() {
+    fn a_pinned_chat_that_needs_you_stays_pinned() {
         let mut pinned = sample_row(0, "app", RowActivity::NeedsYou(Need::Answer));
         pinned.pinned = true;
         let rows = [pinned];
         assert_eq!(
             shape(&groups(&rows, Path::new("app"), &[])),
-            [(Section::NeedsYou, vec![0], 0), (project("app"), vec![], 0)]
+            [(Section::Pinned, vec![0], 0), (project("app"), vec![], 0)]
         );
     }
 

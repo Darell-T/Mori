@@ -96,6 +96,7 @@ mod tests {
 
     use super::super::long_thread::{open_threads, settle};
     use super::*;
+    use crate::side_panel::PanelTab;
 
     fn width(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> f32 {
         settle(cx);
@@ -123,6 +124,87 @@ mod tests {
         assert_eq!(width(&shell, cx), sidebar::WIDEST);
         drag(-400., cx);
         assert_eq!(width(&shell, cx), sidebar::NARROWEST);
+    }
+
+    fn center(name: &'static str, cx: &mut VisualTestContext) -> gpui::Point<Pixels> {
+        settle(cx);
+        cx.debug_bounds(name).expect("it is drawn").center()
+    }
+
+    fn is_resizing(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> bool {
+        shell.read_with(cx, |shell, _| shell.panes.is_resizing())
+    }
+
+    fn grab(name: &'static str, cx: &mut VisualTestContext) -> gpui::Point<Pixels> {
+        let at = center(name, cx);
+        cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
+        at
+    }
+
+    fn with_every_edge(cx: &mut TestAppContext) -> (Entity<Shell>, &mut VisualTestContext) {
+        cx.executor().allow_parking();
+        let (shell, cx) = open_threads(cx, [2]);
+        shell.update_in(cx, |shell, window, cx| {
+            shell.show_tab(PanelTab::Files);
+            shell.toggle_terminal(window, cx);
+        });
+        settle(cx);
+        (shell, cx)
+    }
+
+    const EDGES: [&str; 3] = ["sidebar-edge", "column-edge", "terminal-edge"];
+
+    #[gpui::test]
+    fn letting_go_over_anything_ends_the_drag(cx: &mut TestAppContext) {
+        let (shell, cx) = with_every_edge(cx);
+        let outside = point(px(-40.), px(-40.));
+        for edge in EDGES {
+            for over in [center(edge, cx), center("side-panel", cx), outside] {
+                grab(edge, cx);
+                assert!(is_resizing(&shell, cx), "{edge}");
+                cx.simulate_mouse_up(over, MouseButton::Left, Modifiers::default());
+                assert!(!is_resizing(&shell, cx), "{edge} let go at {over:?}");
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn a_move_with_no_button_down_ends_the_drag_where_it_was(cx: &mut TestAppContext) {
+        let (shell, cx) = with_every_edge(cx);
+        for edge in EDGES {
+            let at = grab(edge, cx);
+            let sizes = |cx: &mut VisualTestContext| {
+                shell.read_with(cx, |shell, _| {
+                    let panes = &shell.panes;
+                    (
+                        panes.sidebar_width,
+                        panes.column_width,
+                        panes.terminal_height,
+                    )
+                })
+            };
+            let before = sizes(cx);
+            cx.simulate_mouse_move(at + point(px(30.), px(30.)), None, Modifiers::default());
+            assert!(!is_resizing(&shell, cx), "{edge}");
+            assert_eq!(sizes(cx), before, "{edge}");
+        }
+    }
+
+    #[gpui::test]
+    fn a_drag_goes_on_over_the_side_panel(cx: &mut TestAppContext) {
+        let (shell, cx) = with_every_edge(cx);
+        let before = width(&shell, cx);
+        let at = grab("sidebar-edge", cx);
+        cx.simulate_mouse_move(
+            at + point(px(3.), px(0.)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        assert_eq!(width(&shell, cx), before + 3., "still over the edge itself");
+        let side_panel = center("side-panel", cx);
+        cx.simulate_mouse_move(side_panel, MouseButton::Left, Modifiers::default());
+        assert_eq!(width(&shell, cx), sidebar::WIDEST);
+        assert!(is_resizing(&shell, cx));
     }
 
     #[gpui::test]

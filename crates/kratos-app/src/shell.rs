@@ -125,7 +125,7 @@ use crate::{
     markdown::{InlineCode, Scope},
     palette::Palette,
     picker::{ChipPlace, ModelPicker, PickerEvent},
-    pulls_page::{OpenPull, PullsPage},
+    pulls_page::PullsPage,
     review_menu::ReviewMenu,
     saved::{Look, Saved, WindowPlace},
     settings_page::{Settings, SettingsState, settings_page},
@@ -278,7 +278,7 @@ impl Shell {
             picker.recent = saved.recent_models.clone();
             picker
         });
-        let settings = SettingsState::new(window, cx);
+        let settings = SettingsState::new(&saved, window, cx);
         cx.subscribe_in(&picker, window, |shell, _, event, window, cx| {
             match *event {
                 PickerEvent::Chose(choice) => {
@@ -322,12 +322,6 @@ impl Shell {
             shell.appearance.system_appearance = map_window_appearance(window.appearance());
             shell.apply_theme(window, cx);
         });
-        let pulls = cx.new(|cx| PullsPage::new(project.clone(), window, cx));
-        cx.subscribe_in(&pulls, window, |shell, _, open: &OpenPull, window, cx| {
-            let folder = shell.project_folder(cx);
-            shell.open_pull(folder, open.pull.clone(), open.opening, window, cx);
-        })
-        .detach();
         let context_meter = cx.new(|cx| ContextMeter::new(cx));
         let live_lines = [(); 2].map(|()| cx.new(LiveLine::new));
         for line in &live_lines {
@@ -390,7 +384,7 @@ impl Shell {
             closed_alerts: saved.closed_alerts.clone(),
             missing_tests_said: saved.missing_tests_said.clone(),
             tree: FileTree::new(project.clone()),
-            pulls: PullRequests::new(pulls),
+            pulls: PullRequests::new(cx.new(|_| PullsPage)),
             panes,
             code_style,
             sidebar: SidebarState::new(saved.layout.sidebar_open),

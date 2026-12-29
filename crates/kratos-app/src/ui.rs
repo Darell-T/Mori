@@ -115,14 +115,6 @@ pub(crate) fn file_name(path: &Path) -> SharedString {
         .into()
 }
 
-pub(crate) fn card() -> Div {
-    div()
-        .rounded(px(12.))
-        .border_1()
-        .border_color(theme::glass_rim())
-        .bg(theme::card())
-}
-
 pub(crate) fn pill_button(
     id: impl Into<ElementId>,
     icon: Option<Icon>,
@@ -210,26 +202,6 @@ fn small_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Sta
         .cursor_pointer()
         .text_size(px(12.5))
         .child(label.into())
-}
-
-pub(crate) fn key_chip(keys: &'static str) -> Div {
-    if keys.is_empty() {
-        return div();
-    }
-    div()
-        .px(px(5.))
-        .h(px(18.))
-        .flex()
-        .flex_none()
-        .items_center()
-        .rounded(px(4.))
-        .border_1()
-        .border_color(theme::ink(0.08))
-        .bg(theme::ink(0.03))
-        .font_family(theme::MONO_FONT)
-        .text_size(px(10.))
-        .text_color(theme::text_muted())
-        .child(keys)
 }
 
 pub(crate) fn search_box(input: &Entity<TextareaState>) -> Div {

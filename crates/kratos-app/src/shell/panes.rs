@@ -2,9 +2,9 @@ use std::path::{Path, PathBuf};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, AppContext, Context, Div, Entity, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, ParentElement, Pixels, Point, ScrollHandle, SharedString, Size,
-    Styled, Window, div, px, size,
+    AnyElement, App, AppContext, Context, DispatchPhase, Div, Entity, InteractiveElement,
+    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
+    Point, ScrollHandle, SharedString, Size, Styled, Window, canvas, div, px, size,
 };
 use gpui_base::input::Position;
 
@@ -184,14 +184,14 @@ pub(super) enum ResizeTarget {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct ResizeDrag {
+struct ResizeDrag {
     target: ResizeTarget,
     start_pos: Pixels,
     start_size: f32,
 }
 
 #[derive(Clone, Copy, Default)]
-pub(super) enum DragState {
+enum DragState {
     #[default]
     Idle,
     Active(ResizeDrag),
@@ -233,7 +233,7 @@ pub(super) struct PaneState {
     pub(super) sidebar_width: f32,
     chat_widths: (f32, f32),
     pub(super) covered_right: f32,
-    pub(super) drag: DragState,
+    drag: DragState,
     pub(super) open_in: Entity<OpenIn>,
     pub(super) open_folder_in: Entity<OpenIn>,
     pub(super) branch_pull: Entity<BranchPull>,
@@ -256,6 +256,10 @@ impl PaneState {
             .view()
             .or_else(|| self.last_column.panel().map(|panel| &panel.view))
             .unwrap_or(&PanelView::Tabs)
+    }
+
+    pub(super) fn is_resizing(&self) -> bool {
+        matches!(self.drag, DragState::Active(_))
     }
 
     pub(super) fn grab(&mut self, target: ResizeTarget, start_size: f32, at: Point<Pixels>) {
@@ -482,7 +486,46 @@ impl Shell {
         cx.notify();
     }
 
-    pub(super) fn resize_pane(&mut self, cursor: Point<Pixels>, window: &Window) {
+    pub(super) fn resize_follower(cx: &Context<Self>) -> impl IntoElement + use<> {
+        let shell = cx.entity();
+        canvas(
+            |_, _, _| {},
+            move |_, (), window, _| {
+                let moved = shell.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture && moved.read(cx).panes.is_resizing() {
+                        moved.update(cx, |shell, cx| shell.follow_resize(event, window, cx));
+                    }
+                });
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                    let is_release =
+                        phase == DispatchPhase::Capture && event.button == MouseButton::Left;
+                    if is_release && shell.read(cx).panes.is_resizing() {
+                        shell.update(cx, Self::end_resize);
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_0()
+    }
+
+    fn follow_resize(&mut self, event: &MouseMoveEvent, window: &Window, cx: &mut Context<Self>) {
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.end_resize(cx);
+            return;
+        }
+        self.resize_pane(event.position, window);
+        cx.notify();
+    }
+
+    fn end_resize(&mut self, cx: &mut Context<Self>) {
+        self.panes.drag = DragState::Idle;
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    fn resize_pane(&mut self, cursor: Point<Pixels>, window: &Window) {
         let DragState::Active(drag) = self.panes.drag else {
             return;
         };

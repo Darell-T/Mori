@@ -1,21 +1,5 @@
 use super::*;
 
-impl Render for PullsPage {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .gap(px(16.))
-            .px(px(24.))
-            .py(px(20.))
-            .text_size(px(13.))
-            .child(self.header(cx))
-            .child(self.body(cx))
-            .children(self.menu(cx))
-    }
-}
-
 pub(crate) use crate::ui::pill_button as button;
 
 pub(crate) fn notice(text: impl Into<SharedString>) -> Div {
@@ -26,99 +10,6 @@ pub(crate) fn notice(text: impl Into<SharedString>) -> Div {
         .gap(px(12.))
         .text_color(theme::text_muted())
         .child(text.into())
-}
-
-pub(super) fn code_card(code: SharedString, url: String, cx: &mut Context<PullsPage>) -> Div {
-    let copied = code.clone();
-    ui::card()
-        .w(px(320.))
-        .p(px(16.))
-        .flex()
-        .flex_col()
-        .gap(px(10.))
-        .child(
-            div()
-                .text_color(theme::text_muted())
-                .child("Type this code on GitHub"),
-        )
-        .child(
-            div()
-                .font_family(theme::MONO_FONT)
-                .text_size(px(22.))
-                .child(code),
-        )
-        .child(
-            div()
-                .flex()
-                .gap(px(6.))
-                .child(
-                    button("copy-code", Some(Icon::COPY), "Copy").on_click(move |_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(copied.to_string()));
-                    }),
-                )
-                .child(
-                    button("open-github", None, "Open GitHub")
-                        .on_click(move |_, _, cx| cx.open_url(&url)),
-                )
-                .child(
-                    button("cancel-sign-in", None, "Cancel")
-                        .on_click(cx.listener(|page, _, _, cx| page.stop_signing_in(cx))),
-                ),
-        )
-        .child(
-            div()
-                .text_size(px(12.))
-                .text_color(theme::text_faint())
-                .child("Waiting for GitHub…"),
-        )
-}
-
-fn columns(state: impl IntoElement, title: impl IntoElement, rest: [AnyElement; 3]) -> Div {
-    let [checks, size, updated] = rest;
-    div()
-        .px(px(12.))
-        .flex()
-        .items_center()
-        .gap(px(12.))
-        .child(div().w(px(16.)).flex_none().child(state))
-        .child(div().flex_1().min_w_0().child(title))
-        .child(div().w(px(CHECKS_WIDTH)).flex_none().child(checks))
-        .child(div().w(px(SIZE_WIDTH)).flex_none().child(size))
-        .child(
-            div()
-                .w(px(UPDATED_WIDTH))
-                .flex_none()
-                .flex()
-                .justify_end()
-                .child(updated),
-        )
-}
-
-pub(super) fn table_heading() -> Div {
-    let label = |text: &'static str| div().child(text).into_any_element();
-    columns(
-        div(),
-        "Title",
-        [label("Checks"), label("Size"), label("Updated")],
-    )
-    .h(px(28.))
-    .text_size(px(11.5))
-    .text_color(theme::text_faint())
-}
-
-pub(super) fn group_heading(group: Group) -> Div {
-    div()
-        .px(px(12.))
-        .pt(px(10.))
-        .pb(px(2.))
-        .text_size(px(11.5))
-        .text_color(theme::text_faint())
-        .child(match group {
-            Group::NeedsYou => "Needs you",
-            Group::Yours => "Yours",
-            Group::Others => "Others",
-            Group::Drafts => "Drafts",
-        })
 }
 
 pub(crate) fn state_mark(pull: &PullRequest) -> (Icon, Rgba) {
@@ -159,122 +50,6 @@ pub(crate) fn checks_mark(pull: &PullRequest) -> Option<(Icon, Rgba)> {
     }
 }
 
-pub(super) fn row(
-    each: &Listed,
-    now: i64,
-    in_tab: bool,
-    cx: &mut Context<PullsPage>,
-) -> Stateful<Div> {
-    let pull = &each.pull;
-    let (icon, color) = state_mark(pull);
-    let (clicked, other_click) = (pull.clone(), pull.clone());
-    let title = div()
-        .flex()
-        .flex_col()
-        .child(
-            div()
-                .flex()
-                .gap(px(6.))
-                .child(div().min_w_0().truncate().child(pull.title.clone()))
-                .child(
-                    div()
-                        .flex_none()
-                        .font_family(theme::MONO_FONT)
-                        .text_size(px(11.))
-                        .text_color(theme::text_muted())
-                        .child(format!("#{}", pull.number)),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .text_size(px(11.5))
-                .text_color(theme::text_muted())
-                .children(
-                    note(each).map(|(note, color)| div().flex_none().text_color(color).child(note)),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .font_family(theme::MONO_FONT)
-                        .text_size(px(11.))
-                        .child(pull.branch.clone()),
-                )
-                .child(div().flex_none().child(format!("into {} by", pull.base)))
-                .child(github::avatar(&pull.author, 18.))
-                .child(div().min_w_0().truncate().child(pull.author.clone())),
-        );
-    columns(
-        icon.render(15., color),
-        title,
-        [
-            checks(pull).into_any_element(),
-            size(pull).into_any_element(),
-            div()
-                .text_color(theme::text_muted())
-                .child(ago(&pull.updated, now))
-                .into_any_element(),
-        ],
-    )
-    .id(("pull", pull.number as usize))
-    .py(px(7.))
-    .border_t_1()
-    .border_color(theme::divider())
-    .cursor_pointer()
-    .hover(|style| style.bg(theme::on_glass()))
-    .when(in_tab, |row| row.opacity(0.45))
-    .on_click(cx.listener(move |page, event: &ClickEvent, _, cx| {
-        let opening = if event.modifiers().secondary() {
-            Opening::Behind
-        } else {
-            Opening::Here
-        };
-        page.open(clicked.clone(), opening, cx);
-    }))
-    .on_aux_click(cx.listener(move |page, event: &ClickEvent, _, cx| {
-        if event.is_middle_click() {
-            page.open(other_click.clone(), Opening::Behind, cx);
-        } else if event.is_right_click() {
-            page.menu = ContextMenu::Open(Box::new(other_click.clone()), event.position());
-            cx.notify();
-        }
-    }))
-    .on_drag(DraggedPull(pull.clone()), |dragged, _, _, cx| {
-        cx.new(|_| dragged.clone())
-    })
-}
-
-fn checks(pull: &PullRequest) -> Div {
-    let Some((icon, color)) = checks_mark(pull) else {
-        return div().text_color(theme::text_faint()).child("No checks");
-    };
-    let blocks = pull.checks.iter().take(MOST_BLOCKS).map(|check| {
-        let color = match check.outcome {
-            Outcome::Passed => theme::green(),
-            Outcome::Failed => theme::coral(),
-            Outcome::Running => theme::with_alpha(running_color(), 0.55),
-        };
-        div().w(px(5.)).h(px(10.)).rounded(px(1.5)).bg(color)
-    });
-    let more = pull.checks.len().saturating_sub(MOST_BLOCKS);
-    div()
-        .flex()
-        .items_center()
-        .gap(px(6.))
-        .child(icon.render(14., color))
-        .child(div().flex().gap(px(2.)).children(blocks))
-        .when(more > 0, |bar| {
-            bar.child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(theme::text_faint())
-                    .child(format!("+{more}")),
-            )
-        })
-}
-
 pub(crate) fn size(pull: &PullRequest) -> Div {
     div()
         .flex()
@@ -291,15 +66,6 @@ pub(crate) fn size(pull: &PullRequest) -> Div {
                 .text_color(theme::coral())
                 .child(format!("−{}", pull.removed)),
         )
-}
-
-pub(super) fn note(each: &Listed) -> Option<(String, Rgba)> {
-    let pull = &each.pull;
-    match pull.state {
-        State::Merged | State::Closed => None,
-        State::Open if pull.draft => Some(("Draft".into(), theme::text_faint())),
-        State::Open => checks_note(pull).or_else(|| review_note(each)),
-    }
 }
 
 pub(crate) fn checks_note(pull: &PullRequest) -> Option<(String, Rgba)> {
@@ -321,19 +87,6 @@ pub(crate) fn checks_note(pull: &PullRequest) -> Option<(String, Rgba)> {
     } else {
         None
     }
-}
-
-fn review_note(each: &Listed) -> Option<(String, Rgba)> {
-    let muted = theme::text_muted();
-    let (words, color): (&str, Rgba) = match each.pull.review {
-        Review::ChangesRequested => ("Changes requested", theme::coral()),
-        Review::Required if each.asked_me => ("Waiting for your review", muted),
-        Review::Required => ("Waiting for a review", muted),
-        Review::Approved => ("Approved, ready to merge", theme::green()),
-        Review::None if each.pull.checks.is_empty() => return None,
-        Review::None => ("Checks passed", muted),
-    };
-    Some((words.to_owned(), color))
 }
 
 pub(super) fn listing(names: &[&str]) -> String {

@@ -58,25 +58,6 @@ pub(crate) fn popover(
     )
 }
 
-pub(crate) fn at_pointer(
-    id: impl Into<ElementId>,
-    at: Point<Pixels>,
-    width: f32,
-    dismiss: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
-    items: impl IntoIterator<Item = AnyElement>,
-) -> impl IntoElement {
-    placed(
-        anchored()
-            .position_mode(AnchoredPositionMode::Window)
-            .position(at),
-        id,
-        -RISE,
-        width,
-        dismiss,
-        items,
-    )
-}
-
 fn placed(
     anchored: Anchored,
     id: impl Into<ElementId>,

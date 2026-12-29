@@ -1,4 +1,5 @@
 mod hover_card;
+mod second_line;
 mod thread_list;
 
 use std::{path::PathBuf, rc::Rc};
@@ -13,21 +14,23 @@ use gpui::{
 use gpui_base::input::TextareaState;
 
 pub(crate) use hover_card::{HoverCard, News};
-use thread_list::{FinishedInside, Group};
+use second_line::SecondLine;
+use thread_list::Group;
+pub(crate) use thread_list::next_waiting;
 
 use crate::{
     agent::Answer,
     assets::Icon,
     deleted::{UndoAction, UndoCard, undo_card},
-    keys,
     loading_animation::grid,
     menu,
     motion::{self, Glide},
+    project_block::ProjectBlocks,
     provider::Provider,
     text_box::TextBox,
     theme,
     threads::{Place, ThreadId},
-    ui::{file_name, hint, icon_button, key_chip},
+    ui::{file_name, hint, icon_button},
 };
 
 pub(crate) const WIDTH: f32 = 248.;
@@ -38,13 +41,20 @@ const DOT: f32 = 7.;
 const AGENT_ICON: f32 = 14.;
 const ICON_GAP: f32 = 8.;
 const ROW_PADDING: f32 = 8.;
+const NEWS_WHEN_FOLDED: usize = 3;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum RowActivity {
     Resting,
-    Working(Rgba),
+    Working(Work),
     Finished,
     NeedsYou(Need),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Work {
+    pub(crate) color: Rgba,
+    pub(crate) doing: SharedString,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,17 +66,12 @@ pub(crate) enum Need {
 }
 
 impl Need {
-    fn in_project(self, project: &str) -> SharedString {
-        let what = match self {
+    fn words(self) -> &'static str {
+        match self {
             Self::Approval => "Approve",
             Self::Answer => "Answer",
             Self::PlanReading => "Read the plan",
             Self::ErrorReading => "Error",
-        };
-        if project.is_empty() {
-            what.into()
-        } else {
-            format!("{what} in {project}").into()
         }
     }
 
@@ -144,6 +149,7 @@ pub(crate) enum SidebarAction {
     ToggleSection(Section),
     ToggleOlder(Section),
     Point(Pointer),
+    NextWaiting,
     NewThreadInProject(PathBuf),
     Thread(ThreadAction),
     Undo(UndoAction),
@@ -151,7 +157,6 @@ pub(crate) enum SidebarAction {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Section {
-    NeedsYou,
     Pinned,
     Threads,
     Project(PathBuf),
@@ -160,7 +165,6 @@ pub(crate) enum Section {
 impl Section {
     fn key(&self) -> SharedString {
         match self {
-            Self::NeedsYou => "section-needs-you".into(),
             Self::Pinned => "section-pinned".into(),
             Self::Threads => "section-threads".into(),
             Self::Project(path) => format!("section-project-{}", path.display()).into(),
@@ -169,7 +173,6 @@ impl Section {
 
     fn title(&self) -> SharedString {
         match self {
-            Self::NeedsYou => "Needs you".into(),
             Self::Pinned => "Pinned".into(),
             Self::Threads => "Threads".into(),
             Self::Project(folder) => file_name(folder),
@@ -178,7 +181,7 @@ impl Section {
 
     fn new_thread_folder(&self) -> Option<PathBuf> {
         match self {
-            Self::NeedsYou | Self::Pinned => None,
+            Self::Pinned => None,
             Self::Threads => Some(PathBuf::new()),
             Self::Project(folder) => Some(folder.clone()),
         }
@@ -199,6 +202,7 @@ pub(crate) struct SidebarProps<'a> {
     pub(crate) mode: RowMode<'a>,
     pub(crate) project_folder: PathBuf,
     pub(crate) scroll: &'a Glide,
+    pub(crate) blocks: &'a ProjectBlocks,
     pub(crate) engine: EngineLink,
     pub(crate) folded: &'a [Section],
     pub(crate) expanded: &'a [Section],
@@ -215,15 +219,6 @@ pub(crate) enum EngineLink {
 }
 
 pub(crate) fn sidebar(props: &SidebarProps<'_>, on_action: &OnSidebarAction) -> Div {
-    let nav_button = |icon, label, shortcut: &'static str, action: SidebarAction| {
-        let on_action = on_action.clone();
-        nav_item(icon, label, key_chip(shortcut))
-            .id(label)
-            .cursor_pointer()
-            .hover(|style| style.bg(theme::hover()))
-            .active(|style| style.bg(theme::ink(0.08)))
-            .on_click(move |_, window, cx| on_action(action.clone(), window, cx))
-    };
     let groups = thread_list::groups(&props.rows, &props.project_folder, props.expanded);
     let panel = div()
         .flex_1()
@@ -252,24 +247,7 @@ pub(crate) fn sidebar(props: &SidebarProps<'_>, on_action: &OnSidebarAction) -> 
                     .bg(theme::ink(0.025))
                     .overflow_hidden()
                     .p(px(6.))
-                    .child(nav_button(
-                        Icon::PEN,
-                        "New thread",
-                        keys::label("New thread"),
-                        SidebarAction::Go(Place::Home),
-                    ))
-                    .child(nav_button(
-                        Icon::SEARCH,
-                        "Search",
-                        keys::label("Search threads, files and actions"),
-                        SidebarAction::Search,
-                    ))
-                    .child(nav_button(
-                        Icon::PULL_REQUEST,
-                        "Pull requests",
-                        "",
-                        SidebarAction::Go(Place::PullRequests),
-                    ))
+                    .child(top_nav(on_action))
                     .child(
                         props.scroll.over(
                             div()
@@ -287,9 +265,96 @@ pub(crate) fn sidebar(props: &SidebarProps<'_>, on_action: &OnSidebarAction) -> 
                         ),
                     )
                     .children(props.undo.as_ref().map(|card| undo_card(card, on_action)))
+                    .children(waiting_pill(&props.rows, on_action))
                     .child(machine_footer(&props.engine, on_action.clone())),
             ),
         )
+}
+
+fn top_nav(on_action: &OnSidebarAction) -> Div {
+    let nav_button = |icon, label: &'static str, action: SidebarAction| {
+        let on_action = on_action.clone();
+        nav_item(icon, label)
+            .id(label)
+            .debug_selector(move || format!("nav-{label}"))
+            .flex_1()
+            .cursor_pointer()
+            .hover(|style| style.bg(theme::hover()))
+            .active(|style| style.bg(theme::ink(0.08)))
+            .on_click(move |_, window, cx| on_action(action.clone(), window, cx))
+    };
+    let search = on_action.clone();
+    div()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .flex()
+                .gap(px(2.))
+                .child(nav_button(
+                    Icon::PEN,
+                    "New thread",
+                    SidebarAction::Go(Place::Home),
+                ))
+                .child(
+                    icon_button("search", 30., 7.)
+                        .debug_selector(|| "sidebar-search".to_owned())
+                        .active(|style| style.bg(theme::ink(0.08)))
+                        .tooltip(hint("Search"))
+                        .on_click(move |_, window, cx| search(SidebarAction::Search, window, cx))
+                        .child(Icon::SEARCH.render(15., theme::text_soft())),
+                ),
+        )
+        .child(div().flex().child(nav_button(
+            Icon::PULL_REQUEST,
+            "Pull requests",
+            SidebarAction::Go(Place::PullRequests),
+        )))
+}
+
+fn waiting_words(count: usize) -> Option<SharedString> {
+    match count {
+        0 => None,
+        1 => Some("1 chat needs you".into()),
+        count => Some(format!("{count} chats need you").into()),
+    }
+}
+
+fn waiting_pill(
+    rows: &[ThreadRow],
+    on_action: &OnSidebarAction,
+) -> Option<impl IntoElement + use<>> {
+    let words = waiting_words(rows.iter().filter(|row| row.needs_you()).count())?;
+    let on_action = on_action.clone();
+    Some(
+        div()
+            .id("next-waiting")
+            .debug_selector(|| "next-waiting".to_owned())
+            .mt(px(6.))
+            .h(px(34.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(9.))
+            .px(px(ROW_PADDING + 1.))
+            .rounded(px(9.))
+            .border_1()
+            .border_color(theme::ink(0.08))
+            .bg(theme::ink(0.05))
+            .cursor_pointer()
+            .text_size(px(13.))
+            .text_color(theme::text())
+            .hover(|style| style.bg(theme::ink(0.08)))
+            .on_click(move |_, window, cx| on_action(SidebarAction::NextWaiting, window, cx))
+            .child(dot(theme::orange()))
+            .child(div().flex_1().min_w_0().truncate().child(words))
+            .child(Icon::CHEVRON_DOWN.render(12., theme::text_faint()))
+            .with_animation(
+                "next-waiting-in",
+                motion::appear(motion::QUICK_DURATION),
+                |pill, shown| pill.opacity(shown),
+            ),
+    )
 }
 
 fn group_of_rows(
@@ -300,7 +365,7 @@ fn group_of_rows(
     let folded = props.folded.contains(&group.section);
     let is_first_run = props.rows.is_empty();
     div()
-        .child(section_heading(group, folded, on_action))
+        .child(section_heading(group, folded, props.blocks, on_action))
         .when(!folded, |list| {
             list.children(group.shown.iter().enumerate().map(|(order, row)| {
                 motion::rise_in(
@@ -380,12 +445,22 @@ fn new_thread_button(folder: PathBuf, on_action: &OnSidebarAction) -> Stateful<D
         .child(Icon::PLUS.render(13., theme::text_faint()))
 }
 
-fn section_heading(group: &Group<'_>, folded: bool, on_action: &OnSidebarAction) -> Stateful<Div> {
+fn section_heading(
+    group: &Group<'_>,
+    folded: bool,
+    blocks: &ProjectBlocks,
+    on_action: &OnSidebarAction,
+) -> Stateful<Div> {
     let section = group.section.clone();
     let key = section.key();
     let toggle = on_action.clone();
     let is_project = matches!(section, Section::Project(_));
-    let has_news = folded && group.finished == FinishedInside::NotOpenedYet;
+    let news: Vec<AnyElement> = if folded {
+        let marks = group.news().filter_map(status_mark);
+        marks.take(NEWS_WHEN_FOLDED).collect()
+    } else {
+        Vec::new()
+    };
     let new_thread = section
         .new_thread_folder()
         .map(|folder| new_thread_button(folder, on_action));
@@ -410,26 +485,13 @@ fn section_heading(group: &Group<'_>, folded: bool, on_action: &OnSidebarAction)
         .text_color(theme::text_muted())
         .hover(|style| style.text_color(theme::text_soft()).bg(theme::ink(0.03)))
         .when(is_project, |heading| {
-            heading.child(Icon::FOLDER.render(AGENT_ICON, theme::text_faint()))
+            heading.child(blocks.block(group.state()))
         })
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .gap(px(7.))
-                .child(div().min_w_0().truncate().child(section.title()))
-                .when(section == Section::NeedsYou, |title| {
-                    title.child(
-                        div()
-                            .text_color(theme::text_faint())
-                            .child(group.total.to_string()),
-                    )
-                }),
-        )
+        .child(div().flex_1().min_w_0().truncate().child(section.title()))
         .children(new_thread)
-        .when(has_news, |heading| {
-            heading.child(dot(theme::text()).debug_selector({
+        .when(!news.is_empty(), |heading| {
+            let marks = div().flex_none().flex().items_center().gap(px(4.));
+            heading.child(marks.children(news).debug_selector({
                 let key = key.clone();
                 move || format!("{key}-news")
             }))
@@ -479,11 +541,10 @@ fn list_row() -> Div {
         .text_color(theme::text_soft())
 }
 
-fn nav_item(icon: Icon, label: &'static str, trailing: Div) -> Div {
+fn nav_item(icon: Icon, label: &'static str) -> Div {
     list_row()
         .child(icon.render(15., theme::text_soft()))
-        .child(div().flex_1().child(label))
-        .child(trailing)
+        .child(div().flex_1().min_w_0().truncate().child(label))
 }
 
 fn tone(thread: &ThreadRow) -> Rgba {
@@ -496,9 +557,9 @@ fn tone(thread: &ThreadRow) -> Rgba {
 
 fn status_mark(thread: &ThreadRow) -> Option<AnyElement> {
     let id = thread.id;
-    let color = match thread.activity {
+    let color = match &thread.activity {
         RowActivity::Resting => return None,
-        RowActivity::Working(color) => return Some(grid(color, SPINNER).into_any_element()),
+        RowActivity::Working(work) => return Some(grid(work.color, SPINNER).into_any_element()),
         RowActivity::Finished => theme::text(),
         RowActivity::NeedsYou(need) => need.color(),
     };
@@ -515,18 +576,6 @@ fn agent_icon(thread: &ThreadRow) -> impl IntoElement {
         .flex_none()
         .when(thread.is_older(), |icon| icon.opacity(0.55))
         .child(thread.agent.logo(AGENT_ICON))
-}
-
-fn need_line(thread: &ThreadRow, need: Need) -> impl IntoElement + use<> {
-    let id = thread.id;
-    div()
-        .debug_selector(move || format!("need-{id}"))
-        .pl(px(AGENT_ICON + ICON_GAP))
-        .truncate()
-        .text_size(px(12.))
-        .line_height(px(15.))
-        .text_color(theme::text_muted())
-        .child(need.in_project(&file_name(&thread.folder)))
 }
 
 fn thread_row(
@@ -562,6 +611,9 @@ fn thread_row(
                 .flex_1()
                 .min_w_0()
                 .truncate()
+                .when(thread.activity == RowActivity::Finished, |title| {
+                    title.font_weight(FontWeight::MEDIUM)
+                })
                 .child(thread.title.clone()),
         )
         .child(
@@ -573,9 +625,9 @@ fn thread_row(
                 .when(menu_open, Styled::invisible)
                 .children(status_mark(thread)),
         );
-    let need = match thread.activity {
-        RowActivity::NeedsYou(need) => Some(need_line(thread, need)),
-        RowActivity::Resting | RowActivity::Working(_) | RowActivity::Finished => None,
+    let second_line = SecondLine {
+        id,
+        activity: thread.activity.clone(),
     };
     let card = props
         .card
@@ -619,7 +671,7 @@ fn thread_row(
                     point_at(SidebarAction::Point(pointer), window, cx);
                 })
                 .child(line)
-                .children(need)
+                .child(second_line)
                 .child(more_button(id, menu_open, group, on_action)),
         )
         .when(menu_open, |wrap| wrap.child(thread_menu(thread, on_action)))
@@ -775,19 +827,17 @@ mod tests {
 
     struct Host {
         scroll: Glide,
+        blocks: ProjectBlocks,
         rows: Vec<ThreadRow>,
         folded: Vec<Section>,
-        new_threads: Rc<std::cell::Cell<usize>>,
+        did: Rc<std::cell::RefCell<Vec<SidebarAction>>>,
     }
 
     impl Render for Host {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            let new_threads = self.new_threads.clone();
-            let on_action: OnSidebarAction = Rc::new(move |action, _, _| {
-                if matches!(action, SidebarAction::NewThreadInProject(_)) {
-                    new_threads.set(new_threads.get() + 1);
-                }
-            });
+            let did = self.did.clone();
+            let on_action: OnSidebarAction =
+                Rc::new(move |action, _, _| did.borrow_mut().push(action));
             sidebar(
                 &SidebarProps {
                     width: WIDTH,
@@ -795,6 +845,7 @@ mod tests {
                     mode: RowMode::Normal,
                     project_folder: PathBuf::from("kratos"),
                     scroll: &self.scroll,
+                    blocks: &self.blocks,
                     engine: EngineLink::On,
                     folded: &self.folded,
                     expanded: &[],
@@ -814,18 +865,91 @@ mod tests {
         cx.update(gpui_base::init);
         let (host, cx) = cx.add_window_view(|_, _| Host {
             scroll: Glide::new(),
+            blocks: ProjectBlocks::default(),
             rows,
             folded,
-            new_threads: Rc::default(),
+            did: Rc::default(),
         });
         (host, cx)
     }
 
+    fn working(doing: &'static str) -> RowActivity {
+        RowActivity::Working(Work {
+            color: theme::orange(),
+            doing: doing.into(),
+        })
+    }
+
+    fn height(name: &'static str, cx: &mut VisualTestContext) -> gpui::Pixels {
+        cx.debug_bounds(name).expect("it is drawn").size.height
+    }
+
+    fn click(name: &'static str, cx: &mut VisualTestContext) {
+        let place = cx.debug_bounds(name).expect("it is drawn").center();
+        cx.simulate_click(place, gpui::Modifiers::none());
+    }
+
     #[test]
-    fn a_row_says_what_it_needs_and_where() {
-        assert_eq!(Need::Approval.in_project("site"), "Approve in site");
-        assert_eq!(Need::ErrorReading.in_project("site"), "Error in site");
-        assert_eq!(Need::Answer.in_project(""), "Answer");
+    fn the_pill_counts_the_chats_that_wait() {
+        assert_eq!(waiting_words(0), None);
+        assert_eq!(waiting_words(1).as_deref(), Some("1 chat needs you"));
+        assert_eq!(waiting_words(4).as_deref(), Some("4 chats need you"));
+    }
+
+    #[gpui::test]
+    fn the_pill_shows_only_while_a_chat_waits_and_asks_for_the_next_one(cx: &mut TestAppContext) {
+        let rows = vec![sample_row(1, "kratos", RowActivity::Finished)];
+        let (host, cx) = show(cx, rows, vec![Section::Project("kratos".into())]);
+        assert!(cx.debug_bounds("next-waiting").is_none());
+        host.update(cx, |host, cx| {
+            host.rows[0].activity = RowActivity::NeedsYou(Need::PlanReading);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        click("next-waiting", cx);
+        let did = host.read_with(cx, |host, _| host.did.take());
+        assert!(matches!(did[..], [SidebarAction::NextWaiting]), "{did:?}");
+    }
+
+    #[gpui::test]
+    fn search_sits_beside_new_thread(cx: &mut TestAppContext) {
+        let (host, cx) = show(cx, Vec::new(), Vec::new());
+        click("sidebar-search", cx);
+        let did = host.read_with(cx, |host, _| host.did.take());
+        assert!(matches!(did[..], [SidebarAction::Search]), "{did:?}");
+    }
+
+    #[gpui::test]
+    fn a_working_chat_grows_a_line_that_says_what_it_does_and_shrinks_back(
+        cx: &mut TestAppContext,
+    ) {
+        let rows = vec![
+            sample_row(1, "kratos", RowActivity::Resting),
+            sample_row(2, "kratos", RowActivity::Finished),
+        ];
+        let (host, cx) = show(cx, rows, Vec::new());
+        let resting = height("thread-1", cx);
+        assert_eq!(resting, height("thread-2", cx));
+        let become_and_draw = |activity: RowActivity, cx: &mut VisualTestContext| {
+            host.update(cx, |host, cx| {
+                host.rows[0].activity = activity;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            motion::advance(std::time::Duration::from_millis(100));
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+            let halfway = height("thread-1", cx);
+            motion::advance(std::time::Duration::from_secs(1));
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+            (halfway, height("thread-1", cx))
+        };
+        let (growing, grown) = become_and_draw(working("Editing sidebar.rs"), cx);
+        assert!(resting < growing && growing < grown, "{growing:?}");
+        assert!(cx.debug_bounds("doing-1").is_some());
+        let (shrinking, shrunk) = become_and_draw(RowActivity::Finished, cx);
+        assert!(shrunk < shrinking && shrinking < grown, "{shrinking:?}");
+        assert_eq!(shrunk, resting);
+        assert!(cx.debug_bounds("doing-1").is_none());
     }
 
     #[gpui::test]
@@ -850,7 +974,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_folded_folder_says_only_that_something_inside_finished(cx: &mut TestAppContext) {
+    fn a_folded_folder_still_marks_what_is_new_inside(cx: &mut TestAppContext) {
         let rows = vec![
             sample_row(1, "kratos", RowActivity::Finished),
             sample_row(2, "site", RowActivity::Resting),
@@ -866,11 +990,12 @@ mod tests {
     fn the_plus_on_the_project_heading_starts_a_thread_there(cx: &mut TestAppContext) {
         let rows = vec![sample_row(1, "kratos", RowActivity::Resting)];
         let (host, cx) = show(cx, rows, Vec::new());
-        let plus = cx
-            .debug_bounds("new-thread-in-project")
-            .expect("the plus on the project heading");
-        cx.simulate_click(plus.center(), gpui::Modifiers::none());
-        assert_eq!(host.read_with(cx, |host, _| host.new_threads.get()), 1);
+        click("new-thread-in-project", cx);
+        let did = host.read_with(cx, |host, _| host.did.take());
+        assert!(
+            matches!(&did[..], [SidebarAction::NewThreadInProject(folder)] if folder == &PathBuf::from("kratos")),
+            "{did:?}"
+        );
         assert!(
             cx.debug_bounds("thread-1").is_some(),
             "the click does not fold the section"
