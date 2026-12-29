@@ -227,7 +227,8 @@ impl PullPage {
             .text_color(theme::text_muted())
             .child("Leave a comment")
             .on_click(cx.listener(|page, _, window, cx| {
-                page.reply.update(cx, |reply, cx| reply.focus(window, cx));
+                page.reply
+                    .update(cx, |reply, cx| crate::text_box::type_in(reply, window, cx));
                 cx.notify();
             }))
     }

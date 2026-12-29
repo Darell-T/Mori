@@ -148,6 +148,9 @@ impl Actor {
         key: &ServerKey,
         completed: types::TurnCompletedNotification,
     ) {
+        if let Some(running) = self.servers.running_mut(key) {
+            running.last_used = Instant::now();
+        }
         if let Some(thread_id) = self.thread_of(key, &completed.thread_id) {
             self.finish_turn(&thread_id, completed.turn).await;
             self.make_room_if_waited_for();

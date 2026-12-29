@@ -418,6 +418,40 @@ fn a_handoff_lists_hundreds_of_files_a_turn_made_without_its_edit_tools() {
 }
 
 #[test]
+fn getting_ready_reopens_a_saved_antigravity_chat_before_the_next_message() {
+    let home = tempfile::tempdir().unwrap();
+    let engine = RunningEngine::start(home.path());
+    let thread = engine.create_thread_of(Provider::Antigravity);
+    post(&engine.client(), &thread, "work");
+    wait_until("finished the first turn", || {
+        turns_completed(&engine.client(), &thread) == 1
+    });
+    drop(engine);
+
+    let restarted = RunningEngine::start(home.path());
+    let ready = kratos_protocol::GetReady::Chat {
+        thread_id: thread.id.clone(),
+    };
+    let client = restarted.client();
+    assert_eq!(
+        client
+            .post(routes::AGENTS_GET_READY, &ready)
+            .unwrap()
+            .status,
+        200
+    );
+    let log = || std::fs::read_to_string(restarted.fake_acp_log()).unwrap_or_default();
+    wait_until("resumed the saved session", || {
+        log().contains("session/resume")
+    });
+    post(&client, &thread, "continue");
+    wait_until("finished the second turn", || {
+        turns_completed(&client, &thread) == 2
+    });
+    assert_eq!(log().matches("session/resume").count(), 1);
+}
+
+#[test]
 fn a_chat_moves_to_antigravity_with_its_summary_and_kratos_tools_and_back_to_claude() {
     let home = tempfile::tempdir().unwrap();
     let engine = RunningEngine::start_with_answering_claude(home.path());

@@ -3,8 +3,8 @@ use kratos_api_client::Followed;
 
 use super::Shell;
 use crate::{
-    git_tab::{ChatSource, GitEvent, GitTab, Pace, Showing},
-    live,
+    git_tab::{Attention, ChatSource, GitEvent, GitTab, Showing},
+    live, motion,
     side_panel::PanelTab,
     threads::{Place, ThreadId},
 };
@@ -37,23 +37,27 @@ impl Shell {
         let input = self.active_input().clone();
         input.update(cx, |input, cx| {
             input.insert(comments.to_owned(), window, cx);
-            input.focus(window, cx);
+            crate::text_box::type_in(input, window, cx);
         });
     }
 
     pub(super) fn watch_git(&mut self, cx: &mut Context<Self>) {
         let is_showing_changes =
             self.panes.dock.is_panel_open() && self.panes.panel.shows(PanelTab::Changes);
-        let pace = if is_showing_changes {
-            Some(Pace::Closely)
+        let attention = if motion::is_out_of_sight(cx) {
+            Attention::Elsewhere
+        } else if is_showing_changes {
+            Attention::OnChanges
+        } else if self.current().is_some() {
+            Attention::OnChat
         } else {
-            self.current().map(|_| Pace::Slowly)
+            Attention::Elsewhere
         };
         let chat = self.current().map(|thread| thread.id);
         let source = self.chat_source();
         self.panes.git.update(cx, |git, cx| {
             git.show_chat(chat, source, cx);
-            git.watch(pace, cx);
+            git.watch(attention, cx);
         });
     }
 
@@ -88,8 +92,8 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let is_on_screen = self.place() == Place::Thread(id);
-        if is_on_screen && batch.iter().any(live::may_change_files) {
-            self.panes.git.update(cx, GitTab::chat_was_edited);
+        if batch.iter().any(live::may_change_files) && self.works_in_the_open_folder(id) {
+            self.panes.git.update(cx, GitTab::files_were_edited);
         }
         let is_following = is_on_screen
             && self.panes.dock.is_panel_open()
@@ -103,6 +107,14 @@ impl Shell {
         };
         let path = self.path_in_folder(edited);
         self.show_change_at(path, cx);
+    }
+
+    fn works_in_the_open_folder(&self, id: ThreadId) -> bool {
+        self.current()
+            .zip(self.thread(id))
+            .is_some_and(|(open, worker)| {
+                open.workspace.working_folder() == worker.workspace.working_folder()
+            })
     }
 
     pub(super) fn show_change(&mut self, path: &str, cx: &mut Context<Self>) {

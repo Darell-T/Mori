@@ -320,12 +320,12 @@ impl Shell {
         };
         if sheet.asks_for_a_secret() {
             self.question_box.secret.update(cx, |secret, cx| {
-                secret.focus(window, cx);
+                crate::text_box::type_in(secret, window, cx);
                 secret.insert(letter.to_string(), window, cx);
             });
         } else if sheet.is_answered_in_the_message_box() {
             self.input_of(id).clone().update(cx, |input, cx| {
-                input.focus(window, cx);
+                crate::text_box::type_in(input, window, cx);
                 input.insert(letter.to_string(), window, cx);
             });
         }
@@ -926,7 +926,7 @@ mod tests {
         let (shell, cx) = open_threads(cx, [2]);
         shell.update_in(cx, |shell, window, cx| {
             shell.reply.update(cx, |reply, cx| {
-                reply.focus(window, cx);
+                crate::text_box::type_in(reply, window, cx);
                 reply.insert("Use the plan", window, cx);
             });
         });
@@ -1035,7 +1035,7 @@ mod tests {
     fn type_message(shell: &Entity<Shell>, text: &str, cx: &mut VisualTestContext) {
         shell.update_in(cx, |shell, window, cx| {
             shell.reply.update(cx, |reply, cx| {
-                reply.focus(window, cx);
+                crate::text_box::type_in(reply, window, cx);
                 reply.insert(text.to_owned(), window, cx);
             });
         });
@@ -1490,7 +1490,7 @@ mod tests {
         click("question-hide", cx);
         shell.update_in(cx, |shell, window, cx| {
             shell.reply.update(cx, |reply, cx| {
-                reply.focus(window, cx);
+                crate::text_box::type_in(reply, window, cx);
                 reply.insert("Use a file", window, cx);
             });
         });
@@ -1519,7 +1519,7 @@ mod tests {
             if frames_asked_for(cx) == 0 && !is_moving {
                 return true;
             }
-            cx.executor().advance_clock(crate::motion::EACH_BEAT);
+            crate::motion::advance(crate::motion::EACH_BEAT);
             cx.run_until_parked();
             std::thread::sleep(std::time::Duration::from_millis(20));
         }

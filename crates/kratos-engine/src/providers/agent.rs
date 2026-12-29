@@ -294,7 +294,8 @@ impl Agent<'_> {
             (Agent::Claude(claude), Some(thread_id)) => {
                 claude.slash_commands(thread_id).await.map(drop)
             }
-            (Agent::Claude(_), None) | (Agent::Antigravity(_), _) => Ok(()),
+            (Agent::Antigravity(agent), Some(thread_id)) => agent.get_ready(thread_id).await,
+            (Agent::Claude(_) | Agent::Antigravity(_), None) => Ok(()),
         }
     }
 

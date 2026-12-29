@@ -12,7 +12,7 @@ use crate::{
     cli::CommandError,
     code::CodeStyle,
     diff::{Diff, Shape},
-    git::{self, Branch, Change, ChangedFile, Head, Scope, Snapshot},
+    git::{self, Branch, Change, ChangedFile, Head, Look, Scope, Seen, Snapshot},
     motion::Glide,
     open_in::OpenIn,
     pulls,
@@ -28,7 +28,7 @@ mod tests;
 mod unfinished_comment;
 mod view;
 
-use chat::{ChatChanges, Wanted};
+use chat::{AFTER_AN_EDIT, ChatChanges, Wanted};
 pub(crate) use chat::{ChatFile, ChatSource, Showing, lines_changed};
 use comments::{Comment, Comments};
 use open_change::{OpenChange, Undo};
@@ -52,9 +52,14 @@ pub(crate) struct GitTab {
     edition: usize,
 }
 
+struct Looked {
+    snapshot: Snapshot,
+    seen: Seen,
+}
+
 struct ProjectChanges {
     folder: PathBuf,
-    read: Reading<Snapshot>,
+    read: Reading<Looked>,
     reading: Refresh,
     open: Option<OpenChange>,
     unfinished: Unfinished,
@@ -196,29 +201,40 @@ impl Activity {
     }
 }
 
+const LOOK_EVERY: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Attention {
+    #[default]
+    Elsewhere,
+    OnChat,
+    OnChanges,
+}
+
 #[derive(Default)]
 enum Watch {
     #[default]
     Off,
-    On {
-        pace: Pace,
-        _task: Task<()>,
+    ForNews,
+    Closely {
+        _looking: Task<()>,
     },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Pace {
-    Closely,
-    Slowly,
-}
-
-impl Pace {
-    fn every(self) -> Duration {
+impl Watch {
+    fn attention(&self) -> Attention {
         match self {
-            Self::Closely => Duration::from_secs(3),
-            Self::Slowly => Duration::from_secs(10),
+            Self::Off => Attention::Elsewhere,
+            Self::ForNews => Attention::OnChat,
+            Self::Closely { .. } => Attention::OnChanges,
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OnNews {
+    ReadChatToo,
+    Settle,
 }
 
 pub(crate) enum GitEvent {
@@ -276,9 +292,7 @@ impl GitTab {
         if unfinished.is_worth_keeping(cx) {
             self.unfinished_elsewhere.insert(left.folder, unfinished);
         }
-        if matches!(self.watching, Watch::On { .. }) {
-            self.refresh(cx);
-        }
+        self.refresh(cx);
         cx.notify();
     }
 
@@ -326,7 +340,7 @@ impl GitTab {
 
     fn snapshot(&self) -> Option<&Snapshot> {
         match &self.project.read {
-            Reading::Read(snapshot) => Some(snapshot),
+            Reading::Read(looked) => Some(&looked.snapshot),
             Reading::Loading | Reading::Failed(_) => None,
         }
     }
@@ -345,33 +359,48 @@ impl GitTab {
         }
     }
 
-    pub(crate) fn watch(&mut self, wanted: Option<Pace>, cx: &mut Context<Self>) {
-        let Some(pace) = wanted else {
-            self.watching = Watch::Off;
-            return;
-        };
-        if matches!(self.watching, Watch::On { pace: now, .. } if now == pace) {
+    pub(crate) fn watch(&mut self, wanted: Attention, cx: &mut Context<Self>) {
+        let before = self.watching.attention();
+        if before == wanted {
             return;
         }
-        self.watching = Watch::On {
-            pace,
-            _task: cx.spawn(async move |tab, cx| {
-                loop {
-                    let read = tab.update(cx, |tab, cx| {
-                        if matches!(tab.project.reading, Refresh::Idle) {
-                            tab.refresh_repo(cx);
-                        }
-                        if tab.chat.is_idle() {
-                            tab.refresh_chat(Duration::ZERO, cx);
-                        }
-                    });
-                    if read.is_err() {
-                        break;
-                    }
-                    cx.background_executor().timer(pace.every()).await;
-                }
-            }),
+        self.watching = match wanted {
+            Attention::Elsewhere => Watch::Off,
+            Attention::OnChat => Watch::ForNews,
+            Attention::OnChanges => Watch::Closely {
+                _looking: Self::look_now_and_then(cx),
+            },
         };
+        if wanted > before {
+            self.refresh(cx);
+        }
+    }
+
+    fn look_now_and_then(cx: &Context<Self>) -> Task<()> {
+        cx.spawn(async move |tab, cx| {
+            loop {
+                cx.background_executor().timer(LOOK_EVERY).await;
+                if tab.update(cx, Self::look_again).is_err() {
+                    break;
+                }
+            }
+        })
+    }
+
+    pub(crate) fn look_again(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.project.reading, Refresh::Idle) {
+            self.read_repo(self.seen(), Duration::ZERO, OnNews::ReadChatToo, cx);
+        }
+    }
+
+    pub(crate) fn files_were_edited(&mut self, cx: &mut Context<Self>) {
+        self.read_repo(self.seen(), AFTER_AN_EDIT, OnNews::Settle, cx);
+        self.refresh_chat(AFTER_AN_EDIT, cx);
+    }
+
+    fn reread(&mut self, cx: &mut Context<Self>) {
+        self.read_repo(None, Duration::ZERO, OnNews::Settle, cx);
+        self.refresh_chat(Duration::ZERO, cx);
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -380,15 +409,45 @@ impl GitTab {
     }
 
     fn refresh_repo(&mut self, cx: &mut Context<Self>) {
+        self.read_repo(self.seen(), Duration::ZERO, OnNews::Settle, cx);
+    }
+
+    fn seen(&self) -> Option<Seen> {
+        match &self.project.read {
+            Reading::Read(looked) => Some(looked.seen.clone()),
+            Reading::Loading | Reading::Failed(_) => None,
+        }
+    }
+
+    fn is_resting(&self) -> bool {
+        matches!(self.watching, Watch::Off)
+    }
+
+    fn read_repo(
+        &mut self,
+        seen: Option<Seen>,
+        wait: Duration,
+        on_news: OnNews,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_resting() {
+            self.project.reading = Refresh::Idle;
+            return;
+        }
         let (folder, scope) = (self.project.folder.clone(), self.showing.scope());
         self.project.reading = Refresh::Running {
             _task: cx.spawn(async move |tab, cx| {
-                let read = cx
-                    .background_spawn(async move { git::snapshot(&folder, scope) })
+                if !wait.is_zero() {
+                    cx.background_executor().timer(wait).await;
+                }
+                let look = cx
+                    .background_spawn(async move { git::look(&folder, scope, seen.as_ref()) })
                     .await;
                 tab.update(cx, |tab, cx| {
                     tab.project.reading = Refresh::Idle;
-                    tab.settle(read, cx);
+                    if tab.settle_look(look, cx) && on_news == OnNews::ReadChatToo {
+                        tab.refresh_chat(Duration::ZERO, cx);
+                    }
                     if matches!(tab.showing, Showing::Repo(_)) {
                         tab.open_wanted(cx);
                     }
@@ -398,24 +457,37 @@ impl GitTab {
         };
     }
 
-    fn settle(&mut self, read: Result<Snapshot, CommandError>, cx: &mut Context<Self>) {
-        let snapshot = match read {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                self.project.read = Reading::Failed(why(&error).into());
-                self.edition += 1;
-                cx.notify();
-                return;
+    fn settle_look(&mut self, look: Result<Look, CommandError>, cx: &mut Context<Self>) -> bool {
+        match look {
+            Ok(Look::SameAsBefore) => false,
+            Ok(Look::Changed(snapshot, seen)) => {
+                self.settle(*snapshot, seen, cx);
+                true
             }
-        };
-        if matches!(&self.project.read, Reading::Read(old) if *old == snapshot) {
+            Err(error) => {
+                let why = why(&error);
+                if !matches!(&self.project.read, Reading::Failed(old) if *old == why) {
+                    self.project.read = Reading::Failed(why.into());
+                    self.edition += 1;
+                    cx.notify();
+                }
+                false
+            }
+        }
+    }
+
+    fn settle(&mut self, snapshot: Snapshot, seen: Seen, cx: &mut Context<Self>) {
+        if let Reading::Read(old) = &mut self.project.read
+            && old.snapshot == snapshot
+        {
+            old.seen = seen;
             return;
         }
         self.project.unfinished.commit.ticks.retain(|path, _| {
             let mut files = snapshot.status.files.iter();
             files.any(|file| file.path == *path)
         });
-        self.project.read = Reading::Read(snapshot);
+        self.project.read = Reading::Read(Looked { snapshot, seen });
         self.edition += 1;
         self.keep_open_change();
         let open = self.project.open.as_ref().map(|open| &*open.diff.path);
@@ -529,7 +601,8 @@ impl GitTab {
             comments.pick(line, window, cx);
         }
         if let Some(open) = comments.open() {
-            open.text.update(cx, |text, cx| text.focus(window, cx));
+            open.text
+                .update(cx, |text, cx| crate::text_box::type_in(text, window, cx));
         }
         cx.notify();
     }
@@ -602,7 +675,7 @@ impl GitTab {
     }
 
     fn run(&mut self, doing: Doing, window: &mut Window, cx: &mut Context<Self>) {
-        let Reading::Read(snapshot) = &self.project.read else {
+        let Some(snapshot) = self.snapshot() else {
             return;
         };
         if self.project.unfinished.commit.activity.is_busy() {

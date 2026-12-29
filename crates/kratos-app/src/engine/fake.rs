@@ -9,10 +9,11 @@ use std::{
 
 use kratos_api_client::Client;
 use kratos_protocol::{
-    ChangedFile, ChangedFileStatus, ChangesBaseline, ThreadChanges, ThreadSettings,
+    ChangedFile, ChangedFileStatus, ChangesBaseline, ThreadChanges, ThreadSettings, ThreadStatus,
 };
 
 use super::Engine;
+pub(crate) use super::fake_socket::FakeSockets;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Received {
@@ -32,10 +33,23 @@ pub(crate) struct FakeEngine {
     address: String,
     answers: Answers,
     received: Arc<Mutex<Vec<Received>>>,
+    sockets: Option<FakeSockets>,
 }
 
 impl FakeEngine {
     pub(crate) fn start() -> Self {
+        Self::serving(None)
+    }
+
+    pub(crate) fn with_sockets() -> Self {
+        Self::serving(Some(FakeSockets::default()))
+    }
+
+    pub(crate) fn sockets(&self) -> &FakeSockets {
+        self.sockets.as_ref().expect("it was started with sockets")
+    }
+
+    fn serving(sockets: Option<FakeSockets>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
         let address = format!("http://{}", listener.local_addr().expect("an address"));
         let received = Arc::<Mutex<Vec<Received>>>::default();
@@ -43,11 +57,22 @@ impl FakeEngine {
         thread::spawn({
             let received = received.clone();
             let answers = answers.clone();
+            let sockets = sockets.clone();
             move || {
                 for stream in listener.incoming().flatten() {
                     let received = received.clone();
                     let answers = answers.clone();
-                    thread::spawn(move || serve(&stream, &received, &answers));
+                    let sockets = sockets.clone();
+                    thread::spawn(move || {
+                        let mut reader = BufReader::new(&stream);
+                        let Some((request, key)) = read_request(&mut reader) else {
+                            return;
+                        };
+                        match (key, sockets) {
+                            (Some(key), Some(sockets)) => sockets.serve(&stream, &key),
+                            _ => serve(&stream, request, &received, &answers),
+                        }
+                    });
                 }
             }
         });
@@ -55,6 +80,7 @@ impl FakeEngine {
             address,
             answers,
             received,
+            sockets,
         }
     }
 
@@ -70,6 +96,7 @@ impl FakeEngine {
         Engine {
             client: Client::new(&self.address).expect("a local address"),
             home: PathBuf::new(),
+            link: super::Link::default(),
         }
     }
 
@@ -90,10 +117,12 @@ impl FakeEngine {
     }
 }
 
-fn serve(stream: &TcpStream, received: &Mutex<Vec<Received>>, answers: &Answers) {
-    let Some(request) = read_request(&mut BufReader::new(stream)) else {
-        return;
-    };
+fn serve(
+    stream: &TcpStream,
+    request: Received,
+    received: &Mutex<Vec<Received>>,
+    answers: &Answers,
+) {
     let (status, reply) = match answers.lock().expect("the answers").get(&request.path) {
         Some(answer) => (answer.status, answer.body.clone()),
         None => (200, reply_to(&request.path)),
@@ -107,30 +136,33 @@ fn serve(stream: &TcpStream, received: &Mutex<Vec<Received>>, answers: &Answers)
     stream.write_all(answer.as_bytes()).ok();
 }
 
-fn read_request(reader: &mut BufReader<&TcpStream>) -> Option<Received> {
+fn read_request(reader: &mut BufReader<&TcpStream>) -> Option<(Received, Option<String>)> {
     let mut first = String::new();
     reader.read_line(&mut first).ok()?;
     let mut words = first.split(' ').map(str::to_owned);
     let (method, path) = (words.next()?, words.next()?);
-    let mut length = 0;
+    let headers = read_headers(reader)?;
+    let length = headers
+        .get("content-length")
+        .map_or(Some(0), |length| length.parse().ok())?;
+    let key = headers.get("sec-websocket-key").cloned();
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).ok()?;
+    let body = String::from_utf8(body).ok()?;
+    let request = Received { method, path, body };
+    Some((request, key))
+}
+
+fn read_headers(reader: &mut BufReader<&TcpStream>) -> Option<HashMap<String, String>> {
+    let mut headers = HashMap::new();
     loop {
         let mut header = String::new();
         reader.read_line(&mut header).ok()?;
-        let header = header.trim().to_ascii_lowercase();
-        if header.is_empty() {
-            break;
-        }
-        if let Some(value) = header.strip_prefix("content-length:") {
-            length = value.trim().parse().ok()?;
-        }
+        let Some((name, value)) = header.split_once(':') else {
+            return Some(headers);
+        };
+        headers.insert(name.to_ascii_lowercase(), value.trim().to_owned());
     }
-    let mut body = vec![0; length];
-    reader.read_exact(&mut body).ok()?;
-    Some(Received {
-        method,
-        path,
-        body: String::from_utf8(body).ok()?,
-    })
 }
 
 fn reply_to(path: &str) -> String {
@@ -213,6 +245,31 @@ pub(crate) fn changed_file(path: &str, status: ChangedFileStatus, hunk: &str) ->
         diff: format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n{hunk}"),
         shared: false,
     }
+}
+
+pub(crate) const SUMMARIES: &str = "/api/threads?workspaceId=w&summary=true";
+
+pub(crate) fn workspace() -> serde_json::Value {
+    serde_json::json!({
+        "id": "w",
+        "name": "kratos",
+        "path": "/kratos",
+        "createdAt": "2026-12-20T10:00:00.000Z"
+    })
+}
+
+pub(crate) fn thread_summary(id: &str, status: ThreadStatus) -> serde_json::Value {
+    serde_json::json!({
+        "id": id,
+        "workspaceId": "w",
+        "title": "A thread",
+        "provider": "claude",
+        "createdAt": "2026-12-23T00:00:00.000Z",
+        "updatedAt": "2026-12-23T00:00:00.000Z",
+        "model": null,
+        "status": status,
+        "relation": "standalone"
+    })
 }
 
 pub(crate) fn thread_details(id: &str) -> serde_json::Value {

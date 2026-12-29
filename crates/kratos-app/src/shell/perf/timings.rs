@@ -278,15 +278,17 @@ fn wallpaper_resize() {
     stage.open_settled(id);
     let picture = wallpaper::load(&path).expect("the picture loads");
     stage.act(|shell, _, cx| {
-        shell.update(cx, |shell, _| {
+        shell.update(cx, |shell, cx| {
             shell.wallpaper.set_image(picture, path);
             shell.wallpaper.settings = WallpaperSettings {
                 in_chats: InChats::Shown,
                 blur: 8,
                 ..WallpaperSettings::default()
             };
+            cx.notify();
         });
     });
+    stage.settle();
     let mut frames = Vec::new();
     let work = work_done_by(|| {
         for number in 1..=WALLPAPER_RESIZES {

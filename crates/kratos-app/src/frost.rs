@@ -1,12 +1,61 @@
+use std::{cell::RefCell, sync::Arc};
+
 use gpui::{
     AnyElement, App, Bounds, BoxShadow, Corners, Div, Element, ElementId, GlobalElementId, Hsla,
-    InspectorElementId, IntoElement, LayoutId, Pixels, Styled, Window, point, px,
+    InspectorElementId, IntoElement, LayoutId, Pixels, RenderImage, Styled, Window, fill, point,
+    px,
 };
 
 use crate::theme;
 
-const BLUR_RADIUS: f32 = 16.;
+pub(crate) const BLUR_RADIUS: f32 = 16.;
 const THICK_GLASS_BLUR_RADIUS: f32 = 36.;
+
+thread_local! {
+    static PICTURE: RefCell<Option<FrostedPicture>> = const { RefCell::new(None) };
+}
+
+#[derive(Clone)]
+pub(crate) struct FrostedPicture {
+    pub(crate) picture: Arc<RenderImage>,
+    pub(crate) bounds: Bounds<Pixels>,
+    pub(crate) strength: f32,
+}
+
+impl FrostedPicture {
+    fn paint(&self, bounds: Bounds<Pixels>, corners: Corners<Pixels>, window: &mut Window) {
+        let picture = self.picture.clone();
+        window
+            .paint_image_fitted(bounds, self.bounds, corners, picture, 0, false)
+            .ok();
+        let wash = theme::with_alpha(theme::current().panel, 1. - self.strength);
+        window.paint_quad(fill(bounds, wash).corner_radii(corners));
+    }
+}
+
+pub(crate) fn over_picture<T>(picture: Option<FrostedPicture>, draw: impl FnOnce() -> T) -> T {
+    let around = PICTURE.replace(picture);
+    let drawn = draw();
+    PICTURE.set(around);
+    drawn
+}
+
+enum Behind {
+    Nothing,
+    Screen(Pixels),
+    Picture(FrostedPicture),
+}
+
+pub(crate) fn bubble(corner_radius: f32, content: Div) -> Frosted {
+    match PICTURE.with_borrow(Clone::clone) {
+        Some(picture) => Frosted {
+            behind: Behind::Picture(picture),
+            corners: Corners::all(px(corner_radius)),
+            child: content.bg(theme::bubble_over_picture()).into_any_element(),
+        },
+        None => frosted(corner_radius, content.bg(theme::glass())),
+    }
+}
 
 pub(crate) fn frosted(corner_radius: f32, child: impl IntoElement) -> Frosted {
     frosted_by(BLUR_RADIUS, corner_radius, child)
@@ -30,7 +79,11 @@ pub(crate) fn hanging_glass(corner_radius: f32, child: impl IntoElement) -> Fros
 
 fn frosted_by(blur_radius: f32, corner_radius: f32, child: impl IntoElement) -> Frosted {
     Frosted {
-        blur_radius: theme::uses_backdrop_blur().then_some(px(blur_radius)),
+        behind: if theme::uses_backdrop_blur() {
+            Behind::Screen(px(blur_radius))
+        } else {
+            Behind::Nothing
+        },
         corners: Corners::all(px(corner_radius)),
         child: child.into_any_element(),
     }
@@ -63,7 +116,7 @@ pub(crate) fn floating_card(corner_radius: f32, shadow: BoxShadow, content: Div)
 }
 
 pub(crate) struct Frosted {
-    blur_radius: Option<Pixels>,
+    behind: Behind,
     corners: Corners<Pixels>,
     child: AnyElement,
 }
@@ -113,8 +166,12 @@ impl Element for Frosted {
         cx: &mut App,
     ) {
         window.paint_layer(bounds, |window| {
-            if let Some(blur_radius) = self.blur_radius {
-                window.paint_backdrop_blur(bounds, self.corners, blur_radius);
+            match &self.behind {
+                Behind::Nothing => {}
+                Behind::Screen(radius) => {
+                    window.paint_backdrop_blur(bounds, self.corners, *radius);
+                }
+                Behind::Picture(picture) => picture.paint(bounds, self.corners, window),
             }
             self.child.paint(window, cx);
         });
@@ -139,9 +196,10 @@ mod tests {
     #[test]
     fn only_a_card_you_can_see_through_blurs_what_is_behind_it() {
         let blurs = || {
-            frosted(8., div().bg(theme::floating()))
-                .blur_radius
-                .is_some()
+            matches!(
+                frosted(8., div().bg(theme::floating())).behind,
+                Behind::Screen(_)
+            )
         };
         for (glass, blurred) in [
             (Glass::SeeThrough, true),
@@ -154,5 +212,22 @@ mod tests {
         theme::set(Palette::KRATOS_DARK, Glass::SeeThrough);
         assert!(!theme::drawn_over(Backing::Picture, blurs));
         assert!(theme::drawn_over(Backing::Glass, blurs));
+    }
+
+    #[test]
+    fn a_bubble_over_a_wallpaper_samples_its_blurred_copy() {
+        theme::set(Palette::KRATOS_DARK, Glass::SeeThrough);
+        let picture = FrostedPicture {
+            picture: Arc::new(RenderImage::new([image::Frame::new(
+                image::RgbaImage::new(2, 2),
+            )])),
+            bounds: Bounds::default(),
+            strength: 0.4,
+        };
+        let samples = || matches!(bubble(8., div()).behind, Behind::Picture(_));
+        assert!(over_picture(Some(picture), samples));
+        assert!(!samples(), "only while the picture is behind it");
+        let blurs = matches!(bubble(8., div()).behind, Behind::Screen(_));
+        assert!(blurs, "a bubble over glass still blurs the screen");
     }
 }

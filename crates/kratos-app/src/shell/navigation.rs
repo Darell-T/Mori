@@ -94,7 +94,7 @@ impl Shell {
         self.panes.card_over_chat = CardOverChat::Closed;
         self.load_deleted_chats(cx);
         let input = self.active_input().clone();
-        input.update(cx, |state, cx| state.focus(window, cx));
+        input.update(cx, |state, cx| crate::text_box::type_in(state, window, cx));
         cx.notify();
     }
 
@@ -233,7 +233,7 @@ impl Shell {
         self.navigate_to(Place::Home, window, cx);
         self.new_thread
             .message
-            .update(cx, |state, cx| state.focus(window, cx));
+            .update(cx, |state, cx| crate::text_box::type_in(state, window, cx));
     }
 
     fn toggle_pin(&mut self, id: ThreadId, cx: &mut Context<Self>) {

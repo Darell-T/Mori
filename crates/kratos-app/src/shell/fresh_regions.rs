@@ -17,6 +17,7 @@ use crate::{
     threads::Place,
 };
 
+const LONGEST_FADE: Duration = Duration::from_millis(450);
 const REGIONS_OF_A_CHAT: [Counted; 5] = [
     Counted::TitleBarRender,
     Counted::SidebarRender,
@@ -62,12 +63,13 @@ fn say(shell: &Entity<Shell>, words: &str, cx: &mut VisualTestContext) {
     cx.run_until_parked();
 }
 
+fn let_fades_end(cx: &mut VisualTestContext) {
+    std::thread::sleep(LONGEST_FADE);
+    settle(cx);
+}
+
 fn a_beat(cx: &mut VisualTestContext) -> Counts {
-    work_done_by(|| {
-        motion::advance(motion::EACH_BEAT);
-        cx.executor().advance_clock(motion::EACH_BEAT);
-        cx.run_until_parked();
-    })
+    work_done_by(|| motion::let_a_beat_pass(cx))
 }
 
 fn drew(counts: &Counts, regions: &[Counted]) {
@@ -90,6 +92,7 @@ fn assert_only_animations(tick: &Counts) {
 fn a_live_line_tick_draws_only_the_live_line(cx: &mut TestAppContext) {
     let (_shell, cx) = works(cx);
     let _kept = kept(cx);
+    let_fades_end(cx);
     for _ in 0..5 {
         let tick = a_beat(cx);
         tick.report("one live-line animation tick");
@@ -102,8 +105,9 @@ fn a_live_line_tick_draws_only_the_live_line(cx: &mut TestAppContext) {
 fn a_hidden_window_rests_and_moves_again_once_you_see_it(cx: &mut TestAppContext) {
     let (_shell, cx) = works(cx);
     let _kept = kept(cx);
+    let_fades_end(cx);
     cx.simulate_visibility(WindowVisibility::Hidden);
-    a_beat(cx);
+    let_fades_end(cx);
     for _ in 0..5 {
         assert_eq!(a_beat(cx), Counts::default(), "nobody sees it");
     }
@@ -112,6 +116,7 @@ fn a_hidden_window_rests_and_moves_again_once_you_see_it(cx: &mut TestAppContext
         cx.run_until_parked();
     });
     assert!(seen.of(Counted::LiveLineRender) > 0, "it moves right away");
+    let_fades_end(cx);
     assert_eq!(a_beat(cx).of(Counted::LiveLineRender), 1, "and keeps on");
 }
 
@@ -209,7 +214,7 @@ fn typing_grows_the_message_box_and_shrinks_the_chat(cx: &mut TestAppContext) {
     let _kept = kept(cx);
     shell.update_in(cx, |shell, window, cx| {
         let reply = shell.reply.clone();
-        reply.update(cx, |reply, cx| reply.focus(window, cx));
+        reply.update(cx, |reply, cx| crate::text_box::type_in(reply, window, cx));
     });
     settle(cx);
     let typed = work_done_by(|| cx.simulate_input("a"));
@@ -233,6 +238,7 @@ fn a_message_box_that_grew_still_shows_every_change(cx: &mut TestAppContext) {
         cx.run_until_parked();
     }
     drew(&changed(&shell, cx, |_| {}), &REGIONS_OF_A_CHAT[..4]);
+    let_fades_end(cx);
     assert_eq!(a_beat(cx).of(Counted::LiveLineRender), 1);
 }
 
@@ -288,6 +294,7 @@ fn an_open_terminal_is_read_only_when_it_changes(cx: &mut TestAppContext) {
     shell.read_with(cx, |shell, _| assert!(shell.panes.dock.is_terminal_open()));
     let terminal = shell.read_with(cx, |shell, _| shell.panes.terminal.clone());
     terminal.update(cx, |terminal, _| terminal.stop_listening());
+    let_fades_end(cx);
     for _ in 0..5 {
         let tick = a_beat(cx);
         assert_eq!(tick.of(Counted::LiveLineRender), 1);

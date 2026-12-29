@@ -83,6 +83,7 @@ mod pulls;
 mod pulls_page;
 mod question_box;
 mod refresh;
+mod reveal;
 mod review;
 mod review_line;
 mod review_menu;
@@ -228,7 +229,7 @@ fn load_wallpaper(args: &[OsString], saved: Option<&Path>) -> Chosen {
     else {
         return Chosen::None;
     };
-    match wallpaper::load(&path) {
+    match wallpaper::measure(&path) {
         Ok(image) => Chosen::Loaded { path, image },
         Err(error) => {
             eprintln!(

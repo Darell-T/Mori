@@ -173,7 +173,7 @@ impl LiveLine {
         };
         let words = match step.pace {
             Pace::Working | Pace::Compacting | Pace::Stopping if !still => {
-                swept(step.words.clone(), self.color, |_| motion::now())
+                swept(step.words.clone(), self.color, |_, _| motion::now())
             }
             Pace::Working | Pace::Compacting | Pace::Stopping | Pace::Waiting => div()
                 .min_w_0()
@@ -369,8 +369,7 @@ mod tests {
             let watch =
                 cx.update(|_, cx| cx.observe(&line, move |_, _| counted.set(counted.get() + 1)));
             for _ in 0..10 {
-                cx.executor().advance_clock(motion::EACH_BEAT);
-                cx.run_until_parked();
+                motion::let_a_beat_pass(cx);
             }
             drop(watch);
             seen.get()
@@ -380,8 +379,7 @@ mod tests {
             line.show(Some(0), None, (theme::text(), Backing::Glass), cx);
             cx.notify();
         });
-        cx.executor().advance_clock(motion::EACH_BEAT);
-        cx.run_until_parked();
+        motion::let_a_beat_pass(cx);
         assert_eq!(redraws(cx), 0, "and rests when the agent does");
     }
 
@@ -421,8 +419,7 @@ mod tests {
         let _watch =
             cx.update(|_, cx| cx.observe(&line, move |_, _| counted.set(counted.get() + 1)));
         for _ in 0..30 {
-            cx.executor().advance_clock(motion::EACH_BEAT);
-            cx.run_until_parked();
+            motion::let_a_beat_pass(cx);
         }
         assert_eq!(seen.get(), 0, "only the clock changes, once a second");
         assert!(cx.debug_bounds("live-blocks").is_some());
@@ -492,8 +489,7 @@ mod tests {
                 counted.set(counted.get() + 1)
             })
         });
-        cx.executor().advance_clock(motion::EACH_BEAT);
-        cx.run_until_parked();
+        motion::let_a_beat_pass(cx);
         assert!(asked.get() > 0);
     }
 }

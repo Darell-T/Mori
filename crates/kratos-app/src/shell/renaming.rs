@@ -18,7 +18,7 @@ impl Shell {
         let input = cx.new(|cx| {
             let mut state = ui::textarea((1, 1), "", window, cx).submit_on_enter(true);
             state.set_value(title, window, cx);
-            state.focus(window, cx);
+            crate::text_box::type_in(&state, window, cx);
             state.select_all(window, cx);
             state
         });
@@ -56,7 +56,7 @@ impl Shell {
         }
         if input.focus_handle(cx).is_focused(window) {
             let active = self.active_input().clone();
-            active.update(cx, |state, cx| state.focus(window, cx));
+            active.update(cx, |state, cx| crate::text_box::type_in(state, window, cx));
         }
         cx.notify();
     }
@@ -182,7 +182,7 @@ mod tests {
             folder: "/kratos".into(),
             details: serde_json::from_value(thread_details("t")).expect("a chat"),
         };
-        shell.show_saved_threads(vec![saved], cx);
+        shell.show_saved_threads(vec![saved.into()], cx);
     }
 
     #[gpui::test]
@@ -227,7 +227,7 @@ mod tests {
                 thread: Remote::new("t".into()),
                 place: ProjectPlace::LocalCheckout,
             };
-            shell.sent_live(0, &engine.engine(), Ok(Some(started)), cx);
+            shell.sent_live(0, Ok(Some(started)), cx);
             after_a_restart(shell, &path, cx);
             assert_eq!(shell.threads[0].title, "Fix the login");
         });

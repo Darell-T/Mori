@@ -76,6 +76,11 @@ impl Actor {
     }
 
     pub(super) async fn get_ready(&mut self, chat: Option<ThreadId>) {
+        if let Some(id) = &chat
+            && let Some(running) = self.servers.running_mut(&ServerKey::Thread(id.clone()))
+        {
+            running.last_used = Instant::now();
+        }
         let has_room = self.servers.live() < MAX_SERVERS;
         match (chat, &mut self.spare) {
             (None, Some(spare)) => spare.keep(),
@@ -268,6 +273,7 @@ impl Actor {
             return;
         };
         running.terminal_check = TerminalCheck::Asking;
+        let last_used = running.last_used;
         let codex = running.codex.clone();
         self.spawn(key, async move {
             let quiet = match native_id {
@@ -281,22 +287,42 @@ impl Actor {
                     codex
                         .request::<methods::ThreadBackgroundTerminalsList>(&params)
                         .await
-                        .map(|listed| listed.data.is_empty())
+                        .map(|listed| listed.data.is_empty() && listed.next_cursor.is_none())
                         .map_err(|error| error.to_string())
                 }
             };
-            ServerDone::Quiet { quiet }.into()
+            ServerDone::Quiet { last_used, quiet }.into()
         });
     }
 
-    pub(super) async fn on_quiet(&mut self, key: ServerKey, quiet: Result<bool, String>) {
-        if self.servers.running(&key).is_none() {
+    pub(super) async fn on_quiet(
+        &mut self,
+        key: ServerKey,
+        last_used: Instant,
+        quiet: Result<bool, String>,
+    ) {
+        let Some(running) = self.servers.running_mut(&key) else {
+            return;
+        };
+        if running.last_used != last_used {
+            running.terminal_check = TerminalCheck::NotAsked;
+            self.make_room_if_waited_for();
             return;
         }
         let quiet = quiet.unwrap_or_else(|error| {
             eprintln!("Codex did not list the background terminals of {key:?}: {error}");
             false
         });
+        let quiet = match &key {
+            ServerKey::Thread(id) => {
+                quiet && crate::providers::can_idle_close(&self.store, id).await
+            }
+            ServerKey::Account => quiet,
+        };
+        self.finish_idle_check(key, quiet);
+    }
+
+    fn finish_idle_check(&mut self, key: ServerKey, quiet: bool) {
         if quiet && self.has_no_engine_work(&key) {
             if let Some(codex) = self.servers.begin_close(&key, CloseReason::Idle) {
                 tokio::spawn(async move { codex.close().await });

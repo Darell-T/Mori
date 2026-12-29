@@ -55,6 +55,10 @@ impl Kept {
         self.keep_since(self.frame.get());
     }
 
+    pub(crate) fn drop_all(&self) {
+        self.slots.take();
+    }
+
     fn keep_since(&self, frame: u64) {
         self.slots.borrow_mut().retain(|_, slot| slot.used >= frame);
     }

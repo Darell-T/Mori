@@ -156,7 +156,7 @@ impl GitTab {
             .child(
                 ui::icon_button("reread", 24., 6.)
                     .tooltip(hint("Look for changes again"))
-                    .on_click(cx.listener(|tab, _, _, cx| tab.refresh(cx)))
+                    .on_click(cx.listener(|tab, _, _, cx| tab.reread(cx)))
                     .child(Icon::RETRY.render(13., theme::text_muted())),
             )
     }
@@ -213,7 +213,7 @@ impl GitTab {
             (Reading::Failed(why), _) => Some(notice("Can't show changes", why.clone())),
             (_, Showing::ThisChat) => self.instead_of_chat_files(cx),
             (Reading::Loading, Showing::Repo(_)) => Some(note("Reading the changes…")),
-            (Reading::Read(snapshot), Showing::Repo(scope)) => {
+            (Reading::Read(super::Looked { snapshot, .. }), Showing::Repo(scope)) => {
                 let (title, detail) = nothing_changed(scope, snapshot);
                 snapshot.diffs.is_empty().then(|| notice(title, detail))
             }
@@ -370,7 +370,7 @@ impl GitTab {
             let why = if self.chat.file(&shown.path).is_some_and(ChatFile::is_cut) {
                 "This chat changed too many lines to show them all."
             } else {
-                "This file was renamed, or it is a picture or another file that isn't text."
+                "This file was renamed, or it is very big, a picture or another file that isn't text."
             };
             return div()
                 .id("no-lines")
@@ -531,9 +531,7 @@ impl GitTab {
     }
 
     fn bottom(&self, cx: &Context<Self>) -> Option<Div> {
-        let Reading::Read(snapshot) = &self.project.read else {
-            return None;
-        };
+        let snapshot = self.snapshot()?;
         let rows: Vec<AnyElement> = [
             self.comments_row(cx),
             self.commit_row(snapshot, cx),

@@ -25,10 +25,11 @@ pub(crate) enum Counted {
     GitSnapshot,
     GitProcess,
     WallpaperProcessed,
+    ShimmerShaped,
 }
 
 impl Counted {
-    const ALL: [Self; 23] = [
+    const ALL: [Self; 24] = [
         Self::RootRender,
         Self::ShellRender,
         Self::TranscriptRender,
@@ -52,6 +53,7 @@ impl Counted {
         Self::GitSnapshot,
         Self::GitProcess,
         Self::WallpaperProcessed,
+        Self::ShimmerShaped,
     ];
 }
 

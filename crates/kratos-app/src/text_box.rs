@@ -1,7 +1,7 @@
 use std::ops::Range;
 
 use gpui::{
-    AnyElement, App, AvailableSpace, Bounds, ContentMask, Element, ElementId, Entity,
+    AnyElement, App, AvailableSpace, Bounds, ContentMask, Element, ElementId, Entity, Focusable,
     GlobalElementId, InspectorElementId, IntoElement, LayoutId, Pixels, Window, fill, point, px,
 };
 use gpui_base::{
@@ -141,6 +141,10 @@ impl TextBox {
         self.state
             .update(cx, |state, cx| state.set_soft_wrap(true, window, cx));
     }
+}
+
+pub(crate) fn type_in(text: &impl Focusable, window: &mut Window, cx: &mut App) {
+    text.focus_handle(cx).focus(window, cx);
 }
 
 fn follow_caret(

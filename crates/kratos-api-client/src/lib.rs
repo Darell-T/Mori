@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use kratos_protocol::{
     CLIENT_TOKEN_FILE, CreateThread, CreateWorkspace, Seq, Thread, ThreadChanges, ThreadId,
-    Workspace, routes,
+    ThreadSummary, Workspace, WorkspaceId, routes,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -87,6 +87,10 @@ impl Client {
 
     pub fn create_thread(&self, request: &CreateThread) -> Result<Thread, ClientError> {
         self.post(routes::THREADS, request)?.parse()
+    }
+
+    pub fn thread_summaries(&self, id: &WorkspaceId) -> Result<Vec<ThreadSummary>, ClientError> {
+        self.get(&routes::thread_summaries_in(id))?.parse()
     }
 
     pub fn thread_changes(&self, id: &ThreadId) -> Result<ThreadChanges, ClientError> {

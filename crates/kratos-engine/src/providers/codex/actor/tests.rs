@@ -817,6 +817,39 @@ async fn a_late_discard_cannot_cancel_an_uncertain_message() {
 }
 
 #[tokio::test]
+async fn typing_during_the_five_minute_idle_check_keeps_the_server_ready() {
+    use crate::providers::codex::servers::TerminalCheck;
+
+    let mut harness = Harness::start().await;
+    harness
+        .attached_reply()
+        .await
+        .apply(&mut harness.actor)
+        .await;
+    let key = harness.key();
+    let used = harness.actor.servers.running(&key).unwrap().last_used;
+    harness.actor.retire_idle(used + Duration::from_secs(299));
+    assert_eq!(
+        harness.actor.servers.running(&key).unwrap().terminal_check,
+        TerminalCheck::NotAsked
+    );
+    harness.actor.retire_idle(used + Duration::from_secs(300));
+    let quiet = harness
+        .completion(|done| matches!(done, Done::Server(ServerDone::Quiet { .. })))
+        .await;
+    harness
+        .actor
+        .get_ready(Some(harness.thread_id.clone()))
+        .await;
+    quiet.apply(&mut harness.actor).await;
+    assert_eq!(
+        harness.actor.servers.running(&key).unwrap().terminal_check,
+        TerminalCheck::NotAsked
+    );
+    harness.close().await;
+}
+
+#[tokio::test]
 async fn the_idle_check_asks_a_server_found_busy_again_after_another_idle_time() {
     use crate::providers::codex::servers::{THREAD_IDLE_CLOSE, TerminalCheck};
 

@@ -94,7 +94,8 @@ pub use test_runs::{
 pub use text::{RequiredText, is_javascript_whitespace};
 pub use threads::{
     AccessLimit, CreateThread, Effort, GetReady, HandOffThread, ListEvents, ListThreads,
-    Permission, Provider, StartSideChat, Thread, ThreadDetails, ThreadId, ThreadSettings,
+    Permission, Provider, StartSideChat, Thread, ThreadDetails, ThreadId, ThreadRelation,
+    ThreadSettings, ThreadStatus, ThreadSummary,
 };
 pub use time::{Timestamp, TimestampError};
 pub use todos::{Todo, TodoStatus};

@@ -35,6 +35,17 @@ use crate::worktrees::check_still_there;
 
 pub(crate) const MAX_PENDING_MESSAGES: usize = 10;
 
+async fn can_idle_close(store: &StoreThread, id: &ThreadId) -> bool {
+    let lookup = id.clone();
+    store
+        .call(move |store| store.can_idle_close(&lookup))
+        .await
+        .unwrap_or_else(|error| {
+            eprintln!("Could not check for work in {id}: {error}");
+            false
+        })
+}
+
 pub(crate) async fn worktree_gone(store: &StoreThread, place: &Place) -> Option<String> {
     check_still_there(store, place)
         .await

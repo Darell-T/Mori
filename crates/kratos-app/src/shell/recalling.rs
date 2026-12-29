@@ -135,7 +135,9 @@ mod tests {
                 });
                 thread.entries.push(Entry::Agent(Turn::live()));
             }
-            shell.reply.update(cx, |reply, cx| reply.focus(window, cx));
+            shell
+                .reply
+                .update(cx, |reply, cx| crate::text_box::type_in(reply, window, cx));
         });
         settle(cx);
         (shell, cx)
@@ -189,7 +191,9 @@ mod tests {
         shell.update_in(cx, |shell, window, cx| {
             shell.thread_mut(1).expect("the other chat").entries.clear();
             shell.navigate_to(Place::Thread(1), window, cx);
-            shell.reply.update(cx, |reply, cx| reply.focus(window, cx));
+            shell
+                .reply
+                .update(cx, |reply, cx| crate::text_box::type_in(reply, window, cx));
         });
         settle(cx);
         assert_eq!(after("up", &shell, cx), "");

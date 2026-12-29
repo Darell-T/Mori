@@ -173,7 +173,9 @@ fn the_command_switches_it_and_is_not_sent_to_the_agent(cx: &mut TestAppContext)
     let (shell, engine, cx) = with_engine(cx);
     engine.answer(ADVISOR, 200, &off());
     shell.update_in(cx, |shell, window, cx| {
-        shell.reply.update(cx, |reply, cx| reply.focus(window, cx));
+        shell
+            .reply
+            .update(cx, |reply, cx| crate::text_box::type_in(reply, window, cx));
     });
     cx.simulate_input("/adv");
     settle(cx);
@@ -201,7 +203,7 @@ fn the_command_turns_it_off_in_a_chat_that_just_began(cx: &mut TestAppContext) {
         place: ProjectPlace::LocalCheckout,
     };
     shell.update(cx, |shell, cx| {
-        shell.sent_live(CHAT, &engine.engine(), Ok(Some(started)), cx);
+        shell.sent_live(CHAT, Ok(Some(started)), cx);
     });
     wait_until(&shell, cx, |shell| {
         shell.thread(CHAT).expect("the chat").advisor.switch == Switch::On

@@ -7,9 +7,9 @@ use gpui::SharedString;
 use kratos_api_client::Followed;
 use kratos_protocol::{
     AgentItem, Approval, ChatReviewChoice, ContextLimit, ContinuationState, HelperId, LiveUpdate,
-    MessageId, MessageInput, MessageOrigin, MessageStatus, PauseReason, QuestionId, Review,
-    ReviewId, Seq, ThreadDetails, ThreadEvent, ThreadEventBody, ThreadSettings, Timestamp, TurnId,
-    TurnOrigin, WorkProof,
+    MessageId, MessageInput, MessageOrigin, MessageStatus, PauseReason, Provider as EngineProvider,
+    QuestionId, Review, ReviewId, Seq, ThreadEvent, ThreadEventBody, ThreadRelation,
+    ThreadSettings, Timestamp, TurnId, TurnOrigin, WorkProof,
 };
 
 use crate::{
@@ -41,6 +41,13 @@ const TEST_NEWS: &str = "[Kratos ran `";
 
 pub(crate) type ThreadId = u32;
 pub(crate) type QueuedMessage = (SharedString, Vec<SharedString>);
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Writing {
+    NothingNew,
+    AtOnce,
+    CalmlyFrom { turns: usize, newest: live::Replies },
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ThreadDefaults {
@@ -232,6 +239,7 @@ impl Start {
 pub(crate) enum History {
     #[default]
     Shown,
+    Unread,
     LoadingUpTo(Seq),
 }
 
@@ -475,14 +483,14 @@ pub(crate) enum ThreadKind {
 }
 
 impl ThreadKind {
-    pub(crate) fn of(details: &ThreadDetails) -> Self {
-        match (&details.side_chat_of, &details.helper_of) {
-            (Some(parent), _) => Self::SideChatOf(parent.clone()),
-            (None, Some(role)) => Self::HelperOf {
-                parent: role.parent.clone(),
-                main_agent: engine::subscription_of(details.thread.provider),
+    pub(crate) fn of(relation: &ThreadRelation, agent: EngineProvider) -> Self {
+        match relation {
+            ThreadRelation::Standalone => Self::OnItsOwn,
+            ThreadRelation::SideChatOf(parent) => Self::SideChatOf(parent.clone()),
+            ThreadRelation::HelperOf(parent) => Self::HelperOf {
+                parent: parent.clone(),
+                main_agent: engine::subscription_of(agent),
             },
-            (None, None) => Self::OnItsOwn,
         }
     }
 
@@ -567,6 +575,11 @@ impl Thread {
         self.visit = Visit::Left {
             entries: self.entries.len(),
         };
+    }
+
+    pub(crate) fn drop_drawings(&self) {
+        self.kept.drop_all();
+        self.selection.forget_drawn();
     }
 
     pub(crate) fn first_unseen(&self) -> Option<usize> {
@@ -681,6 +694,63 @@ impl Thread {
 
     pub(crate) fn is_asking(&self) -> bool {
         self.open_question().is_some() || self.waiting_approvals().is_some()
+    }
+
+    pub(crate) fn is_revealing(&self) -> bool {
+        self.newest_live().is_some_and(Live::is_revealing)
+    }
+
+    fn newest_live(&self) -> Option<&Live> {
+        self.turns().next_back().map(|turn| &*turn.live)
+    }
+
+    pub(crate) fn writing_before(&self, batch: &[Followed], is_calm: bool) -> Writing {
+        if !is_calm {
+            return Writing::AtOnce;
+        }
+        if !batch.iter().any(|followed| self.brings_new_words(followed)) {
+            return Writing::NothingNew;
+        }
+        Writing::CalmlyFrom {
+            turns: self.turns().count(),
+            newest: self.newest_live().map(Live::replies).unwrap_or_default(),
+        }
+    }
+
+    pub(crate) fn write_on(&self, writing: Writing) {
+        let Some(live) = self.newest_live() else {
+            return;
+        };
+        match writing {
+            Writing::NothingNew => {}
+            Writing::AtOnce => live.show_every_word(),
+            Writing::CalmlyFrom { turns, newest } if turns == self.turns().count() => {
+                live.reveal_from(newest);
+            }
+            Writing::CalmlyFrom { .. } => live.reveal_from(live::Replies::default()),
+        }
+    }
+
+    pub(crate) fn keep_up_with_end(&self, is_calm: bool) {
+        if is_calm {
+            self.transcript.follow_end();
+        } else {
+            self.transcript.scroll_to_bottom();
+        }
+    }
+
+    fn brings_new_words(&self, followed: &Followed) -> bool {
+        let Followed::Event(event) = followed else {
+            return matches!(followed, Followed::Live(LiveUpdate::ReplyDelta { .. }));
+        };
+        let is_message = matches!(
+            &event.event,
+            ThreadEventBody::ItemCompleted {
+                item: AgentItem::Message { .. },
+                ..
+            }
+        );
+        is_message && event.at.instant() >= self.shown_since
     }
 
     pub(crate) fn unopened(&self) -> Unopened {
@@ -1540,12 +1610,31 @@ impl Thread {
         matches!(self.status(), Status::Working | Status::Waiting)
     }
 
+    pub(crate) fn expects_news(&self) -> bool {
+        let goes_on_by_itself = matches!(
+            self.backend.allowance,
+            Allowance::UsedUp {
+                goes_on: GoesOn::ByItself,
+                ..
+            }
+        );
+        self.is_busy()
+            || goes_on_by_itself
+            || self.waiting_for().is_some()
+            || self.backend.start != Start::Over
+            || self.backend.compacting != CompactAsk::NotAsked
+            || !self.reply_mode.queued().is_empty()
+            || self.tests.running().is_some()
+            || self.helpers.any_at_work()
+    }
+
     pub(crate) fn can_go_again(&self) -> bool {
         self.backend.start == Start::Over
     }
 
     pub(crate) fn can_start_turn(&self) -> bool {
         !self.is_busy()
+            && self.backend.history != History::Unread
             && self.backend.compacting == CompactAsk::NotAsked
             && !self.backend.start.is_being_stopped()
     }

@@ -258,6 +258,14 @@ fn creates_a_workspace_a_thread_and_messages() {
         .get(&format!("/api/threads?workspaceId={}", workspace.id))
         .unwrap();
     assert_eq!(listed.body, json!([created.body]));
+    let summaries = client.thread_summaries(&workspace.id).unwrap();
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].thread, thread);
+    assert_eq!(summaries[0].status, kratos_protocol::ThreadStatus::Idle);
+    assert_eq!(
+        summaries[0].relation,
+        kratos_protocol::ThreadRelation::Standalone
+    );
 
     let message = format!("/api/threads/{}/messages", thread.id);
     let first = client
@@ -270,6 +278,10 @@ fn creates_a_workspace_a_thread_and_messages() {
         json!([{ "type": "text", "text": "hello" }])
     );
     assert_eq!(post_event(&client, &thread, "again").seq, Seq::new(2));
+    change_model(&client, &thread, "test-model");
+    let summaries = client.thread_summaries(&workspace.id).unwrap();
+    assert_eq!(summaries[0].model.as_ref().unwrap().as_str(), "test-model");
+    assert!(summaries[0].thread.updated_at.instant() >= thread.updated_at.instant());
 }
 
 #[test]

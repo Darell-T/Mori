@@ -162,6 +162,7 @@ impl NearbyEntries {
         mut rows_of: impl FnMut(usize) -> Option<Vec<Row>>,
     ) -> Stretch {
         self.laid.forget();
+        self.glide.advance();
         let mut state = self.state.borrow_mut();
         state.resize(count);
         let view = match f32::from(self.glide.handle.bounds().size.height) {
@@ -228,7 +229,8 @@ impl NearbyEntries {
             self.glide.content_above_grew(grown);
         }
         let view = self.glide.handle.bounds().size.height.into();
-        if view > 0. && state.leaves_a_gap(state.in_view(&self.glide, view)) {
+        let has_moved = grown != 0.;
+        if has_moved || view > 0. && state.leaves_a_gap(state.in_view(&self.glide, view)) {
             motion::mark_moving();
             window.request_animation_frame();
         }
@@ -253,7 +255,7 @@ impl NearbyEntries {
                     measured += 1;
                 }
                 nearby.pace(measured, unmeasured.build_time + started.elapsed());
-                if has_new_view || nearby.is_unfinished() {
+                if has_new_view || measured > 0 || nearby.is_unfinished() {
                     motion::mark_moving();
                     window.request_animation_frame();
                 }

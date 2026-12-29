@@ -89,6 +89,7 @@ pub(super) enum ServerDone {
         plan: Option<String>,
     },
     Quiet {
+        last_used: Instant,
         quiet: Result<bool, String>,
     },
     UsageRead {
@@ -319,7 +320,7 @@ impl Actor {
         match done {
             ServerDone::Connected { result } => self.on_connected(key, result).await,
             ServerDone::Account { plan } => self.plan = plan,
-            ServerDone::Quiet { quiet } => self.on_quiet(key, quiet).await,
+            ServerDone::Quiet { last_used, quiet } => self.on_quiet(key, last_used, quiet).await,
             ServerDone::UsageRead {
                 tracker_generation,
                 result,

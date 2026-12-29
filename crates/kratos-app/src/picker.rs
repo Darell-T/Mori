@@ -177,7 +177,7 @@ impl ModelPicker {
         self.menu = Some(OpenMenu::new(self.current));
         self.search.update(cx, |state, cx| {
             state.clean(window, cx);
-            state.focus(window, cx);
+            crate::text_box::type_in(state, window, cx);
         });
         self.reset_highlight(cx);
         cx.notify();

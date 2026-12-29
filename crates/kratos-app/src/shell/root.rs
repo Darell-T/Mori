@@ -11,7 +11,7 @@ use super::{
     regions::{ChatOverComposer, Region, Regions},
 };
 use crate::{
-    keys,
+    frost, keys,
     lift::Motion,
     motion::{self, Arrival},
     palette as command_palette, theme,
@@ -53,8 +53,12 @@ impl Root {
             root.regions.of(*region).changed(cx);
         })
         .detach();
-        cx.observe_window_visibility(window, |_, window, cx| {
+        cx.observe_window_visibility(window, |root, window, cx| {
             motion::follow_visibility(window.visibility(), cx);
+            root.shell.update(cx, |shell, cx| {
+                shell.rest_the_caret(window, cx);
+                shell.watch_git(cx);
+            });
         })
         .detach();
         let screen = shell.read(cx).screen_in_front();
@@ -130,9 +134,11 @@ impl Shell {
         self.settle_question_box(window, cx);
         self.sync_pickers(cx);
         self.sync_pulls_in_tabs(cx);
+        self.follow_active_chats(cx);
         self.watch_git(cx);
         self.watch_branch_pull(cx);
         self.backdrop = self.backdrop_now(window);
+        self.make_wallpaper(cx);
         let behind_chat = self.backdrop.behind_chat();
         self.sync_blocks(cx);
         self.sync_live_lines(behind_chat, cx);
@@ -187,10 +193,15 @@ impl Shell {
 
     fn screen_over_picture(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
         let backing = self.backdrop.behind_chat();
+        let frosted = match &self.backdrop {
+            Backdrop::Chat(picture) if theme::uses_backdrop_blur() => Some(picture.frosted()),
+            Backdrop::Chat(_) | Backdrop::Glass | Backdrop::Home(_) => None,
+        };
+        let screen = || theme::drawn_over(backing, || self.screen(window, cx));
         div()
             .relative()
             .size_full()
-            .child(theme::drawn_over(backing, || self.screen(window, cx)))
+            .child(frost::over_picture(frosted, screen))
             .into_any_element()
     }
 

@@ -5,7 +5,7 @@ use gpui::{Context, Entity, Modifiers, TestAppContext, VisualTestContext, Window
 use kratos_protocol::{ChangedFileStatus, ChangesBaseline, ThreadChanges};
 
 use super::{
-    ChatSource, Doing, GitEvent, GitTab, Pace, Reading, Said, Showing, Tick, Undo,
+    Attention, ChatSource, Doing, GitEvent, GitTab, Looked, Reading, Said, Showing, Tick, Undo,
     chat::AFTER_AN_EDIT, is_feature_branch,
 };
 use crate::cli::run;
@@ -60,7 +60,7 @@ fn open<'a>(
     });
     tab.update(cx, |tab, cx| {
         tab.show(UNCOMMITTED, cx);
-        tab.watch(Some(Pace::Closely), cx);
+        tab.watch(Attention::OnChanges, cx);
     });
     cx.run_until_parked();
     (tab, sent, cx)
@@ -241,7 +241,7 @@ fn on_screen(tab: &Entity<GitTab>, cx: &mut VisualTestContext) -> Option<(String
 
 fn changed(tab: &Entity<GitTab>, cx: &mut VisualTestContext) -> Vec<String> {
     tab.read_with(cx, |tab, _| match &tab.project.read {
-        Reading::Read(snapshot) => snapshot
+        Reading::Read(Looked { snapshot, .. }) => snapshot
             .diffs
             .iter()
             .map(|diff| diff.path.to_string())
@@ -833,7 +833,7 @@ fn an_unfinished_comment_stays_with_its_project(cx: &mut TestAppContext) {
 fn a_failed_push_is_shown_at_once(cx: &mut TestAppContext) {
     let folder = repo();
     let (tab, _, cx) = open(folder.path(), cx);
-    tab.update(cx, |tab, cx| tab.watch(None, cx));
+    tab.update(cx, |tab, cx| tab.watch(Attention::OnChat, cx));
     let redraws = Rc::new(RefCell::new(Vec::new()));
     cx.update(|_, cx| {
         let redraws = redraws.clone();

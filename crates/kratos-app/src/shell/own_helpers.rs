@@ -260,7 +260,7 @@ fn you_read_and_write_to_a_helper_in_the_side_panel(cx: &mut TestAppContext) {
         input.update(cx, |input, cx| {
             assert_eq!(input.value(), "", "the side chat keeps its own words");
             input.insert("Look at the tabs too", window, cx);
-            input.focus(window, cx);
+            crate::text_box::type_in(input, window, cx);
         });
     });
     settle(cx);

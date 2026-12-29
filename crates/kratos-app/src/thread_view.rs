@@ -3,7 +3,7 @@ use std::{collections::HashMap, path::Path, rc::Rc, time::Instant};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, Div, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    StatefulInteractiveElement, Styled, Window, canvas, div, px,
 };
 use kratos_protocol::AdviceWeight;
 
@@ -12,7 +12,7 @@ use crate::{
     assets::Icon,
     attached,
     file_link::ProjectFileLinks,
-    frost::{floating_shadow, frosted},
+    frost::{self, floating_shadow},
     helpers::{Helper, Talk, TalkKind},
     live::Note,
     markdown::{self, Passage, Scope},
@@ -194,6 +194,7 @@ pub(crate) fn thread(
         .over(nearby.settled(list))
         .child(nearby.measure(unmeasured, WIDTH))
         .child(thread.selection.mouse(transcript))
+        .when(thread.is_revealing(), |view| view.child(next_words()))
         .when(!transcript.is_at_end(), |view| {
             let button = theme::on_card(|| jump_button(jumps.to_newest.clone()));
             view.child(transcript.holding(button))
@@ -215,6 +216,17 @@ pub(crate) fn thread(
         .children(find_bar.map(above_chat))
         .child(transcript_view)
         .children(composer.map(|composer| transcript.holding(composer_place(composer))))
+}
+
+fn next_words() -> impl IntoElement {
+    canvas(
+        |_, window, cx| {
+            motion::beat(window, cx);
+        },
+        |_, (), _, _| {},
+    )
+    .absolute()
+    .size_0()
 }
 
 fn proof_under(
@@ -438,7 +450,7 @@ fn your_words(
         })
         .collect();
     let words = (!text.trim().is_empty()).then(|| {
-        frosted(
+        frost::bubble(
             BUBBLE_RADIUS,
             div()
                 .debug_selector(move || format!("words-{}-{}", at.0, at.1))
@@ -448,7 +460,6 @@ fn your_words(
                 .rounded(px(BUBBLE_RADIUS))
                 .border_1()
                 .border_color(theme::ink(0.1))
-                .bg(theme::glass())
                 .text_size(px(scaled(BUBBLE_TEXT)))
                 .line_height(px(scaled(21.)))
                 .child(theme::on_card(|| {

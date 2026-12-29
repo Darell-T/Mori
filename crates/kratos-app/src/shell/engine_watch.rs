@@ -6,7 +6,7 @@ use kratos_protocol::{AdvisorSettings, HelperModels, ReviewOverview, SavedToolRu
 
 use super::{Shell, live_link::engine_is_off};
 use crate::{
-    engine::{self, Engine, Saved, starting::Starts},
+    engine::{self, Engine, Listed, starting::Starts},
     kept::Kept,
     live::Trouble,
     usage::{self, Subscription},
@@ -22,7 +22,7 @@ enum Watch {
 
 struct Reached {
     engine: Engine,
-    saved: Result<Vec<Saved>, ClientError>,
+    saved: Result<Vec<Listed>, ClientError>,
     rules: Result<Vec<SavedToolRule>, ClientError>,
     helpers: Result<HelperModels, ClientError>,
     reviews: Result<ReviewOverview, ClientError>,

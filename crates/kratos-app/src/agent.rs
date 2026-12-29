@@ -301,6 +301,19 @@ impl Turn {
         (shown_parts(&self.live, status, folder), status)
     }
 
+    fn hold_back_new_words(&self, shown: &mut [Shown]) {
+        let newest = shown.iter_mut().rev().find_map(|shown| match shown {
+            Shown::Text(text) => Some(text),
+            _ => None,
+        });
+        if let Some(text) = newest {
+            let end = self.live.shown_of(text);
+            if end < text.len() {
+                *text = text[..end].to_owned().into();
+            }
+        }
+    }
+
     pub(crate) fn is_working(&self) -> bool {
         self.status() == Status::Working
     }

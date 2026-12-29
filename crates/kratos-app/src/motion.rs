@@ -10,8 +10,9 @@ use std::{
 
 use gpui::{
     Animation, AnimationElement, AnimationExt as _, App, DispatchPhase, Div, ElementId, EntityId,
-    Global, HitboxBehavior, IntoElement, ParentElement, Pixels, ScrollHandle, ScrollWheelEvent,
-    Styled, Window, WindowVisibility, canvas, div, ease_in_out, ease_out_quint, point, px,
+    Global, HitboxBehavior, IntoElement, ParentElement, Pixels, ScrollDelta, ScrollHandle,
+    ScrollWheelEvent, Styled, Window, WindowVisibility, canvas, div, ease_in_out, ease_out_quint,
+    point, px,
 };
 
 use nested::Nested;
@@ -22,7 +23,10 @@ pub(crate) fn frame(window: &mut Window) -> f32 {
     now()
 }
 
-pub(crate) const EACH_BEAT: Duration = Duration::from_millis(33);
+#[cfg(test)]
+pub(crate) const EACH_BEAT: Duration = Duration::from_millis(16);
+const SOONEST_BEAT: Duration = Duration::from_millis(12);
+const LOST_FRAME: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Pace {
@@ -31,10 +35,34 @@ enum Pace {
     Paused,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum NextFrame {
+    #[default]
+    NotAsked,
+    Asked(Instant),
+}
+
 #[derive(Default)]
 struct Beat {
     waiting: Vec<EntityId>,
     pace: Pace,
+    next: NextFrame,
+    drawn: Option<Instant>,
+}
+
+impl Beat {
+    fn needs_a_frame(&self) -> bool {
+        let is_coming = match self.next {
+            NextFrame::NotAsked => false,
+            NextFrame::Asked(at) => instant().saturating_duration_since(at) < LOST_FRAME,
+        };
+        self.pace == Pace::Beating && !self.waiting.is_empty() && !is_coming
+    }
+
+    fn is_due(&self) -> bool {
+        self.drawn
+            .is_none_or(|at| instant().saturating_duration_since(at) >= SOONEST_BEAT)
+    }
 }
 
 impl Global for Beat {}
@@ -42,6 +70,25 @@ impl Global for Beat {}
 fn draw_what_waits(cx: &mut App) {
     for view in take(&mut cx.default_global::<Beat>().waiting) {
         cx.notify(view);
+    }
+}
+
+fn ask_for_a_frame(window: &Window, cx: &mut App) {
+    let beat = cx.default_global::<Beat>();
+    if beat.needs_a_frame() {
+        beat.next = NextFrame::Asked(instant());
+        window.on_next_frame(draw_on_the_beat);
+    }
+}
+
+fn draw_on_the_beat(window: &mut Window, cx: &mut App) {
+    let beat = cx.default_global::<Beat>();
+    beat.next = NextFrame::NotAsked;
+    if beat.pace == Pace::Beating && beat.is_due() {
+        beat.drawn = Some(instant());
+        draw_what_waits(cx);
+    } else {
+        ask_for_a_frame(window, cx);
     }
 }
 
@@ -55,28 +102,31 @@ pub(crate) fn follow_visibility(visibility: WindowVisibility, cx: &mut App) {
     }
 }
 
+pub(crate) fn is_out_of_sight(cx: &App) -> bool {
+    cx.try_global::<Beat>()
+        .is_some_and(|beat| beat.pace == Pace::Paused)
+}
+
 pub(crate) fn beat(window: &Window, cx: &mut App) -> f32 {
     if cx.reduce_motion() {
         return 0.;
     }
     let view = window.current_view();
     let waiting = &mut cx.default_global::<Beat>().waiting;
-    let is_first = waiting.is_empty();
     if !waiting.contains(&view) {
         waiting.push(view);
     }
-    if is_first {
-        cx.spawn(async move |cx| {
-            cx.background_executor().timer(EACH_BEAT).await;
-            cx.update(|cx| {
-                if cx.default_global::<Beat>().pace == Pace::Beating {
-                    draw_what_waits(cx);
-                }
-            });
-        })
-        .detach();
-    }
+    ask_for_a_frame(window, cx);
     now()
+}
+
+#[cfg(test)]
+pub(crate) fn let_a_beat_pass(cx: &mut gpui::VisualTestContext) {
+    advance(EACH_BEAT);
+    cx.executor().advance_clock(EACH_BEAT);
+    cx.run_until_parked();
+    cx.update(|window, cx| window.simulate_next_frame(cx));
+    cx.run_until_parked();
 }
 
 #[cfg(test)]
@@ -272,8 +322,43 @@ pub(crate) struct Glide {
     last_frame: Rc<Cell<Option<Instant>>>,
     resting: Rc<Cell<Resting>>,
     aim: Rc<Cell<Aim>>,
+    keeps_up: Rc<Cell<KeepsUp>>,
     viewport_height: Rc<Cell<Pixels>>,
     nested: Rc<RefCell<Nested>>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum KeepsUp {
+    #[default]
+    AtOnce,
+    Smoothly,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Travel {
+    Exactly,
+    Smoothly,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Turned {
+    by: f32,
+    travel: Travel,
+}
+
+impl Turned {
+    fn of(delta: ScrollDelta, line_height: Pixels) -> Option<Self> {
+        let by = delta.pixel_delta(line_height);
+        let travel = if delta.precise() {
+            Travel::Exactly
+        } else {
+            Travel::Smoothly
+        };
+        (by.y.abs() >= by.x.abs()).then_some(Self {
+            by: by.y.into(),
+            travel,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -298,12 +383,29 @@ impl Glide {
             last_frame: Rc::default(),
             resting: Rc::default(),
             aim: Rc::default(),
+            keeps_up: Rc::default(),
             viewport_height: Rc::default(),
             nested: Rc::default(),
         }
     }
 
     pub(crate) fn scroll_to_bottom(&self) {
+        self.keeps_up.set(KeepsUp::AtOnce);
+        self.jump_to_end();
+    }
+
+    pub(crate) fn follow_end(&self) {
+        self.keeps_up.set(KeepsUp::Smoothly);
+    }
+
+    fn is_behind_end(&self) -> bool {
+        self.keeps_up.get() == KeepsUp::Smoothly
+            && self.is_at_end()
+            && self.aim.get() == Aim::Place
+            && self.heading() > self.end() + 0.5
+    }
+
+    fn jump_to_end(&self) {
         self.target_y.set(None);
         self.resting.set(Resting::AtEnd);
         self.handle.scroll_to_bottom();
@@ -376,10 +478,27 @@ impl Glide {
         self.set_target_y(self.heading() + delta_y);
     }
 
-    fn take(&self, delta_y: f32) -> f32 {
+    fn take(&self, Turned { by, travel }: Turned) -> f32 {
+        let is_closing_in = self.is_moving() && self.is_at_end() && by < 0.;
+        let lands_now = travel == Travel::Exactly && by != 0. && !is_closing_in;
+        if lands_now {
+            self.target_y.set(None);
+        }
         let before = self.heading().max(self.end());
-        self.scroll_by(delta_y);
-        delta_y - (self.heading() - before)
+        self.scroll_by(by);
+        let left = by - (self.heading() - before);
+        if lands_now {
+            self.land();
+        }
+        left
+    }
+
+    fn land(&self) {
+        self.last_frame.set(None);
+        if let Some(target_y) = self.target_y.take() {
+            let offset = self.handle.offset();
+            self.handle.set_offset(point(offset.x, px(target_y)));
+        }
     }
 
     fn heading(&self) -> f32 {
@@ -416,11 +535,21 @@ impl Glide {
         let resized = self.viewport_height.replace(viewport_height) != viewport_height;
         let is_drawn_at_end = -self.handle.offset().y >= self.handle.max_offset().y - px(1.);
         if resized && self.is_at_end() && is_drawn_at_end {
-            self.scroll_to_bottom();
+            self.jump_to_end();
         }
     }
 
-    fn step(&self, window: &mut Window) {
+    fn step(&self, window: &Window) {
+        self.advance();
+        if self.is_moving() {
+            draw_next_frame(window);
+        }
+    }
+
+    pub(crate) fn advance(&self) {
+        if self.is_behind_end() {
+            self.glide_to_end();
+        }
         let Some(target_y) = self.target_y.get() else {
             return;
         };
@@ -435,13 +564,10 @@ impl Glide {
             self.last_frame.set(None);
         } else {
             self.last_frame.set(Some(now));
-            mark_moving();
-            window.request_animation_frame();
         }
         self.handle.set_offset(point(offset.x, px(next_y)));
-        if self.is_resting_at_end() {
+        if self.is_resting_at_end() && self.keeps_up.get() == KeepsUp::AtOnce {
             self.handle.scroll_to_bottom();
-            window.request_animation_frame();
         }
     }
 
@@ -451,19 +577,20 @@ impl Glide {
         canvas(
             move |bounds, window, _| {
                 resized.keep_end_in_view(bounds.size.height);
+                resized.step(window);
                 resized.forget_boxes_in(window.current_view());
                 window.insert_hitbox(bounds, HitboxBehavior::Normal)
             },
             move |_, hitbox, window, _| {
-                glide.step(window);
+                if glide.is_behind_end() {
+                    draw_next_frame(window);
+                }
                 let view = window.current_view();
                 let line_height = window.line_height();
                 window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
-                    let delta = event.delta.pixel_delta(line_height);
-                    let is_vertical = delta.y.abs() >= delta.x.abs();
                     if phase == DispatchPhase::Capture
-                        && is_vertical
-                        && glide.takes_wheel(f32::from(delta.y), (&hitbox, view), window, cx)
+                        && let Some(turned) = Turned::of(event.delta, line_height)
+                        && glide.takes_wheel(turned, (&hitbox, view), window, cx)
                     {
                         cx.stop_propagation();
                     }
@@ -475,6 +602,12 @@ impl Glide {
         .left_0()
         .size_full()
     }
+}
+
+fn draw_next_frame(window: &Window) {
+    mark_moving();
+    let view = window.current_view();
+    window.on_next_display_frame(move |_, cx| cx.notify(view));
 }
 
 fn reveal_offset(offset_y: f32, viewport_height: f32, top: f32, bottom: f32) -> Option<f32> {

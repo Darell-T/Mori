@@ -512,7 +512,7 @@ pub(super) mod tests {
             };
             shell.sync_panes_folder(window, cx);
             shell.panes.git.clone().update(cx, |git, cx| {
-                git.watch(Some(crate::git_tab::Pace::Closely), cx)
+                git.watch(crate::git_tab::Attention::OnChanges, cx)
             });
             cx.notify();
         });
@@ -561,7 +561,7 @@ pub(super) mod tests {
             };
             shell.sync_panes_folder(window, cx);
             shell.panes.git.clone().update(cx, |git, cx| {
-                git.watch(Some(crate::git_tab::Pace::Closely), cx)
+                git.watch(crate::git_tab::Attention::OnChanges, cx)
             });
             cx.notify();
         });
