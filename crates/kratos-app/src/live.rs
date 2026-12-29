@@ -2,7 +2,7 @@ use std::{
     cell::Cell,
     collections::HashMap,
     sync::Arc,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, SystemTime},
 };
 
 use gpui::SharedString;
@@ -10,13 +10,13 @@ use kratos_api_client::Followed;
 use kratos_protocol::{
     ActiveHook, AgentItem, Approval, ApprovalDecision, ApprovalId, AskedIn, CommandPurpose,
     FileChange, HelperId, HookId, HookState, ItemStatus, LiveUpdate, MessageStatus, PauseReason,
-    QuestionId, ReplySoFar, ThreadEvent, ThreadEventBody, Todo, TurnId, TurnOutcome,
+    QuestionId, ReplySoFar, ThreadEvent, ThreadEventBody, Todo, TodoStatus, TurnId, TurnOutcome,
 };
+use kratos_test_runs::ProgressCounter;
 
 pub(crate) use crate::trouble::Trouble;
 use crate::{
     answers::{AnswerSheet, AnsweredBy, Decision},
-    as_shown,
     compacted::{CompactEnd, ContextSize},
     diff::{Diff, Line},
     helpers::{Talk, TalkKind},
@@ -24,8 +24,8 @@ use crate::{
     plan::{PlanStage, Proposal},
     provider::{Model, Provider},
     reveal::{Fading, Reveal},
-    test_runs::{AgentsTests, Counts, RunningTest, StartedBy, keep_end},
-    thinking::Thinking,
+    test_runs::{AgentsTests, keep_end},
+    thinking::{PastThought, Thinking},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -184,6 +184,7 @@ pub(crate) enum Part {
         command: String,
         purpose: CommandPurpose,
         output: String,
+        exit_code: Option<i32>,
         state: StepState,
     },
     Changes {
@@ -212,6 +213,7 @@ pub(crate) enum Part {
     Trouble(Trouble),
     Compacted(CompactEnd),
     Talk(Talk),
+    Thought(PastThought),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -331,13 +333,13 @@ pub(crate) struct Replies {
 }
 
 pub(crate) struct Live {
-    pub(crate) started: Instant,
     pub(crate) clock: WorkClock,
     pub(crate) turn: Option<TurnId>,
     pub(crate) moment: Moment,
     pub(crate) parts: Vec<Part>,
     pub(crate) steps: HashMap<String, StepFacts>,
     pub(crate) todos: Arc<[Todo]>,
+    pub(crate) plan_step_from: usize,
     pub(crate) end: Option<End>,
     pub(crate) thinking: Thinking,
     reveal: Cell<Reveal>,
@@ -348,13 +350,13 @@ pub(crate) struct Live {
 impl Live {
     pub(crate) fn new() -> Self {
         Self {
-            started: Instant::now(),
             clock: WorkClock::default(),
             turn: None,
             moment: Moment::Starting,
             parts: Vec::new(),
             steps: HashMap::new(),
             todos: Arc::default(),
+            plan_step_from: 0,
             end: None,
             thinking: Thinking::starting(),
             reveal: Cell::default(),
@@ -441,11 +443,23 @@ impl Live {
         self.thinking.thought.began(at);
     }
 
+    fn keep_thought(&mut self, next: Option<&SharedString>) {
+        let past = self.thinking.past(next, SystemTime::now());
+        self.parts.extend(past.map(Part::Thought));
+    }
+
+    pub(crate) fn has_named_thoughts(&self) -> bool {
+        self.parts
+            .iter()
+            .any(|part| matches!(part, Part::Thought(_)))
+    }
+
     fn think(&mut self, heading: Option<SharedString>) {
+        self.keep_thought(heading.as_ref());
         if !matches!(self.moment, Moment::Starting | Moment::Thinking { .. }) {
             self.thinking.again();
         }
-        self.thinking.about(heading.clone());
+        self.thinking.about(heading.clone(), SystemTime::now());
         self.moment = Moment::Thinking { heading };
     }
 
@@ -560,41 +574,15 @@ impl Live {
         true
     }
 
-    pub(crate) fn running_tests(&self) -> Vec<RunningTest> {
-        if self.end.is_some() || self.waiting() {
-            return Vec::new();
-        }
-        self.parts
-            .iter()
-            .filter_map(|part| self.running_test(part))
-            .collect()
+    pub(crate) fn tests_of(&self, step: &str) -> Option<&ProgressCounter> {
+        self.tests.counter_of(step)
     }
 
-    pub(crate) fn running_test(&self, part: &Part) -> Option<RunningTest> {
-        let Part::Command {
-            id,
-            command,
-            output,
-            state: StepState::Running,
-            ..
-        } = part
-        else {
-            return None;
-        };
-        let since = match self.steps.get(id).map(|facts| facts.time) {
-            Some(StepTime::Since(since)) => since,
-            Some(StepTime::Unknown | StepTime::Took(_)) | None => SystemTime::now(),
-        };
-        let counter = self.tests.counter_of(id)?;
-        Some(RunningTest {
-            started_by: StartedBy::Agent { step: id.clone() },
-            command: as_shown::short_command(command),
-            since,
-            counts: Counts::of(counter),
-            failed_tests: counter.failed_tests().to_vec(),
-            output: output.clone().into(),
-            why_not_stopped: None,
-        })
+    fn todos_are(&mut self, todos: Arc<[Todo]>) {
+        if step_of_the_plan(&self.todos) != step_of_the_plan(&todos) {
+            self.plan_step_from = self.parts.len();
+        }
+        self.todos = todos;
     }
 
     pub(crate) fn moment_now(&self) -> Moment {
@@ -666,6 +654,7 @@ impl Live {
 
     pub(crate) fn fail(&mut self, trouble: Trouble) {
         self.hooks.clear();
+        self.keep_thought(None);
         self.report(trouble);
         self.end = Some(End::Failed);
     }
@@ -803,6 +792,7 @@ impl Live {
     }
 
     fn reply_grew(&mut self, item_id: String, delta: &str) {
+        self.keep_thought(None);
         if !self.is_thinking() && self.part_with_id(&item_id).is_none() {
             self.thinking.again();
         }
@@ -835,10 +825,11 @@ impl Live {
                 self.output_grew(&item_id, &delta)
             }
             LiveUpdate::Todos { todos, .. } => {
-                self.todos = todos.into();
+                self.todos_are(todos.into());
                 true
             }
             LiveUpdate::Compacting { .. } => {
+                self.keep_thought(None);
                 self.moment = Moment::Compacting;
                 true
             }
@@ -880,6 +871,7 @@ impl Live {
                 true
             }
             ThreadEventBody::ApprovalRequested { approval } => {
+                self.keep_thought(None);
                 self.parts.push(Part::Ask {
                     approval,
                     decided: None,
@@ -899,6 +891,7 @@ impl Live {
 
     fn finish(&mut self, outcome: TurnOutcome) {
         self.hooks.clear();
+        self.keep_thought(None);
         match outcome {
             TurnOutcome::Completed => self.end = Some(End::Done),
             TurnOutcome::Interrupted => self.end = Some(End::Stopped),
@@ -1025,10 +1018,6 @@ impl Live {
         self.moment_now() == Moment::Replying && self.reveal.get().is_before_first_word()
     }
 
-    pub(crate) fn since_first_word(&self) -> Option<f32> {
-        self.reveal.get().since_first_word()
-    }
-
     pub(crate) fn fading(&self) -> Option<Fading> {
         self.reveal.get().fading()
     }
@@ -1074,6 +1063,9 @@ impl Live {
 
     fn item(&mut self, item: AgentItem, finished: bool) -> bool {
         let moves_to = moment_of(&item, finished);
+        if self.part_with_id(id_of(&item)).is_none() {
+            self.keep_thought(None);
+        }
         if !self.put_item(item, finished) {
             return false;
         }
@@ -1104,12 +1096,14 @@ impl Live {
                 purpose,
                 status,
                 output,
+                exit_code,
                 ..
             } => Part::Command {
                 id,
                 command,
                 purpose,
                 output: output.text,
+                exit_code,
                 state: step_state(status, finished),
             },
             AgentItem::FileChanges {
@@ -1162,6 +1156,23 @@ impl Live {
         }
         true
     }
+}
+
+fn id_of(item: &AgentItem) -> &str {
+    match item {
+        AgentItem::Message { id, .. }
+        | AgentItem::Plan { id, .. }
+        | AgentItem::Report { id, .. }
+        | AgentItem::Command { id, .. }
+        | AgentItem::FileChanges { id, .. }
+        | AgentItem::Other { id, .. } => id,
+    }
+}
+
+pub(crate) fn step_of_the_plan(todos: &[Todo]) -> Option<&Todo> {
+    todos
+        .iter()
+        .find(|todo| todo.status == TodoStatus::InProgress)
 }
 
 fn step_state(status: ItemStatus, finished: bool) -> StepState {

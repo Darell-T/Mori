@@ -27,7 +27,7 @@ use crate::{
     files_tab::{self, Document, FileView},
     frost,
     git_tab::{GitEvent, GitTab},
-    lift::{Motion, Tall, lift_across, lift_view},
+    lift::{Motion, lift_across, lift_view},
     motion::{Glide, Presence},
     open_in::OpenIn,
     project_search::ProjectSearch,
@@ -833,7 +833,7 @@ impl Shell {
             self.panes.terminal_height
         };
         let terminal = div().debug_selector(|| "terminal".to_owned());
-        let grid = lift_view(&self.panes.terminal, Tall::Filling);
+        let grid = lift_view(&self.panes.terminal);
         if content.panel().is_none() {
             return terminal.flex_1().min_h_0().child(grid);
         }

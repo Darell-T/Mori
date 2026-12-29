@@ -122,17 +122,17 @@ fn thought_for(ago: Duration, cx: &mut TestAppContext) -> (Entity<Shell>, &mut V
 fn thinking_shows_in_the_chat_at_once_and_only_there(cx: &mut TestAppContext) {
     let (shell, cx) = sent(30, cx);
     let note = cx.debug_bounds("thinking").expect("it shows at once");
-    let line = cx.debug_bounds("live-line").expect("the line below");
-    assert!(note.bottom() <= line.top(), "{note:?} {line:?}");
-    assert!(has("live-dot", cx));
-    assert!(!has("live-words", cx), "it is said once");
+    let line = cx.debug_bounds("live-line").expect("the line it is on");
+    assert!(line.contains(&note.center()), "{note:?} {line:?}");
+    let answer = cx.debug_bounds("entry-30").expect("the answer");
+    assert!(answer.contains(&line.center()), "{answer:?} {line:?}");
+    assert!(has("live-dot", cx) && !has("live-count", cx));
     hear(
         &shell,
         [began(Duration::ZERO), thinks(Some("Planning edits"))],
         cx,
     );
     assert!(has("thinking", cx) && has("live-clock", cx));
-    assert!(!has("live-words", cx));
     shell.read_with(cx, |shell, _| {
         let turn = shell
             .thread(0)
@@ -142,37 +142,55 @@ fn thinking_shows_in_the_chat_at_once_and_only_there(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn the_line_below_says_it_while_you_read_further_up(cx: &mut TestAppContext) {
+fn the_line_scrolls_away_with_the_chat_and_is_never_pinned(cx: &mut TestAppContext) {
     let (shell, cx) = sent(30, cx);
-    let _kept = keep_pictures();
     settle(cx);
-    assert!(!has("live-words", cx));
-    let scrolled = work_done_by(|| {
-        scroll_at(point(px(800.), px(300.)), 600., cx);
-        motion::let_a_beat_pass(cx);
-    });
-    assert_eq!(scrolled.of(Counted::ShellRender), 0);
-    assert!(has("live-words", cx), "the note is out of view");
+    assert!(has("live-line", cx));
+    scroll_at(point(px(800.), px(300.)), 6_000., cx);
+    settle(cx);
+    assert!(!has("live-line", cx) && !has("live-words", cx));
     shell.update(cx, |shell, cx| {
         shell.jump_to_newest(0);
         cx.notify();
     });
     settle(cx);
     motion::let_a_beat_pass(cx);
-    assert!(has("thinking", cx) && !has("live-words", cx));
+    assert!(has("thinking", cx));
 }
 
 #[gpui::test]
-fn a_step_is_named_below_and_takes_the_place_of_thinking(cx: &mut TestAppContext) {
+fn a_step_takes_the_place_of_thinking_on_the_same_line(cx: &mut TestAppContext) {
     let (shell, cx) = thought_for(Duration::ZERO, cx);
+    settle(cx);
+    let line = cx.debug_bounds("live-line").expect("the line");
     let [starts, ends] = runs_a_command();
     hear(&shell, [starts], cx);
-    assert!(!has("thinking", cx));
-    assert!(has("live-words", cx), "the line names the step");
-    assert!(has("work-on-now", cx));
+    assert!(!has("thinking", cx) && has("live-words", cx));
+    assert_eq!(cx.debug_bounds("live-line"), Some(line), "nothing jumps");
     hear(&shell, [ends], cx);
     assert!(has("thinking", cx), "it thinks about what came out");
-    assert!(!has("work-on-now", cx) && !has("live-words", cx));
+    assert_eq!(cx.debug_bounds("live-line"), Some(line));
+}
+
+#[gpui::test]
+fn opened_named_thoughts_and_steps_are_one_flat_list(cx: &mut TestAppContext) {
+    let (shell, cx) = thought_for(Duration::ZERO, cx);
+    hear(&shell, [thinks(Some("Planning edits"))], cx);
+    hear(&shell, runs_a_command(), cx);
+    hear(&shell, [thinks(Some("Reading the result"))], cx);
+    assert!(!has("past-thought-2-0", cx) && !has("call-2-1", cx));
+    let line = cx.debug_bounds("live-line").expect("the line");
+    cx.simulate_click(line.center(), gpui::Modifiers::none());
+    settle(cx);
+    let [thought, call, now] = ["past-thought-2-0", "call-2-1", "thinking-now"]
+        .map(|name| cx.debug_bounds(name).unwrap_or_else(|| panic!("{name}")));
+    assert!(thought.bottom() <= call.top() && call.bottom() <= now.top());
+    assert!(thought.left() > line.left(), "only the indent shows it");
+    assert_eq!(thought.left(), call.left());
+    let line = cx.debug_bounds("live-line").expect("the line");
+    cx.simulate_click(line.center(), gpui::Modifiers::none());
+    settle(cx);
+    assert!(!has("past-thought-2-0", cx) && !has("thinking-now", cx));
 }
 
 #[gpui::test]
@@ -188,11 +206,12 @@ fn a_short_think_leaves_nothing_behind(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_long_think_stays_as_a_line_above_the_reply(cx: &mut TestAppContext) {
     let (shell, cx) = thought_for(Duration::from_secs(4), cx);
-    let note = cx.debug_bounds("thinking").expect("it thinks");
+    assert!(has("thinking", cx));
+    let line = cx.debug_bounds("live-line").expect("it thinks");
     hear(&shell, [word("m1", "Both panes load it too late.")], cx);
     assert!(!has("thinking", cx));
     let settled = cx.debug_bounds("thought").expect("the line it leaves");
-    assert_eq!(settled.size.height, note.size.height);
+    assert_eq!(settled.size.height, line.size.height);
     hear(&shell, [ended(4_000)], cx);
     settle(cx);
     let thought = cx.debug_bounds("thought").expect("it stays");
@@ -237,7 +256,7 @@ fn a_short_or_unknown_think_read_back_shows_nothing(cx: &mut TestAppContext) {
 fn a_turn_with_steps_folds_its_think_into_worked_for(cx: &mut TestAppContext) {
     let (shell, cx) = thought_for(Duration::from_secs(5), cx);
     hear(&shell, runs_a_command(), cx);
-    assert!(has("thought", cx), "nothing jumps while it works");
+    assert!(!has("thought", cx), "it is with the steps");
     hear(&shell, [word("m1", "It builds."), ended(5_000)], cx);
     settle(cx);
     assert!(!has("thought", cx) && !has("thinking", cx));
@@ -317,7 +336,7 @@ fn less_motion_means_a_still_note_that_shows_at_once(cx: &mut TestAppContext) {
     cx.update(|cx| cx.set_reduce_motion(true));
     let (_shell, cx) = sent(4, cx);
     settle(cx);
-    assert!(has("thinking", cx) && !has("live-words", cx));
+    assert!(has("thinking", cx));
     let _kept = keep_pictures();
     cx.update(|window, _| window.refresh());
     std::thread::sleep(Duration::from_millis(450));

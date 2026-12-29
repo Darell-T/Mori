@@ -6,7 +6,7 @@ use kratos_protocol::{Provider as EngineProvider, RequiredText};
 
 use crate::{
     engine,
-    frost::{drop_shadow, floating_card},
+    frost::{capsule_glass, drop_shadow},
     notifications::pill_words,
     provider::{Model, ModelIcon},
     theme,
@@ -124,10 +124,12 @@ fn above_message_box(words: Div) -> AnyElement {
     div()
         .flex()
         .justify_center()
-        .child(floating_card(
+        .child(capsule_glass(
             PILL_HEIGHT / 2.,
-            drop_shadow(6., 18., 0.3),
-            pill,
+            pill.rounded(px(PILL_HEIGHT / 2.))
+                .border_1()
+                .border_color(theme::glass_rim())
+                .shadow(vec![drop_shadow(6., 18., 0.3)]),
         ))
         .into_any_element()
 }

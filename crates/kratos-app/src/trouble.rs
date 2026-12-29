@@ -237,7 +237,6 @@ pub(crate) fn trouble_pill(
         .rounded(px(17.))
         .border_1()
         .border_color(theme::glass_rim())
-        .bg(theme::floating())
         .child(
             div()
                 .flex_none()
@@ -270,7 +269,7 @@ pub(crate) fn trouble_pill(
         .gap(px(8.))
         .text_size(px(TEXT))
         .line_height(px(LINE))
-        .child(div().flex().child(pill))
+        .child(div().flex().child(crate::frost::capsule_glass(17., pill)))
         .when_some(words_at(2), |column, details| {
             column.child(crate::motion::scrolls_inside(
                 div()

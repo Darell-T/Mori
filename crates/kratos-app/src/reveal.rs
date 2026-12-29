@@ -289,11 +289,6 @@ impl Reveal {
         self.0.is_some_and(|pen| pen.end == 0)
     }
 
-    pub(crate) fn since_first_word(self) -> Option<f32> {
-        let tail = self.0?.tail;
-        (tail.from == 0).then_some(tail.words().first()?.age)
-    }
-
     pub(crate) fn fading(self) -> Option<Fading> {
         Fading::of(&self.0?.tail)
     }

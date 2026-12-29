@@ -83,13 +83,39 @@ impl Row {
     }
 
     fn into_model(self) -> Model {
+        let maker = Maker::from_model_name(&self.name, Some(&self.engine_name));
+        let context = context_for(maker, &self.engine_name);
         Model {
-            maker: Maker::from_model_name(&self.name, Some(&self.engine_name)),
+            maker,
             name: self.name.leak(),
             engine_name: Some(self.engine_name.leak()),
+            context,
             efforts: self.efforts.leak(),
             ..AGY_PICKS
         }
+    }
+}
+
+fn context_for(maker: Maker, engine_name: &str) -> &'static str {
+    match maker {
+        Maker::Gemini => "1M",
+        Maker::Claude => {
+            let known = Provider::Claude.model_known_as(engine_name);
+            if known.context.is_empty() {
+                "1M"
+            } else {
+                known.context
+            }
+        }
+        Maker::OpenAi => {
+            let known = Provider::OpenAi.model_known_as(engine_name);
+            if known.context.is_empty() {
+                "272k"
+            } else {
+                known.context
+            }
+        }
+        Maker::DeepSeek | Maker::Grok | Maker::Unknown => "",
     }
 }
 

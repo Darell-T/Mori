@@ -1,5 +1,7 @@
 use std::ops::Range;
 
+const FILLERS: [char; 2] = ['\u{a0}', '\u{202f}'];
+
 pub(crate) fn matches(text: &str, query: &str) -> Vec<Range<usize>> {
     let mut found = Vec::new();
     let mut from = 0;
@@ -25,6 +27,9 @@ fn match_length(text: &str, query: &str) -> Option<usize> {
     let mut wanted = query.chars().flat_map(char::to_lowercase).peekable();
     wanted.peek()?;
     for (at, letter) in text.char_indices() {
+        if at > 0 && FILLERS.contains(&letter) && wanted.peek() != Some(&letter) {
+            continue;
+        }
         for lower in letter.to_lowercase() {
             if wanted.next() != Some(lower) {
                 return None;
@@ -35,4 +40,18 @@ fn match_length(text: &str, query: &str) -> Option<usize> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_search_reads_past_the_room_around_code_and_icons() {
+        let text = "Run \u{202f}\u{202f}cargo test\u{202f}\u{202f}: see \u{a0}\u{a0}panes.rs";
+        let found = |query| first_match(text, query).map(|range| &text[range]);
+        assert!(found("run cargo test: see panes").is_some());
+        assert_eq!(found("cargo"), Some("cargo"));
+        assert_eq!(found("runcargo"), None);
+    }
 }

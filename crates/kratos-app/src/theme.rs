@@ -4,7 +4,7 @@ use gpui::{
     BoxShadow, Rgba, StyleRefinement, Styled as _, WindowBackgroundAppearance, point, px, rgb,
 };
 
-pub(crate) const UI_FONT: &str = "Geist";
+pub(crate) const UI_FONT: &str = "Inter";
 pub(crate) const MONO_FONT: &str = "Ioskeley Mono Term";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,6 +123,9 @@ impl Palette {
     }
 }
 
+const CODE_FILL_ALPHA: f32 = 0.1;
+const CODE_EDGE_ALPHA: f32 = 0.1;
+const CODE_TEXT_SOFTNESS: f32 = 0.35;
 const GREY_OVER_PICTURE: f32 = 0.08;
 const CLEAR_DESKTOP_BLEND: f32 = 0.25;
 const CLEAR_WELL_MIN_ALPHA: f32 = 0.45;
@@ -478,6 +481,41 @@ pub(crate) fn dark_or_light(dark: u32, light: u32) -> Rgba {
     )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct CodeTint {
+    pub(crate) text: Rgba,
+    pub(crate) fill: Rgba,
+    pub(crate) edge: Rgba,
+}
+
+pub(crate) fn code_tint() -> CodeTint {
+    let palette = current();
+    let behind = [palette.background, palette.panel]
+        .map(|surface| mix(surface, palette.accent, CODE_FILL_ALPHA));
+    CodeTint {
+        text: lift_for_contrast(
+            mix(palette.accent, palette.text, CODE_TEXT_SOFTNESS),
+            palette.ink(1.),
+            &behind,
+            4.5,
+        ),
+        fill: with_alpha(palette.accent, CODE_FILL_ALPHA),
+        edge: with_alpha(palette.accent, CODE_EDGE_ALPHA),
+    }
+}
+
+pub(crate) fn plain_code_tint() -> CodeTint {
+    CodeTint {
+        text: text(),
+        fill: ink(0.07),
+        edge: ink(0.04),
+    }
+}
+
+pub(crate) fn working() -> Rgba {
+    dark_or_light(0x48C78E, 0x1E9E68)
+}
+
 pub(crate) fn green() -> Rgba {
     dark_or_light(0x7FD18B, 0x2E8540)
 }
@@ -653,6 +691,23 @@ mod tests {
             assert_eq!(well(0.6).a, 0.6);
         }
         set_desktop(None);
+        set(Palette::KRATOS_DARK, Glass::SeeThrough);
+    }
+
+    #[test]
+    fn inline_code_follows_every_theme_and_stays_readable_on_its_pill() {
+        let mut tints: Vec<CodeTint> = Vec::new();
+        for theme in crate::theme_catalog::built_in() {
+            set(theme.palette, Glass::SeeThrough);
+            let tint = code_tint();
+            for surface in [theme.palette.background, theme.palette.panel] {
+                let pill = mix(surface, opaque(tint.fill), tint.fill.a);
+                assert!(contrast(tint.text, pill) >= 4.5, "{}", theme.name);
+            }
+            assert_ne!(tint.text, theme.palette.text, "{}", theme.name);
+            assert!(!tints.contains(&tint), "{} has its own tint", theme.name);
+            tints.push(tint);
+        }
         set(Palette::KRATOS_DARK, Glass::SeeThrough);
     }
 

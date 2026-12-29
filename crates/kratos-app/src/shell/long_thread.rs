@@ -57,6 +57,7 @@ pub(super) fn thread_with(id: ThreadId, messages: usize) -> Thread {
                 command: "cargo test -p kratos-app".into(),
                 purpose: kratos_protocol::CommandPurpose::Run,
                 output: "212 passed".into(),
+                exit_code: Some(0),
                 state: crate::live::StepState::Done,
             },
             Part::Reply {
@@ -145,7 +146,7 @@ fn shown(messages: usize, cx: &mut VisualTestContext) -> Vec<(usize, Pixels)> {
     (0..messages)
         .filter_map(|entry| {
             let bounds = cx.debug_bounds(format!("entry-{entry}").leak())?;
-            Some((entry, bounds.top()))
+            (bounds.bottom() > px(0.)).then_some((entry, bounds.top()))
         })
         .collect()
 }
@@ -779,8 +780,8 @@ fn resting_on_a_file_link_peeks_into_the_file(cx: &mut TestAppContext) {
         cx.run_until_parked();
     };
     let words = cx.debug_bounds("links").expect("the link");
-    let link = point(words.left() + px(30.), words.top() + px(8.));
-    let away = point(words.left() + px(30.), words.bottom() + px(200.));
+    let link = point(words.left() + px(60.), words.top() + px(8.));
+    let away = point(words.left() + px(60.), words.bottom() + px(200.));
 
     point_at(link, cx);
     wait(200, cx);

@@ -5,7 +5,7 @@ use gpui::{
 };
 
 use crate::{
-    frost::{drop_shadow, floating_card},
+    frost::{capsule_glass, drop_shadow},
     theme, ui,
 };
 
@@ -47,7 +47,14 @@ pub(crate) fn alert_row(
                 .into_iter()
                 .map(|button| div().flex_none().child(button)),
         );
-    floating_card(RADIUS, drop_shadow(6., 18., 0.3), row).into_any_element()
+    capsule_glass(
+        RADIUS,
+        row.rounded(px(RADIUS))
+            .border_1()
+            .border_color(theme::glass_rim())
+            .shadow(vec![drop_shadow(6., 18., 0.3)]),
+    )
+    .into_any_element()
 }
 
 fn said(title: SharedString, reason: SharedString, in_full: SharedString) -> impl IntoElement {

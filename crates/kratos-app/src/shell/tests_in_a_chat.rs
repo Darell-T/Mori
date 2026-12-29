@@ -187,9 +187,13 @@ fn a_command_of_many_lines_keeps_the_running_row_and_run_button_low(cx: &mut Tes
     };
     see(&shell, vec![LiveUpdate::TestsStarted { run }], cx);
     let words = shell.read_with(cx, |shell, _| {
-        shell.thread(CHAT).expect("the chat").running_tests()[0]
+        shell
+            .thread(CHAT)
+            .expect("the chat")
+            .tests
+            .running()
+            .expect("a run")
             .command
-            .clone()
     });
     assert!(
         !words.contains('\n') && words.starts_with("python"),
@@ -221,8 +225,8 @@ fn a_stop_that_fails_says_so_until_you_try_again(cx: &mut TestAppContext) {
     engine.answer(TESTS, 500, &json!({ "error": "The disk is full" }));
     click("stop-tests", cx);
     let why = |shell: &Shell| {
-        let runs = shell.thread(CHAT).expect("the chat").running_tests();
-        runs[0].why_not_stopped.clone()
+        let run = shell.thread(CHAT).expect("the chat").tests.running();
+        run.and_then(|run| run.why_not_stopped)
     };
     wait_until(&shell, cx, |shell| why(shell).is_some());
     assert_eq!(
@@ -237,26 +241,20 @@ fn a_stop_that_fails_says_so_until_you_try_again(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn the_running_card_scrolls_instead_of_growing_over_the_chat(cx: &mut TestAppContext) {
+fn long_output_scrolls_in_its_block_instead_of_filling_the_chat(cx: &mut TestAppContext) {
     let (shell, _engine, cx) = with_engine(cx);
-    begins_a_turn(&shell, CHAT, cx);
-    for id in ["c1", "c2", "c3"] {
-        let delta = (0..60).map(|at| format!("test case_{at} ... FAILED\n"));
-        let output = LiveUpdate::OutputDelta {
-            turn_id: turn(),
-            item_id: id.into(),
-            delta: delta.collect(),
-        };
-        see(&shell, vec![agent_runs(id, "cargo test"), output], cx);
-    }
+    finished_work(&shell, CHAT, not_run(), cx);
+    run_starts(&shell, cx);
+    let lines = (0..60).map(|at| format!("line {at}\n")).collect();
+    let run_id = TestRunId::new("run-1".into());
+    let output = LiveUpdate::TestOutput {
+        run_id,
+        delta: lines,
+    };
+    see(&shell, vec![output], cx);
     click("open-tests", cx);
-    for command in ["test-command-2", "test-command-1", "test-command-0"] {
-        click(command, cx);
-    }
-    let details = cx.debug_bounds("test-details").expect("the details");
-    assert!(details.size.height <= gpui::px(320.), "{details:?}");
-    let card = cx.debug_bounds("test-row").expect("the card");
-    assert!(card.size.height <= gpui::px(360.), "{card:?}");
+    assert!(has("output-of-tests", cx));
+    assert!(height("test-details", cx) <= gpui::px(320.));
 }
 
 #[gpui::test]
@@ -337,14 +335,22 @@ fn run_starts_the_named_command_and_stop_goes_back_to_the_line_before(cx: &mut T
     engine.answer(TESTS, 200, &reply);
     click("run-tests", cx);
     wait_until(&shell, cx, |shell| {
-        shell.thread(CHAT).expect("the chat").running_tests().len() == 1
+        shell
+            .thread(CHAT)
+            .expect("the chat")
+            .tests
+            .running()
+            .is_some()
     });
     assert!(engine.sent_to(TESTS)[before].contains(r#""command":"cargo test""#));
     run_starts(&shell, cx);
     assert!(has("test-row", cx) && has(LINE, cx) && !has("run-tests", cx));
-    assert!(has("tests-failed-so-far", cx) && !has("test-output-text", cx));
+    let row = cx.debug_bounds("test-row").expect("the running tests");
+    let box_top = cx.debug_bounds("reply-box").expect("the message box").top();
+    assert!(row.bottom() <= box_top, "{row:?} is in the chat");
+    assert!(has("tests-failed-so-far", cx) && !has("output-of-tests", cx));
     click("open-tests", cx);
-    assert!(has("test-output-text", cx) && has("names-failed-so-far", cx));
+    assert!(has("output-of-tests", cx) && has("names-failed-so-far", cx));
     assert_eq!(engine.heard("DELETE", TESTS), 0);
     click("stop-tests", cx);
     wait_until(&shell, cx, |_| engine.heard("DELETE", TESTS) == 1);
@@ -370,29 +376,26 @@ fn tests_that_cannot_start_say_why_under_the_line(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn the_agents_tests_share_one_row_without_stop(cx: &mut TestAppContext) {
+fn the_agents_tests_count_up_on_their_own_line_in_the_steps(cx: &mut TestAppContext) {
     let (shell, _engine, cx) = with_engine(cx);
     begins_a_turn(&shell, CHAT, cx);
     see(&shell, vec![agent_runs("c0", "cargo build")], cx);
-    assert!(!has("test-row", cx), "a build is no test");
+    click("live-line", cx);
+    assert!(has("call-3-0", cx) && !has("test-progress", cx), "no test");
     see(&shell, vec![agent_runs("c1", "cargo test")], cx);
     let output = LiveUpdate::OutputDelta {
         turn_id: turn(),
         item_id: "c1".into(),
-        delta: "test a ... ok\n".into(),
+        delta: "test a ... ok\ntest b ... FAILED\n".into(),
     };
     see(&shell, vec![output], cx);
-    assert!(has("test-row", cx) && !has("stop-tests", cx));
-    see(&shell, vec![agent_runs("c2", "npm test")], cx);
-    let runs = shell.read_with(cx, |shell, _| {
-        shell.thread(CHAT).expect("the chat").running_tests()
-    });
-    assert_eq!(runs.len(), 2);
-    assert_eq!(runs[0].counts.passed, 1);
-    click("open-tests", cx);
-    assert!(has("test-command-0", cx) && has("test-command-1", cx));
-    click("test-command-0", cx);
-    assert!(has("test-output-text", cx));
+    assert!(has("test-progress", cx) && has("tests-failed-so-far", cx));
+    assert!(
+        !has("test-row", cx) && !has("stop-tests", cx),
+        "Kratos did not start them"
+    );
+    click("call-3-1", cx);
+    assert!(has("output-3-1-0", cx) && has("names-failed-so-far", cx));
 }
 
 #[gpui::test]

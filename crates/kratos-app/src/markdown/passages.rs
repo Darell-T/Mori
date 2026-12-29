@@ -13,7 +13,7 @@ pub(crate) struct Passage {
     pub(crate) gap: &'static str,
     pub(crate) marker: String,
     pub(crate) text: String,
-    icon_spaces: Vec<Range<usize>>,
+    rooms: Vec<Range<usize>>,
 }
 
 impl Passage {
@@ -23,7 +23,7 @@ impl Passage {
             gap: NEXT_PARAGRAPH,
             marker: String::new(),
             text: text.to_owned(),
-            icon_spaces: Vec::new(),
+            rooms: Vec::new(),
         }
     }
 
@@ -31,7 +31,7 @@ impl Passage {
         self.text
             .char_indices()
             .filter(|(at, _)| {
-                range.contains(at) && !self.icon_spaces.iter().any(|space| space.contains(at))
+                range.contains(at) && !self.rooms.iter().any(|space| space.contains(at))
             })
             .map(|(_, letter)| letter)
             .collect()
@@ -142,22 +142,22 @@ impl<'a> Reader<'a> {
 
     fn words(&mut self, line: usize, inline: &Inline) {
         let shown = with_file_links(inline, self.files);
-        let icon_spaces = shown
+        let rooms = shown
             .marks
             .into_iter()
-            .filter(|(_, mark)| *mark == Mark::FileIconSpace)
+            .filter(|(_, mark)| *mark == Mark::Room)
             .map(|(range, _)| range)
             .collect();
-        self.push(line, shown.text, icon_spaces);
+        self.push(line, shown.text, rooms);
     }
 
-    fn push(&mut self, line: usize, text: String, icon_spaces: Vec<Range<usize>>) {
+    fn push(&mut self, line: usize, text: String, rooms: Vec<Range<usize>>) {
         self.found.push(Passage {
             id: self.id(line),
             gap: std::mem::replace(&mut self.gap, NEXT_LINE),
             marker: std::mem::take(&mut self.marker),
             text,
-            icon_spaces,
+            rooms,
         });
     }
 }

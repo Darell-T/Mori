@@ -112,7 +112,8 @@ use self::{
 };
 use crate::{
     access::{AccessPicker, Pick},
-    advisor::{Switch, TurnAdvisorOff},
+    advisor::{AdvisorLabel, Switch, TurnAdvisorOff},
+    agent::InChat,
     agent::OnAct,
     appearance::ThemeSettings,
     code::CodeStyle,
@@ -126,8 +127,6 @@ use crate::{
     helper_tiles::{HelperTiles, Room},
     home::home,
     keys::{self, AppCommand, HistoryStep, PaneCommand, TabCommand},
-    lift::{Tall, lift_view},
-    live_line::{LiveLine, Told},
     markdown::{InlineCode, Scope},
     palette::Palette,
     picker::{ChipPlace, ModelPicker, PickerEvent},
@@ -137,9 +136,8 @@ use crate::{
     settings_page::{Settings, SettingsState, settings_page},
     side_panel::PanelTab,
     tabs::Tabs,
-    test_row::{StopTests, TestRow},
     text_size::{self, SizeStep, scaled},
-    theme::{self, Backing},
+    theme,
     thread_list::ThreadList,
     thread_view::{Jumps, composer_place, thread},
     threads::{Place, Thread, ThreadDefaults, ThreadId, ThreadKind},
@@ -228,10 +226,8 @@ pub(crate) struct Shell {
     picker: Entity<ModelPicker>,
     access_picker: Entity<AccessPicker>,
     context_meter: Entity<ContextMeter>,
-    live_line: Entity<LiveLine>,
-    side_live_line: Entity<LiveLine>,
-    test_row: Entity<TestRow>,
-    side_test_row: Entity<TestRow>,
+    advisor: Entity<AdvisorLabel>,
+    side_advisor: Entity<AdvisorLabel>,
     review_menu: Entity<ReviewMenu>,
     helper_tiles: Entity<HelperTiles>,
     helper_panels: [Entity<HelperPanel>; 2],
@@ -335,22 +331,13 @@ impl Shell {
             shell.apply_theme(window, cx);
         });
         let context_meter = cx.new(|cx| ContextMeter::new(cx));
-        let live_lines = [(); 2].map(|()| cx.new(LiveLine::new));
-        for line in &live_lines {
-            let label = line.read(cx).advisor().clone();
+        let [advisor, side_advisor] = [(); 2].map(|()| {
+            let label = cx.new(AdvisorLabel::new);
             cx.subscribe(&label, |shell, _, TurnAdvisorOff(chat), cx| {
                 shell.switch_advisor(*chat, Switch::Off, cx);
             })
             .detach();
-        }
-        let [live_line, side_live_line] = live_lines;
-        let [test_row, side_test_row] = [(); 2].map(|()| {
-            let row = cx.new(|_| TestRow::new());
-            cx.subscribe(&row, |shell, _, stop: &StopTests, cx| {
-                shell.stop_tests(stop.chat, cx);
-            })
-            .detach();
-            row
+            label
         });
         let helper_tiles = cx.new(|_| HelperTiles::new());
         cx.subscribe_in(&helper_tiles, window, |shell, _, act, window, cx| {
@@ -411,10 +398,8 @@ impl Shell {
             picker,
             access_picker,
             context_meter,
-            live_line,
-            side_live_line,
-            test_row,
-            side_test_row,
+            advisor,
+            side_advisor,
             review_menu: reviewing::review_menu(cx),
             helper_tiles,
             helper_panels,
@@ -625,33 +610,26 @@ impl Shell {
         });
     }
 
-    fn sync_live_lines(&self, behind_chat: Backing, cx: &mut Context<Self>) {
-        for (line, thread, backing) in [
-            (&self.live_line, self.current(), behind_chat),
-            (&self.side_live_line, self.chat_in_panel(), Backing::Glass),
+    fn sync_advisor_labels(&self, cx: &mut Context<Self>) {
+        for (label, thread) in [
+            (&self.advisor, self.current()),
+            (&self.side_advisor, self.chat_in_panel()),
         ] {
-            let step = thread.and_then(|thread| thread.live_step(&self.panes.folder));
-            let color = thread.map_or_else(theme::text, Self::agent_color);
-            let chat = thread.map(|thread| thread.id);
-            let is_asking = thread.is_some_and(|thread| self.asks_at_composer(thread));
-            let advisor = thread.and_then(|thread| self.advisor_on_the_line(thread));
-            let thinks = thread.filter(|thread| thread.thinks_in_chat());
-            let told = thinks.map_or(Told::OnlyHere, |thread| {
-                Told::InChat(thread.transcript.clone())
-            });
-            line.update(cx, |line, cx| {
-                line.told(told);
-                line.show(chat, step, (color, backing), cx);
-                line.show_advisor(advisor, cx);
-                if is_asking {
-                    line.close_checklist(cx);
-                }
-            });
+            let shown = thread.and_then(|thread| self.advisor_on_the_line(thread));
+            label.update(cx, |label, _| label.show(shown));
         }
-        if self.chat_on_panel_screen().is_none() {
-            self.side_live_line
-                .update(cx, |line, cx| line.close_checklist(cx));
+    }
+
+    fn status_in_chat(
+        &self,
+        thread: &Thread,
+        advisor: &Entity<AdvisorLabel>,
+        cx: &Context<Self>,
+    ) -> InChat {
+        if self.asks_at_composer(thread) {
+            return InChat::Hidden;
         }
+        InChat::Shown(advisor.read(cx).is_shown().then(|| advisor.clone()))
     }
 
     fn backdrop_now(&mut self, window: &Window) -> Backdrop {
@@ -671,16 +649,42 @@ impl Shell {
         picture.unwrap_or(Backdrop::Glass)
     }
 
+    fn welcome(&self, cx: &Context<Self>) -> crate::home::Welcome {
+        crate::home::Welcome {
+            tip: self.new_thread.tip.tip(),
+            keys: self
+                .new_thread
+                .tip
+                .tip()
+                .key_labels(&self.settings.shortcuts),
+            backing: match self.backdrop {
+                Backdrop::Home(_) => theme::Backing::Picture,
+                Backdrop::Chat(_) | Backdrop::Glass => theme::Backing::Glass,
+            },
+            next_tip: Self::action(cx, |shell, window, cx| {
+                shell.new_thread.tip.turn();
+                shell.focus_typing(window, cx);
+            }),
+        }
+    }
+
     fn screen(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
         match self.place() {
-            Place::Home => home(
-                &self.new_thread.message,
-                self.composer_controls(window, cx),
-                (self.connect.clone(), self.environment.clone()),
-                self.alert_on_new_thread(cx),
-                self.wallpaper.dim_fraction(),
-            )
-            .into_any_element(),
+            Place::Home => {
+                let top = if self.connect.read(cx).is_showing() {
+                    crate::home::HomeTop::Connect(self.connect.clone())
+                } else {
+                    crate::home::HomeTop::Welcome(self.welcome(cx))
+                };
+                home(
+                    &self.new_thread.message,
+                    self.composer_controls(window, cx),
+                    (top, self.environment.clone()),
+                    self.alert_on_new_thread(cx),
+                    self.wallpaper.dim_fraction(),
+                )
+                .into_any_element()
+            }
             Place::Settings => {
                 let terminal = self.panes.terminal.read(cx);
                 let on_change = Self::callback(cx, Self::handle_settings_change);
@@ -731,15 +735,13 @@ impl Shell {
                     shell.act_in_thread(id, (entry, act), window, cx);
                 });
                 let scope = self.scope_of(current, &on_action);
-                let live = (!self.asks_at_composer(current)
-                    && self.live_line.read(cx).is_shown(cx))
-                .then(|| lift_view(&self.live_line, Tall::AsDrawn).into_any_element());
+                let status = self.status_in_chat(current, &self.advisor, cx);
                 thread(
                     current,
                     &scope,
                     &Self::jumps_in(id, cx),
                     self.panes.layout.left_inset,
-                    live,
+                    status,
                     (self.find_bar(id, cx), None),
                 )
                 .into_any_element()
@@ -757,7 +759,7 @@ impl Shell {
             reply_composer(
                 &self.reply,
                 self.composer_controls(window, cx),
-                self.above_reply(current, (&self.live_line, &self.test_row), window, cx),
+                self.above_reply(current, window, cx),
                 self.wallpaper.dim_in_chats(),
             )
         });
@@ -775,13 +777,7 @@ impl Shell {
             .or_else(|| self.question_at_composer(id, window, cx))
     }
 
-    fn above_reply(
-        &self,
-        thread: &Thread,
-        (_live_line, test_row): (&Entity<LiveLine>, &Entity<TestRow>),
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> AboveReply {
+    fn above_reply(&self, thread: &Thread, window: &Window, cx: &Context<Self>) -> AboveReply {
         let prompt = match self.request_at_composer(thread.id, window, cx) {
             Some(ask) => PromptSlot::Request(ask),
             None => PromptSlot::Empty,
@@ -797,10 +793,6 @@ impl Shell {
         };
         AboveReply {
             prompt,
-            tests: test_row
-                .read(cx)
-                .is_shown()
-                .then(|| test_row.clone().into_any_element()),
             helpers,
             banner: self.composer_banner(thread, cx),
         }
@@ -818,7 +810,6 @@ impl Shell {
                 folder: &self.panes.folder,
                 access: thread.defaults.access,
                 agent: thread.in_charge().model.subscription,
-                color: Self::agent_color(thread),
             },
             selection: Some(&thread.selection),
             kept: &thread.kept,

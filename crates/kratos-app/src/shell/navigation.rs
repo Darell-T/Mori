@@ -435,8 +435,7 @@ pub(super) fn row_activity(thread: &Thread) -> RowActivity {
         return RowActivity::NeedsYou(need);
     }
     if let Some(doing) = thread.doing() {
-        let color = Shell::agent_color(thread);
-        return RowActivity::Working(Work { color, doing });
+        return RowActivity::Working(Work { doing });
     }
     match thread.unopened() {
         Unopened::StoppedWithError => RowActivity::NeedsYou(Need::ErrorReading),
@@ -479,6 +478,29 @@ mod tests {
     fn press(name: &'static str, cx: &mut VisualTestContext) {
         let place = cx.debug_bounds(name).expect("it is drawn").center();
         cx.simulate_click(place, Modifiers::none());
+    }
+
+    #[gpui::test]
+    fn the_home_tip_moves_on_with_a_click_and_with_each_visit(cx: &mut TestAppContext) {
+        let (shell, cx) = open_threads(cx, [2]);
+        let go = |place, cx: &mut VisualTestContext| {
+            shell.update_in(cx, |shell, window, cx| shell.navigate_to(place, window, cx));
+            settle(cx);
+        };
+        let turn =
+            |cx: &mut VisualTestContext| shell.read_with(cx, |shell, _| shell.new_thread.tip);
+        let chat = shell.read_with(cx, |shell, _| shell.threads[0].id);
+        go(Place::Home, cx);
+        let mut expected = turn(cx);
+        click("home-tip", cx);
+        expected.turn();
+        assert_eq!(turn(cx), expected);
+        go(Place::Home, cx);
+        assert_eq!(turn(cx), expected, "staying on Home keeps the tip");
+        go(Place::Thread(chat), cx);
+        go(Place::Home, cx);
+        expected.turn();
+        assert_eq!(turn(cx), expected);
     }
 
     #[gpui::test]

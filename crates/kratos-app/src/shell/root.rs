@@ -1,6 +1,6 @@
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Div, Entity, EventEmitter, InteractiveElement as _,
+    AnyElement, AppContext as _, Context, Div, Entity, EventEmitter, InteractiveElement as _,
     IntoElement, KeyDownEvent, ParentElement as _, Render, Stateful, Styled as _, Window, div, px,
 };
 
@@ -144,13 +144,9 @@ impl Shell {
         self.backdrop = self.backdrop_now(window);
         self.make_wallpaper(cx);
         let behind_chat = self.backdrop.behind_chat();
-        self.sync_live_lines(behind_chat, cx);
-        self.sync_test_rows(behind_chat, cx);
+        self.sync_advisor_labels(cx);
         self.sync_review_menu(cx);
         self.sync_helpers(behind_chat, window, cx);
-        for lifted in [self.live_line.entity_id(), self.side_live_line.entity_id()] {
-            App::notify(cx, lifted);
-        }
     }
 
     pub(super) fn draw_region(

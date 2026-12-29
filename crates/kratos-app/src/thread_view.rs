@@ -8,7 +8,7 @@ use gpui::{
 use kratos_protocol::AdviceWeight;
 
 use crate::{
-    agent::{self, Act, Planned, Turn},
+    agent::{self, Act, InChat, Planned, Turn},
     assets::Icon,
     attached,
     file_link::ProjectFileLinks,
@@ -23,6 +23,7 @@ use crate::{
     review_line::{Newest, ReviewPlace, review_line},
     skills,
     takeover::takeover_line,
+    test_row::test_row,
     text_size::scaled,
     theme,
     threads::{Entry, Thread},
@@ -58,14 +59,16 @@ pub(crate) struct Jumps {
 
 struct Messages<'a> {
     thread: &'a Thread,
+    status: InChat,
     scope: &'a Scope<'a>,
     last_turn: Option<usize>,
 }
 
 impl<'a> Messages<'a> {
-    fn of(thread: &'a Thread, scope: &'a Scope<'a>) -> Self {
+    fn of(thread: &'a Thread, status: InChat, scope: &'a Scope<'a>) -> Self {
         Self {
             thread,
+            status,
             scope,
             last_turn: thread
                 .entries
@@ -94,6 +97,7 @@ impl<'a> Messages<'a> {
             entry: index,
             is_last: self.last_turn == Some(index),
             prompt,
+            status: self.status.clone(),
         };
         let proof = proof_under(self.thread, turn, index, self.last_turn, self.scope);
         let review = review_under(self.thread, turn, index, self.scope);
@@ -145,7 +149,7 @@ pub(crate) fn thread(
     scope: &Scope,
     jumps: &Jumps,
     left_of_chat: f32,
-    live_line: Option<AnyElement>,
+    status: InChat,
     (find_bar, composer): (Option<AnyElement>, Option<AnyElement>),
 ) -> impl IntoElement {
     #[cfg(test)]
@@ -154,7 +158,8 @@ pub(crate) fn thread(
     let entries = &thread.entries;
     let transcript = &thread.transcript;
     let nearby = &thread.nearby;
-    let messages = Messages::of(thread, scope);
+    let tail = below_the_messages(thread, &status, scope);
+    let messages = Messages::of(thread, status, scope);
     let mut planned: HashMap<usize, Planned> = HashMap::new();
     let stretch = nearby.lay_out(entries.len(), |index| {
         let turn = messages.planned(index)?;
@@ -196,7 +201,8 @@ pub(crate) fn thread(
         .px(px(BESIDE))
         .child(skipped(stretch.above))
         .children(drawn)
-        .child(skipped(stretch.below));
+        .child(skipped(stretch.below))
+        .children(tail);
     let transcript_view = transcript
         .over(nearby.settled(list))
         .child(nearby.measure(unmeasured, WIDTH))
@@ -222,19 +228,36 @@ pub(crate) fn thread(
         .flex_col()
         .children(find_bar.map(above_chat))
         .child(transcript_view)
-        .children(live_line.map(|line| {
-            div()
-                .flex_none()
-                .w_full()
-                .flex()
-                .flex_col()
-                .items_center()
-                .px(px(BESIDE))
-                .pt(px(4.))
-                .pb(px(4.))
-                .child(div().w_full().max_w(px(WIDTH)).child(line))
-        }))
         .children(composer.map(|composer| transcript.holding(composer_place(composer))))
+}
+
+fn below_the_messages(thread: &Thread, status: &InChat, scope: &Scope) -> Option<AnyElement> {
+    let run = thread.tests.running();
+    let advisor = match status {
+        InChat::Shown(advisor) if thread.live_step(scope.thread.folder).is_none() => {
+            advisor.clone()
+        }
+        InChat::Shown(_) | InChat::Hidden => None,
+    };
+    if run.is_none() && advisor.is_none() {
+        return None;
+    }
+    let shown = div()
+        .w_full()
+        .max_w(px(WIDTH))
+        .flex()
+        .flex_col()
+        .children(run.map(|run| test_row(&run, scope)))
+        .children(advisor.map(|label| div().w_full().flex().justify_end().child(label)));
+    let row = div()
+        .flex_none()
+        .w_full()
+        .flex()
+        .flex_col()
+        .items_center()
+        .pt(px(8.))
+        .child(shown);
+    Some(row.into_any_element())
 }
 
 fn next_words() -> impl IntoElement {

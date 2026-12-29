@@ -1,13 +1,9 @@
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use gpui::SharedString;
 
-use crate::motion;
-
 const WORDS: &str = "Thinking";
 const WORTH_A_LINE: Duration = Duration::from_secs(2);
-const LATE: f32 = 0.22;
-const APPEARS: f32 = 0.26;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Thought {
@@ -49,11 +45,23 @@ impl Thought {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Heading {
+    Unknown,
+    Since(SystemTime),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PastThought {
+    pub(crate) words: SharedString,
+    pub(crate) took: Duration,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Thinking {
     pub(crate) words: SharedString,
     pub(crate) thought: Thought,
-    shown_since: Instant,
+    heading: Heading,
 }
 
 impl Thinking {
@@ -63,23 +71,55 @@ impl Thinking {
             thought: Thought::GoingOn {
                 since: SystemTime::now(),
             },
-            shown_since: motion::instant(),
+            heading: Heading::Unknown,
         }
     }
 
     pub(crate) fn again(&mut self) {
         self.words = WORDS.into();
-        self.shown_since = motion::instant();
+        self.heading = Heading::Unknown;
     }
 
-    pub(crate) fn about(&mut self, heading: Option<SharedString>) {
-        self.words = heading.unwrap_or_else(|| WORDS.into());
+    pub(crate) fn about(&mut self, heading: Option<SharedString>, at: SystemTime) {
+        let Some(words) = heading else {
+            self.again();
+            return;
+        };
+        if self.heading == Heading::Unknown || self.words != words {
+            self.heading = Heading::Since(at);
+        }
+        self.words = words;
     }
 
-    pub(crate) fn appeared(&self) -> f32 {
-        let shown = motion::instant().saturating_duration_since(self.shown_since);
-        let share = ((shown.as_secs_f32() - LATE) / APPEARS).clamp(0., 1.);
-        share * share * (3. - 2. * share)
+    pub(crate) fn past(
+        &mut self,
+        heading: Option<&SharedString>,
+        at: SystemTime,
+    ) -> Option<PastThought> {
+        let Heading::Since(since) = self.heading else {
+            return None;
+        };
+        if heading == Some(&self.words) {
+            return None;
+        }
+        self.heading = Heading::Unknown;
+        Some(PastThought {
+            words: self.words.clone(),
+            took: at.duration_since(since).unwrap_or_default(),
+        })
+    }
+
+    pub(crate) fn is_named(&self) -> bool {
+        self.words != WORDS
+    }
+
+    pub(crate) fn since(&self) -> Option<SystemTime> {
+        match (self.heading, self.thought) {
+            (Heading::Since(since), _) | (Heading::Unknown, Thought::GoingOn { since }) => {
+                Some(since)
+            }
+            (Heading::Unknown, Thought::Took(_) | Thought::Missed) => None,
+        }
     }
 }
 
@@ -119,5 +159,21 @@ mod tests {
         assert_eq!(thought.worth_a_line(), None);
         thought.recorded(4_200);
         assert_eq!(thought.worth_a_line(), Some(Duration::from_millis(4_200)));
+    }
+
+    #[test]
+    fn a_named_thought_is_kept_once_the_agent_moves_on() {
+        let mut thinking = Thinking::starting();
+        assert_eq!(thinking.past(None, at(1_000)), None, "it has no name");
+        let heading: SharedString = "Comparing the two".into();
+        thinking.about(Some(heading.clone()), at(1_000));
+        thinking.about(Some(heading.clone()), at(2_000));
+        assert_eq!(thinking.past(Some(&heading), at(2_500)), None);
+        let past = PastThought {
+            words: heading,
+            took: Duration::from_secs(2),
+        };
+        assert_eq!(thinking.past(None, at(3_000)), Some(past));
+        assert_eq!(thinking.past(None, at(9_000)), None, "it is kept once");
     }
 }

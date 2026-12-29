@@ -400,7 +400,7 @@ pub(super) mod tests {
         crate::shell::long_thread::say(&shell, reply, cx);
         settle(cx);
         let words = cx.debug_bounds("links").expect("the link");
-        let link = words.origin + gpui::point(gpui::px(30.), gpui::px(8.));
+        let link = words.origin + gpui::point(gpui::px(60.), gpui::px(8.));
         cx.simulate_mouse_move(link, None, Modifiers::none());
         cx.run_until_parked();
         cx.executor()

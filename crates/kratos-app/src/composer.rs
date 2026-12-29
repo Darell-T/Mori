@@ -4,7 +4,7 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnimationExt as _, AnyElement, App, BoxShadow, Div, Entity, ExternalPaths, InteractiveElement,
     IntoElement, ParentElement, Rgba, Role, SharedString, Stateful, StatefulInteractiveElement,
-    Styled, Window, div, point, px, relative, rgba,
+    Styled, Window, div, point, px, relative,
 };
 use gpui_base::input::{InputEditorStyle, Paste, TextareaState};
 
@@ -48,7 +48,7 @@ const STOP_SQUARE_SIZE: f32 = 12.;
 const STOP_CORNER_RADIUS: f32 = 3.;
 
 pub(crate) fn border_color(focused: bool) -> Rgba {
-    rgba(if focused { 0xFFFFFF33 } else { 0xFFFFFF1A })
+    theme::ink(if focused { 0.2 } else { 0.1 })
 }
 
 type OnDropFiles = Rc<dyn Fn(&ExternalPaths, &mut Window, &mut App)>;
@@ -103,7 +103,6 @@ pub(crate) struct ComposerControls {
     pub(crate) button: SendButton,
     pub(crate) send: WindowAction,
     pub(crate) stop: WindowAction,
-    pub(crate) agent: Rgba,
     pub(crate) attaching: Attaching,
     pub(crate) picker: Entity<ModelPicker>,
     pub(crate) access: Entity<AccessPicker>,
@@ -267,7 +266,7 @@ fn message_box(
     controls: ComposerControls,
     environment: Entity<Environment>,
 ) -> Div {
-    let (focused, agent) = (controls.focused, controls.agent);
+    let focused = controls.focused;
     div()
         .debug_selector(|| "message-box".to_owned())
         .relative()
@@ -275,17 +274,15 @@ fn message_box(
         .rounded(px(CORNER_RADIUS))
         .shadow(vec![drop_shadow(14., 40., 0.3)])
         .child(composer_body(message, controls, environment))
-        .child(outline(focused, agent, CORNER_RADIUS))
+        .child(outline(focused, CORNER_RADIUS))
 }
 
-fn outline(focused: bool, agent: Rgba, radius: f32) -> impl IntoElement {
-    let resting = theme::ink(0.13);
-    let lit = theme::blend(resting, agent, 0.45);
-    let (before, after) = if focused {
-        (resting, lit)
-    } else {
-        (lit, resting)
-    };
+pub(crate) fn outline_color(focused: bool) -> Rgba {
+    theme::ink(if focused { 0.3 } else { 0.13 })
+}
+
+fn outline(focused: bool, radius: f32) -> impl IntoElement {
+    let (before, after) = (outline_color(!focused), outline_color(focused));
     div()
         .absolute()
         .inset_0()
@@ -592,7 +589,6 @@ pub(crate) enum HelperSlot {
 #[derive(Default)]
 pub(crate) struct AboveReply {
     pub(crate) prompt: PromptSlot,
-    pub(crate) tests: Option<AnyElement>,
     pub(crate) helpers: HelperSlot,
     pub(crate) banner: Option<AnyElement>,
 }
@@ -608,7 +604,7 @@ pub(crate) fn reply_composer(
     let quota = quota_strip(&controls);
     let attachments = attached_above(mem::take(&mut controls.attachments));
     let (above, behind) = above_the_box(above, &controls.microphone);
-    let (focused, agent) = (controls.focused, controls.agent);
+    let focused = controls.focused;
     let body = reply_card_body(reply, controls);
     let card = div()
         .debug_selector(|| "reply-box".to_owned())
@@ -619,7 +615,7 @@ pub(crate) fn reply_composer(
         .rounded(px(CORNER_RADIUS))
         .shadow(vec![floating_shadow()])
         .child(body)
-        .child(outline(focused, agent, CORNER_RADIUS));
+        .child(outline(focused, CORNER_RADIUS));
     let dim = theme::with_alpha(theme::current().panel, backdrop_dim);
     div()
         .relative()
@@ -803,7 +799,6 @@ fn above_the_box(above: AboveReply, microphone: &Microphone) -> (Div, Option<Any
         .flex_col()
         .gap(px(6.))
         .children(prompt)
-        .children(above.tests.map(|tests| above_box_inset().child(tests)))
         .children(above_box)
         .children(above.banner.map(|banner| above_box_inset().child(banner)))
         .children(microphone.indicator());

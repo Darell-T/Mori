@@ -32,8 +32,8 @@ impl<'a> Fades<'a> {
     pub(super) fn of_next_text(&self, text: &str, marks: &[(Range<usize>, Mark)]) -> Vec<Fade> {
         let number = self.next_text.get();
         self.next_text.set(number + 1);
-        let icons = icon_spaces(marks);
-        let clipped = |at: usize| text.floor_char_boundary(moved_by_icons(at, &icons));
+        let rooms = rooms(marks);
+        let clipped = |at: usize| text.floor_char_boundary(moved_by_rooms(at, &rooms));
         self.of(number)
             .map(|(range, shown)| (clipped(range.start)..clipped(range.end), shown))
             .filter(|(range, _)| !range.is_empty())
@@ -74,17 +74,17 @@ fn at(places: &[Place], source: usize) -> usize {
         .map_or(reached, |next| reached.min(next.at))
 }
 
-fn icon_spaces(marks: &[(Range<usize>, Mark)]) -> Vec<Range<usize>> {
+fn rooms(marks: &[(Range<usize>, Mark)]) -> Vec<Range<usize>> {
     let mut spaces: Vec<_> = marks
         .iter()
-        .filter(|(_, mark)| *mark == Mark::FileIconSpace)
+        .filter(|(_, mark)| *mark == Mark::Room)
         .map(|(range, _)| range.clone())
         .collect();
     spaces.sort_unstable_by_key(|range| range.start);
     spaces
 }
 
-fn moved_by_icons(at: usize, spaces: &[Range<usize>]) -> usize {
+fn moved_by_rooms(at: usize, spaces: &[Range<usize>]) -> usize {
     spaces.iter().fold(at, |at, space| {
         if space.start < at {
             at + space.len()
@@ -167,7 +167,7 @@ mod tests {
     fn run(len: usize) -> TextRun {
         TextRun {
             len,
-            font: font("Geist"),
+            font: font(crate::theme::UI_FONT),
             color: black(),
             background_color: Some(black()),
             underline: None,
@@ -187,9 +187,9 @@ mod tests {
 
     #[test]
     fn words_after_a_file_icon_fade_where_they_are_drawn() {
-        let marks = [(4..8, Mark::FileIconSpace)];
-        let spaces = icon_spaces(&marks);
-        let moved = [0, 4, 5, 12].map(|at| moved_by_icons(at, &spaces));
+        let marks = [(4..8, Mark::Room)];
+        let spaces = rooms(&marks);
+        let moved = [0, 4, 5, 12].map(|at| moved_by_rooms(at, &spaces));
         assert_eq!(moved, [0, 4, 9, 16]);
     }
 

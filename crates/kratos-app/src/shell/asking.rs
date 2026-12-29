@@ -704,32 +704,17 @@ mod tests {
     }
 
     #[gpui::test]
-    fn an_open_checklist_stays_closed_after_a_question_covers_it(cx: &mut TestAppContext) {
+    fn the_status_leaves_the_chat_while_a_question_waits(cx: &mut TestAppContext) {
         let (shell, cx) = open_threads(cx, [2]);
         start_turn(&shell, cx);
-        shell.update(cx, |shell, cx| {
-            let turn = shell.threads[0].last_turn().expect("the agent works");
-            turn.live
-                .apply(Followed::Live(kratos_protocol::LiveUpdate::Todos {
-                    turn_id: TurnId::new("turn".into()),
-                    todos: vec![kratos_protocol::Todo {
-                        text: "Run the tests".into(),
-                        status: kratos_protocol::TodoStatus::InProgress,
-                    }],
-                }));
-            cx.notify();
-        });
-        cx.run_until_parked();
-        click("live-todo-count", cx);
-        assert!(cx.debug_bounds("checklist").is_some());
+        assert!(cx.debug_bounds("live-line").is_some());
         shell.update(cx, |shell, cx| {
             shell.apply_live_events(0, vec![two_questions()], cx);
             cx.notify();
         });
         cx.run_until_parked();
-        click("question-hide", cx);
-        assert!(cx.debug_bounds("live-todo-count").is_some());
-        assert!(cx.debug_bounds("checklist").is_none());
+        assert!(cx.debug_bounds("question-box").is_some());
+        assert!(cx.debug_bounds("live-line").is_none());
     }
 
     #[gpui::test]
@@ -1083,20 +1068,28 @@ mod tests {
     }
 
     #[gpui::test]
-    fn the_live_line_floats_above_the_message_box_until_the_turn_ends(cx: &mut TestAppContext) {
+    fn the_live_line_is_in_the_chat_under_your_message_until_the_turn_ends(
+        cx: &mut TestAppContext,
+    ) {
         let (shell, cx) = open_threads(cx, [2]);
         shell.update(cx, |shell, cx| {
             shell.threads[0].entries.push(Entry::Agent(Turn::live()));
             cx.notify();
         });
+        cx.simulate_resize(gpui::size(gpui::px(1440.), gpui::px(1_400.)));
         settle(cx);
         crate::motion::let_a_beat_pass(cx);
         let line = cx.debug_bounds("live-line").expect("the agent works");
         let entry = cx.debug_bounds("entry-1").expect("the previous message");
         let reply = cx.debug_bounds("reply-box").expect("the reply box");
+        let below = line.top() - entry.bottom();
         assert!(
-            line.top() >= entry.bottom() && line.bottom() <= reply.top(),
-            "{line:?} {entry:?} {reply:?}"
+            below >= gpui::px(0.) && below <= gpui::px(crate::nearby::ABOVE_EACH),
+            "it is right under the message: {line:?} {entry:?}"
+        );
+        assert!(
+            reply.top() - line.bottom() > gpui::px(100.),
+            "it is not pinned to the message box: {line:?} {reply:?}"
         );
         shell.update(cx, |shell, cx| {
             let turn = shell.threads[0].last_turn().expect("a turn");
@@ -1325,6 +1318,7 @@ mod tests {
         assert!(cx.debug_bounds("trouble-said").is_none());
         click("trouble-details", cx);
         let said = cx.debug_bounds("trouble-said").expect("the agent's words");
+        let pill = cx.debug_bounds("trouble").expect("the pill");
         assert!(said.top() >= pill.bottom());
         click("trouble-details", cx);
         assert!(cx.debug_bounds("trouble-said").is_none());

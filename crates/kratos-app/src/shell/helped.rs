@@ -294,6 +294,9 @@ fn the_call_that_starts_a_helper_is_not_shown_twice(cx: &mut TestAppContext) {
     let call = |id: &str| main_step(uses(id, "Agent", None));
     let read = main_step(uses("read", "Read", Some("a.rs")));
     hear(&shell, [call("one"), call("two"), read], cx);
+    assert!(!has("call-2-0", cx), "the work is folded");
+    see_the_end(&shell, cx);
+    click("live-line", cx);
     assert!(has("call-2-0", cx), "nothing else says it yet");
     hear(
         &shell,
@@ -304,9 +307,17 @@ fn the_call_that_starts_a_helper_is_not_shown_twice(cx: &mut TestAppContext) {
     let last = main_step(uses("three", "Agent", None));
     let asked = ["Tabs", "Icons"].map(|name| [started(name), told(name, "Go.")]);
     hear(&shell, [last], cx);
-    assert!(has("work-on-now", cx), "nothing else says it yet");
+    let says_it = |shell: &Entity<Shell>, cx: &mut VisualTestContext| {
+        let is_said = shell.read_with(cx, |shell, _| {
+            let turn = shell.threads[0].turns().next_back().expect("a turn");
+            turn.live.step_on_now()
+        });
+        let step = is_said.expect("it is on a step");
+        has(Box::leak(format!("call-2-{step}").into_boxed_str()), cx)
+    };
+    assert!(says_it(&shell, cx), "nothing else says it yet");
     hear(&shell, asked.into_iter().flatten(), cx);
-    assert!(!has("work-on-now", cx), "its message says it now");
+    assert!(!says_it(&shell, cx), "its message says it now");
     assert!(!has("call-2-1", cx));
 }
 
@@ -534,22 +545,6 @@ fn see_the_end(shell: &Entity<Shell>, cx: &mut VisualTestContext) {
 }
 
 #[gpui::test]
-fn the_live_line_says_thinking_once_an_opened_message_pushes_the_note_away(
-    cx: &mut TestAppContext,
-) {
-    let (shell, cx) = working(cx);
-    let asked = told("Widths", "Find them.\n\nAll of them.");
-    hear(&shell, [started("Widths"), asked], cx);
-    assert!(has("thinking", cx) && !has("live-words", cx));
-    click("talk-2-0", cx);
-    crate::motion::let_a_beat_pass(cx);
-    assert!(has("live-words", cx), "the note is below the view");
-    see_the_end(&shell, cx);
-    crate::motion::let_a_beat_pass(cx);
-    assert!(has("thinking", cx) && !has("live-words", cx));
-}
-
-#[gpui::test]
 fn a_line_opens_its_whole_message_and_the_helper(cx: &mut TestAppContext) {
     let (shell, cx) = working(cx);
     hear(
@@ -560,6 +555,7 @@ fn a_line_opens_its_whole_message_and_the_helper(cx: &mut TestAppContext) {
         ],
         cx,
     );
+    see_the_end(&shell, cx);
     assert!(has("talk-words-2-0", cx) && !has("talk-whole-2-0", cx));
     click("talk-2-0", cx);
     assert!(!has("talk-words-2-0", cx) && has("talk-whole-2-0", cx));

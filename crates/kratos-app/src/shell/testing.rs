@@ -5,9 +5,8 @@ use super::Shell;
 use crate::{
     proof::Offer,
     proof_line::ProofAct,
-    test_runs::TestsNow,
-    theme::Backing,
-    threads::{Entry, Thread, ThreadId, WorkspaceTarget},
+    test_runs::{TestsAct, TestsNow},
+    threads::{Entry, ThreadId, WorkspaceTarget},
 };
 
 impl Shell {
@@ -66,7 +65,24 @@ impl Shell {
         }
     }
 
-    pub(super) fn stop_tests(&mut self, chat: ThreadId, cx: &mut Context<Self>) {
+    pub(super) fn act_on_tests(&mut self, chat: ThreadId, act: TestsAct, cx: &mut Context<Self>) {
+        if act == TestsAct::Stop {
+            self.stop_tests(chat, cx);
+            return;
+        }
+        let Some(thread) = self.thread_mut(chat) else {
+            return;
+        };
+        match act {
+            TestsAct::MoreOrFewerTests => thread.tests.more_or_fewer_tests(),
+            TestsAct::OpenOrClose | TestsAct::Stop => thread.tests.open_or_close(),
+        }
+        if thread.transcript.is_at_end() {
+            thread.transcript.scroll_to_bottom();
+        }
+    }
+
+    fn stop_tests(&mut self, chat: ThreadId, cx: &mut Context<Self>) {
         let engine = self.engine.connected().cloned();
         let remote = self.remote_of(chat);
         let Some(run) = self
@@ -122,17 +138,6 @@ impl Shell {
                     cx.notify();
                 },
             );
-        }
-    }
-
-    pub(super) fn sync_test_rows(&self, behind_chat: Backing, cx: &mut Context<Self>) {
-        for (row, thread, backing) in [
-            (&self.test_row, self.current(), behind_chat),
-            (&self.side_test_row, self.chat_in_panel(), Backing::Glass),
-        ] {
-            let runs = thread.map(Thread::running_tests).unwrap_or_default();
-            let chat = thread.map(|thread| thread.id);
-            row.update(cx, |row, _| row.show(chat, runs, backing));
         }
     }
 

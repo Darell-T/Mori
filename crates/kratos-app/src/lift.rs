@@ -1,10 +1,10 @@
 use std::{cell::RefCell, panic::Location, rc::Rc};
 
 use gpui::{
-    AnyElement, AnyView, App, AvailableSpace, Bounds, ContentMask, Element, ElementId, Entity,
-    EntityId, GlobalElementId, InspectorElementId, IntoElement, LayoutId, Length, Pixels, Point,
-    Position, Render, Size, Style, StyleRefinement, Styled as _, Subscription, TextStyleRefinement,
-    Window, relative, size,
+    AnyElement, App, AvailableSpace, Bounds, ContentMask, Element, ElementId, Entity, EntityId,
+    GlobalElementId, InspectorElementId, IntoElement, LayoutId, Length, Pixels, Point, Position,
+    Render, Size, Style, StyleRefinement, Styled as _, Subscription, TextStyleRefinement, Window,
+    relative, size,
 };
 
 use crate::motion::Held;
@@ -345,18 +345,8 @@ impl IntoElement for Shown {
     }
 }
 
-pub(crate) enum Tall {
-    AsDrawn,
-    Filling,
-}
-
-enum Room {
-    Known(Size<Length>),
-    AsDrawn(AnyView),
-}
-
 pub(crate) struct Lift {
-    room: Room,
+    room: Size<Length>,
     draw: Draw,
 }
 
@@ -365,7 +355,7 @@ pub(crate) fn lift(
     draw: impl Fn(&mut Window, &mut App) -> AnyElement + 'static,
 ) -> Lift {
     Lift {
-        room: Room::Known(size(room.width.into(), room.height.into())),
+        room: size(room.width.into(), room.height.into()),
         draw: Rc::new(move |_, window, cx| draw(window, cx)),
     }
 }
@@ -375,34 +365,16 @@ pub(crate) fn lift_across(
     draw: impl Fn(&mut Window, &mut App) -> AnyElement + 'static,
 ) -> Lift {
     Lift {
-        room: Room::Known(size(relative(1.).into(), height.into())),
+        room: size(relative(1.).into(), height.into()),
         draw: Rc::new(move |_, window, cx| draw(window, cx)),
     }
 }
 
-pub(crate) fn lift_view<V: Render>(view: &Entity<V>, tall: Tall) -> Lift {
-    let room = match tall {
-        Tall::Filling => Room::Known(size(relative(1.).into(), relative(1.).into())),
-        Tall::AsDrawn => Room::AsDrawn(view.clone().into()),
-    };
+pub(crate) fn lift_view<V: Render>(view: &Entity<V>) -> Lift {
     let view = view.clone();
     Lift {
-        room,
+        room: size(relative(1.).into(), relative(1.).into()),
         draw: Rc::new(move |motion, window, _| motion.fill(&view, window)),
-    }
-}
-
-impl Room {
-    fn size(&self, window: &mut Window, cx: &mut App) -> Size<Length> {
-        match self {
-            Self::Known(size) => *size,
-            Self::AsDrawn(view) => {
-                let mut drawn = view.clone().into_any_element();
-                let natural = size(AvailableSpace::MaxContent, AvailableSpace::MaxContent);
-                let height = drawn.layout_as_root(natural, window, cx).height;
-                size(relative(1.).into(), height.into())
-            }
-        }
     }
 }
 
@@ -426,7 +398,7 @@ impl Element for Lift {
         cx: &mut App,
     ) -> (LayoutId, ()) {
         let style = Style {
-            size: self.room.size(window, cx),
+            size: self.room,
             flex_shrink: 0.,
             ..Style::default()
         };

@@ -5,9 +5,9 @@ use gpui::{App, AssetSource, Img, Result, Rgba, SharedString, Styled, Svg, img, 
 use crate::file_icon::FileIcon;
 
 const FONTS: [&[u8]; 5] = [
-    include_bytes!("../assets/fonts/Geist-Regular.ttf"),
-    include_bytes!("../assets/fonts/Geist-Medium.ttf"),
-    include_bytes!("../assets/fonts/Geist-SemiBold.ttf"),
+    include_bytes!("../assets/fonts/Inter-Regular.ttf"),
+    include_bytes!("../assets/fonts/Inter-Medium.ttf"),
+    include_bytes!("../assets/fonts/Inter-SemiBold.ttf"),
     include_bytes!("../assets/fonts/IoskeleyMonoTerm-Regular.ttf"),
     include_bytes!("../assets/fonts/IoskeleyMonoTerm-Medium.ttf"),
 ];
@@ -306,8 +306,16 @@ impl Icon {
         path: "icons/auto-compact.svg",
         bytes: include_bytes!("../assets/icons/auto-compact.svg"),
     };
+    pub(crate) const COMPOSER_FOLDER: Self = Self {
+        path: "icons/composer-folder.svg",
+        bytes: include_bytes!("../assets/icons/composer-folder.svg"),
+    };
+    pub(crate) const MORI_MARK: Self = Self {
+        path: "icons/mori-mark.svg",
+        bytes: include_bytes!("../assets/icons/mori-mark.svg"),
+    };
 
-    const ALL: [Self; 67] = [
+    const ALL: [Self; 69] = [
         Self::DIFF,
         Self::SPLIT,
         Self::EYE,
@@ -374,13 +382,20 @@ impl Icon {
         Self::CHECK_FAILED,
         Self::CHECK_RUNNING,
         Self::AUTO_COMPACT,
+        Self::COMPOSER_FOLDER,
+        Self::MORI_MARK,
         Self::SPINNER,
     ];
 
     pub(crate) fn render(self, size: f32, color: Rgba) -> Svg {
+        self.render_sized(size, size, color)
+    }
+
+    pub(crate) fn render_sized(self, width: f32, height: f32, color: Rgba) -> Svg {
         svg()
             .path(self.path)
-            .size(px(size))
+            .w(px(width))
+            .h(px(height))
             .flex_none()
             .text_color(color)
     }

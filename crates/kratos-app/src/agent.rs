@@ -1,10 +1,10 @@
-use std::{cmp::Ordering, path::Path, rc::Rc, sync::Arc, time::Duration};
+use std::{cmp::Ordering, path::Path, rc::Rc, sync::Arc};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnimationExt as _, AnyElement, App, Div, ElementId, InteractiveElement, IntoElement,
-    ParentElement, Rgba, SharedString, Stateful, StatefulInteractiveElement, Styled,
-    Transformation, Window, div, percentage, px,
+    ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled, Transformation,
+    Window, div, percentage, px,
 };
 
 use kratos_protocol::{Approval, ApprovalDecision, CommandPurpose, HelperId, QuestionId, Todo};
@@ -28,16 +28,17 @@ use crate::{
     review::{ReviewAct, ShownReview},
     text_size::scaled,
     theme,
+    thinking::PastThought,
     ui::{self, Fold},
 };
 
+pub(crate) mod command_row;
+mod now;
 mod steps;
 mod view;
-pub(crate) use steps::{in_two_units, lines_changed, newest_lines};
+pub(crate) use now::clock_words;
+pub(crate) use steps::{in_two_units, lines_changed};
 pub(crate) use view::*;
-
-const OUTPUT_HEIGHT: f32 = 220.;
-const OUTPUT_LINE: f32 = 19.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Tool {
@@ -140,9 +141,9 @@ struct Call {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Shown {
-    Thinking {
-        seconds: u32,
-        done: bool,
+    Thought {
+        step: usize,
+        past: PastThought,
     },
     Call(Call),
     Answered {
@@ -180,27 +181,9 @@ enum Shown {
 }
 
 impl Shown {
-    fn still_thinking(live: &Live) -> Self {
-        Self::Thinking {
-            seconds: whole_seconds(live.started.elapsed()),
-            done: false,
-        }
-    }
-
-    fn thought_for(took: Duration) -> Self {
-        Self::Thinking {
-            seconds: whole_seconds(took),
-            done: true,
-        }
-    }
-
     fn is_work(&self) -> bool {
-        matches!(self, Self::Thinking { .. } | Self::Call(_))
+        matches!(self, Self::Thought { .. } | Self::Call(_))
     }
-}
-
-fn whole_seconds(took: Duration) -> u32 {
-    u32::try_from(took.as_secs().max(1)).unwrap_or(u32::MAX)
 }
 
 fn happened(tool: Tool, end: StepEnd) -> bool {
@@ -438,6 +421,8 @@ impl Turn {
         for open in &mut self.open {
             *open += usize::from(*open >= at);
         }
+        let from = &mut self.live.plan_step_from;
+        *from += usize::from(*from >= at);
     }
 
     pub(crate) fn put_answer_last(&mut self, id: &QuestionId) {
@@ -461,6 +446,9 @@ impl Turn {
                 Ordering::Greater => *open - 1,
             };
         }
+        if self.live.plan_step_from > from {
+            self.live.plan_step_from -= 1;
+        }
     }
 
     pub(crate) fn toggle(&mut self, step: usize) {
@@ -475,10 +463,22 @@ impl Turn {
         };
     }
 
-    fn is_step_shown_elsewhere(&self, step: usize) -> bool {
-        let has_test_row = self.steps != StepsFold::AlwaysOpen;
-        is_told_by_a_message(&self.live, step)
-            || has_test_row && self.live.running_test(&self.live.parts[step]).is_some()
+    fn running_call(&self, folder: &Path) -> Option<Call> {
+        if self.status() != Status::Working {
+            return None;
+        }
+        let step = self.live.step_on_now()?;
+        let part = &self.live.parts[step];
+        let call = call_of(&self.live, step, (part.step_id()?, part), folder)?;
+        Some(Call {
+            end: StepEnd::Running,
+            ..call
+        })
+    }
+
+    fn long_thought(&self) -> Option<std::time::Duration> {
+        let thought = self.live.thinking.thought.worth_a_line();
+        thought.filter(|_| !self.live.has_named_thoughts())
     }
 
     fn steps_are_open(&self) -> bool {
@@ -739,18 +739,13 @@ fn shown_parts(live: &Live, status: Status, folder: &Path) -> Vec<Shown> {
     let on_now = (status == Status::Working)
         .then(|| live.step_on_now())
         .flatten();
-    let shown: Vec<Shown> = live
-        .parts
+    live.parts
         .iter()
         .enumerate()
         .filter(|&(step, _)| on_now != Some(step))
         .filter_map(|(step, part)| part_row(live, step, part, folder))
         .map(|shown| settled(shown, status))
-        .collect();
-    if shown.is_empty() && status == Status::Working {
-        return vec![Shown::still_thinking(live)];
-    }
-    shown
+        .collect()
 }
 
 fn settled(mut shown: Shown, status: Status) -> Shown {
@@ -863,7 +858,7 @@ fn part_row(live: &Live, step: usize, part: &Part, folder: &Path) -> Option<Show
         },
         Part::Reply { text, .. } => Shown::Text(text.clone().into()),
         Part::Command { id, .. } | Part::Changes { id, .. } | Part::Used { id, .. } => {
-            return call_row(live, step, (id, part), folder);
+            return call_of(live, step, (id, part), folder).map(Shown::Call);
         }
         Part::Ask { approval, decided } => return ask_row(live, approval, *decided, folder),
         Part::Questions { id, stage } => return question_row(step, id, stage),
@@ -883,10 +878,14 @@ fn part_row(live: &Live, step: usize, part: &Part, folder: &Path) -> Option<Show
             step,
             talk: talk.clone(),
         },
+        Part::Thought(past) => Shown::Thought {
+            step,
+            past: past.clone(),
+        },
     })
 }
 
-fn call_row(live: &Live, step: usize, (id, part): (&str, &Part), folder: &Path) -> Option<Shown> {
+fn call_of(live: &Live, step: usize, (id, part): (&str, &Part), folder: &Path) -> Option<Call> {
     let allowed = match said_about(live, id) {
         Said::NotAsked => None,
         Said::Decided(
@@ -902,7 +901,7 @@ fn call_row(live: &Live, step: usize, (id, part): (&str, &Part), folder: &Path) 
         return None;
     }
     let Step { tool, target } = step_of(part, folder)?;
-    Some(Shown::Call(Call {
+    Some(Call {
         step,
         tool,
         target,
@@ -913,7 +912,7 @@ fn call_row(live: &Live, step: usize, (id, part): (&str, &Part), folder: &Path) 
             Part::Changes { edits, .. } => edits.lines,
             _ => Lines::Unknown,
         },
-    }))
+    })
 }
 
 fn ask_row(
@@ -1022,6 +1021,16 @@ mod tests {
         })
     }
 
+    fn a_thought() -> Shown {
+        Shown::Thought {
+            step: 0,
+            past: PastThought {
+                words: "Comparing the two".into(),
+                took: std::time::Duration::from_secs(2),
+            },
+        }
+    }
+
     fn said_of(run: &[Shown]) -> String {
         counted(run.iter().filter_map(|step| match step {
             Shown::Call(call) => Some(call),
@@ -1032,10 +1041,7 @@ mod tests {
     #[test]
     fn thinking_and_tool_calls_in_a_row_make_one_run() {
         let grouped = runs(vec![
-            Shown::Thinking {
-                seconds: 2,
-                done: true,
-            },
+            a_thought(),
             call(Tool::Run, "cargo test", 1),
             Shown::Text("Tests pass.".into()),
             call(Tool::Changed, "sidebar.rs", 3),
@@ -1061,13 +1067,7 @@ mod tests {
 
     #[test]
     fn a_run_heading_counts_its_calls_in_words() {
-        let run = [
-            Shown::Thinking {
-                seconds: 2,
-                done: true,
-            },
-            call(Tool::Run, "cargo test", 1),
-        ];
+        let run = [a_thought(), call(Tool::Run, "cargo test", 1)];
         assert_eq!(said_of(&run), "ran 1 command");
     }
 
@@ -1102,10 +1102,9 @@ mod tests {
     fn a_live_turn_with_nothing_reported_yet_is_thinking() {
         let (shown, status) = Turn::live().progress(Path::new(""));
         assert_eq!(status, Status::Working);
-        assert!(
-            matches!(shown[..], [Shown::Thinking { done: false, .. }]),
-            "{shown:?}"
-        );
+        assert!(shown.is_empty(), "{shown:?}");
+        let step = Turn::live().live_step(Path::new(""));
+        assert_eq!(step.expect("it works").words, "Thinking");
     }
 
     mod steps {
@@ -1233,7 +1232,7 @@ mod tests {
             let (shown, _) = turn.progress(folder());
             shown
                 .iter()
-                .filter(|shown| !matches!(shown, Shown::Thinking { .. }))
+                .filter(|shown| !matches!(shown, Shown::Thought { .. }))
                 .map(described)
                 .collect()
         }

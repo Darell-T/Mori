@@ -52,7 +52,6 @@ pub(crate) enum RowActivity {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Work {
-    pub(crate) color: Rgba,
     pub(crate) doing: SharedString,
 }
 
@@ -552,7 +551,9 @@ fn status_mark(thread: &ThreadRow) -> Option<AnyElement> {
     let id = thread.id;
     let color = match &thread.activity {
         RowActivity::Resting => return None,
-        RowActivity::Working(work) => return Some(grid(work.color, SPINNER).into_any_element()),
+        RowActivity::Working(_) => {
+            return Some(grid(theme::working(), SPINNER).into_any_element());
+        }
         RowActivity::Finished => theme::text(),
         RowActivity::NeedsYou(need) => need.color(),
     };
@@ -865,7 +866,6 @@ mod tests {
 
     fn working(doing: &'static str) -> RowActivity {
         RowActivity::Working(Work {
-            color: theme::orange(),
             doing: doing.into(),
         })
     }
