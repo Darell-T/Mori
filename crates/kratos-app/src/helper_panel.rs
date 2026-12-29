@@ -52,7 +52,7 @@ impl HelperPanel {
         self.color = color;
     }
 
-    fn top(content: impl IntoElement, cx: &Context<Self>) -> Div {
+    fn top(content: impl IntoElement) -> Div {
         div()
             .h(px(TOP))
             .flex_none()
@@ -65,13 +65,6 @@ impl HelperPanel {
             .border_color(theme::divider())
             .text_size(px(14.))
             .child(content)
-            .child(
-                ui::icon_button("close-helpers", BUTTON, 6.)
-                    .debug_selector(|| "close-helpers".to_owned())
-                    .tooltip(ui::hint("Close the panel (Esc)"))
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(HelperAct::Close)))
-                    .child(Icon::X.render(14., theme::text_muted())),
-            )
     }
 
     fn one(tile: &Tile, now: SystemTime, cx: &Context<Self>) -> Div {
@@ -96,7 +89,7 @@ impl HelperPanel {
                     .text_color(theme::text_muted())
                     .child(tile.time(now)),
             );
-        Self::top(words, cx)
+        Self::top(words)
     }
 
     fn all(tiles: &[Tile], pulse: Pulse, now: SystemTime, cx: &Context<Self>) -> Div {
@@ -136,7 +129,7 @@ impl HelperPanel {
             .size_full()
             .flex()
             .flex_col()
-            .child(Self::top(title, cx))
+            .child(Self::top(title))
             .child(
                 div()
                     .id("helper-list")

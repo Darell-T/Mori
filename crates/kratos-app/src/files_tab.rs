@@ -2,9 +2,9 @@ use std::{fs, path::Path, rc::Rc};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, Div, Entity, HighlightStyle, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledText, Window, div, px,
-    rgba,
+    AnyElement, App, AppContext as _, ClickEvent, Div, Entity, HighlightStyle, InteractiveElement,
+    IntoElement, MouseButton, ParentElement, SharedString, StatefulInteractiveElement, Styled,
+    StyledText, Window, div, px, rgba,
 };
 
 use crate::{
@@ -14,11 +14,13 @@ use crate::{
     diff::{self, Diff, PickLine},
     empty_state::{notice, notice_button},
     file_icon::FileIcon,
+    file_link::FileLink,
     file_search::Results,
     language::{Carry, Language},
     motion::Glide,
     open_in::OpenIn,
     project_search::{ProjectSearch, SearchState},
+    side_panel::FileKeep,
     theme,
     tree::{Row, RowKind},
     ui::{self, WindowAction, hint, list_row, name, note, text_button},
@@ -92,34 +94,80 @@ impl FileView {
     }
 }
 
-type OpenLine = Rc<dyn Fn(SharedString, u32, &mut Window, &mut App)>;
+type OpenDocument = Rc<dyn Fn(FileLink, FileKeep, &mut Window, &mut App)>;
 
 pub(crate) struct Actions {
-    pub(crate) open: OpenFile,
-    pub(crate) open_line: OpenLine,
+    pub(crate) open: OpenDocument,
     pub(crate) folder: OpenFile,
     pub(crate) pick: PickLine,
     pub(crate) add_to_chat: WindowAction,
     pub(crate) choose_folder: WindowAction,
 }
 
+impl Actions {
+    fn open_file(
+        &self,
+        path: SharedString,
+        line: Option<u32>,
+    ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + use<> {
+        let open = self.open.clone();
+        let link = FileLink { path, line };
+        move |event, window, cx| {
+            let kept = if matches!(event, ClickEvent::Mouse(mouse) if mouse.down.click_count == 2) {
+                FileKeep::Kept
+            } else {
+                FileKeep::Preview
+            };
+            open(link.clone(), kept, window, cx);
+        }
+    }
+}
+
+pub(crate) struct Document {
+    pub(crate) view: FileView,
+    scroll: Glide,
+    open_in: Entity<OpenIn>,
+}
+
+impl Document {
+    pub(crate) fn open(
+        path: SharedString,
+        line: Option<u32>,
+        folder: &Path,
+        style: &CodeStyle,
+        cx: &mut App,
+    ) -> Self {
+        let view = FileView::open(path, line, folder);
+        let scroll = Glide::new();
+        scroll.jump_to(view.line().saturating_sub(6) as f32 * style.line_height());
+        let open_in = cx.new(|_| {
+            let mut target = OpenIn::new();
+            target.aim(folder.join(view.path.as_ref()), view.line());
+            target
+        });
+        Self {
+            view,
+            scroll,
+            open_in,
+        }
+    }
+}
+
 pub(crate) struct Contents<'a> {
-    pub(crate) view: Option<&'a FileView>,
+    pub(crate) document: Option<&'a Document>,
     pub(crate) rows: Vec<Row>,
     pub(crate) change_to: &'a dyn Fn(&str) -> Option<&'a Diff>,
     pub(crate) search: &'a ProjectSearch,
-    pub(crate) scroll: &'a Glide,
-    pub(crate) open_in: Entity<OpenIn>,
     pub(crate) width: f32,
 }
 
 pub(crate) fn files_tab(contents: &Contents, style: &CodeStyle, actions: &Actions) -> Div {
     let list = files(
         contents,
-        contents.view.map(|view| view.path.clone()),
+        contents.document.map(|doc| doc.view.path.clone()),
         actions,
     );
-    if contents.view.is_none() && contents.rows.is_empty() {
+    if contents.document.is_none() && contents.rows.is_empty() {
         return div().size_full().min_h_0().flex().flex_col().child(list);
     }
     let is_narrow = contents.width < NARROW;
@@ -141,26 +189,32 @@ pub(crate) fn files_tab(contents: &Contents, style: &CodeStyle, actions: &Action
                 tab.child(list_side.w(px(width)).border_r_1().child(list))
             }
         })
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .flex()
-                .flex_col()
-                .map(|side| match contents.view {
-                    Some(view) => side
-                        .child(header(view, contents, is_narrow, actions))
-                        .child(body(view, style, contents.scroll, actions)),
-                    None => side.child(notice(
-                        "No file open",
-                        "Pick a file from the list, or search for one, to read it here.",
-                    )),
-                }),
-        )
+        .child(reader(contents, style, actions))
 }
 
-fn header(view: &FileView, contents: &Contents, is_narrow: bool, actions: &Actions) -> Div {
+pub(crate) fn reader(contents: &Contents, style: &CodeStyle, actions: &Actions) -> Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .map(|side| match contents.document {
+            Some(doc) => side.child(header(doc, contents, actions)).child(body(
+                &doc.view,
+                style,
+                &doc.scroll,
+                actions,
+            )),
+            None => side.child(notice(
+                "No file open",
+                "Pick a file from the list, or search for one, to read it here.",
+            )),
+        })
+}
+
+fn header(doc: &Document, contents: &Contents, actions: &Actions) -> Div {
+    let view = &doc.view;
     let add = actions.add_to_chat.clone();
     let is_listed = contents.rows.iter().any(|row| row.path == view.path);
     div()
@@ -195,7 +249,9 @@ fn header(view: &FileView, contents: &Contents, is_narrow: bool, actions: &Actio
                 .tooltip(hint(format!("Put {lines} in your next message")))
                 .on_click(move |_, window, cx| add(window, cx))
         }))
-        .when(!is_narrow, |header| header.child(contents.open_in.clone()))
+        .when(contents.width >= NARROW, |header| {
+            header.child(doc.open_in.clone())
+        })
 }
 
 fn files(contents: &Contents, selected: Option<SharedString>, actions: &Actions) -> Div {
@@ -250,16 +306,23 @@ fn tree(contents: &Contents, selected: Option<SharedString>, actions: &Actions) 
         .map(|(index, row)| {
             let change = (contents.change_to)(&row.path);
             let is_selected = selected.as_ref() == Some(&row.path);
-            let (action, icon) = match row.kind {
-                RowKind::Folder { open } => {
-                    (actions.folder.clone(), FileIcon::folder(&row.name, open))
-                }
-                RowKind::File => (actions.open.clone(), FileIcon::file(&row.name)),
-            };
             let path = row.path.clone();
-            list_row(("file", index), is_selected)
-                .pl(px(10. + row.depth as f32 * 14.))
-                .on_click(move |_, window, cx| action(path.clone(), window, cx))
+            let button =
+                list_row(("file", index), is_selected).pl(px(10. + row.depth as f32 * 14.));
+            let (button, icon) = match row.kind {
+                RowKind::Folder { open } => {
+                    let folder = actions.folder.clone();
+                    (
+                        button.on_click(move |_, window, cx| folder(path.clone(), window, cx)),
+                        FileIcon::folder(&row.name, open),
+                    )
+                }
+                RowKind::File => (
+                    button.on_click(actions.open_file(path, None)),
+                    FileIcon::file(&row.name),
+                ),
+            };
+            button
                 .child(icon.render(15.))
                 .child(
                     name(row.name.clone())
@@ -286,13 +349,11 @@ fn found(results: &Results, actions: &Actions) -> Vec<AnyElement> {
         rows.push(note("Files").into_any_element());
     }
     for (index, path) in results.files.iter().enumerate() {
-        let open = actions.open.clone();
-        let target = path.clone();
         let file = path.rsplit('/').next().unwrap_or(path).to_owned();
         rows.push(
             list_row(("found-file", index), false)
                 .pl(px(10.))
-                .on_click(move |_, window, cx| open(target.clone(), window, cx))
+                .on_click(actions.open_file(path.clone(), None))
                 .child(FileIcon::file(&file).render(15.))
                 .child(name(file.into()))
                 .into_any_element(),
@@ -321,12 +382,11 @@ fn found(results: &Results, actions: &Actions) -> Vec<AnyElement> {
                     .into_any_element(),
             );
         }
-        let open_line = actions.open_line.clone();
-        let (path, line) = (hit.path.clone(), hit.line);
+        let line = hit.line;
         rows.push(
             list_row(("found-line", index), false)
                 .pl(px(14.))
-                .on_click(move |_, window, cx| open_line(path.clone(), line, window, cx))
+                .on_click(actions.open_file(hit.path.clone(), Some(line)))
                 .child(
                     div()
                         .w(px(28.))

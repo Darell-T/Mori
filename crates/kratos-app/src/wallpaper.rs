@@ -515,6 +515,13 @@ impl Backdrop {
             Self::Glass | Self::Home(_) => Backing::Glass,
         }
     }
+
+    pub(crate) fn behind_panel(&self) -> Backing {
+        match self {
+            Self::Glass => Backing::Glass,
+            Self::Home(_) | Self::Chat(_) => Backing::Picture,
+        }
+    }
 }
 
 #[derive(Clone)]

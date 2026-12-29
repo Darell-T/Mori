@@ -247,10 +247,7 @@ pub(super) mod tests {
         live::sample_event,
         perf::Counted,
         pulls::sample_pull,
-        shell::{
-            long_thread::{open_threads, settle},
-            panes::RightDock,
-        },
+        shell::long_thread::{open_threads, settle},
         threads::{ContextLevel, Place},
         usage::{Limit, Subscription},
     };
@@ -328,7 +325,7 @@ pub(super) mod tests {
     fn on_changes_tab(shell: &Entity<Shell>, cx: &VisualTestContext) -> (bool, Option<String>) {
         shell.read_with(cx, |shell, cx| {
             let is_open =
-                shell.panes.dock != RightDock::Closed && shell.panes.panel.shows(PanelTab::Changes);
+                shell.panes.dock.is_panel_open() && shell.panes.panel.shows(PanelTab::Changes);
             let path = shell.panes.git.read(cx).open_path().map(str::to_owned);
             (is_open, path)
         })

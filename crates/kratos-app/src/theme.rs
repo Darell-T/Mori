@@ -218,6 +218,8 @@ pub(crate) fn window() -> Rgba {
 
 const WINDOW_TINT_ALPHA: f32 = 0.8;
 const PANEL_TINT_ALPHA: f32 = 0.4;
+const PANE_GLASS_ALPHA: f32 = 0.48;
+const PANE_PICTURE_ALPHA: f32 = 0.72;
 const FLOATING_TINT_ALPHA: f32 = 0.5;
 const MESSAGE_BOX_TINT_ALPHA: f32 = 0.85;
 const SHELF_TINT_ALPHA: f32 = 0.72;
@@ -359,6 +361,17 @@ pub(crate) fn surface(alpha: f32) -> Rgba {
         Glass::SeeThrough => with_alpha(current().panel, alpha),
         Glass::Clear if alpha >= 1. => opaque(current().panel),
         Glass::Clear => clear_tint(current().panel),
+    }
+}
+
+pub(crate) fn pane(behind: Backing) -> Rgba {
+    match (GLASS.get(), behind) {
+        (Glass::Solid, _) => opaque(current().panel),
+        (Glass::Clear, Backing::Glass) => clear_tint(current().panel),
+        (Glass::SeeThrough, Backing::Glass) => with_alpha(current().panel, PANE_GLASS_ALPHA),
+        (Glass::SeeThrough | Glass::Clear, Backing::Picture) => {
+            readable_tint(current().panel, PANE_PICTURE_ALPHA)
+        }
     }
 }
 
@@ -751,6 +764,34 @@ mod tests {
         assert_eq!(surface(1.).a, 1.);
         assert_eq!(surface(0.5).a, 1.);
 
+        set_desktop(None);
+        set(Palette::KRATOS_DARK, Glass::SeeThrough);
+    }
+
+    #[test]
+    fn the_side_panel_stays_frosted_and_matches_the_active_theme() {
+        set_desktop(Some(hex(0x101018)));
+        for palette in [Palette::KRATOS_DARK, Palette::KRATOS_LIGHT] {
+            set(palette, Glass::SeeThrough);
+            let glass = pane(Backing::Glass);
+            assert_eq!(opaque(glass), palette.panel);
+            assert_eq!(glass.a, PANE_GLASS_ALPHA);
+
+            let over_picture = pane(Backing::Picture);
+            assert_eq!(opaque(over_picture), palette.panel);
+            assert!((PANE_PICTURE_ALPHA..1.).contains(&over_picture.a));
+            let worst = mix(palette.ink(1.), palette.panel, over_picture.a);
+            assert!(contrast(palette.text, worst) >= 4.5);
+            assert!(contrast(palette.text_muted, worst) >= 3.);
+
+            set(palette, Glass::Clear);
+            assert_eq!(opaque(pane(Backing::Glass)), palette.panel);
+            assert!(pane(Backing::Glass).a < 1.);
+
+            set(palette, Glass::Solid);
+            assert_eq!(pane(Backing::Glass), palette.panel);
+            assert_eq!(pane(Backing::Picture), palette.panel);
+        }
         set_desktop(None);
         set(Palette::KRATOS_DARK, Glass::SeeThrough);
     }

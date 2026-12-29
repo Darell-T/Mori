@@ -1,8 +1,9 @@
 use gpui::{Context, Window};
 use kratos_api_client::Followed;
 
-use super::Shell;
+use super::{Shell, panes::Following};
 use crate::{
+    files_tab::Document,
     git_tab::{Attention, ChatSource, GitEvent, GitTab, Showing},
     live, motion,
     side_panel::PanelTab,
@@ -48,7 +49,7 @@ impl Shell {
             Attention::Elsewhere
         } else if is_showing_changes {
             Attention::OnChanges
-        } else if self.current().is_some() {
+        } else if self.current().is_some() || self.is_launcher_showing() {
             Attention::OnChat
         } else {
             Attention::Elsewhere
@@ -95,18 +96,20 @@ impl Shell {
         if batch.iter().any(live::may_change_files) && self.works_in_the_open_folder(id) {
             self.panes.git.update(cx, GitTab::files_were_edited);
         }
-        let is_following = is_on_screen
-            && self.panes.dock.is_panel_open()
-            && self.panes.panel.follows_agent()
-            && !self.is_showing_helpers();
-        if !is_following {
+        if !is_on_screen || !self.panes.panel.follows_agent() {
             return;
         }
         let Some(edited) = batch.iter().rev().find_map(live::edited_file) else {
             return;
         };
         let path = self.path_in_folder(edited);
-        self.show_change_at(path, cx);
+        self.panes.following = Following::File(Document::open(
+            path.into(),
+            None,
+            &self.panes.folder,
+            &self.code_style,
+            cx,
+        ));
     }
 
     fn works_in_the_open_folder(&self, id: ThreadId) -> bool {
@@ -118,16 +121,12 @@ impl Shell {
     }
 
     pub(super) fn show_change(&mut self, path: &str, cx: &mut Context<Self>) {
-        self.show_tab(PanelTab::Changes);
-        self.show_change_at(self.path_in_folder(path), cx);
-    }
-
-    fn show_change_at(&mut self, path: String, cx: &mut Context<Self>) {
+        let path = self.path_in_folder(path);
         if self.panes.git.read(cx).is_unreadable() {
             self.open_file(path.into(), cx);
             return;
         }
-        self.panes.panel.show(PanelTab::Changes);
+        self.show_tab(PanelTab::Changes);
         self.panes
             .git
             .update(cx, |git, cx| git.follow_edit(path, cx));
@@ -163,7 +162,7 @@ mod tests {
             long_thread::{open_threads, settle},
             session_card::tests::repo_on,
         },
-        side_panel::Views,
+        side_panel::TabSlot,
         threads::{ProjectPlace, WorkspaceTarget},
     };
 
@@ -252,20 +251,40 @@ mod tests {
             cx.notify();
         });
         settle(cx);
+        agent_edits(&shell, &folder, "one.txt", cx);
+        shell.read_with(cx, |shell, _| {
+            assert_eq!(shell.panes.panel.slots, [TabSlot::One(PanelTab::Files)]);
+            assert!(matches!(shell.panes.following, Following::Waiting));
+        });
+        click("panel-launcher", cx);
+        click("open-panel-follow", cx);
+        let before = open_change(&shell, cx);
         for name in ["two.txt", "one.txt", "two.txt"] {
             agent_edits(&shell, &folder, name, cx);
-            assert_eq!(open_change(&shell, cx).as_deref(), Some(name));
+            shell.read_with(cx, |shell, _| {
+                let Following::File(doc) = &shell.panes.following else {
+                    panic!("Follow shows the latest edit")
+                };
+                assert_eq!(doc.view.path.as_ref(), name);
+                assert!(shell.panes.panel.shows(PanelTab::Follow));
+            });
+            assert_eq!(open_change(&shell, cx), before);
         }
-        shell.read_with(cx, |shell, _| {
-            assert!(shell.panes.panel.shows(PanelTab::Changes));
-        });
-        click("follow-agent", cx);
+        click("panel-files", cx);
         agent_edits(&shell, &folder, "one.txt", cx);
-        assert_eq!(
-            open_change(&shell, cx).as_deref(),
-            Some("two.txt"),
-            "with Follow off, the file you are reading stays"
-        );
+        shell.read_with(cx, |shell, _| {
+            assert!(shell.panes.panel.shows(PanelTab::Files));
+            assert!(
+                matches!(&shell.panes.following, Following::File(doc) if doc.view.path == "one.txt")
+            );
+        });
+        click("close-panel-follow", cx);
+        agent_edits(&shell, &folder, "two.txt", cx);
+        shell.read_with(cx, |shell, _| {
+            assert_eq!(shell.panes.panel.slots, [TabSlot::One(PanelTab::Files)]);
+            assert!(matches!(shell.panes.following, Following::Waiting));
+        });
+        assert_eq!(open_change(&shell, cx), before, "Changes stays undisturbed");
     }
 
     #[gpui::test]
@@ -313,7 +332,7 @@ mod tests {
         let (shell, cx) = open_threads(cx, [2]);
         shell.update(cx, |shell, cx| {
             shell.show_tab(PanelTab::Files);
-            shell.panes.panel.tab = PanelTab::Files;
+            shell.panes.panel.open_beside(PanelTab::Follow);
             let denied = sample_event(ThreadEventBody::ItemCompleted {
                 turn_id: TurnId::new("turn".into()),
                 item: AgentItem::FileChanges {
@@ -329,7 +348,8 @@ mod tests {
             });
             shell.apply_live_events(0, vec![denied], cx);
             assert!(shell.panes.panel.shows(PanelTab::Files));
-            assert!(shell.panes.file.is_none(), "it opens no file either");
+            assert!(shell.panes.files.is_empty(), "it opens no file either");
+            assert!(matches!(shell.panes.following, Following::Waiting));
         });
     }
 
@@ -344,6 +364,7 @@ mod tests {
         });
         settle(cx);
         click("split-panel", cx);
+        click("open-panel-files", cx);
         let layout = |cx: &mut VisualTestContext| {
             ["side-panel", "terminal"].map(|part| cx.debug_bounds(part).expect(part))
         };
@@ -356,7 +377,10 @@ mod tests {
         click("resize-panel", cx);
         assert_eq!(layout(cx), before);
         shell.read_with(cx, |shell, _| {
-            assert_eq!(shell.panes.panel.views, Views::Two);
+            assert_eq!(
+                shell.panes.panel.current(),
+                Some(&TabSlot::Pair(PanelTab::Changes, PanelTab::Files))
+            );
         });
     }
 
@@ -374,7 +398,6 @@ mod tests {
         settle(cx);
         shell.update(cx, |shell, cx| {
             shell.open_file("deep/new.txt".into(), cx);
-            shell.panes.panel.tab = PanelTab::Files;
         });
         settle(cx);
         assert!(cx.debug_bounds("open-file-counts").is_none());

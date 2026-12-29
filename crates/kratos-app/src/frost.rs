@@ -77,6 +77,13 @@ pub(crate) fn hanging_glass(corner_radius: f32, child: impl IntoElement) -> Fros
     }
 }
 
+pub(crate) fn pane_glass(corners: Corners<Pixels>, child: impl IntoElement) -> Frosted {
+    Frosted {
+        corners,
+        ..thick_glass(0., child)
+    }
+}
+
 fn frosted_by(blur_radius: f32, corner_radius: f32, child: impl IntoElement) -> Frosted {
     Frosted {
         behind: if theme::uses_backdrop_blur() {

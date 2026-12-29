@@ -24,6 +24,7 @@ use gpui::{
 };
 
 mod find;
+mod folded;
 mod ime;
 mod set_up;
 #[cfg(test)]
@@ -37,7 +38,8 @@ use crate::{
     menu,
     terminal::{self, GridSize, Press, Session, ShellKind},
     terminal_panel::{find::Search, set_up::Work},
-    theme, ui,
+    theme,
+    ui::{self, Fold},
 };
 
 const HEADER: f32 = 36.;
@@ -45,6 +47,8 @@ const FONT_SIZE: f32 = 13.;
 const LINE_HEIGHT: f32 = 17.;
 const INSET: f32 = 12.;
 pub(crate) const HEIGHT: f32 = 240.;
+pub(crate) use folded::FOLDED;
+
 pub(crate) const LOWEST: f32 = 120.;
 const LINES_TO_SEND: usize = 60;
 const NARROWEST_TAB: f32 = 90.;
@@ -54,7 +58,15 @@ pub(crate) enum TerminalEvent {
     Open(FileLink),
     SendToChat(String),
     SetUpEnded(SetUp),
+    Refolded,
     Close,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Dock {
+    #[default]
+    Filling,
+    BelowTabs(Fold),
 }
 
 struct Tab {
@@ -86,6 +98,7 @@ pub(crate) struct TerminalPanel {
     pointed: Option<Point<Pixels>>,
     files: LinksByFolder,
     search: Option<Search>,
+    dock: Dock,
 }
 
 impl EventEmitter<TerminalEvent> for TerminalPanel {}
@@ -118,6 +131,7 @@ impl TerminalPanel {
             link: None,
             pointed: None,
             search: None,
+            dock: Dock::Filling,
         }
     }
 
@@ -460,6 +474,9 @@ impl Render for TerminalPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(test)]
         crate::perf::count(crate::perf::Counted::TerminalRender);
+        if self.is_folded() {
+            return self.one_line(cx).into_any_element();
+        }
         let focused = self.focus.is_focused(window);
         div()
             .size_full()
@@ -474,6 +491,7 @@ impl Render for TerminalPanel {
                 Some(session) => self.grid(session, focused, cx).into_any_element(),
                 None => self.empty(cx).into_any_element(),
             })
+            .into_any_element()
     }
 }
 
@@ -576,12 +594,8 @@ impl TerminalPanel {
             }))
             .child(self.search_button(cx))
             .child(self.new_tab(cx))
-            .child(
-                ui::icon_button("close-terminal-panel", 26., 6.)
-                    .tooltip(ui::hint("Hide the terminal. What it runs keeps running."))
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(TerminalEvent::Close)))
-                    .child(Icon::X.render(13., theme::text_muted())),
-            )
+            .children(self.fold_button(cx))
+            .child(Self::close_button(cx))
     }
 
     fn new_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {

@@ -57,6 +57,71 @@ pub(crate) struct Saved {
     #[serde(rename = "threads")]
     pub(crate) looks: BTreeMap<String, Look>,
     pub(crate) missing_tests_said: BTreeMap<String, TurnId>,
+    #[serde(default, skip_serializing_if = "PanelActions::is_empty")]
+    pub(crate) panel_actions: PanelActions,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PanelAction {
+    pub(crate) name: String,
+    pub(crate) command: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub(crate) struct PanelActions(BTreeMap<String, Vec<PanelAction>>);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RemovedAction {
+    project: String,
+    pub(crate) index: usize,
+    pub(crate) action: PanelAction,
+}
+
+impl PanelActions {
+    fn key(project: &Path) -> String {
+        project
+            .canonicalize()
+            .or_else(|_| std::path::absolute(project))
+            .unwrap_or_else(|_| project.to_path_buf())
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn of(&self, project: &Path) -> &[PanelAction] {
+        self.0.get(&Self::key(project)).map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn add(&mut self, project: &Path, action: PanelAction) {
+        self.0.entry(Self::key(project)).or_default().push(action);
+    }
+
+    pub(crate) fn remove(&mut self, project: &Path, index: usize) -> Option<RemovedAction> {
+        let project = Self::key(project);
+        let actions = self.0.get_mut(&project)?;
+        if index >= actions.len() {
+            return None;
+        }
+        let action = actions.remove(index);
+        if actions.is_empty() {
+            self.0.remove(&project);
+        }
+        Some(RemovedAction {
+            project,
+            index,
+            action,
+        })
+    }
+
+    pub(crate) fn put_back(&mut self, removed: RemovedAction) {
+        let actions = self.0.entry(removed.project).or_default();
+        actions.insert(removed.index.min(actions.len()), removed.action);
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -468,6 +533,50 @@ mod tests {
     use super::*;
     use crate::{provider::Maker, wallpaper::InChats};
 
+    #[test]
+    fn panel_actions_round_trip_by_project_and_removal_is_undoable() {
+        let dir = tempfile::tempdir().expect("project");
+        let folder = dir.path();
+        let mut saved = sample_saved();
+        let old = serde_json::to_value(&saved).expect("settings");
+        assert!(old.get("panelActions").is_none());
+        assert_eq!(
+            serde_json::from_value::<Saved>(old).expect("old settings"),
+            saved
+        );
+        for name in ["build", "test"] {
+            saved.panel_actions.add(
+                folder,
+                PanelAction {
+                    name: name.into(),
+                    command: format!("cargo {name}"),
+                },
+            );
+        }
+        let json = serde_json::to_value(&saved).expect("settings");
+        assert!(json["panelActions"].is_object());
+        let mut loaded: Saved = serde_json::from_value(json).expect("actions");
+        assert_eq!(loaded, saved);
+        assert!(loaded.panel_actions.of(&folder.join("other")).is_empty());
+        assert!(loaded.panel_actions.remove(folder, 2).is_none());
+        let undo = loaded
+            .panel_actions
+            .remove(&folder.join("."), 0)
+            .expect("remove build");
+        assert_eq!(loaded.panel_actions.of(folder)[0].command, "cargo test");
+        let undo_last = loaded.panel_actions.remove(folder, 0).expect("remove test");
+        assert!(loaded.panel_actions.is_empty());
+        assert!(
+            serde_json::to_value(&loaded)
+                .expect("settings")
+                .get("panelActions")
+                .is_none()
+        );
+        loaded.panel_actions.put_back(undo_last);
+        loaded.panel_actions.put_back(undo);
+        assert_eq!(loaded, saved);
+    }
+
     fn sample_saved() -> Saved {
         let mut colors = Colors::default();
         colors.levels[2] = 0x123456;
@@ -533,6 +642,7 @@ mod tests {
                     }],
                 },
             )]),
+            panel_actions: PanelActions::default(),
             missing_tests_said: BTreeMap::from([(
                 "C:/code/app".to_owned(),
                 TurnId::new("turn-1".into()),

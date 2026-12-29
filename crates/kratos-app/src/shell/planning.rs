@@ -1,35 +1,28 @@
-use gpui::{AnyElement, Context, IntoElement as _, Window};
+use gpui::{AnyElement, Context, IntoElement as _, ScrollHandle, Window};
 use kratos_api_client::Followed;
 
-use super::Shell;
+use super::{Shell, panes::Following};
 use crate::{
     answers::AnswerSheet,
     live,
     plan::{self, PlanWork},
     plan_tab::{self, PlanAct, plan_tab},
-    side_panel::{PanelTab, ThreadPlan},
     threads::{DecisionChange, Place, ThreadId},
 };
 
 impl Shell {
-    pub(super) fn thread_plan(&self) -> ThreadPlan {
-        match self.current().and_then(|thread| thread.plan()) {
-            Some(_) => ThreadPlan::Written,
-            None => ThreadPlan::None,
-        }
-    }
-
     pub(super) fn follow_plan(&mut self, id: ThreadId, batch: &[Followed]) {
-        let is_following = self.place() == Place::Thread(id)
-            && self.panes.dock.is_panel_open()
-            && self.panes.panel.follows_agent()
-            && !self.is_showing_helpers();
+        let is_following = self.place() == Place::Thread(id) && self.panes.panel.follows_agent();
         if is_following && batch.iter().any(live::finishes_a_plan) {
-            self.panes.panel.show(PanelTab::Plan);
+            self.panes.following = Following::Plan;
         }
     }
 
-    pub(super) fn plan_view(&self, cx: &Context<Self>) -> Option<AnyElement> {
+    pub(super) fn plan_view(
+        &self,
+        scroll: &ScrollHandle,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
         let thread = self.current()?;
         let on_action = Self::callback2(cx, |shell, entry, action, window, cx| {
             if let Some(thread) = shell.current() {
@@ -41,7 +34,7 @@ impl Shell {
             plan: thread.plan()?,
             work: thread.plan_work()?,
             decisions: &thread.decisions(),
-            scroll: &self.panes.plan_scroll,
+            scroll,
         };
         let act = Self::callback(cx, Self::act_on_plan);
         Some(plan_tab(&contents, &scope, &act).into_any_element())
@@ -124,6 +117,7 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
+    use crate::side_panel::PanelTab;
     use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
     use kratos_protocol::{
         AgentItem, MessageId, MessageInput, MessageOrigin, Question, QuestionId, RequiredText,
@@ -246,6 +240,7 @@ mod tests {
         let (shell, cx) = open_threads(cx, [2, 2]);
         shell.update(cx, |shell, cx| {
             shell.show_tab(PanelTab::Files);
+            shell.show_tab(PanelTab::Follow);
             cx.notify();
         });
         settle(cx);
@@ -253,11 +248,20 @@ mod tests {
         let mut history = vec![started()];
         history.extend(planned());
         hear(&shell, history, cx);
-        assert!(cx.debug_bounds("panel-plan").is_some());
+        assert!(
+            cx.debug_bounds("panel-plan").is_none(),
+            "Follow leaves Plan closed"
+        );
         assert!(
             cx.debug_bounds("plan-tab").is_some(),
             "Follow shows the new plan"
         );
+        shell.update(cx, |shell, cx| {
+            shell.show_tab(PanelTab::Plan);
+            cx.notify();
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("panel-plan").is_some());
         shell.update_in(cx, |shell, window, cx| {
             shell.navigate_to(Place::Thread(1), window, cx);
             cx.notify();

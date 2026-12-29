@@ -13,7 +13,7 @@ use crate::{
     agent::Turn,
     helpers::TalkKind,
     live::{Part, sample_event},
-    side_panel::{PanelTab, PanelView},
+    side_panel::PanelTab,
     threads::Entry,
 };
 
@@ -423,7 +423,9 @@ fn ten_helpers_take_two_rows_and_the_rest_opens_the_list(cx: &mut TestAppContext
     assert!(has("helper-talk", cx) && !has("helper-list", cx));
     click("all-helpers", cx);
     assert!(has("helper-list", cx));
-    click("close-helpers", cx);
+    assert!(!has("close-panel", cx), "tabs close, not the panel");
+    click("close-panel-helpers", cx);
+    click("close-panel-helper-a", cx);
     shell.read_with(cx, |shell, _| {
         assert!(!shell.panes.dock.is_panel_open());
     });
@@ -440,14 +442,20 @@ fn the_side_panel_goes_back_to_its_tabs(cx: &mut TestAppContext) {
         cx.notify();
     });
     settle(cx);
-    assert!(has("panel-changes", cx) && !has("helper-talk", cx));
+    assert!(has("panel-files", cx) && !has("helper-talk", cx));
+    assert!(has("panel-helper-Widths", cx) && !has("panel-changes", cx));
     shell.update(cx, |shell, cx| {
-        shell.show_helpers(PanelView::Helper(id("Widths")), cx);
+        shell.show_helpers(PanelTab::Helper(id("Widths")), cx);
         shell.toggle_panel();
         shell.toggle_panel();
     });
     settle(cx);
-    assert!(has("panel-changes", cx), "opened by its own button");
+    assert!(
+        has("helper-talk", cx) && has("panel-files", cx),
+        "the active helper and the other tabs survive toggling"
+    );
+    click("close-panel-helper-Widths", cx);
+    assert!(has("panel-files", cx) && !has("helper-talk", cx));
 }
 
 #[gpui::test]

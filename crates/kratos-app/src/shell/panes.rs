@@ -1,8 +1,11 @@
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, AppContext, Context, DispatchPhase, Div, Entity, InteractiveElement,
+    AnyElement, App, AppContext, Context, Corners, DispatchPhase, Div, Entity, InteractiveElement,
     IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
     Point, ScrollHandle, SharedString, Size, Styled, Window, canvas, div, px, size,
 };
@@ -10,6 +13,7 @@ use gpui_base::input::Position;
 
 use super::{
     Shell,
+    launcher::Launching,
     regions::{Region, Regions},
     side_chat::SideBox,
     sidebar_edge::within_limits,
@@ -18,7 +22,8 @@ use crate::{
     branch_pull::BranchPull,
     code::CodeStyle,
     file_link::{FileLink, LinksByFolder},
-    files_tab::{self, FileView},
+    files_tab::{self, Document, FileView},
+    frost,
     git_tab::{GitEvent, GitTab},
     lift::{Motion, Tall, lift_across, lift_view},
     motion::{Glide, Presence},
@@ -26,7 +31,10 @@ use crate::{
     project_search::ProjectSearch,
     saved::{Saved, SessionCard},
     session_card,
-    side_panel::{self, PanelAct, PanelSize, PanelTab, PanelView, SidePanel, Views},
+    side_panel::{
+        self, CloseOutcome, FileKeep, Launcher, PanelSize, PanelTab, SidePanel, launcher,
+        strip::Strip,
+    },
     terminal_panel::{self, TerminalEvent, TerminalPanel},
     theme,
     threads::Place,
@@ -34,34 +42,29 @@ use crate::{
 };
 
 pub(super) const PANE_GAP: f32 = 10.;
-const PANE_RADIUS: f32 = 12.;
+const PANE_RADIUS: f32 = 11.;
+const SLIDE: f32 = 24.;
 const MIN_CONTENT_WIDTH: f32 = 480.;
 const MAX_CONVERSATION_WIDTH: f32 = 768.;
 const CARD_ROOM: f32 = session_card::WIDTH + PANE_GAP * 2.;
 const RESIZE_HANDLE_WIDTH: f32 = 8.;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct OpenPanel {
-    size: PanelSize,
-    view: PanelView,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum ColumnContent {
-    Panel(OpenPanel),
+    Panel(PanelSize),
     Terminal,
-    Both(OpenPanel),
+    Both(PanelSize),
 }
 
 impl ColumnContent {
-    fn panel(&self) -> Option<&OpenPanel> {
+    fn panel(&self) -> Option<&PanelSize> {
         match self {
             Self::Panel(panel) | Self::Both(panel) => Some(panel),
             Self::Terminal => None,
         }
     }
 
-    fn panel_mut(&mut self) -> Option<&mut OpenPanel> {
+    fn panel_mut(&mut self) -> Option<&mut PanelSize> {
         match self {
             Self::Panel(panel) | Self::Both(panel) => Some(panel),
             Self::Terminal => None,
@@ -73,8 +76,7 @@ impl ColumnContent {
     }
 
     fn is_full_panel(&self) -> bool {
-        self.panel()
-            .is_some_and(|panel| panel.size == PanelSize::Full)
+        self.panel().is_some_and(|panel| *panel == PanelSize::Full)
     }
 }
 
@@ -86,22 +88,18 @@ pub(super) enum RightDock {
 }
 
 impl RightDock {
-    fn panel(&self) -> Option<&OpenPanel> {
+    fn panel(&self) -> Option<&PanelSize> {
         match self {
             Self::Closed => None,
             Self::Column(content) => content.panel(),
         }
     }
 
-    fn panel_mut(&mut self) -> Option<&mut OpenPanel> {
+    fn panel_mut(&mut self) -> Option<&mut PanelSize> {
         match self {
             Self::Closed => None,
             Self::Column(content) => content.panel_mut(),
         }
-    }
-
-    pub(super) fn view(&self) -> Option<&PanelView> {
-        self.panel().map(|panel| &panel.view)
     }
 
     pub(super) fn is_panel_open(&self) -> bool {
@@ -116,26 +114,16 @@ impl RightDock {
         matches!(self, Self::Column(content) if content.is_full_panel())
     }
 
-    pub(super) fn open_panel(&mut self, view: PanelView) {
-        if let Some(panel) = self.panel_mut() {
-            panel.view = view;
+    fn open_panel(&mut self) {
+        if self.is_panel_open() {
             return;
         }
-        let panel = OpenPanel {
-            size: PanelSize::Beside,
-            view,
-        };
+        let panel = PanelSize::Beside;
         *self = Self::Column(if self.is_terminal_open() {
             ColumnContent::Both(panel)
         } else {
             ColumnContent::Panel(panel)
         });
-    }
-
-    pub(super) fn leave_helpers(&mut self) {
-        if let Some(panel) = self.panel_mut() {
-            panel.view = PanelView::Tabs;
-        }
     }
 
     pub(super) fn close_panel(&mut self) {
@@ -148,13 +136,13 @@ impl RightDock {
 
     pub(super) fn unfull_panel(&mut self) {
         if let Some(panel) = self.panel_mut() {
-            panel.size = PanelSize::Beside;
+            *panel = PanelSize::Beside;
         }
     }
 
     pub(super) fn toggle_panel_full(&mut self) {
         if let Some(panel) = self.panel_mut() {
-            panel.size = match panel.size {
+            *panel = match *panel {
                 PanelSize::Beside => PanelSize::Full,
                 PanelSize::Full => PanelSize::Beside,
             };
@@ -162,14 +150,14 @@ impl RightDock {
     }
 
     pub(super) fn open_terminal(&mut self) {
-        *self = Self::Column(match self.panel().cloned() {
+        *self = Self::Column(match self.panel().copied() {
             Some(panel) => ColumnContent::Both(panel),
             None => ColumnContent::Terminal,
         });
     }
 
     fn close_terminal(&mut self) {
-        *self = match self.panel().cloned() {
+        *self = match self.panel().copied() {
             Some(panel) => Self::Column(ColumnContent::Panel(panel)),
             None => Self::Closed,
         };
@@ -220,12 +208,23 @@ pub(super) enum CardPlace {
     OverChat,
 }
 
+#[derive(Default)]
+pub(super) enum Following {
+    #[default]
+    Waiting,
+    File(Document),
+    Plan,
+}
+
 pub(super) struct PaneState {
     pub(super) folder: PathBuf,
     pub(super) file_links: LinksByFolder,
     pub(super) dock: RightDock,
     pub(super) panel: SidePanel,
-    pub(super) file: Option<FileView>,
+    pub(super) launching: Launching,
+    strip_scroll: ScrollHandle,
+    pub(super) files: HashMap<SharedString, Document>,
+    pub(super) following: Following,
     pub(super) git: Entity<GitTab>,
     pub(super) terminal: Entity<TerminalPanel>,
     pub(super) terminal_height: f32,
@@ -234,14 +233,13 @@ pub(super) struct PaneState {
     chat_widths: (f32, f32),
     pub(super) covered_right: f32,
     drag: DragState,
-    pub(super) open_in: Entity<OpenIn>,
     pub(super) open_folder_in: Entity<OpenIn>,
     pub(super) branch_pull: Entity<BranchPull>,
     pub(super) search: Entity<ProjectSearch>,
-    pub(super) file_scroll: Glide,
     pub(super) plan_scroll: ScrollHandle,
+    follow_scroll: ScrollHandle,
     pub(super) side_box: SideBox,
-    pub(super) helper_scroll: Glide,
+    pub(super) helper_scroll: [Glide; 2],
     pub(super) card_over_chat: CardOverChat,
     card_motion: Presence,
     column_motion: Presence,
@@ -251,11 +249,20 @@ pub(super) struct PaneState {
 }
 
 impl PaneState {
-    pub(super) fn drawn_view(&self) -> &PanelView {
-        self.dock
-            .view()
-            .or_else(|| self.last_column.panel().map(|panel| &panel.view))
-            .unwrap_or(&PanelView::Tabs)
+    fn file_mut(&mut self, tab: &PanelTab) -> Option<&mut FileView> {
+        match (tab, &mut self.following) {
+            (PanelTab::File { path, .. }, _) => Some(&mut self.files.get_mut(path)?.view),
+            (PanelTab::Follow, Following::File(doc)) => Some(&mut doc.view),
+            _ => None,
+        }
+    }
+
+    pub(super) fn discard_closed_files(&mut self) {
+        self.files.retain(|path, _| {
+            self.panel
+                .tabs()
+                .any(|tab| matches!(tab, PanelTab::File { path: shown, .. } if shown == path))
+        });
     }
 
     pub(super) fn is_resizing(&self) -> bool {
@@ -301,6 +308,7 @@ impl PaneState {
                 TerminalEvent::Empty => shell.hide_terminal(window, cx),
                 TerminalEvent::Open(link) => shell.open_link(link.clone(), cx),
                 TerminalEvent::Close => shell.hide_terminal(window, cx),
+                TerminalEvent::Refolded => cx.notify(),
                 TerminalEvent::SetUpEnded(set_up) => {
                     let ended = *set_up;
                     shell
@@ -331,7 +339,10 @@ impl PaneState {
             file_links: LinksByFolder::at(project.to_path_buf()),
             dock: RightDock::Closed,
             panel: SidePanel::default(),
-            file: None,
+            launching: Launching::new(cx),
+            strip_scroll: ScrollHandle::new(),
+            files: HashMap::new(),
+            following: Following::Waiting,
             git,
             terminal,
             terminal_height: saved.layout.terminal_height,
@@ -340,21 +351,17 @@ impl PaneState {
             chat_widths: (0., 0.),
             covered_right: 0.,
             drag: DragState::Idle,
-            open_in: cx.new(|_| OpenIn::new()),
             open_folder_in: cx.new(|_| OpenIn::at_folder(project.to_path_buf())),
             branch_pull,
             search,
-            file_scroll: Glide::new(),
             plan_scroll: ScrollHandle::new(),
+            follow_scroll: ScrollHandle::new(),
             side_box: SideBox::default(),
-            helper_scroll: Glide::new(),
+            helper_scroll: [Glide::new(), Glide::new()],
             card_over_chat: CardOverChat::default(),
             card_motion: Presence::new(true),
             column_motion: Presence::new(false),
-            last_column: ColumnContent::Panel(OpenPanel {
-                size: PanelSize::Beside,
-                view: PanelView::Tabs,
-            }),
+            last_column: ColumnContent::Panel(PanelSize::Beside),
             layout: PaneLayout::default(),
             git_edition: 0,
         }
@@ -363,57 +370,47 @@ impl PaneState {
 
 impl Shell {
     pub(super) fn open_link(&mut self, link: FileLink, cx: &mut Context<Self>) {
-        match link.line {
-            Some(line) => self.open_line(link.path, line, cx),
-            None => self.open_file(link.path, cx),
-        }
-    }
-
-    fn open_line(&mut self, path: SharedString, line: u32, cx: &mut Context<Self>) {
-        self.open_at(path, Some(line), cx);
-        let top_line = line.saturating_sub(6) as f32;
-        self.panes
-            .file_scroll
-            .jump_to(top_line * self.code_style.line_height());
+        self.open_at(link, FileKeep::Preview, cx);
     }
 
     pub(super) fn open_file(&mut self, path: SharedString, cx: &mut Context<Self>) {
-        self.open_at(path, None, cx);
-        self.panes.file_scroll.jump_to(0.);
+        self.open_link(FileLink { path, line: None }, cx);
     }
 
-    fn open_at(&mut self, path: SharedString, line: Option<u32>, cx: &mut Context<Self>) {
-        let file = FileView::open(path.clone(), line, &self.panes.folder);
-        let target = self.panes.folder.join(path.as_ref());
-        let target_line = file.line();
-        self.panes
-            .open_in
-            .update(cx, |open_in, _| open_in.aim(target, target_line));
+    fn open_at(&mut self, link: FileLink, kept: FileKeep, cx: &mut Context<Self>) {
+        let FileLink { path, line } = link;
+        if line.is_some() || !self.panes.files.contains_key(&path) {
+            let doc = Document::open(path.clone(), line, &self.panes.folder, &self.code_style, cx);
+            self.panes.files.insert(path.clone(), doc);
+        }
         self.tree.reveal(&path);
-        self.panes.file = Some(file);
-        self.show_tab(PanelTab::Files);
+        self.show_tab(PanelTab::File { path, kept });
+        self.panes.discard_closed_files();
         cx.notify();
     }
 
-    fn file_actions(cx: &Context<Self>) -> files_tab::Actions {
+    fn file_actions(tab: &PanelTab, cx: &Context<Self>) -> files_tab::Actions {
+        let pick = tab.clone();
+        let attach = tab.clone();
         files_tab::Actions {
-            open: Self::callback(cx, |shell, path, _, cx| shell.open_file(path, cx)),
-            open_line: Self::callback2(cx, |shell, path, line, _, cx| {
-                shell.open_line(path, line, cx);
-            }),
+            open: Self::callback2(cx, |shell, link, kept, _, cx| shell.open_at(link, kept, cx)),
             folder: Self::callback(cx, |shell, path: SharedString, _, cx| {
                 shell.tree.toggle(&path);
                 cx.notify();
             }),
-            pick: Self::callback2(cx, |shell, line, extend, _, cx| {
-                if let Some(file) = shell.panes.file.as_mut() {
+            pick: Self::callback2(cx, move |shell, line, extend, _, cx| {
+                if let Some(file) = shell.panes.file_mut(&pick) {
                     file.pick(line, extend);
                 }
                 cx.notify();
             }),
             choose_folder: Self::action(cx, |shell, _, cx| shell.choose_folder(cx)),
-            add_to_chat: Self::action(cx, |shell, window, cx| {
-                if let Some(lines) = shell.panes.file.as_mut().and_then(FileView::take_picked) {
+            add_to_chat: Self::action(cx, move |shell, window, cx| {
+                if let Some(lines) = shell
+                    .panes
+                    .file_mut(&attach)
+                    .and_then(FileView::take_picked)
+                {
                     shell.attach_lines(lines, window, cx);
                 }
             }),
@@ -454,23 +451,71 @@ impl Shell {
         cx.notify();
     }
 
+    pub(super) fn keep_panel_tabs(&mut self) {
+        let plan = self.current().and_then(|thread| thread.plan()).is_some();
+        let side_chat = self.current().is_some();
+        let helpers = self.has_helpers();
+        self.panes.panel.keep_available(plan, side_chat, helpers);
+        let parents = [self.current(), self.side_chat()].map(|chat| chat.map(|thread| thread.id));
+        let threads = &self.threads;
+        self.panes.panel.retain(|tab| match tab {
+            PanelTab::Helper(id) => parents
+                .iter()
+                .flatten()
+                .filter_map(|chat| threads.get(*chat))
+                .any(|thread| thread.helpers.get(id).is_some()),
+            PanelTab::Follow => side_chat,
+            _ => true,
+        });
+        let panel = &mut self.panes.panel;
+        if self.panes.dock.is_panel_open() && panel.current().is_none() && panel.shows_its_tabs() {
+            panel.launcher = Launcher::Open;
+        }
+    }
+
     pub(super) fn toggle_panel(&mut self) {
         if self.panes.dock.is_panel_open() {
-            self.panes.dock.close_panel();
+            self.shut_panel();
         } else {
-            self.panes.dock.open_panel(PanelView::Tabs);
+            self.panes.dock.open_panel();
+            if self.panes.panel.slots.is_empty() {
+                self.panes.panel.launcher = Launcher::Open;
+            }
         }
     }
 
     pub(super) fn show_tab(&mut self, tab: PanelTab) {
-        self.panes.panel.show(tab);
-        self.panes.dock.open_panel(PanelView::Tabs);
+        self.panes.panel.open(tab);
+        self.panes.dock.open_panel();
+    }
+
+    pub(super) fn close_panel_tab(
+        &mut self,
+        tab: &PanelTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let closed = self.panes.panel.close(tab);
+        match tab {
+            PanelTab::File { path, .. } => {
+                self.panes.files.remove(path);
+            }
+            PanelTab::Follow => self.panes.following = Following::Waiting,
+            _ => {}
+        }
+        if closed == CloseOutcome::ClosedLast {
+            self.shut_panel();
+            self.focus_typing(window, cx);
+        }
     }
 
     pub(super) fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.panes.dock.is_terminal_open() {
             self.hide_terminal(window, cx);
         } else {
+            if self.panes.panel.slots.is_empty() {
+                self.shut_panel();
+            }
             self.panes.dock.open_terminal();
             self.panes
                 .terminal
@@ -530,7 +575,7 @@ impl Shell {
             return;
         };
         let panel = panel_size(window, self.panel_left(window));
-        let max_width = f32::from(panel.width) - MIN_CONTENT_WIDTH - PANE_GAP * 2.;
+        let max_width = f32::from(panel.width) - MIN_CONTENT_WIDTH - PANE_GAP;
         match drag.target {
             ResizeTarget::SidebarWidth => {
                 self.drag_sidebar_to(px(drag.start_size) + cursor.x - drag.start_pos);
@@ -543,7 +588,7 @@ impl Shell {
             }
             ResizeTarget::TerminalHeight => {
                 let height = drag.start_size + f32::from(drag.start_pos - cursor.y);
-                let max_height = f32::from(panel.height) - PANE_GAP * 2. - 160.;
+                let max_height = f32::from(panel.height) - 160.;
                 self.panes.terminal_height = height.clamp(
                     terminal_panel::LOWEST,
                     max_height.max(terminal_panel::LOWEST),
@@ -563,38 +608,66 @@ impl Shell {
         })
     }
 
+    fn file_view(
+        &self,
+        tab: &PanelTab,
+        document: Option<&Document>,
+        width: f32,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let git = self.panes.git.read(cx);
+        let reader_only =
+            document.is_some() && (tab == &PanelTab::Follow || self.panes.panel.is_split());
+        let contents = files_tab::Contents {
+            document,
+            rows: if reader_only {
+                Vec::new()
+            } else {
+                self.tree.rows()
+            },
+            change_to: &|path| git.counts_of(path),
+            search: self.panes.search.read(cx),
+            width,
+        };
+        let actions = Self::file_actions(tab, cx);
+        if reader_only {
+            files_tab::reader(&contents, &self.code_style, &actions).into_any_element()
+        } else {
+            files_tab::files_tab(&contents, &self.code_style, &actions).into_any_element()
+        }
+    }
+
     fn panel_view(
         &self,
-        tab: PanelTab,
+        (index, tab): (usize, &PanelTab),
         width: f32,
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
         match tab {
-            PanelTab::Plan => self
-                .plan_view(cx)
-                .unwrap_or_else(|| div().into_any_element()),
-            PanelTab::SideChat => self
-                .side_chat_view(window, cx)
-                .unwrap_or_else(|| div().into_any_element()),
-            PanelTab::Changes => self.panes.git.clone().into_any_element(),
-            PanelTab::Files => {
-                let git = self.panes.git.read(cx);
-                files_tab::files_tab(
-                    &files_tab::Contents {
-                        view: self.panes.file.as_ref(),
-                        rows: self.tree.rows(),
-                        change_to: &|path| git.counts_of(path),
-                        search: self.panes.search.read(cx),
-                        scroll: &self.panes.file_scroll,
-                        open_in: self.panes.open_in.clone(),
-                        width,
-                    },
-                    &self.code_style,
-                    &Self::file_actions(cx),
-                )
-                .into_any_element()
+            PanelTab::Plan => self.plan_view(&self.panes.plan_scroll, cx),
+            PanelTab::SideChat => self.side_chat_view(window, cx),
+            PanelTab::Helpers | PanelTab::Helper(_) => self.helpers_view(index, tab, window, cx),
+            PanelTab::Changes => Some(self.panes.git.clone().into_any_element()),
+            PanelTab::Files => Some(self.file_view(tab, None, width, cx)),
+            PanelTab::File { path, .. } => {
+                Some(self.file_view(tab, self.panes.files.get(path), width, cx))
             }
+            PanelTab::Follow => self.follow_view(width, cx),
+        }
+        .unwrap_or_else(|| div().into_any_element())
+    }
+
+    fn follow_view(&self, width: f32, cx: &Context<Self>) -> Option<AnyElement> {
+        match &self.panes.following {
+            Following::File(doc) => Some(self.file_view(&PanelTab::Follow, Some(doc), width, cx)),
+            Following::Plan => self.plan_view(&self.panes.follow_scroll, cx),
+            Following::Waiting => Some(
+                div()
+                    .p(px(16.))
+                    .child("Waiting for the agent to edit a file or finish a plan.")
+                    .into_any_element(),
+            ),
         }
     }
 
@@ -605,51 +678,102 @@ impl Shell {
         window: &Window,
         cx: &Context<Self>,
     ) -> Div {
-        let frame = div()
+        let panel = &self.panes.panel;
+        let actions = side_panel::Actions {
+            act: Self::callback(cx, Self::panel_act),
+            toggle_full: Self::action(cx, |shell, _, _| {
+                shell.panes.dock.toggle_panel_full();
+            }),
+        };
+        let changed = self.changed_files(cx);
+        let strip = Strip {
+            panel,
+            look: &|tab| self.look_of(tab, changed),
+            size: content.panel().copied().unwrap_or(PanelSize::Beside),
+            width,
+            scroll: &self.panes.strip_scroll,
+        };
+        let has_tabs = !panel.slots.is_empty();
+        div()
             .debug_selector(|| "side-panel".to_owned())
             .flex_1()
             .min_h_0()
             .flex()
-            .flex_col();
-        if let Some(helpers) = self.helpers_view(window, cx) {
-            return frame.child(helpers);
+            .flex_col()
+            .when(has_tabs, |frame| frame.child(strip.render(&actions)))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .children(self.tabs_on_show(&actions, width, window, cx))
+                    .children(self.launcher_on_top(&actions, window, cx)),
+            )
+    }
+
+    fn tabs_on_show(
+        &self,
+        actions: &side_panel::Actions,
+        width: f32,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
+        let panel = &self.panes.panel;
+        let slot = panel.current()?;
+        if !panel.shows_its_tabs() && slot.tabs().any(PanelTab::is_a_chat) {
+            return None;
         }
-        let panel = self.panes.panel;
-        let second = panel.second();
-        let view_width = if second.is_some() { width / 2. } else { width };
-        let header = side_panel::Header {
-            panel,
-            plan: self.thread_plan(),
-            side_chat: self.side_chat_tab(),
-            changed: self.panes.git.read(cx).count().unwrap_or(0),
-            size: if content.is_full_panel() {
-                PanelSize::Full
-            } else {
-                PanelSize::Beside
-            },
-            width,
+        let width = if panel.is_split() { width / 2. } else { width };
+        let right = match slot.second() {
+            Some(tab) => Some(self.panel_view((1, tab), width, window, cx)),
+            None if panel.launcher == Launcher::Half => Some(self.launcher(actions, window, cx)),
+            None => None,
         };
-        let actions = side_panel::Actions {
-            act: Self::callback(cx, |shell, act, _, cx| {
-                shell.panes.panel.act(act);
-                cx.notify();
-            }),
-            toggle_full: Self::action(cx, |shell, _, _| {
-                shell.panes.panel.act(PanelAct::CloseTools);
-                shell.panes.dock.toggle_panel_full();
-            }),
-            close: Self::action(cx, |shell, _, _| shell.panes.dock.close_panel()),
+        let left = self.panel_view((0, slot.first()), width, window, cx);
+        Some(side_panel::body(left, right))
+    }
+
+    fn launcher_on_top(
+        &self,
+        actions: &side_panel::Actions,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let panel = &self.panes.panel;
+        if panel.shows_its_tabs() {
+            return None;
+        }
+        let focus = self.panes.launching.focus();
+        let content = match self.search_contents(cx) {
+            Some(found) if panel.launcher == Launcher::Search => {
+                launcher::search(&found, focus, actions).into_any_element()
+            }
+            _ => self.launcher(actions, window, cx),
         };
-        frame
-            .child(side_panel::header(&header, actions))
-            .child(side_panel::body(
-                self.panel_view(panel.tab, view_width, window, cx),
-                second.map(|tab| self.panel_view(tab, view_width, window, cx)),
-            ))
+        Some(if panel.slots.is_empty() {
+            content
+        } else {
+            launcher::sheet(content).into_any_element()
+        })
+    }
+
+    fn launcher(
+        &self,
+        actions: &side_panel::Actions,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let contents = self.launcher_contents(window, cx);
+        launcher::launcher(&contents, self.panes.launching.focus(), actions).into_any_element()
     }
 
     fn terminal(&self, content: &ColumnContent, cx: &Context<Self>) -> Div {
-        let height = self.panes.terminal_height;
+        let is_folded = content.panel().is_some() && self.panes.terminal.read(cx).is_folded();
+        let height = if is_folded {
+            terminal_panel::FOLDED
+        } else {
+            self.panes.terminal_height
+        };
         let terminal = div().debug_selector(|| "terminal".to_owned());
         let grid = lift_view(&self.panes.terminal, Tall::Filling);
         if content.panel().is_none() {
@@ -666,14 +790,16 @@ impl Shell {
             .border_t_1()
             .border_color(theme::divider())
             .child(grid)
-            .child(
-                div()
-                    .absolute()
-                    .top(px(-RESIZE_HANDLE_WIDTH / 2.))
-                    .left_0()
-                    .w_full()
-                    .child(edge),
-            )
+            .when(!is_folded, |terminal| {
+                terminal.child(
+                    div()
+                        .absolute()
+                        .top(px(-RESIZE_HANDLE_WIDTH / 2.))
+                        .left_0()
+                        .w_full()
+                        .child(edge),
+                )
+            })
     }
 
     fn terminal_edge(height: f32, cx: &Context<Self>) -> AnyElement {
@@ -692,62 +818,107 @@ impl Shell {
 
     pub(super) fn column(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
         let Column { shows, width, .. } = &self.panes.layout.column;
-        div()
+        let round = px(PANE_RADIUS);
+        let left = if shows.is_full_panel() { round } else { px(0.) };
+        let corners = Corners {
+            top_left: left,
+            bottom_left: left,
+            top_right: round,
+            bottom_right: round,
+        };
+        let frame = div()
             .size_full()
             .flex()
             .flex_col()
-            .rounded(px(PANE_RADIUS))
-            .border_1()
-            .border_color(theme::ink(0.1))
-            .bg(theme::surface(1.))
+            .rounded_r(round)
+            .when(shows.is_full_panel(), |frame| frame.rounded_l(round))
+            .bg(theme::pane(self.backdrop.behind_panel()))
             .overflow_hidden()
             .when(shows.panel().is_some(), |frame| {
                 frame.child(self.side_panel(*width, shows, window, cx))
             })
             .when(shows.has_terminal(), |frame| {
                 frame.child(self.terminal(shows, cx))
-            })
-            .into_any_element()
+            });
+        frost::pane_glass(corners, frame).into_any_element()
     }
 
     fn right_column(&self, regions: &Regions, window: &Window, cx: &Context<Self>) -> Div {
         let Column {
-            width, progress, ..
+            width,
+            progress,
+            covers,
+            ..
         } = &self.panes.layout.column;
+        let covers_chat = *covers == Coverage::Covered;
+        let offset = SLIDE * (1. - progress);
         let column = regions
             .of(Region::Column)
             .draw(Motion::at(*progress), window);
         div()
             .occlude()
             .absolute()
-            .top(px(PANE_GAP))
-            .bottom(px(PANE_GAP))
-            .right(px(PANE_GAP - 24. * (1. - progress)))
-            .w(px(*width))
+            .top_0()
+            .bottom_0()
+            .right(px(-offset))
+            .map(|place| {
+                if covers_chat {
+                    place.left(px(offset))
+                } else {
+                    place.w(px(*width))
+                }
+            })
             .opacity(*progress)
-            .child(column)
+            .flex()
+            .when(!covers_chat, |place| place.child(seam()))
+            .child(div().flex_1().min_w_0().h_full().child(column))
             .child(
                 div()
                     .id("column-edge")
                     .debug_selector(|| "column-edge".to_owned())
+                    .group("column-edge")
                     .occlude()
                     .absolute()
                     .top_0()
                     .left(px(-RESIZE_HANDLE_WIDTH / 2.))
                     .w(px(RESIZE_HANDLE_WIDTH))
                     .h_full()
+                    .flex()
+                    .justify_center()
                     .cursor_col_resize()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        Self::start_resize(ResizeTarget::ColumnWidth, *width, cx),
+                    .on_mouse_down(MouseButton::Left, Self::grab_seam(*width, cx))
+                    .child(
+                        div()
+                            .w(px(2.))
+                            .h_full()
+                            .group_hover("column-edge", |line| line.bg(theme::ink(0.16))),
                     ),
             )
     }
 
+    fn grab_seam(
+        width: f32,
+        cx: &Context<Self>,
+    ) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
+        cx.listener(move |shell, event: &MouseDownEvent, _, cx| {
+            if event.click_count == 2 {
+                shell.panes.column_width = side_panel::WIDTH;
+                shell.schedule_save(cx);
+                cx.notify();
+            } else {
+                shell
+                    .panes
+                    .grab(ResizeTarget::ColumnWidth, width, event.position);
+            }
+            cx.stop_propagation();
+        })
+    }
+
     fn narrowest_column(&self, content: &ColumnContent) -> f32 {
-        match self.panes.panel.views {
-            Views::Two if content.panel().is_some() => side_panel::NARROWEST_WITH_TWO_VIEWS,
-            Views::One | Views::Two => side_panel::NARROWEST,
+        if content.panel().is_some() && self.panes.panel.is_split() {
+            side_panel::NARROWEST_WITH_TWO_VIEWS
+        } else {
+            side_panel::NARROWEST
         }
     }
 
@@ -797,7 +968,7 @@ impl Shell {
             return false;
         };
         let panel_width = f32::from(panel_size(window, self.panel_left(window)).width);
-        self.width_of(column, panel_width) + PANE_GAP * 2. >= panel_width
+        self.width_of(column, panel_width) >= panel_width
     }
 
     pub(super) fn chat_width(&self, window: &Window) -> f32 {
@@ -836,14 +1007,20 @@ impl Shell {
         let panel_width = f32::from(panel_size(window, self.panel_left(window)).width);
         let last_column = self.panes.last_column.clone();
         let width = self.width_of(&last_column, panel_width);
-        let changes_width = match self.panes.panel.views {
-            Views::One => width,
-            Views::Two => width / 2.,
+        let changes_width = if self.panes.panel.is_split() {
+            width / 2.
+        } else {
+            width
         };
         self.panes
             .git
             .update(cx, |git, cx| git.set_width(changes_width, cx));
-        let covered_right = (width + PANE_GAP * 2.) * progress;
+        let covers = Coverage::of(width, panel_width);
+        let breathing = match covers {
+            Coverage::InView => PANE_GAP,
+            Coverage::Covered => 0.,
+        };
+        let covered_right = (width + breathing) * progress;
         self.panes.covered_right = covered_right;
         let card_place = self.card_place(window);
         if card_place != CardPlace::OverChat {
@@ -865,15 +1042,12 @@ impl Shell {
                 shows: last_column,
                 width,
                 progress,
+                covers,
             },
             card_shown,
             left_inset,
             right_inset,
-            coverage: if covered_right >= panel_width {
-                Coverage::Covered
-            } else {
-                Coverage::InView
-            },
+            coverage: Coverage::of(covered_right, panel_width),
         };
     }
 
@@ -895,6 +1069,7 @@ impl Shell {
     ) -> Div {
         let layout = &self.panes.layout;
         let coverage = layout.coverage;
+        let is_column_there = self.panes.column_motion.is_visible() || layout.column.progress > 0.;
         let is_over_chat = self.card_place(window) == CardPlace::OverChat;
         let card = |shown: f32| {
             let card = regions
@@ -917,7 +1092,7 @@ impl Shell {
             .when(!is_over_chat && layout.card_shown > 0., |panel| {
                 panel.child(card(layout.card_shown))
             })
-            .when(layout.column.progress > 0., |panel| {
+            .when(is_column_there, |panel| {
                 panel.child(self.right_column(regions, window, cx))
             })
             .when(is_over_chat, |panel| panel.child(card(1.)))
@@ -928,6 +1103,7 @@ struct Column {
     shows: ColumnContent,
     width: f32,
     progress: f32,
+    covers: Coverage,
 }
 
 impl Default for Column {
@@ -936,6 +1112,7 @@ impl Default for Column {
             shows: ColumnContent::Terminal,
             width: 0.,
             progress: 0.,
+            covers: Coverage::InView,
         }
     }
 }
@@ -945,6 +1122,25 @@ pub(super) enum Coverage {
     #[default]
     InView,
     Covered,
+}
+
+impl Coverage {
+    fn of(covered: f32, panel_width: f32) -> Self {
+        if covered >= panel_width {
+            Self::Covered
+        } else {
+            Self::InView
+        }
+    }
+}
+
+fn seam() -> Div {
+    div()
+        .debug_selector(|| "panel-seam".to_owned())
+        .w(px(1.))
+        .h_full()
+        .flex_none()
+        .bg(theme::divider())
 }
 
 #[derive(Default)]
@@ -992,9 +1188,9 @@ fn content_insets(panel_width: f32, max_width: f32, covered_right: f32) -> (f32,
 }
 
 fn column_width(panel_width: f32, (preferred, min_width): (f32, f32), full_width: bool) -> f32 {
-    let beside_width = preferred.min(panel_width - MIN_CONTENT_WIDTH - PANE_GAP * 2.);
+    let beside_width = preferred.min(panel_width - MIN_CONTENT_WIDTH - PANE_GAP);
     if full_width || beside_width < min_width {
-        panel_width - PANE_GAP * 2.
+        panel_width
     } else {
         beside_width
     }
@@ -1007,7 +1203,132 @@ fn end_of(text: &str) -> Position {
 
 #[cfg(test)]
 mod tests {
+    use gpui::{Modifiers, TestAppContext, VisualTestContext};
+
     use super::*;
+    use crate::shell::{
+        keeping_focus::tests::assert_keyboard_works,
+        long_thread::{open_threads, settle},
+        own_helpers::click,
+    };
+    use crate::side_panel::TabSlot;
+
+    #[gpui::test]
+    fn empty_panel_launches_and_closing_the_last_tab_restores_typing(cx: &mut TestAppContext) {
+        let (shell, cx) = open_threads(cx, [2]);
+        shell.update(cx, |shell, cx| {
+            shell.toggle_panel();
+            cx.notify();
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("launcher").is_some());
+        assert!(cx.debug_bounds("panel-files").is_none());
+        assert!(cx.debug_bounds("panel-strip").is_none());
+        assert!(cx.debug_bounds("open-panel-changes").is_none());
+        click("open-panel-files", cx);
+        click("resize-panel", cx);
+        click("close-panel-files", cx);
+        shell.read_with(cx, |shell, _| {
+            assert!(!shell.panes.dock.is_panel_open());
+            assert!(shell.panes.panel.slots.is_empty());
+        });
+        assert_keyboard_works(&shell, "closing the last panel tab", cx);
+    }
+
+    #[gpui::test]
+    fn the_right_column_sits_flush_behind_one_thin_line(cx: &mut TestAppContext) {
+        let (shell, cx) = open_threads(cx, [2]);
+        shell.update(cx, |shell, cx| {
+            shell.show_tab(PanelTab::Files);
+            cx.notify();
+        });
+        settle(cx);
+        let part = |name: &'static str, cx: &mut VisualTestContext| {
+            cx.debug_bounds(name).unwrap_or_else(|| panic!("{name}"))
+        };
+        assert!(cx.debug_bounds("close-panel").is_none());
+        let (panel, seam) = (part("side-panel", cx), part("panel-seam", cx));
+        let inside = px(FRAME_MARGIN + 1.);
+        let window = cx.update(|window, _| window.viewport_size());
+        assert_eq!(panel.right(), window.width - inside, "no gap on the right");
+        assert_eq!(panel.bottom(), window.height - inside, "or below");
+        assert_eq!(panel.top(), px(title_bar::HEIGHT + 1.), "or above");
+        assert_eq!(seam.size.width, px(1.));
+        assert_eq!(seam.right(), panel.left(), "the line touches the panel");
+        assert_eq!(seam.size.height, panel.size.height);
+        let edge = part("column-edge", cx);
+        assert!(edge.left() < seam.left() && edge.right() > seam.right());
+        click("resize-panel", cx);
+        assert!(
+            cx.debug_bounds("panel-seam").is_none(),
+            "full needs no line"
+        );
+    }
+
+    #[gpui::test]
+    fn kept_and_preview_files_have_independent_views_even_when_paired(cx: &mut TestAppContext) {
+        let (shell, cx) = open_threads(cx, [2]);
+        shell.update(cx, |shell, cx| {
+            shell.open_link(
+                FileLink {
+                    path: "a.rs".into(),
+                    line: Some(20),
+                },
+                cx,
+            )
+        });
+        settle(cx);
+        let position = cx
+            .debug_bounds("panel-file-a.rs")
+            .expect("preview")
+            .center();
+        cx.simulate_event(MouseDownEvent {
+            position,
+            button: MouseButton::Left,
+            modifiers: Modifiers::default(),
+            click_count: 2,
+            first_mouse: false,
+        });
+        cx.simulate_mouse_up(position, MouseButton::Left, Modifiers::default());
+        settle(cx);
+        shell.update(cx, |shell, cx| {
+            shell.open_file("temporary.rs".into(), cx);
+            shell.open_link(
+                FileLink {
+                    path: "b.rs".into(),
+                    line: Some(4),
+                },
+                cx,
+            );
+            assert_eq!(shell.panes.files.len(), 2);
+            assert!(!shell.panes.files.contains_key("temporary.rs"));
+        });
+        settle(cx);
+        click("panel-launcher", cx);
+        click("beside-panel-file-a.rs", cx);
+        shell.read_with(cx, |shell, _| {
+            assert!(matches!(
+                shell.panes.panel.current(),
+                Some(TabSlot::Pair(
+                    PanelTab::File {
+                        kept: FileKeep::Preview,
+                        ..
+                    },
+                    PanelTab::File {
+                        kept: FileKeep::Kept,
+                        ..
+                    }
+                ))
+            ));
+            assert_eq!(shell.panes.files["a.rs"].view.line(), 20);
+            assert_eq!(shell.panes.files["b.rs"].view.line(), 4);
+        });
+        click("close-panel-file-b.rs", cx);
+        shell.read_with(cx, |shell, _| {
+            assert_eq!(shell.panes.files.len(), 1);
+            assert_eq!(shell.panes.files["a.rs"].view.line(), 20);
+        });
+    }
 
     #[test]
     fn conversation_keeps_left_edge_while_pane_opens() {
@@ -1064,14 +1385,8 @@ mod tests {
         let panel_width = 1600.;
         let preferred = (700., side_panel::NARROWEST);
         assert_eq!(column_width(panel_width, preferred, false), 700.);
-        assert_eq!(
-            column_width(panel_width, preferred, true),
-            panel_width - PANE_GAP * 2.
-        );
-        let narrow = MIN_CONTENT_WIDTH + PANE_GAP * 2. + side_panel::NARROWEST - 1.;
-        assert_eq!(
-            column_width(narrow, preferred, false),
-            narrow - PANE_GAP * 2.
-        );
+        assert_eq!(column_width(panel_width, preferred, true), panel_width);
+        let narrow = MIN_CONTENT_WIDTH + PANE_GAP + side_panel::NARROWEST - 1.;
+        assert_eq!(column_width(narrow, preferred, false), narrow);
     }
 }

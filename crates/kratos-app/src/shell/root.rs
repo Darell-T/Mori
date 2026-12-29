@@ -127,8 +127,9 @@ impl Shell {
         #[cfg(test)]
         crate::perf::count(crate::perf::Counted::ShellRender);
         self.sync_panes_folder(window, cx);
+        self.keep_panel_tabs();
+        self.place_terminal(cx);
         self.settle_side_box(window, cx);
-        self.panes.panel.keep_to(self.thread_plan());
         self.settle_dictation(window, cx);
         self.show_message_hints(window, cx);
         self.settle_question_box(window, cx);

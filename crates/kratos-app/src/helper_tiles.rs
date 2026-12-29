@@ -88,7 +88,6 @@ pub(crate) enum HelperAct {
     Open(HelperId),
     OpenAll,
     Answer(HelperId, Answer),
-    Close,
 }
 
 impl Tile {

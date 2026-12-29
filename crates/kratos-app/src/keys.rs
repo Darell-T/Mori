@@ -46,6 +46,7 @@ shortcuts! {
     ToggleSidebar, "secondary-b", "Show or hide the sidebar";
     ToggleTerminal, "ctrl-`", "Show or hide the terminal";
     ToggleDetails, "secondary-alt-b", "Show or hide the session card";
+    TogglePanelLauncher, "secondary-.", "Open something in the side panel";
     GoBack, "alt-left", "Back";
     GoForward, "alt-right", "Forward";
     OpenSettings, "secondary-,", "Settings";
@@ -257,6 +258,7 @@ pub(crate) enum PaneCommand {
     Sidebar,
     Terminal,
     Details,
+    Launcher,
     Code,
     Changes,
 }

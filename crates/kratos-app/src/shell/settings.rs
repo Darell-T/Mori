@@ -520,6 +520,7 @@ impl Shell {
             closed_alerts: self.closed_alerts.clone(),
             window: Some(self.window_place),
             looks: self.looks.clone(),
+            panel_actions: self.panel_actions.clone(),
             missing_tests_said: self.missing_tests_said.clone(),
             layout: Layout {
                 sidebar_open: self.sidebar.is_open(),

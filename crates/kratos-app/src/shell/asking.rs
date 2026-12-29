@@ -30,6 +30,10 @@ pub(super) struct QuestionBox {
 }
 
 impl QuestionBox {
+    pub(super) fn is_focused(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.focus.contains_focused(window, cx)
+    }
+
     pub(super) fn new(window: &mut Window, cx: &mut Context<Shell>) -> Self {
         let secret = cx.new(|cx| {
             let mut state = InputState::new(window, cx)

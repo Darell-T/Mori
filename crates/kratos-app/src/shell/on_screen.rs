@@ -6,6 +6,7 @@ use super::{ProjectFiles, Shell, regions::Region};
 use crate::{
     advisor::Switched,
     settings_page::Section,
+    side_panel::PanelTab,
     threads::{Place, ThreadId, WorkspaceTarget},
     tree::FileTree,
 };
@@ -25,7 +26,7 @@ impl Shell {
         self.settings.recording = None;
         self.new_thread.stop_waiting();
         self.close_find();
-        self.panes.dock.leave_helpers();
+        self.panes.following = super::panes::Following::Waiting;
         self.settle_side_chat(window, cx);
         if let Place::Thread(id) = place {
             self.notices.forget(id);
@@ -137,7 +138,11 @@ impl Shell {
         self.panes
             .search
             .update(cx, |search, cx| search.set_folder(folder.clone(), cx));
-        self.panes.file = None;
+        self.panes.files.clear();
+        self.panes
+            .panel
+            .retain(|tab| !matches!(tab, PanelTab::File { .. }));
+        self.panes.following = super::panes::Following::Waiting;
         self.panes
             .git
             .update(cx, |git, cx| git.set_folder(folder.clone(), window, cx));
