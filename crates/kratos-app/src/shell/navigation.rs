@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use gpui::{App, AppContext, Context, IntoElement, Rgba, SharedString, Window};
 
-use super::{Overlay, Shell, panes::CardOverChat};
+use super::{Overlay, Shell, panes::CardOverChat, regions::Region};
 use crate::{
     agent::WaitingFor,
     assets::Icon,
@@ -21,7 +21,7 @@ use crate::{
     threads::{Place, Thread, ThreadId, Unopened},
     title_bar::{
         NavButton, OnDropPull, PullDrop, TabAction, TabIcon, TabItem, ThreadActivity,
-        TitleBarProps, Toggle, Waiting, WindowChrome,
+        TitleBarProps, Toggle, Waiting,
     },
 };
 
@@ -110,6 +110,8 @@ impl Shell {
         let page = open.unwrap_or_else(|| {
             let style = self.code_style.clone();
             let page = cx.new(|cx| PullPage::new(folder, pull, style, window, cx));
+            cx.observe(&page, |_, _, cx| cx.emit(Region::TitleBar))
+                .detach();
             self.pulls.add(page)
         });
         let place = Place::PullRequest(page);
@@ -347,11 +349,6 @@ impl Shell {
             .collect();
         let active_tab = self.tabs.front();
         TitleBarProps {
-            chrome: if window.is_fullscreen() {
-                WindowChrome::Fullscreen
-            } else {
-                WindowChrome::Windowed
-            },
             tab_scroll: self.tabs.scroll().clone(),
             tabs,
             on_tab: Self::callback2(cx, Self::handle_tab_action),

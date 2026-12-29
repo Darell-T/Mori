@@ -128,7 +128,10 @@ mod tests {
 
     fn hear(shell: &Entity<Shell>, said: Vec<ThreadEventBody>, cx: &mut VisualTestContext) {
         let batch: Vec<Followed> = said.into_iter().map(sample_event).collect();
-        shell.update(cx, |shell, cx| shell.apply_live_events(0, batch, cx));
+        shell.update(cx, |shell, cx| {
+            shell.apply_live_events(0, batch, cx);
+            cx.notify();
+        });
         settle(cx);
     }
 

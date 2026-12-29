@@ -2,8 +2,20 @@ use std::cell::RefCell;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Counted {
+    RootRender,
     ShellRender,
     TranscriptRender,
+    TitleBarRender,
+    SidebarRender,
+    BackdropRender,
+    ScreenRender,
+    ComposerRender,
+    SessionCardRender,
+    ColumnRender,
+    OverlayRender,
+    LiveLineRender,
+    TerminalRender,
+    TerminalRead,
     MarkdownParse,
     HighlightedLine,
     MarkdownBlock,
@@ -16,9 +28,21 @@ pub(crate) enum Counted {
 }
 
 impl Counted {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 23] = [
+        Self::RootRender,
         Self::ShellRender,
         Self::TranscriptRender,
+        Self::TitleBarRender,
+        Self::SidebarRender,
+        Self::BackdropRender,
+        Self::ScreenRender,
+        Self::ComposerRender,
+        Self::SessionCardRender,
+        Self::ColumnRender,
+        Self::OverlayRender,
+        Self::LiveLineRender,
+        Self::TerminalRender,
+        Self::TerminalRead,
         Self::MarkdownParse,
         Self::HighlightedLine,
         Self::MarkdownBlock,

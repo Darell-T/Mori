@@ -91,7 +91,6 @@ pub(crate) struct TitleBarProps {
     pub(crate) session_card: Option<Toggle>,
     pub(crate) terminal: Toggle,
     pub(crate) drop_pull: PullDrop,
-    pub(crate) chrome: WindowChrome,
     pub(crate) tab_scroll: ScrollHandle,
 }
 
@@ -110,7 +109,6 @@ pub(crate) fn title_bar(props: TitleBarProps) -> impl IntoElement {
         session_card,
         terminal,
         drop_pull,
-        chrome,
         tab_scroll,
     } = props;
     let left_padding = if cfg!(target_os = "macos") {
@@ -151,13 +149,8 @@ pub(crate) fn title_bar(props: TitleBarProps) -> impl IntoElement {
         PullDrop::Active(on_drop) => Some(on_drop),
         PullDrop::Disabled => None,
     };
-    let bar = div()
-        .id("title-bar")
-        .h(px(HEIGHT))
-        .flex_none()
-        .when(!theme::uses_backdrop_blur(), |bar| {
-            bar.bg(theme::chrome_glass())
-        })
+    div()
+        .size_full()
         .flex()
         .items_center()
         .pl(px(left_padding))
@@ -238,7 +231,20 @@ pub(crate) fn title_bar(props: TitleBarProps) -> impl IntoElement {
             .debug_selector(|| "panel-toggle".to_owned())
             .tooltip(hint("Side panel")),
         )
-        .child(div().w(px(6.)));
+        .child(div().w(px(6.)))
+}
+
+pub(crate) fn around_title_bar(chrome: WindowChrome, contents: AnyElement) -> impl IntoElement {
+    let bar = div()
+        .id("title-bar")
+        .h(px(HEIGHT))
+        .flex_none()
+        .when(!theme::uses_backdrop_blur(), |bar| {
+            bar.bg(theme::chrome_glass())
+        })
+        .flex()
+        .items_center()
+        .child(div().flex_1().min_w_0().h_full().child(contents));
     let bar = if cfg!(target_os = "windows") {
         bar.window_control_area(WindowControlArea::Drag)
     } else {

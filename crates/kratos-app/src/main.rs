@@ -53,6 +53,7 @@ mod home;
 mod kept;
 mod keys;
 mod language;
+mod lift;
 mod live;
 mod live_line;
 mod loading_animation;
@@ -138,7 +139,11 @@ use gpui::{
 
 use reqwest_client::ReqwestClient;
 
-use crate::{assets::Assets, shell::Shell, wallpaper::Chosen};
+use crate::{
+    assets::Assets,
+    shell::{Root, Shell},
+    wallpaper::Chosen,
+};
 
 fn main() {
     gpui_platform::application()
@@ -196,14 +201,11 @@ fn main() {
             let project = project_dir(&args);
             cx.open_window(options, |window, cx| {
                 cx.new(|cx| {
-                    Shell::new(
-                        shell::RunMode::Live,
-                        wallpaper,
-                        project,
-                        (saved, settings_path),
-                        window,
-                        cx,
-                    )
+                    Root::new(window, cx, |window, cx| {
+                        let saved = (saved, settings_path);
+                        let mode = shell::RunMode::Live;
+                        Shell::new(mode, wallpaper, project, saved, window, cx)
+                    })
                 })
             })
             .expect("open the Kratos window");

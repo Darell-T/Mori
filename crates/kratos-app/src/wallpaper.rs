@@ -318,6 +318,7 @@ impl WallpaperState {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct ChatPicture {
     layer: WallpaperLayer,
     strength: f32,
@@ -355,6 +356,7 @@ impl ChatPicture {
     }
 }
 
+#[derive(Clone)]
 pub(crate) enum Backdrop {
     Glass,
     Home(WallpaperLayer),
@@ -370,6 +372,7 @@ impl Backdrop {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct WallpaperLayer {
     image: Arc<RenderImage>,
     bounds: Bounds<Pixels>,

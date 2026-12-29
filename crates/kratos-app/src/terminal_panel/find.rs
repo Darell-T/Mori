@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use alacritty_terminal::{
     grid::Dimensions as _,
     index::{Boundary, Column, Direction, Line, Point as GridPoint, Side},
@@ -9,14 +7,14 @@ use alacritty_terminal::{
     },
 };
 use gpui::{
-    Context, InteractiveElement, IntoElement, Keystroke, ParentElement, Pixels, Point,
-    SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder as _, px,
+    AppContext as _, Context, InteractiveElement, IntoElement, Keystroke, ParentElement, Pixels,
+    Point, SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder as _, px,
 };
 
 use super::{TerminalEvent, TerminalPanel};
 use crate::{
     assets::Icon,
-    file_link::FileLink,
+    file_link::{FileLink, ProjectFileLinks},
     terminal::{Listener, Press, Session},
     theme,
 };
@@ -30,22 +28,32 @@ pub(super) enum Link {
     File(FileLink),
 }
 
-pub(super) fn link_at<T>(term: &Term<T>, point: GridPoint, folder: &Path) -> Option<(Match, Link)> {
+#[derive(Clone, Copy)]
+enum LinkUse {
+    Underline,
+    Open(Point<Pixels>),
+}
+
+pub(super) fn link_at<T>(
+    term: &Term<T>,
+    point: GridPoint,
+    files: &ProjectFileLinks,
+) -> Option<(Match, Link)> {
     let mut word = RegexSearch::new(WORD).ok()?;
     let start = GridPoint::new(point.line, Column(0));
     let end = GridPoint::new(point.line, term.last_column());
     let cells = RegexIter::new(start, end, Direction::Right, term, &mut word)
         .find(|found| found.contains(&point))?;
     let text = term.bounds_to_string(*cells.start(), *cells.end());
-    Some((cells, link(&text, folder)?))
+    Some((cells, link(&text, files)?))
 }
 
-fn link(text: &str, folder: &Path) -> Option<Link> {
+fn link(text: &str, files: &ProjectFileLinks) -> Option<Link> {
     let text = text.trim_end_matches(['.', ',', ';', ':', '!', '?']);
     if text.starts_with("https://") || text.starts_with("http://") {
         return Some(Link::Web(text.to_owned()));
     }
-    FileLink::find(text, folder).map(Link::File)
+    files.find_any(text).map(Link::File)
 }
 
 struct CompiledSearch {
@@ -208,7 +216,7 @@ impl TerminalPanel {
         let session = session.borrow();
         let term = session.term.lock();
         let (cell, _) = self.cell_at(position, term.grid().display_offset());
-        link_at(&term, cell, &self.folder)
+        link_at(&term, cell, self.files.here())
     }
 
     pub(super) fn hover(&mut self, position: Point<Pixels>, held: bool, cx: &mut Context<Self>) {
@@ -220,19 +228,52 @@ impl TerminalPanel {
             self.link = link;
             cx.notify();
         }
+        self.pointed = held.then_some(position);
+        self.look_up_files(LinkUse::Underline, cx);
+    }
+
+    fn look_up_files(&self, wanted: LinkUse, cx: &mut Context<Self>) -> bool {
+        let files = self.files.here().clone();
+        let Some(look_up) = files.to_look_up() else {
+            return false;
+        };
+        let looking = cx.background_spawn(async move { look_up.run() });
+        cx.spawn(async move |panel, cx| {
+            files.learn(looking.await);
+            panel
+                .update(cx, |panel, cx| match wanted {
+                    LinkUse::Underline => {
+                        if let Some(position) = panel.pointed {
+                            panel.hover(position, true, cx);
+                        }
+                    }
+                    LinkUse::Open(position) => {
+                        if let Some((_, link)) = panel.link_under(position) {
+                            panel.follow_link(link, cx);
+                        }
+                    }
+                })
+                .ok();
+        })
+        .detach();
+        true
     }
 
     pub(super) fn open_link(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) -> bool {
         let Some((_, link)) = self.link_under(position) else {
-            return false;
+            return self.look_up_files(LinkUse::Open(position), cx);
         };
+        self.follow_link(link, cx);
+        true
+    }
+
+    fn follow_link(&mut self, link: Link, cx: &mut Context<Self>) {
         match link {
             Link::Web(address) => cx.open_url(&address),
             Link::File(link) => cx.emit(TerminalEvent::Open(link)),
         }
         self.link = None;
         cx.notify();
-        true
     }
 
     pub(super) fn search_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -348,19 +389,26 @@ mod tests {
         let folder = temp.path();
         fs::create_dir_all(folder.join("src")).unwrap();
         fs::write(folder.join("src").join("main.rs"), "fn main() {}").unwrap();
+        fs::write(folder.join("LICENSE"), "").unwrap();
         assert_eq!(
-            link("https://example.com/a.", folder),
+            link("https://example.com/a.", &ProjectFileLinks::nowhere()),
             Some(Link::Web("https://example.com/a".into()))
         );
+        let files = ProjectFileLinks::new(folder.to_path_buf());
+        for text in ["src/main.rs:3:1:", "src/missing.rs", "warning", "LICENSE"] {
+            assert_eq!(link(text, &files), None, "it is looked up first");
+        }
+        files.learn(files.to_look_up().unwrap().run());
+        assert!(link("LICENSE", &files).is_some());
         assert_eq!(
-            link("src/main.rs:3:1:", folder),
+            link("src/main.rs:3:1:", &files),
             Some(Link::File(FileLink {
                 path: "src/main.rs".into(),
                 line: Some(3)
             }))
         );
-        assert_eq!(link("src/missing.rs", folder), None);
-        assert_eq!(link("warning", folder), None);
+        assert_eq!(link("src/missing.rs", &files), None);
+        assert_eq!(link("warning", &files), None);
     }
 
     #[test]

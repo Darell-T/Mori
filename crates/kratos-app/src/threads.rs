@@ -23,7 +23,7 @@ use crate::{
     engine,
     helpers::{Helpers, News, Talk, TalkKind},
     live::{self, Live, Note, Part, QuestionStage},
-    markdown::without_backticks,
+    markdown::{Kept, without_backticks},
     motion::Glide,
     nearby::NearbyEntries,
     notifications::Headline,
@@ -448,6 +448,7 @@ pub(crate) struct Thread {
     pub(crate) draft: Draft,
     pub(crate) transcript: Glide,
     pub(crate) nearby: NearbyEntries,
+    pub(crate) kept: Kept,
     pub(crate) selection: TextSelection,
     pub(crate) decision_change: DecisionChange,
     pub(crate) kind: ThreadKind,
@@ -527,6 +528,7 @@ impl Thread {
             backend: ThreadBackend::default(),
             draft: Draft::default(),
             nearby: NearbyEntries::new(transcript.clone()),
+            kept: Kept::default(),
             transcript,
             selection: TextSelection::default(),
             decision_change: DecisionChange::default(),
@@ -561,6 +563,7 @@ impl Thread {
     }
 
     pub(crate) fn leave(&mut self) {
+        self.kept.keep_only_drawn();
         self.visit = Visit::Left {
             entries: self.entries.len(),
         };
@@ -690,7 +693,7 @@ impl Thread {
         let was_busy = self.is_busy();
         let news_before = self.news();
         let changed = self.follow_one(followed);
-        if changed {
+        if changed && !self.is_busy() {
             self.nearby
                 .changed_from(self.entries.len().saturating_sub(2));
         }
@@ -782,7 +785,7 @@ impl Thread {
             return self.running_live().is_some_and(|live| live.apply(followed));
         };
         let changed = turn.live.apply(followed);
-        if changed {
+        if changed && turn.live.end.is_some() {
             self.nearby.changed_from(entry);
         }
         changed

@@ -1,11 +1,16 @@
-use std::time::Duration;
+use std::{
+    fmt::Display,
+    time::{Duration, Instant},
+};
 
 use super::*;
 use crate::{
     compacted::{LineAt, compacted_line},
     file_icon::FileIcon,
     helper_line::talk_line,
+    lift::lift_across,
     markdown::without_backticks,
+    nearby::{Row, RowId, RowStretch},
     trouble::trouble_pill,
     viewer::Pictures,
 };
@@ -51,42 +56,120 @@ pub(crate) enum Prompt {
     NoMessage,
 }
 
-pub(crate) fn turn(
-    turn: &Turn,
+pub(crate) struct Piece<'a> {
+    pub(super) id: RowId,
+    pub(super) around: (f32, f32),
+    pub(super) guess: f32,
+    pub(super) draw: Box<dyn FnOnce() -> AnyElement + 'a>,
+}
+
+impl Piece<'_> {
+    fn row(&self) -> Row {
+        let (above, below) = self.around;
+        Row {
+            id: self.id,
+            height: above + self.guess + below,
+        }
+    }
+
+    fn drawn(self) -> AnyElement {
+        let (above, below) = self.around;
+        div()
+            .flex_none()
+            .w_full()
+            .flex()
+            .flex_col()
+            .pt(px(above))
+            .pb(px(below))
+            .child((self.draw)())
+            .into_any_element()
+    }
+}
+
+pub(crate) struct Planned<'a> {
+    entry: usize,
+    pieces: Vec<Piece<'a>>,
+}
+
+fn turn_group(entry: usize) -> SharedString {
+    format!("turn-{entry}").into()
+}
+
+impl Planned<'_> {
+    pub(crate) fn rows(&self) -> Vec<Row> {
+        self.pieces.iter().map(Piece::row).collect()
+    }
+
+    pub(crate) fn draw(
+        self,
+        stretch: RowStretch,
+        track: impl Fn(usize, AnyElement) -> AnyElement,
+    ) -> AnyElement {
+        let skipped = |height: f32| div().flex_none().h(px(height));
+        let RowStretch { above, rows, below } = stretch;
+        let drawn = self
+            .pieces
+            .into_iter()
+            .enumerate()
+            .skip(rows.start)
+            .take(rows.len())
+            .map(|(at, piece)| track(at, piece.drawn()));
+        div()
+            .id(("turn", self.entry))
+            .group(turn_group(self.entry))
+            .flex()
+            .flex_col()
+            .when(above > 0., |turn| turn.child(skipped(above)))
+            .children(drawn)
+            .when(below > 0., |turn| turn.child(skipped(below)))
+            .into_any_element()
+    }
+}
+
+pub(crate) fn planned<'a>(
+    turn: &'a Turn,
     Position {
         entry,
         is_last,
         prompt,
     }: Position,
-    proof: Option<AnyElement>,
-    scope: &Scope,
-) -> impl IntoElement {
+    checks: Option<AnyElement>,
+    scope: &'a Scope<'a>,
+) -> Planned<'a> {
     let (shown, status) = turn.progress(scope.thread.folder);
-    let group: SharedString = format!("turn-{entry}").into();
-    let parts = steps::rows(turn, shown, entry, scope);
-    let over = matches!(status, Status::Done | Status::Stopped);
+    let mut placed = steps::rows(turn, shown, entry, scope);
+    placed.work_on_now(turn, entry, scope);
     let still_stopping = is_last && turn.is_stopping();
-    let only_compacted = turn.live.only_compacted();
-    let copy_and_retry = [(Icon::COPY, Act::Copy), (Icon::RETRY, Act::Retry)];
-    let offered = match prompt {
-        Prompt::YourMessage => &copy_and_retry[..],
-        Prompt::NoMessage => &copy_and_retry[..1],
-    };
-    div()
-        .id(("turn", entry))
-        .group(group.clone())
-        .flex()
-        .flex_col()
-        .gap(px(6.))
-        .children(parts)
-        .children(steps::work_on_now(turn, entry, scope))
-        .when(status == Status::Stopped && !still_stopping, |turn| {
-            turn.child(stopped())
-        })
-        .children(proof)
-        .when(over && !only_compacted, |turn| {
-            turn.child(actions(entry, offered, is_last, group, scope))
-        })
+    if status == Status::Stopped && !still_stopping {
+        placed.row(RowId::Stopped, ROW_HEIGHT, || stopped().into_any_element());
+    }
+    if let Some(checks) = checks {
+        placed.row(RowId::Checks, ROW_HEIGHT, || checks);
+    }
+    if is_answered(turn, status) {
+        placed.row(RowId::Actions, ACTION_SIDE, move || {
+            let offered = [(Icon::COPY, Act::Copy), (Icon::RETRY, Act::Retry)];
+            let offered = &offered[..prompt.offers()];
+            actions(entry, offered, is_last, turn_group(entry), scope).into_any_element()
+        });
+    }
+    Planned {
+        entry,
+        pieces: placed.pieces,
+    }
+}
+
+fn is_answered(turn: &Turn, status: Status) -> bool {
+    matches!(status, Status::Done | Status::Stopped) && !turn.live.only_compacted()
+}
+
+impl Prompt {
+    fn offers(self) -> usize {
+        match self {
+            Self::YourMessage => 2,
+            Self::NoMessage => 1,
+        }
+    }
 }
 
 pub(crate) fn helpers_side(turn: &Turn, entry: usize, scope: &Scope) -> Vec<AnyElement> {
@@ -95,10 +178,12 @@ pub(crate) fn helpers_side(turn: &Turn, entry: usize, scope: &Scope) -> Vec<AnyE
         .into_iter()
         .filter(|shown| !matches!(shown, Shown::Thinking { .. }))
         .collect();
-    let mut rows = steps::rows(turn, shown, entry, scope);
-    rows.extend(steps::work_on_now(turn, entry, scope));
-    rows.extend((status == Status::Stopped).then(|| stopped().into_any_element()));
-    rows
+    let mut placed = steps::rows(turn, shown, entry, scope);
+    placed.work_on_now(turn, entry, scope);
+    if status == Status::Stopped {
+        placed.row(RowId::Stopped, ROW_HEIGHT, || stopped().into_any_element());
+    }
+    placed.pieces.into_iter().map(Piece::drawn).collect()
 }
 
 fn stopped() -> Div {
@@ -117,6 +202,7 @@ pub(super) fn part(
     #[cfg(test)]
     crate::perf::count(crate::perf::Counted::TurnPart);
     match shown {
+        Shown::Thinking { done: false, .. } => thinking_since(turn.live.started),
         Shown::Thinking { seconds, .. } => thought(seconds).into_any_element(),
         Shown::Answered { summary, answer } => answered(summary, answer),
         Shown::Decided {
@@ -137,10 +223,6 @@ pub(super) fn part(
             .into_any_element(),
         Shown::Said { part, note } => crate::thread_view::note(&note, (entry, part), index, scope),
         Shown::Plan { plan, stage } => plan_row(&plan, stage, entry, scope),
-        Shown::Text(text) => div()
-            .py(px(4.))
-            .child(markdown::render(&text, (entry, index), scope))
-            .into_any_element(),
         shown => can_open(shown, index, turn, entry, scope),
     }
 }
@@ -206,7 +288,7 @@ pub(crate) fn copy_note(
 fn action_button(id: impl Into<ElementId>, icon: Icon) -> Stateful<Div> {
     div()
         .id(id)
-        .size(px(26.))
+        .size(px(ACTION_SIDE))
         .flex()
         .items_center()
         .justify_center()
@@ -268,6 +350,7 @@ pub(crate) fn status_row(icon: impl IntoElement) -> Div {
 }
 
 pub(crate) const ROW_HEIGHT: f32 = 28.;
+const ACTION_SIDE: f32 = 26.;
 pub(crate) const ICON_COLUMN: f32 = 16.;
 pub(crate) const ICON_GAP: f32 = 10.;
 pub(crate) const ICON_SIDE: f32 = 14.;
@@ -280,7 +363,15 @@ fn step_name(target: SharedString) -> Div {
         .child(target)
 }
 
-fn thought(seconds: u32) -> impl IntoElement {
+fn thinking_since(started: Instant) -> AnyElement {
+    let draw = move |_: &mut Window, _: &mut App| {
+        let seconds = started.elapsed().as_secs().max(1);
+        thought(seconds).into_any_element()
+    };
+    lift_across(px(ROW_HEIGHT), draw).into_any_element()
+}
+
+fn thought(seconds: impl Display) -> impl IntoElement {
     status_row(Icon::THOUGHT.render(ICON_SIDE, theme::text_muted()))
         .text_color(theme::text_muted())
         .child(format!("Thought for {seconds}s"))
@@ -488,17 +579,16 @@ mod tests {
                 files: &ProjectFileLinks::nowhere(),
                 thread: approval_box::ThreadRules::nowhere(),
                 selection: None,
+                kept: &markdown::Kept::default(),
             };
-            div().w(px(self.1)).child(turn(
-                &self.0,
-                Position {
-                    entry: 0,
-                    is_last: true,
-                    prompt: Prompt::YourMessage,
-                },
-                None,
-                &scope,
-            ))
+            let place = Position {
+                entry: 0,
+                is_last: true,
+                prompt: Prompt::YourMessage,
+            };
+            let turn = planned(&self.0, place, None, &scope);
+            let drawn = turn.draw(RowStretch::whole(), |_, row| row);
+            div().w(px(self.1)).child(drawn)
         }
     }
 

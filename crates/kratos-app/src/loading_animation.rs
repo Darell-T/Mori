@@ -1,4 +1,4 @@
-use std::f32::consts::PI;
+use std::{f32::consts::PI, rc::Rc};
 
 use gpui::{
     AnyElement, App, Bounds, Div, Font, IntoElement, ParentElement, Pixels, RenderOnce, Rgba,
@@ -6,7 +6,7 @@ use gpui::{
     transparent_black,
 };
 
-use crate::{motion, theme};
+use crate::{lift::lift, motion, theme};
 
 const SHEEN: f32 = 1.8;
 const SHEEN_SWEEP: f32 = 0.6;
@@ -15,7 +15,7 @@ const SHEEN_LAYERS: [(f32, f32); 4] = [(0.34, 0.2), (0.24, 0.35), (0.15, 0.6), (
 const SWEEP: f32 = 2.;
 const BAND: f32 = 3.;
 
-type DrawIcon = Box<dyn Fn() -> AnyElement>;
+type DrawIcon = Rc<dyn Fn() -> AnyElement>;
 
 #[derive(IntoElement)]
 struct Sheen {
@@ -24,10 +24,11 @@ struct Sheen {
 }
 
 pub(crate) fn sheen(icon: impl Fn() -> AnyElement + 'static, side: f32) -> impl IntoElement {
-    Sheen {
-        icon: Box::new(icon),
-        side,
-    }
+    let icon: DrawIcon = Rc::new(icon);
+    lift(size(px(side), px(side)), move |_, _| {
+        let icon = icon.clone();
+        Sheen { icon, side }.into_any_element()
+    })
 }
 
 impl RenderOnce for Sheen {
@@ -78,15 +79,17 @@ const GRID_RING: [(usize, usize); 8] = [
 ];
 
 pub(crate) fn grid(color: Rgba, side: f32) -> impl IntoElement {
-    canvas(
-        |_, _, _| {},
-        move |bounds, (), window, cx| {
-            let time = motion::beat(window, cx);
-            paint_grid((color, time), bounds, window);
-        },
-    )
-    .size(px(side))
-    .flex_none()
+    lift(size(px(side), px(side)), move |_, _| {
+        canvas(
+            |_, _, _| {},
+            move |bounds, (), window, cx| {
+                let time = motion::beat(window, cx);
+                paint_grid((color, time), bounds, window);
+            },
+        )
+        .size_full()
+        .into_any_element()
+    })
 }
 
 fn grid_glow(time: f32, index: usize) -> f32 {

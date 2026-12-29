@@ -1,4 +1,4 @@
-use std::ops::Range;
+use std::{ops::Range, rc::Rc};
 
 use gpui::{
     Div, FontStyle, HighlightStyle, Hsla, InteractiveElement, ParentElement, ScrollHandle,
@@ -145,11 +145,7 @@ impl CodeStyle {
     }
 
     pub(crate) fn paint(&self, token: Token) -> Paint {
-        let index = Token::ALL
-            .iter()
-            .position(|&(each, _)| each == token)
-            .expect("ALL lists every token");
-        self.tokens[index]
+        self.tokens[token as usize]
     }
 
     pub(crate) fn line_height(&self) -> f32 {
@@ -173,26 +169,77 @@ impl CodeStyle {
         mark: Option<(Range<usize>, Hsla)>,
         carry: &mut Carry,
     ) -> StyledText {
-        #[cfg(test)]
-        crate::perf::count(crate::perf::Counted::HighlightedLine);
-        let mut highlights: Vec<(Range<usize>, HighlightStyle)> =
-            language::highlight(text, self.language, carry)
-                .into_iter()
-                .map(|(range, token)| {
-                    let paint = self.paint(token);
-                    let style = HighlightStyle {
-                        color: Some(paint.color),
-                        font_style: paint.italic.then_some(FontStyle::Italic),
-                        ..HighlightStyle::default()
-                    };
-                    (range, style)
-                })
-                .collect();
+        let tokens = tokens(text, self.language, carry);
+        let mut highlights: Vec<_> = self.highlights(&tokens).collect();
         if let Some((range, background)) = mark.filter(|(range, _)| !range.is_empty()) {
             highlights = with_background(highlights, range, background);
         }
         StyledText::new(SharedString::from(text.to_owned())).with_highlights(highlights)
     }
+
+    fn highlights(
+        &self,
+        tokens: &[(Range<usize>, Token)],
+    ) -> impl Iterator<Item = (Range<usize>, HighlightStyle)> {
+        tokens.iter().map(|(range, token)| {
+            let paint = self.paint(*token);
+            let style = HighlightStyle {
+                color: Some(paint.color),
+                font_style: paint.italic.then_some(FontStyle::Italic),
+                ..HighlightStyle::default()
+            };
+            (range.clone(), style)
+        })
+    }
+
+    pub(crate) fn painted(&self, line: &CodeLine) -> StyledText {
+        StyledText::new(line.text.clone()).with_highlights(self.highlights(&line.tokens))
+    }
+}
+
+fn tokens(
+    text: &str,
+    language: &'static Language,
+    carry: &mut Carry,
+) -> Vec<(Range<usize>, Token)> {
+    #[cfg(test)]
+    crate::perf::count(crate::perf::Counted::HighlightedLine);
+    language::highlight(text, language, carry)
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CodeLine {
+    pub(crate) text: SharedString,
+    tokens: Rc<[(Range<usize>, Token)]>,
+    carry: Carry,
+}
+
+pub(crate) fn read_lines(
+    text: &str,
+    language: Option<&'static Language>,
+    before: &[CodeLine],
+) -> Vec<CodeLine> {
+    let language = language.unwrap_or(&PLAIN);
+    fn shown(line: &str) -> &str {
+        if line.is_empty() { " " } else { line }
+    }
+    let mut lines: Vec<CodeLine> = text
+        .lines()
+        .map(shown)
+        .zip(before)
+        .take_while(|(line, known)| *line == known.text.as_ref())
+        .map(|(_, known)| known.clone())
+        .collect();
+    let mut carry = lines.last().map_or(Carry::Nothing, |line| line.carry);
+    for line in text.lines().map(shown).skip(lines.len()) {
+        let tokens = tokens(line, language, &mut carry).into();
+        lines.push(CodeLine {
+            text: SharedString::from(line.to_owned()),
+            tokens,
+            carry,
+        });
+    }
+    lines
 }
 
 pub(crate) struct Columns {
@@ -361,6 +408,40 @@ mod tests {
                 ("// done", Token::Comment),
             ]
         );
+    }
+
+    #[test]
+    fn code_read_in_one_theme_is_painted_in_the_colors_of_another() {
+        let lines = read_lines("let a = 1;", Language::named("rust"), &[]);
+        let colors = |appearance| {
+            let style = CodeStyle::kratos(appearance);
+            style
+                .highlights(&lines[0].tokens)
+                .map(|(_, style)| style.color)
+                .collect::<Vec<_>>()
+        };
+        assert!(!colors(Appearance::Dark).is_empty());
+        assert_ne!(colors(Appearance::Dark), colors(Appearance::Light));
+    }
+
+    #[test]
+    fn every_token_is_painted_in_its_own_color() {
+        for (index, (token, _)) in Token::ALL.into_iter().enumerate() {
+            assert_eq!(token as usize, index);
+        }
+    }
+
+    #[test]
+    fn code_that_grows_reads_only_its_new_lines_and_keeps_an_open_comment() {
+        let rust = Language::named("rust");
+        let before = read_lines("let a = 1;\n/* open\nstill", rust, &[]);
+        let grown = "let a = 1;\n/* open\nstill open */ let b\nfn c()";
+        let read = crate::perf::work_done_by(|| {
+            let now = read_lines(grown, rust, &before);
+            let whole = read_lines(grown, rust, &[]);
+            assert_eq!(format!("{now:?}"), format!("{whole:?}"));
+        });
+        assert_eq!(read.of(crate::perf::Counted::HighlightedLine), 2 + 4);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use std::{path::Path, rc::Rc};
+use std::{collections::HashMap, path::Path, rc::Rc, time::Instant};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -8,7 +8,7 @@ use gpui::{
 use kratos_protocol::AdviceWeight;
 
 use crate::{
-    agent::{self, Act, Turn},
+    agent::{self, Act, Planned, Turn},
     assets::Icon,
     attached,
     file_link::ProjectFileLinks,
@@ -17,7 +17,7 @@ use crate::{
     live::Note,
     markdown::{self, Passage, Scope},
     motion,
-    nearby::{ABOVE_EACH, ABOVE_FIRST, BESIDE},
+    nearby::{ABOVE_EACH, ABOVE_FIRST, BESIDE, Unmeasured},
     picture,
     proof_line::{Offers, ProofPlace, proof_line},
     review_line::{Newest, ReviewPlace, review_line},
@@ -56,46 +56,62 @@ pub(crate) struct Jumps {
     pub(crate) to_turn: JumpToTurn,
 }
 
-pub(crate) fn thread(
-    thread: &Thread,
-    scope: &Scope,
-    jumps: &Jumps,
-    left_of_chat: f32,
-    (find_bar, composer): (Option<AnyElement>, AnyElement),
-) -> impl IntoElement {
-    #[cfg(test)]
-    crate::perf::count(crate::perf::Counted::TranscriptRender);
-    let entries = &thread.entries;
-    let transcript = &thread.transcript;
-    let first_unseen = thread.first_unseen();
-    let last_turn = entries
-        .iter()
-        .rposition(|entry| matches!(entry, Entry::Agent(_)));
-    let unsent = thread.unsent().map(|(entry, _)| entry);
-    let nearby = &thread.nearby;
-    let message = |index: usize| {
-        let entry = &entries[index];
-        let shown = match entry {
-            Entry::You { text, files } => {
-                bubble(text.clone(), files, index, scope).into_any_element()
+struct Messages<'a> {
+    thread: &'a Thread,
+    scope: &'a Scope<'a>,
+    last_turn: Option<usize>,
+}
+
+impl<'a> Messages<'a> {
+    fn of(thread: &'a Thread, scope: &'a Scope<'a>) -> Self {
+        Self {
+            thread,
+            scope,
+            last_turn: thread
+                .entries
+                .iter()
+                .rposition(|entry| matches!(entry, Entry::Agent(_))),
+        }
+    }
+
+    fn planned(&self, index: usize) -> Option<Planned<'a>> {
+        let entries = &self.thread.entries;
+        let Entry::Agent(turn) = &entries[index] else {
+            return None;
+        };
+        if self
+            .thread
+            .unsent()
+            .is_some_and(|(entry, _)| entry == index)
+        {
+            return None;
+        }
+        let prompt = match index.checked_sub(1).map(|before| &entries[before]) {
+            Some(Entry::You { .. }) => agent::Prompt::YourMessage,
+            Some(Entry::Agent(_) | Entry::TookOver(_)) | None => agent::Prompt::NoMessage,
+        };
+        let position = agent::Position {
+            entry: index,
+            is_last: self.last_turn == Some(index),
+            prompt,
+        };
+        let proof = proof_under(self.thread, turn, index, self.last_turn, self.scope);
+        let review = review_under(self.thread, turn, index, self.scope);
+        let below = below_answer([proof, review]);
+        Some(agent::planned(turn, position, below, self.scope))
+    }
+
+    fn drawn(&self, index: usize, planned: Option<Planned>) -> AnyElement {
+        let nearby = &self.thread.nearby;
+        let shown = match (&self.thread.entries[index], planned) {
+            (_, Some(turn)) => turn.draw(nearby.rows_drawn(index), |row, content| {
+                nearby.tracked_row(index, row, content)
+            }),
+            (Entry::You { text, files }, None) => {
+                bubble(text.clone(), files, index, self.scope).into_any_element()
             }
-            Entry::Agent(_) if unsent == Some(index) => div().into_any_element(),
-            Entry::Agent(turn) => {
-                let prompt = match index.checked_sub(1).map(|before| &entries[before]) {
-                    Some(Entry::You { .. }) => agent::Prompt::YourMessage,
-                    Some(Entry::Agent(_) | Entry::TookOver(_)) | None => agent::Prompt::NoMessage,
-                };
-                let position = agent::Position {
-                    entry: index,
-                    is_last: last_turn == Some(index),
-                    prompt,
-                };
-                let proof = proof_under(thread, turn, index, last_turn, scope);
-                let review = review_under(thread, turn, index, scope);
-                let below = below_answer([proof, review]);
-                agent::turn(turn, position, below, scope).into_any_element()
-            }
-            Entry::TookOver(takeover) => takeover_line(takeover).into_any_element(),
+            (Entry::TookOver(takeover), None) => takeover_line(takeover).into_any_element(),
+            (Entry::Agent(_), None) => div().into_any_element(),
         };
         let arrived = nearby.arrived(index);
         let message = div()
@@ -108,45 +124,75 @@ pub(crate) fn thread(
                     .opacity(arrived)
                     .top(px(motion::RISE_OFFSET_Y * (1. - arrived)))
             })
-            .when(first_unseen == Some(index), |message| {
+            .when(self.thread.first_unseen() == Some(index), |message| {
                 message.child(new_since_line())
             })
             .child(shown);
-        div()
+        let row = div()
             .flex_none()
             .w_full()
             .flex()
             .flex_col()
             .items_center()
             .pt(px(ABOVE_EACH))
-            .child(message)
-            .into_any_element()
-    };
-    let stretch = nearby.lay_out(entries.len());
-    let measured = stretch
+            .child(message);
+        nearby.tracked(index, row.into_any_element())
+    }
+}
+
+pub(crate) fn thread(
+    thread: &Thread,
+    scope: &Scope,
+    jumps: &Jumps,
+    left_of_chat: f32,
+    (find_bar, composer): (Option<AnyElement>, Option<AnyElement>),
+) -> impl IntoElement {
+    #[cfg(test)]
+    crate::perf::count(crate::perf::Counted::TranscriptRender);
+    thread.kept.next_frame();
+    let entries = &thread.entries;
+    let transcript = &thread.transcript;
+    let nearby = &thread.nearby;
+    let messages = Messages::of(thread, scope);
+    let mut planned: HashMap<usize, Planned> = HashMap::new();
+    let stretch = nearby.lay_out(entries.len(), |index| {
+        let turn = messages.planned(index)?;
+        let rows = turn.rows();
+        planned.insert(index, turn);
+        Some(rows)
+    });
+    let started = Instant::now();
+    let unmeasured: Vec<(usize, AnyElement)> = stretch
         .to_measure
         .into_iter()
-        .map(|index| (index, message(index)))
+        .map(|index| (index, messages.drawn(index, planned.remove(&index))))
+        .collect();
+    let unmeasured = Unmeasured {
+        entries: unmeasured,
+        build_time: started.elapsed(),
+    };
+    let drawn: Vec<AnyElement> = stretch
+        .drawn
+        .map(|index| messages.drawn(index, planned.remove(&index)))
         .collect();
     let skipped = |height: f32| div().flex_none().h(px(height));
+    let list = div()
+        .id("transcript")
+        .track_scroll(&transcript.handle)
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .pt(px(ABOVE_FIRST))
+        .pb(px(12.))
+        .px(px(BESIDE))
+        .child(skipped(stretch.above))
+        .children(drawn)
+        .child(skipped(stretch.below));
     let transcript_view = transcript
-        .over(
-            div()
-                .id("transcript")
-                .track_scroll(&transcript.handle)
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .pt(px(ABOVE_FIRST))
-                .pb(px(12.))
-                .px(px(BESIDE))
-                .child(skipped(stretch.above))
-                .children(stretch.drawn.map(message))
-                .child(skipped(stretch.below)),
-        )
-        .child(nearby.measure(measured, WIDTH))
+        .over(nearby.settled(list))
+        .child(nearby.measure(unmeasured, WIDTH))
         .child(thread.selection.mouse(transcript))
         .when(!transcript.is_at_end(), |view| {
             let button = theme::on_card(|| jump_button(jumps.to_newest.clone()));
@@ -168,7 +214,7 @@ pub(crate) fn thread(
         .flex_col()
         .children(find_bar.map(above_chat))
         .child(transcript_view)
-        .child(transcript.holding(composer_place(composer)))
+        .children(composer.map(|composer| transcript.holding(composer_place(composer))))
 }
 
 fn proof_under(

@@ -23,6 +23,8 @@ mod editing;
 mod engine_connection;
 mod engine_watch;
 mod finding;
+#[cfg(test)]
+mod fresh_regions;
 mod git_link;
 mod handing_off;
 #[cfg(test)]
@@ -59,10 +61,12 @@ mod project_settings;
 mod pull_requests;
 mod queueing;
 mod recalling;
+mod regions;
 mod renaming;
 mod reviewing;
 #[cfg(test)]
 mod reviews_in_a_chat;
+mod root;
 #[cfg(test)]
 mod scrolling_boxes;
 #[cfg(test)]
@@ -79,16 +83,15 @@ mod tests_in_a_chat;
 mod text_sizing;
 mod viewing;
 
-use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnimationExt as _, AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, Render, SharedString, Size, StyleRefinement, Styled, Subscription, Task,
-    Window, div, px,
+    AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement,
+    IntoElement, KeyDownEvent, SharedString, StyleRefinement, Styled, Subscription, Task, Window,
+    div,
 };
 use gpui_base::input::TextareaState;
 use kratos_protocol::{ApprovalId, TurnId};
 
+pub(crate) use self::root::Root;
 use self::{
     asking::QuestionBox,
     connecting::{MESSAGE_HINT, ModelPick},
@@ -96,7 +99,7 @@ use self::{
     engine_connection::EngineConnection,
     mentioning::Mentions,
     new_thread::NewThread,
-    panes::{DragState, FRAME_MARGIN, PaneState, panel_origin, panel_size},
+    panes::{PaneState, panel_origin, panel_size},
     pull_requests::PullRequests,
     settings::{AppearanceState, Persistence, map_window_appearance},
     sidebar_state::SidebarState,
@@ -106,7 +109,7 @@ use crate::{
     advisor::{Switch, TurnAdvisorOff},
     agent::OnAct,
     appearance::ThemeSettings,
-    block_row::BlockRow,
+    block_row::{BlockRow, LandedAsIcon},
     code::CodeStyle,
     composer::{self, AboveReply, HelperSlot, PromptSlot, reply_composer},
     connect::ConnectAgents,
@@ -116,10 +119,10 @@ use crate::{
     helper_tiles::{HelperTiles, Room},
     home::home,
     keys::{self, AppCommand, HistoryStep, PaneCommand, TabCommand},
+    lift::{Tall, lift_view},
     live_line::{LiveLine, LoopOver},
     markdown::{InlineCode, Scope},
-    motion,
-    palette::{self as command_palette, Palette},
+    palette::Palette,
     picker::{ChipPlace, ModelPicker, PickerEvent},
     pulls_page::{OpenPull, PullsPage},
     review_menu::ReviewMenu,
@@ -132,9 +135,8 @@ use crate::{
     theme::{self, Backing},
     theme_catalog,
     thread_list::ThreadList,
-    thread_view::{Jumps, thread},
+    thread_view::{Jumps, composer_place, thread},
     threads::{Place, Thread, ThreadDefaults, ThreadId, ThreadKind},
-    title_bar::{self, title_bar},
     tree::FileTree,
     ui::{self, WindowAction},
     updates::UpdateBanner,
@@ -142,8 +144,6 @@ use crate::{
     wallpaper::{Backdrop, Chosen, WallpaperState},
     zed,
 };
-
-const PANEL_RADIUS: f32 = 12.;
 
 type Callback<A> = Rc<dyn Fn(A, &mut Window, &mut App)>;
 type Callback2<A, B> = Rc<dyn Fn(A, B, &mut Window, &mut App)>;
@@ -193,6 +193,7 @@ pub(crate) enum RunMode {
 pub(crate) struct Shell {
     mode: RunMode,
     wallpaper: WallpaperState,
+    backdrop: Backdrop,
     threads: ThreadList,
     tabs: Tabs,
     new_thread: NewThread,
@@ -339,6 +340,8 @@ impl Shell {
         let [live_line, side_live_line] = live_lines;
         let icon_feet = live_line.read(cx).icon_feet();
         let blocks = cx.new(|_| BlockRow::new(icon_feet));
+        cx.subscribe(&blocks, |_, _, _: &LandedAsIcon, cx| cx.notify())
+            .detach();
         let [test_row, side_test_row] = [(); 2].map(|()| {
             let row = cx.new(|_| TestRow::new());
             cx.subscribe(&row, |shell, _, stop: &StopTests, cx| {
@@ -364,9 +367,12 @@ impl Shell {
         let connect = cx.new(|cx| ConnectAgents::new(mode, cx));
         cx.subscribe_in(&connect, window, Self::hear_connect)
             .detach();
+        cx.observe(&connect, |_, _, cx| cx.notify()).detach();
+        cx.observe(&environment, |_, _, cx| cx.notify()).detach();
         let mut shell = Self {
             mode,
             wallpaper: WallpaperState::new(wallpaper, saved.wallpaper_settings),
+            backdrop: Backdrop::Glass,
             threads: ThreadList::default(),
             tabs: Tabs::new(Place::Home),
             new_thread: NewThread::new(message),
@@ -428,6 +434,7 @@ impl Shell {
                     .connect
                     .update(cx, |connect, cx| connect.look_again(cx));
             }
+            cx.notify();
         })
         .detach();
         cx.on_focus_lost(window, Self::take_back_lost_focus)
@@ -438,6 +445,7 @@ impl Shell {
                 shell.window_place = place;
                 shell.schedule_save(cx);
             }
+            cx.notify();
         })
         .detach();
         let weak_close = cx.weak_entity();
@@ -521,7 +529,10 @@ impl Shell {
         let shell = cx.weak_entity();
         Rc::new(move |arg, window, cx| {
             shell
-                .update(cx, |shell, cx| handler(shell, arg, window, cx))
+                .update(cx, |shell, cx| {
+                    handler(shell, arg, window, cx);
+                    cx.notify();
+                })
                 .ok();
         })
     }
@@ -533,7 +544,10 @@ impl Shell {
         let shell = cx.weak_entity();
         Rc::new(move |first, second, window, cx| {
             shell
-                .update(cx, |shell, cx| handler(shell, first, second, window, cx))
+                .update(cx, |shell, cx| {
+                    handler(shell, first, second, window, cx);
+                    cx.notify();
+                })
                 .ok();
         })
     }
@@ -558,6 +572,7 @@ impl Shell {
             page.update(cx, |page, _| page.set_style(&self.code_style));
         }
         cx.refresh_windows();
+        cx.notify();
     }
 
     fn sync_pickers(&mut self, cx: &mut Context<Self>) {
@@ -612,7 +627,7 @@ impl Shell {
         }
     }
 
-    fn backdrop(&mut self, window: &mut Window) -> Backdrop {
+    fn backdrop_now(&mut self, window: &mut Window) -> Backdrop {
         let left = self.panel_left(window);
         let (panel, origin) = (panel_size(window, left), panel_origin(left));
         let picture = match self.place() {
@@ -629,12 +644,7 @@ impl Shell {
         picture.unwrap_or(Backdrop::Glass)
     }
 
-    fn content(
-        &mut self,
-        left_of_chat: f32,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn screen(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
         match self.place() {
             Place::Home => home(
                 &self.new_thread.message,
@@ -697,25 +707,32 @@ impl Shell {
                     shell.act_in_thread(id, (entry, act), window, cx);
                 });
                 let scope = self.scope_of(current, &on_action);
-                let composer = theme::on_card(|| {
-                    reply_composer(
-                        &self.reply,
-                        self.composer_controls(window, cx),
-                        self.above_reply(current, (&self.live_line, &self.test_row), window, cx),
-                        self.works_on(current, cx),
-                        self.wallpaper.dim_in_chats(),
-                    )
-                });
                 thread(
                     current,
                     &scope,
                     &Self::jumps_in(id, cx),
-                    left_of_chat,
-                    (self.find_bar(id, cx), composer.into_any_element()),
+                    self.panes.layout.left_inset,
+                    (self.find_bar(id, cx), None),
                 )
                 .into_any_element()
             }
         }
+    }
+
+    fn chat_composer(&self, window: &Window, cx: &Context<Self>) -> Option<AnyElement> {
+        let current = self.current()?;
+        current.transcript.forget_boxes_in(window.current_view());
+        let composer = theme::on_card(|| {
+            reply_composer(
+                &self.reply,
+                self.composer_controls(window, cx),
+                self.above_reply(current, (&self.live_line, &self.test_row), window, cx),
+                self.works_on(current, cx),
+                self.wallpaper.dim_in_chats(),
+            )
+        });
+        let composer = composer_place(composer.into_any_element());
+        Some(current.transcript.holding(composer).into_any_element())
     }
 
     fn above_reply(
@@ -731,7 +748,7 @@ impl Shell {
         let prompt = match ask {
             Some(ask) => PromptSlot::Request(ask),
             None if live_line.read(cx).is_shown(cx) => {
-                PromptSlot::WorkingLine(live_line.clone().into_any_element())
+                PromptSlot::WorkingLine(lift_view(live_line, Tall::AsDrawn).into_any_element())
             }
             None => PromptSlot::Empty,
         };
@@ -762,13 +779,14 @@ impl Shell {
             copied: self.copied.key_in(thread.id),
             code: InlineCode::Tinted,
             text_size: scaled(crate::markdown::TEXT_SIZE),
-            files: &self.panes.file_links,
+            files: self.panes.file_links.here(),
             thread: crate::approval_box::ThreadRules {
                 folder: &self.panes.folder,
                 access: thread.defaults.access,
                 agent: thread.in_charge().model.subscription,
             },
             selection: Some(&thread.selection),
+            kept: &thread.kept,
         }
     }
 
@@ -862,166 +880,6 @@ impl Focusable for Shell {
     }
 }
 
-impl Render for Shell {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        #[cfg(test)]
-        crate::perf::count(crate::perf::Counted::ShellRender);
-        self.sync_panes_folder(window, cx);
-        self.settle_side_box(window, cx);
-        self.panes.panel.keep_to(self.thread_plan());
-        self.show_message_hints(window, cx);
-        self.settle_question_box(window, cx);
-        self.sync_pickers(cx);
-        self.sync_pulls_in_tabs(cx);
-        self.watch_git(cx);
-        self.watch_branch_pull(cx);
-        let backdrop = self.backdrop(window);
-        self.sync_blocks(cx);
-        self.sync_live_lines(backdrop.behind_chat(), cx);
-        self.sync_test_rows(backdrop.behind_chat(), cx);
-        self.sync_review_menu(cx);
-        self.sync_helpers(backdrop.behind_chat(), window, cx);
-        let sidebar_progress = self.sidebar.progress(window);
-        let layout = self.lay_out_panes(window, cx);
-        let content = div()
-            .relative()
-            .size_full()
-            .child(theme::drawn_over(backdrop.behind_chat(), || {
-                self.content(layout.left_inset, window, cx)
-            }));
-        let content = if self.mode == RunMode::Test {
-            content.into_any_element()
-        } else {
-            content
-                .with_animation(
-                    SharedString::from(format!(
-                        "screen-{}-{:?}",
-                        self.tabs.front_index(),
-                        self.place()
-                    )),
-                    motion::appear(motion::SCREEN_ENTER_DURATION),
-                    |screen, progress| {
-                        screen
-                            .opacity(progress)
-                            .top(px(motion::SCREEN_ENTER_OFFSET_Y * (1. - progress)))
-                    },
-                )
-                .into_any_element()
-        };
-        let content = self.wrap_with_panes(content, (&layout, backdrop.behind_chat()), window, cx);
-        let overlay = match &self.overlay {
-            Overlay::Palette(palette) => Some(
-                command_palette::render(
-                    palette,
-                    &self.filtered_commands(cx),
-                    Self::callback(cx, Self::execute_command),
-                    Self::action(cx, Self::close_palette),
-                )
-                .into_any_element(),
-            ),
-            Overlay::Pictures(viewer) => Some(crate::viewer::viewer(
-                viewer,
-                window.viewport_size(),
-                &Self::callback(cx, Self::handle_viewer_action),
-            )),
-            Overlay::None | Overlay::ThreadMenu(_) | Overlay::Renaming(..) => None,
-        };
-        let sidebar_width = self.sidebar_width(window);
-        let root = div()
-            .id("shell")
-            .key_context("Kratos")
-            .track_focus(&self.focus)
-            .relative()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(theme::window_tint())
-            .text_color(theme::text())
-            .font_family(theme::UI_FONT)
-            .text_size(px(14.))
-            .on_action(cx.listener(|shell, _: &keys::BackToTyping, window, cx| {
-                shell.back_to_typing(window, cx);
-            }))
-            .capture_action(cx.listener(|shell, _: &gpui_base::input::Copy, _, cx| {
-                if shell.copy_selection(cx) {
-                    cx.stop_propagation();
-                }
-            }))
-            .on_action(cx.listener(|shell, _: &keys::CopySelection, _, cx| {
-                shell.copy_selection(cx);
-            }))
-            .on_action(|_: &keys::FocusNext, window, cx| window.focus_next(cx))
-            .on_action(|_: &keys::FocusPrevious, window, cx| window.focus_prev(cx))
-            .on_key_down(cx.listener(|shell, event: &KeyDownEvent, window, cx| {
-                shell.on_key(event, window, cx)
-            }))
-            .on_mouse_move(cx.listener(|shell, event: &MouseMoveEvent, window, cx| {
-                if !matches!(shell.panes.drag, DragState::Idle) {
-                    shell.resize_pane(event.position, window);
-                    cx.notify();
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|shell, _: &MouseUpEvent, _, cx| {
-                    if !matches!(shell.panes.drag, DragState::Idle) {
-                        shell.panes.drag = DragState::Idle;
-                        shell.schedule_save(cx);
-                    }
-                }),
-            );
-        let flying = self.blocks.read(cx).is_becoming_icon();
-        bind_commands(root, cx)
-            .child(title_bar(self.title_bar_props(window, cx)))
-            .child(
-                div()
-                    .relative()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .when(sidebar_progress > 0., |row| {
-                        row.child(
-                            div()
-                                .w(px(sidebar_width * sidebar_progress))
-                                .flex_none()
-                                .flex()
-                                .overflow_hidden()
-                                .opacity(sidebar_progress)
-                                .child(
-                                    div()
-                                        .ml(px(-sidebar_width * (1. - sidebar_progress)))
-                                        .flex()
-                                        .child(self.render_sidebar(sidebar_width, cx)),
-                                ),
-                        )
-                    })
-                    .child(main_panel(
-                        backdrop,
-                        window.viewport_size(),
-                        (sidebar_width, sidebar_progress),
-                        content,
-                    ))
-                    .when(sidebar_progress >= 1., |row| {
-                        row.child(self.sidebar_edge(sidebar_width, cx))
-                    }),
-            )
-            .when(self.has_room_for_updates(window), |shell| {
-                shell.child(
-                    div()
-                        .debug_selector(|| "updates".to_owned())
-                        .absolute()
-                        .top(px(title_bar::HEIGHT + 10.))
-                        .right(px(FRAME_MARGIN + 10. + self.panes.covered_right))
-                        .child(self.updates.clone()),
-                )
-            })
-            .when(flying, |shell| {
-                shell.child(div().absolute().inset_0().child(self.blocks.clone()))
-            })
-            .children(overlay)
-    }
-}
-
 fn bind_commands(
     mut el: gpui::Stateful<gpui::Div>,
     cx: &Context<Shell>,
@@ -1054,48 +912,11 @@ fn bind_commands(
     el
 }
 
-fn main_panel(
-    backdrop: Backdrop,
-    viewport: Size<Pixels>,
-    (sidebar_width, sidebar_progress): (f32, f32),
-    content: AnyElement,
-) -> impl IntoElement {
-    let left = sidebar_width * sidebar_progress + FRAME_MARGIN * (1. - sidebar_progress);
-    let over_window = |picture: AnyElement| {
-        div()
-            .absolute()
-            .left(px(-left))
-            .top(px(-title_bar::HEIGHT))
-            .w(viewport.width)
-            .h(viewport.height)
-            .child(picture)
-    };
-    div()
-        .relative()
-        .flex_1()
-        .min_w_0()
-        .ml(px(FRAME_MARGIN * (1. - sidebar_progress)))
-        .mr(px(FRAME_MARGIN))
-        .mb(px(FRAME_MARGIN))
-        .rounded(px(PANEL_RADIUS))
-        .border_1()
-        .border_color(theme::ink(0.07))
-        .overflow_hidden()
-        .map(|panel| match backdrop {
-            Backdrop::Glass => panel.bg(theme::glass()),
-            Backdrop::Home(layer) => panel.child(over_window(layer.render().into_any_element())),
-            Backdrop::Chat(picture) => {
-                panel.child(over_window(picture.render().into_any_element()))
-            }
-        })
-        .child(div().absolute().size_full().child(content))
-}
-
 #[cfg(test)]
 mod tests {
     use gpui::TestAppContext;
 
-    use super::*;
+    use super::{root::open_shell, *};
     use crate::settings_page::{Change, WallpaperChange};
 
     #[gpui::test]
@@ -1103,7 +924,7 @@ mod tests {
         cx.update(gpui_base::init);
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().to_path_buf();
-        let (shell, cx) = cx.add_window_view(|window, cx| {
+        let (shell, cx) = open_shell(cx, |window, cx| {
             Shell::new(
                 RunMode::Test,
                 Chosen::None,
@@ -1144,7 +965,7 @@ mod tests {
             ..Saved::default()
         };
         crate::saved::store(&settings_path, &initial).unwrap();
-        let (shell, cx) = cx.add_window_view(|window, cx| {
+        let (shell, cx) = open_shell(cx, |window, cx| {
             Shell::new(
                 RunMode::Test,
                 initial
@@ -1174,7 +995,7 @@ mod tests {
         cx.update(gpui_base::init);
         cx.executor().allow_parking();
         let settings = home.join("app-settings.json");
-        cx.add_window_view(|window, cx| {
+        open_shell(cx, |window, cx| {
             Shell::new(
                 RunMode::Test,
                 Chosen::None,
@@ -1256,7 +1077,7 @@ mod tests {
         let settings_path = dir.path().join("app-settings.json");
         let initial = Saved::default();
         crate::saved::store(&settings_path, &initial).unwrap();
-        let (shell, cx) = cx.add_window_view(|window, cx| {
+        let (shell, cx) = open_shell(cx, |window, cx| {
             Shell::new(
                 RunMode::Test,
                 Chosen::None,

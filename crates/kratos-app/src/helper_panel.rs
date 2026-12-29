@@ -165,7 +165,7 @@ fn heading_for(run: &Run) -> &'static str {
 }
 
 impl Render for HelperPanel {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = SystemTime::now();
         let conditions: Vec<Condition> = match &self.contents {
             Contents::Nothing => Vec::new(),
@@ -175,7 +175,7 @@ impl Render for HelperPanel {
                 other => vec![other],
             },
         };
-        let pulse = self.refresh.pulse(&conditions, self.color, window, cx);
+        let pulse = self.refresh.pulse(&conditions, self.color, cx);
         match &self.contents {
             Contents::Nothing => div(),
             Contents::All(tiles) => Self::all(tiles, pulse, now, cx),
@@ -290,13 +290,8 @@ pub(crate) fn helpers_talk(helper: &Helper, scroll: &Glide, scope: &Scope) -> An
                 .py(px(12.))
                 .flex()
                 .flex_col()
-                .gap(px(6.))
-                .children(model_line(model))
-                .children(
-                    helpers_side(&helper.turn, ENTRY, scope)
-                        .into_iter()
-                        .map(|row| div().flex_none().w_full().child(row)),
-                ),
+                .children(model_line(model).map(|line| line.pb(px(6.))))
+                .children(helpers_side(&helper.turn, ENTRY, scope)),
         )
         .into_any_element()
 }

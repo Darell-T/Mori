@@ -5,10 +5,11 @@ use gpui::{
 use gpui_base::input::TextareaState;
 
 use crate::{
-    block_row::BlockRow,
+    block_row::{self, BlockRow},
     composer::{ComposerControls, composer},
     connect::ConnectAgents,
     environment::Environment,
+    lift::{Tall, lift_view},
 };
 
 const COMPOSER_WIDTH: f32 = 720.;
@@ -60,7 +61,7 @@ pub(crate) fn home(
                         .child(connect)
                         .child(div().h(px(GAP_BELOW_CARDS)))
                         .children(alert.map(|alert| div().pb(px(GAP_BELOW_ALERT)).child(alert)))
-                        .child(blocks),
+                        .child(lift_view(&blocks, Tall::Exactly(px(block_row::ROOM)))),
                 )
                 .child(composer(message, controls, environment, backdrop_dim)),
         )

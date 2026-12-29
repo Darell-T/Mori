@@ -233,6 +233,7 @@ fn the_box_fits_a_small_window_with_a_long_message(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn the_picker_keeps_its_place_when_its_arrow_shows(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
     let (_, cx) = open_new_thread(cx);
     let before = bounds("model-picker", cx);
     cx.simulate_mouse_move(before.center(), None, Modifiers::default());

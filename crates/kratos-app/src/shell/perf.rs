@@ -1,7 +1,8 @@
 use std::time::Duration;
 
 use gpui::{
-    Entity, ScrollDelta, ScrollWheelEvent, TestAppContext, VisualTestContext, point, px, size,
+    Entity, Modifiers, MouseButton, Pixels, Point, ScrollDelta, ScrollWheelEvent, TestAppContext,
+    VisualTestContext, point, px, size,
 };
 
 use kratos_api_client::Followed;
@@ -9,19 +10,20 @@ use kratos_protocol::{ThreadEventBody, TurnChanges, TurnId, TurnOutcome};
 
 use super::{
     Shell,
-    long_thread::{open, open_threads, settle, start_turn, word},
+    long_thread::{open, open_threads, say, scroll_at, settle, start_turn, word},
     session_card::tests::repo_on,
 };
 use crate::{
     agent::Turn,
     compacted::ContextSize,
+    lift::in_tests::keep_pictures,
     live::{End, Part, StepState, sample_event},
     motion,
     perf::{Counted, Counts, work_done_by},
     provider::Model,
     side_panel::PanelTab,
     sidebar::{PointedAt, Pointer},
-    threads::{ContextLevel, Entry, ProjectPlace, Thread, ThreadId, WorkspaceTarget},
+    threads::{ContextLevel, Entry, Place, ProjectPlace, Thread, ThreadId, WorkspaceTarget},
 };
 
 mod timings;
@@ -29,6 +31,8 @@ mod timings;
 const LONG_CHAT: usize = 200;
 const LONG_TURN_BLOCKS: usize = 500;
 const BLOCKS_IN_A_REPLY: usize = 4;
+const BLOCKS_NEAR_THE_VIEW: usize = 40;
+const MIDDLE: Point<Pixels> = point(px(800.), px(300.));
 const MINUTE: Duration = Duration::from_secs(60);
 const REPLY_BLOCKS: &str = "### Moving the drag state\n\n\
 I moved the **resize handler** into `panes.rs`, so the sidebar and the terminal share one state.\n\n\
@@ -94,7 +98,7 @@ fn within(counts: &Counts, counted: Counted, baseline: std::ops::RangeInclusive<
 }
 
 #[gpui::test]
-fn a_live_line_tick_draws_the_whole_window(cx: &mut TestAppContext) {
+fn a_live_line_tick_draws_no_shell_and_no_transcript(cx: &mut TestAppContext) {
     let (shell, cx) = open_threads(cx, [30]);
     start_turn(&shell, 0, cx);
     shell.update(cx, |shell, cx| {
@@ -103,16 +107,20 @@ fn a_live_line_tick_draws_the_whole_window(cx: &mut TestAppContext) {
     });
     settle(cx);
     assert!(cx.debug_bounds("live-line").is_some());
+    let _kept = keep_pictures();
+    settle(cx);
     let tick = work_done_by(|| {
         cx.executor().advance_clock(motion::EACH_BEAT);
         cx.run_until_parked();
     });
     tick.report("one live-line animation tick");
-    within(&tick, Counted::ShellRender, 0..=1);
+    assert!(tick.of(Counted::LiveLineRender) > 0);
+    assert_eq!(tick.of(Counted::ShellRender), 0);
+    assert_eq!(tick.of(Counted::TranscriptRender), 0);
 }
 
 #[gpui::test]
-fn a_scroll_frame_reads_its_markdown_again(cx: &mut TestAppContext) {
+fn a_scroll_frame_reads_no_markdown_again(cx: &mut TestAppContext) {
     let (_shell, cx) = open_threads(cx, [LONG_CHAT]);
     cx.simulate_event(ScrollWheelEvent {
         position: point(px(800.), px(300.)),
@@ -122,7 +130,10 @@ fn a_scroll_frame_reads_its_markdown_again(cx: &mut TestAppContext) {
     motion::advance(Duration::from_millis(8));
     let frame = work_done_by(|| next_frame(cx));
     frame.report("one scroll frame of a 200-entry chat, no new text");
-    within(&frame, Counted::ShellRender, 1..=1);
+    assert_eq!(frame.of(Counted::ShellRender), 0);
+    within(&frame, Counted::TranscriptRender, 1..=1);
+    assert_eq!(frame.of(Counted::MarkdownParse), 0);
+    assert_eq!(frame.of(Counted::HighlightedLine), 0);
 }
 
 fn followed_off_screen(
@@ -200,7 +211,7 @@ fn a_chat_off_screen_that_ends_or_shows_its_words_beside_the_sidebar_is_drawn(
 fn a_wide_chat_keeps_its_heights_when_the_window_narrows(cx: &mut TestAppContext) {
     let (_shell, cx) = open_threads(cx, [LONG_CHAT]);
     cx.simulate_resize(size(px(2600.), px(900.)));
-    settle(cx);
+    settle_until_measured(cx);
     let narrowed = work_done_by(|| {
         cx.simulate_resize(size(px(2400.), px(900.)));
         settle(cx);
@@ -231,13 +242,35 @@ fn the_context_ring_paints_no_path(cx: &mut TestAppContext) {
 #[gpui::test]
 fn opening_a_long_chat_measures_what_is_off_screen(cx: &mut TestAppContext) {
     let (shell, cx) = open_threads(cx, [2, LONG_CHAT]);
-    let opened = work_done_by(|| open(&shell, 1, cx));
-    opened.report("opening a 200-entry chat until it rests");
-    within(&opened, Counted::OffscreenMeasure, 1..=LONG_CHAT);
+    let arriving = work_done_by(|| {
+        shell.update_in(cx, |shell, window, cx| {
+            shell.navigate_to(Place::Thread(1), window, cx);
+        });
+        cx.run_until_parked();
+        next_frame(cx);
+    });
+    arriving.report("a 200-entry chat arriving");
+    assert_eq!(arriving.of(Counted::OffscreenMeasure), 0);
+    within(&arriving, Counted::MarkdownParse, 1..=20);
+    let rested = work_done_by(|| settle(cx));
+    rested.report("a 200-entry chat until it rests");
+    within(&rested, Counted::OffscreenMeasure, 1..=LONG_CHAT);
+    settle_until_measured(cx);
+    open(&shell, 0, cx);
+    let back = work_done_by(|| open(&shell, 1, cx));
+    back.report("going back to a 200-entry chat");
+    assert_eq!(back.of(Counted::OffscreenMeasure), 0);
+    assert_eq!(back.of(Counted::MarkdownParse), 0);
+    assert_eq!(back.of(Counted::HighlightedLine), 0);
 }
 
-#[gpui::test]
-fn a_long_turn_is_built_whole_in_every_frame(cx: &mut TestAppContext) {
+fn settle_until_measured(cx: &mut VisualTestContext) {
+    let is_measured =
+        |cx: &mut VisualTestContext| work_done_by(|| settle(cx)).of(Counted::OffscreenMeasure) == 0;
+    assert!((0..LONG_CHAT).any(|_| is_measured(cx)), "it never rests");
+}
+
+fn open_long_turn(cx: &mut TestAppContext) -> (Entity<Shell>, ThreadId, &mut VisualTestContext) {
     let (shell, cx) = open_threads(cx, [2]);
     let id = shell.update(cx, |shell, _| {
         let id = shell.threads.new_id();
@@ -245,9 +278,173 @@ fn a_long_turn_is_built_whole_in_every_frame(cx: &mut TestAppContext) {
         id
     });
     open(&shell, id, cx);
+    (shell, id, cx)
+}
+
+fn hear_words(shell: &Entity<Shell>, id: ThreadId, text: &str, cx: &mut VisualTestContext) {
+    shell.update(cx, |shell, cx| {
+        shell.apply_live_events(id, vec![word("streaming", text)], cx);
+        cx.notify();
+    });
+    cx.run_until_parked();
+}
+
+fn scrolled(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> f32 {
+    shell.read_with(cx, |shell, _| {
+        let thread = shell.current().expect("the chat");
+        -f32::from(thread.transcript.handle.offset().y)
+    })
+}
+
+#[gpui::test]
+fn a_long_turn_builds_only_the_blocks_near_the_view(cx: &mut TestAppContext) {
+    let (shell, _, cx) = open_long_turn(cx);
     let frame = drawn_again(&shell, cx);
     frame.report("one frame of a 500-block turn");
-    within(&frame, Counted::MarkdownBlock, 1..=LONG_TURN_BLOCKS);
+    within(&frame, Counted::MarkdownBlock, 1..=BLOCKS_NEAR_THE_VIEW);
+    assert_eq!(frame.of(Counted::MarkdownParse), 0);
+    assert_eq!(frame.of(Counted::HighlightedLine), 0);
+    scroll_at(MIDDLE, 6_000., cx);
+    let frame = drawn_again(&shell, cx);
+    frame.report("one frame in the middle of a 500-block turn");
+    within(&frame, Counted::MarkdownBlock, 1..=BLOCKS_NEAR_THE_VIEW * 2);
+}
+
+#[gpui::test]
+fn scrolling_up_a_long_turn_moves_its_blocks_exactly_as_far_as_the_wheel(cx: &mut TestAppContext) {
+    let (shell, _, cx) = open_long_turn(cx);
+    let block_top = |shell: &Entity<Shell>, cx: &mut VisualTestContext| {
+        shell.read_with(cx, |shell, _| {
+            let thread = shell.current().expect("the chat");
+            thread.selection.first_text_in_view()
+        })
+    };
+    for _ in 0..12 {
+        let (text, before) = block_top(&shell, cx).expect("a text is in view");
+        scroll_at(MIDDLE, 150., cx);
+        let after = shell.read_with(cx, |shell, _| {
+            let thread = shell.current().expect("the chat");
+            thread.selection.top_of(text)
+        });
+        let moved = f32::from(after.expect("it is still drawn") - before);
+        assert!((moved - 150.).abs() <= 1.5, "it moved {moved}");
+    }
+}
+
+#[gpui::test]
+fn words_added_to_a_long_turn_read_only_its_last_block(cx: &mut TestAppContext) {
+    let (shell, id, cx) = open_long_turn(cx);
+    shell.update(cx, |shell, _| {
+        let thread = shell.thread_mut(id).expect("the chat");
+        thread.last_turn().expect("a turn").live.end = None;
+        thread.transcript.scroll_to_bottom();
+    });
+    let add = |text: &str, cx: &mut VisualTestContext| hear_words(&shell, id, text, cx);
+    add("```rust\nlet a = 1;\nlet b = 2;\n```\n\nThen ", cx);
+    settle(cx);
+    let batch = work_done_by(|| add("a few words", cx));
+    batch.report("one live batch in a 500-block turn");
+    within(&batch, Counted::MarkdownParse, 1..=1);
+    assert_eq!(batch.of(Counted::HighlightedLine), 0);
+    within(&batch, Counted::MarkdownBlock, 1..=BLOCKS_NEAR_THE_VIEW * 2);
+    assert_eq!(batch.of(Counted::OffscreenMeasure), 0);
+}
+
+#[gpui::test]
+fn a_reply_growing_below_what_you_read_is_not_laid_out(cx: &mut TestAppContext) {
+    let (shell, cx) = open_threads(cx, [60]);
+    start_turn(&shell, 0, cx);
+    let add = |text: &str, cx: &mut VisualTestContext| hear_words(&shell, 0, text, cx);
+    add("The first words.\n\n", cx);
+    settle_until_measured(cx);
+    scroll_at(MIDDLE, 4_000., cx);
+    settle_until_measured(cx);
+    let before = scrolled(&shell, cx);
+    let grown = work_done_by(|| {
+        for _ in 0..40 {
+            add("Another paragraph of the reply.\n\n", cx);
+        }
+    });
+    grown.report("40 live batches below what is on screen");
+    assert_eq!(grown.of(Counted::OffscreenMeasure), 0);
+    assert_eq!(grown.of(Counted::MarkdownParse), 0);
+    assert_eq!(scrolled(&shell, cx), before);
+    shell.update(cx, |shell, cx| {
+        shell.jump_to_newest(0);
+        cx.notify();
+    });
+    settle(cx);
+    settle(cx);
+    let (left, is_drawn) = shell.read_with(cx, |shell, _| {
+        let handle = &shell.current().expect("the chat").transcript.handle;
+        (
+            handle.max_offset().y + handle.offset().y,
+            handle.max_offset().y,
+        )
+    });
+    assert!(left.abs() < px(1.), "{left:?} of {is_drawn:?} left below");
+    assert!(cx.debug_bounds("jump-to-newest").is_none());
+}
+
+#[gpui::test]
+fn finding_words_deep_in_a_long_turn_brings_them_into_view(cx: &mut TestAppContext) {
+    let (shell, id, cx) = open_long_turn(cx);
+    shell.update(cx, |shell, cx| {
+        let turn = shell.thread_mut(id).and_then(Thread::last_turn);
+        let parts = &mut turn.expect("a turn").live.parts;
+        parts[81] = Part::Reply {
+            id: "deep".into(),
+            text: format!("{REPLY_BLOCKS}\n\nA pineapple hides here."),
+        };
+        cx.notify();
+    });
+    settle(cx);
+    cx.simulate_keystrokes("secondary-f");
+    settle(cx);
+    cx.simulate_input("pineapple");
+    settle(cx);
+    let (top, view) = shell.read_with(cx, |shell, _| {
+        let thread = shell.current().expect("the chat");
+        let found = thread.selection.top_of_text_with("pineapple");
+        (found, thread.transcript.handle.bounds())
+    });
+    let top = top.expect("the words are drawn");
+    assert!(
+        top > view.top() && top < view.bottom(),
+        "{top:?} in {view:?}"
+    );
+}
+
+#[gpui::test]
+fn a_code_block_is_one_hitbox_and_still_selects_across_its_lines(cx: &mut TestAppContext) {
+    let (shell, cx) = open_threads(cx, [2]);
+    let code = Part::Reply {
+        id: "code".into(),
+        text: "```rust\nlet first = 1;\nlet second = 2;\nlet third = 3;\n```".into(),
+    };
+    say(&shell, code, cx);
+    let line = |text: &str, cx: &mut VisualTestContext| {
+        shell.read_with(cx, |shell, _| {
+            let thread = shell.current().expect("the chat");
+            thread.selection.bounds_of_text_with(text).expect("a line")
+        })
+    };
+    let (first, third) = (line("first", cx), line("third", cx));
+    let modifiers = Modifiers::none();
+    cx.simulate_mouse_down(
+        first.origin + point(px(1.), px(5.)),
+        MouseButton::Left,
+        modifiers,
+    );
+    let end = third.bottom_right() - point(px(1.), px(5.));
+    cx.simulate_mouse_move(end, Some(MouseButton::Left), modifiers);
+    cx.simulate_mouse_up(end, MouseButton::Left, modifiers);
+    let copied = shell.update(cx, |shell, cx| {
+        assert!(shell.copy_selection(cx));
+        cx.read_from_clipboard().and_then(|item| item.text())
+    });
+    let copied = copied.expect("some text");
+    assert_eq!(copied, "let first = 1;\nlet second = 2;\nlet third = 3;");
 }
 
 fn a_minute_later(cx: &mut VisualTestContext) -> Counts {

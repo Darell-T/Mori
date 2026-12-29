@@ -147,8 +147,7 @@ impl Thread {
 
     fn last_words(&self) -> Option<SharedString> {
         let words = self.last_reply()?;
-        let files = ProjectFileLinks::new(self.workspace.working_folder().into());
-        let plain = markdown::replied(words, (0, 0), &files)
+        let plain = markdown::replied(words, (0, 0), &ProjectFileLinks::nowhere())
             .iter()
             .map(|passage| passage.text.trim().to_owned())
             .filter(|text| !text.is_empty())
