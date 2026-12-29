@@ -58,8 +58,10 @@ async fn a_failed_event_write_closes_claude_and_refuses_new_work() {
         )
         .unwrap();
 
-    harness.accept(&launch, A).await;
-    harness.wait_ended(&launch).await;
+    let acceptance = harness.acceptance(&launch, A);
+    harness
+        .emit_what_makes_kratos_close_claude(&launch, acceptance)
+        .await;
     let refused = harness
         .provider
         .send(
