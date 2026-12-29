@@ -265,6 +265,7 @@ fn beats(count: usize, cx: &mut VisualTestContext) -> Counts {
 
 #[gpui::test]
 fn thinking_keeps_its_place_until_the_first_word_shows(cx: &mut TestAppContext) {
+    let _clock = motion::hold_clock();
     let (shell, cx) = thought_for(Duration::ZERO, cx);
     writes_calmly(&shell, cx);
     hear(&shell, [word("m1", "Yes, it saves every time.")], cx);
@@ -280,6 +281,7 @@ fn thinking_keeps_its_place_until_the_first_word_shows(cx: &mut TestAppContext) 
 
 #[gpui::test]
 fn the_chat_rests_once_the_last_word_has_eased_in(cx: &mut TestAppContext) {
+    let _clock = motion::hold_clock();
     let (shell, cx) = thought_for(Duration::ZERO, cx);
     writes_calmly(&shell, cx);
     hear(&shell, [word("m1", "Yes, it does.")], cx);
