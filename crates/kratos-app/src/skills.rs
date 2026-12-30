@@ -5,12 +5,17 @@ use std::{
 };
 
 use gpui::SharedString;
+use kratos_protocol::ThreadSkills;
+use semver::Version;
 use serde::Deserialize;
 
 const SKILL_FILE: &str = "SKILL.md";
 const SKILL_FOLDERS: [&str; 3] = [".agents/skills", ".claude/skills", ".codex/skills"];
 const PLUGIN_SETTINGS: &str = ".claude/settings.json";
 const INSTALLED_PLUGINS: &str = ".claude/plugins/installed_plugins.json";
+const CODEX_INSTALLED_PLUGINS: &str = ".codex/plugins/installed_plugins.json";
+const CODEX_PLUGIN_CACHE: &str = ".codex/plugins/cache";
+const LOCAL_VERSION: &str = "local";
 const DEEPEST: usize = 3;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,7 +49,10 @@ pub(crate) fn on_this_computer(project: &Path, home: Option<&Path>) -> Vec<Skill
     let mut disabled = Vec::new();
     if let Some(home) = home {
         folders.push(home.join(".codex/skills/.system"));
-        codex_config(home, &mut folders, &mut disabled);
+        let codex = codex_config(home);
+        folders.extend(codex_plugin_folders(home, &codex.plugins));
+        let off = codex.skills.config.iter().filter(|skill| !skill.enabled);
+        disabled.extend(off.map(|skill| path_key(&skill.path)));
         folders.extend(child_skills(&home.join(".gemini/config/plugins")));
         folders.push(home.join(".gemini/antigravity/builtin/skills"));
         folders.extend(plugin_folders(home));
@@ -72,16 +80,15 @@ fn child_skills(root: &Path) -> Vec<PathBuf> {
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|entry| {
-            !entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with("plugin-backup-")
-        })
+        .filter(|entry| !is_backup(&entry.file_name().to_string_lossy()))
         .map(|entry| entry.path().join("skills"))
         .collect();
     folders.sort();
     folders
+}
+
+fn is_backup(folder: &str) -> bool {
+    folder.starts_with("plugin-backup-")
 }
 
 fn path_key(path: &Path) -> PathBuf {
@@ -95,69 +102,119 @@ fn path_key(path: &Path) -> PathBuf {
     path.to_owned()
 }
 
-fn codex_config(home: &Path, folders: &mut Vec<PathBuf>, disabled: &mut Vec<PathBuf>) {
-    let Ok(config) = fs::read_to_string(home.join(".codex/config.toml")) else {
-        return;
-    };
-    let mut lines = config
-        .trim_start_matches('\u{feff}')
-        .lines()
-        .map(str::trim)
-        .peekable();
-    while let Some(header) = lines.next() {
-        if !header.starts_with('[') {
-            continue;
-        }
-        let mut fields = BTreeMap::new();
-        while let Some(line) = lines.next_if(|line| !line.starts_with('[')) {
-            if let Some((key, value)) = line.split_once('=') {
-                fields.insert(key.trim(), value.trim());
-            }
-        }
-        let header = header.split('#').next().unwrap_or_default().trim();
-        let enabled = fields
-            .get("enabled")
-            .and_then(|v| v.split('#').next())
-            .map(str::trim);
-        match (header, enabled) {
-            ("[[skills.config]]", Some("false")) => {
-                if let Some(path) = fields.get("path").and_then(|v| config_path(v)) {
-                    disabled.push(path_key(&path));
-                }
-            }
-            (_, Some("true")) => folders.extend(codex_plugin(home, header)),
-            _ => {}
-        }
-    }
+fn real_path_key(path: &Path) -> PathBuf {
+    path_key(&fs::canonicalize(path).unwrap_or_else(|_| path.to_owned()))
 }
 
-fn config_path(value: &str) -> Option<PathBuf> {
-    if let Some(literal) = value.strip_prefix('\'') {
-        return Some(literal.split_once('\'')?.0.into());
-    }
-    serde_json::Deserializer::from_str(value)
-        .into_iter::<PathBuf>()
-        .next()?
+#[derive(Default, Deserialize)]
+struct CodexConfig {
+    #[serde(default)]
+    plugins: BTreeMap<String, CodexPlugin>,
+    #[serde(default)]
+    skills: CodexSkills,
+}
+
+#[derive(Deserialize)]
+struct CodexPlugin {
+    #[serde(default)]
+    enabled: bool,
+}
+
+#[derive(Default, Deserialize)]
+struct CodexSkills {
+    #[serde(default)]
+    config: Vec<CodexSkill>,
+}
+
+#[derive(Deserialize)]
+struct CodexSkill {
+    #[serde(default)]
+    path: PathBuf,
+    #[serde(default = "is_on")]
+    enabled: bool,
+}
+
+fn is_on() -> bool {
+    true
+}
+
+fn codex_config(home: &Path) -> CodexConfig {
+    fs::read_to_string(home.join(".codex/config.toml"))
         .ok()
+        .and_then(|text| toml::from_str(text.trim_start_matches('\u{feff}')).ok())
+        .unwrap_or_default()
 }
 
-fn codex_plugin(home: &Path, header: &str) -> Vec<PathBuf> {
-    let Some((plugin, market)) = header
-        .strip_prefix("[plugins.\"")
-        .and_then(|key| key.strip_suffix("\"]"))
-        .and_then(|key| key.split_once('@'))
-    else {
-        return Vec::new();
-    };
-    if plugin.starts_with("plugin-backup-") {
-        return Vec::new();
+fn codex_plugin_folders(home: &Path, plugins: &BTreeMap<String, CodexPlugin>) -> Vec<PathBuf> {
+    let installed: Option<InstalledPlugins> = json(&home.join(CODEX_INSTALLED_PLUGINS));
+    plugins
+        .iter()
+        .filter(|(_, plugin)| plugin.enabled)
+        .filter_map(|(name, _)| {
+            installed
+                .as_ref()
+                .and_then(|installed| installed.folder_of(name))
+                .or_else(|| newest_cached(home, name))
+        })
+        .map(|folder| folder.join("skills"))
+        .collect()
+}
+
+fn newest_cached(home: &Path, name: &str) -> Option<PathBuf> {
+    let (plugin, market) = name.split_once('@')?;
+    if is_backup(plugin) {
+        return None;
     }
-    child_skills(&home.join(".codex/plugins/cache").join(market).join(plugin))
+    fs::read_dir(home.join(CODEX_PLUGIN_CACHE).join(market).join(plugin))
+        .ok()?
+        .flatten()
+        .filter(|entry| entry.path().is_dir())
+        .filter_map(|entry| Some((entry.file_name().into_string().ok()?, entry.path())))
+        .filter(|(version, _)| !is_backup(version))
+        .max_by_key(|(version, _)| {
+            (
+                version == LOCAL_VERSION,
+                Version::parse(version).ok(),
+                version.clone(),
+            )
+        })
+        .map(|(_, folder)| folder)
 }
 
-pub(crate) fn merge_remote(local: &[Skill], remote: &kratos_protocol::ThreadSkills) -> Vec<Skill> {
+#[derive(Default)]
+struct TurnedOff {
+    files: Vec<PathBuf>,
+    names: Vec<String>,
+}
+
+impl TurnedOff {
+    fn by(remote: &ThreadSkills) -> Self {
+        let mut off = Self::default();
+        for skill in remote.skills.iter().filter(|skill| !skill.enabled) {
+            match skill.path.trim() {
+                "" => off.names.push(skill.name.clone()),
+                path => off.files.push(real_path_key(Path::new(path))),
+            }
+        }
+        off
+    }
+
+    fn has(&self, skill: &Skill) -> bool {
+        let is_named = self.names.iter().any(|name| *name == skill.name.as_ref());
+        let is_its_file = |file: &SharedString| {
+            !self.files.is_empty()
+                && self
+                    .files
+                    .contains(&real_path_key(Path::new(file.as_ref())))
+        };
+        is_named || skill.file().is_some_and(is_its_file)
+    }
+}
+
+pub(crate) fn merge_remote(local: &[Skill], remote: &ThreadSkills) -> Vec<Skill> {
+    let turned_off = TurnedOff::by(remote);
     let mut skills = BTreeMap::new();
-    for skill in local {
+    for skill in local.iter().filter(|skill| !turned_off.has(skill)) {
         skills
             .entry(skill.name.clone())
             .or_insert_with(|| skill.clone());
@@ -288,6 +345,14 @@ struct InstalledPlugins {
 #[serde(rename_all = "camelCase")]
 struct InstalledPlugin {
     install_path: PathBuf,
+}
+
+impl InstalledPlugins {
+    fn folder_of(&self, plugin: &str) -> Option<PathBuf> {
+        let copies = self.plugins.get(plugin)?;
+        let mut folders = copies.iter().map(|copy| &copy.install_path);
+        folders.rfind(|folder| folder.is_dir()).cloned()
+    }
 }
 
 fn plugin_folders(home: &Path) -> Vec<PathBuf> {
@@ -455,6 +520,143 @@ mod tests {
         assert_eq!(
             listed(&on_this_computer(Path::new(""), Some(root))),
             [("show", "Plugin")]
+        );
+    }
+
+    fn codex_plugin(home: &Path, folder: &str, about: &str) {
+        skill(home, &format!(".codex/plugins/cache/store/{folder}"), about);
+    }
+
+    #[test]
+    fn codex_plugins_are_read_from_any_toml_that_means_the_same() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        for folder in ["basic", "literal", "inline", "off", "unsaid"] {
+            codex_plugin(root, &format!("{folder}/1.0.0/skills/{folder}"), "Plugin");
+        }
+        skill(root, ".codex/skills/quiet", "Off");
+        skill(root, ".codex/skills/named", "Not matched by name");
+        let quiet = root.join(".codex/skills/quiet/SKILL.md");
+        write(
+            &root.join(".codex/config.toml"),
+            &format!(
+                r#"
+notify = [
+    "[plugins.\"off@store\"]",
+    "enabled = true",
+]
+note = """
+[plugins."off@store"]
+enabled = true
+"""
+[plugins."basic@store"] # a "basic" key
+enabled = true # on
+[plugins.'literal@store']
+enabled = true
+[plugins]
+"inline@store" = {{ enabled = true }}
+"off@store" = {{ enabled = false }}
+[plugins."unsaid@store"]
+[skills]
+config = [
+    {{ path = '{}', enabled = false }}, # quiet
+    {{ name = "named", enabled = false }},
+]
+"#,
+                quiet.display()
+            ),
+        );
+        assert_eq!(
+            listed(&on_this_computer(Path::new(""), Some(root))),
+            [
+                ("basic", "Plugin"),
+                ("inline", "Plugin"),
+                ("literal", "Plugin"),
+                ("named", "Not matched by name"),
+            ]
+        );
+    }
+
+    fn with_plugin_on() -> tempfile::TempDir {
+        let home = tempfile::tempdir().unwrap();
+        write(
+            &home.path().join(".codex/config.toml"),
+            "[plugins.\"example@store\"]\nenabled = true",
+        );
+        home
+    }
+
+    #[test]
+    fn only_the_newest_cached_version_of_a_codex_plugin_adds_skills() {
+        for (old, new) in [
+            ("1.0.0", "2.0.0"),
+            ("9.0.0", "10.0.0"),
+            ("2.0.0-rc.1", "2.0.0"),
+            ("1dc19589", "1.0.0"),
+            ("0a", "1b"),
+            ("3.0.0", "local"),
+        ] {
+            let home = with_plugin_on();
+            let root = home.path();
+            codex_plugin(root, &format!("example/{old}/skills/kept"), "Old");
+            codex_plugin(root, &format!("example/{old}/skills/removed"), "Old");
+            codex_plugin(root, &format!("example/{new}/skills/added"), "New");
+            codex_plugin(root, &format!("example/{new}/skills/kept"), "New");
+            assert_eq!(
+                listed(&on_this_computer(Path::new(""), Some(root))),
+                [("added", "New"), ("kept", "New")],
+                "{new} replaced {old}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_installed_version_of_a_codex_plugin_wins_while_it_is_there() {
+        let home = with_plugin_on();
+        let root = home.path();
+        codex_plugin(root, "example/1.0.0/skills/show", "Installed");
+        codex_plugin(root, "example/2.0.0/skills/show", "Newest");
+        for (version, about) in [("1.0.0", "Installed"), ("gone", "Newest")] {
+            let folder = root.join(CODEX_PLUGIN_CACHE).join("store/example");
+            let copies = serde_json::json!([{ "installPath": folder.join(version) }]);
+            write(
+                &root.join(CODEX_INSTALLED_PLUGINS),
+                &serde_json::json!({ "plugins": { "example@store": copies } }).to_string(),
+            );
+            let skills = on_this_computer(Path::new(""), Some(root));
+            assert_eq!(listed(&skills), [("show", about)]);
+        }
+    }
+
+    #[test]
+    fn a_skill_the_provider_turned_off_is_not_found_on_this_computer_either() {
+        let home = tempfile::tempdir().unwrap();
+        for folder in ["off", "same-name", "nameless-path", "on"] {
+            skill(home.path(), &format!(".codex/skills/{folder}"), "Local");
+        }
+        let local = on_this_computer(Path::new(""), Some(home.path()));
+        assert_eq!(local.len(), 4);
+        let mut path = home.path().join(".codex/skills/./off/SKILL.md");
+        if cfg!(windows) {
+            path = path
+                .to_string_lossy()
+                .to_uppercase()
+                .replace('\\', "/")
+                .into();
+        }
+        let elsewhere = home.path().join("elsewhere/SKILL.md");
+        let remote = serde_json::from_value(serde_json::json!({
+            "skills": [
+                {"name":"plugin:off","description":"","path":path,"enabled":false},
+                {"name":"same-name","description":"","path":elsewhere,"enabled":false},
+                {"name":"nameless-path","description":"","path":" ","enabled":false}
+            ],
+            "slashCommands": []
+        }))
+        .unwrap();
+        assert_eq!(
+            listed(&merge_remote(&local, &remote)),
+            [("on", "Local"), ("same-name", "Local")]
         );
     }
 

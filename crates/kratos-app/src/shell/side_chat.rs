@@ -125,6 +125,7 @@ impl Shell {
         if wanted != self.panes.side_box {
             self.panes.side_box = wanted;
             self.fill_side_box(window, cx);
+            self.refresh_side_skills(cx);
         }
     }
 
@@ -182,7 +183,7 @@ impl Shell {
         self.keep_draft(cx);
         self.open_side_chat(window, cx);
         if !question.is_empty() {
-            let message = self.point_at_mentions(&question);
+            let message = self.point_at_mentions(&self.side_reply, &question);
             self.send_aside(message, cx);
         }
     }
@@ -218,7 +219,7 @@ impl Shell {
         self.side_reply
             .update(cx, |reply, cx| reply.clean(window, cx));
         self.keep_side_chat_draft(cx);
-        Some(self.point_at_mentions(&text))
+        Some(self.point_at_mentions(&self.side_reply, &text))
     }
 
     fn send_side_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
