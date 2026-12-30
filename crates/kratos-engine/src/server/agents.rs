@@ -178,10 +178,12 @@ async fn stop_target(
         .call(move |store| store.helper_of(&lookup))
         .await?;
     if let Some(parent) = user_stopped_helper_parent(state, actor, role.as_ref()) {
-        helpers.stop_helpers_of(thread_id).await?;
-        helpers
-            .stop_helper_by_user(parent, thread_id.clone())
-            .await?;
+        let (sub, main) = tokio::join!(
+            helpers.stop_helpers_of(thread_id),
+            helpers.stop_helper_by_user(parent, thread_id.clone())
+        );
+        main?;
+        sub?;
         return Ok(());
     }
     helpers.stop_helpers_of(thread_id).await?;

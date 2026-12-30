@@ -71,6 +71,18 @@ pub(super) enum WaitOutcome {
     },
 }
 
+impl WaitOutcome {
+    fn is_success(&self) -> bool {
+        matches!(
+            self,
+            WaitOutcome::TurnEnded {
+                outcome: TurnOutcome::Completed,
+                ..
+            }
+        )
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct WaitResult {
@@ -215,7 +227,6 @@ fn wait(
         initial_seq: details.last_seq,
         last_seq: details.last_seq,
         run: details.helper_run.clone(),
-        deadline,
         heard: LastHeard::default(),
         undecided: None,
     };
@@ -247,7 +258,6 @@ struct Watch<'a> {
     initial_seq: Seq,
     last_seq: Seq,
     run: HelperRunState,
-    deadline: Instant,
     heard: LastHeard,
     undecided: Option<WaitOutcome>,
 }
@@ -299,7 +309,9 @@ impl Watch<'_> {
             return Ok(None);
         };
         if self.kind.may_still_continue(&outcome) {
-            self.undecided.get_or_insert(outcome);
+            if self.undecided.as_ref().is_none_or(WaitOutcome::is_success) {
+                self.undecided = Some(outcome);
+            }
             return Ok(None);
         }
         Ok(Some(outcome))
@@ -328,13 +340,7 @@ impl Watch<'_> {
         if self.initial_seq <= started_after {
             return Ok(self.heard.latest().map(str::to_owned));
         }
-        let stored = events_until(
-            self.call,
-            &self.thread_id,
-            started_after,
-            self.last_seq,
-            self.deadline,
-        )?;
+        let stored = events_until(self.call, &self.thread_id, started_after, self.last_seq)?;
         Ok(LastHeard::from_events(stored).latest().map(str::to_owned))
     }
 
