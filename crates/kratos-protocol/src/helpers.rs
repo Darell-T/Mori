@@ -1,10 +1,31 @@
 use serde::{Deserialize, Serialize};
 
-use crate::RequiredText;
+use crate::{QuestionId, RequiredText, Seq};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum ClaimHelperDelivery {
+    RunEnd { settled_seq: Seq },
+    Question { question_id: QuestionId },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimHelperDeliveryReply {
+    pub claimed: bool,
+}
 
 string_id! {
     #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
     HelperId
+}
+
+string_id! {
+    #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+    HelperRunId
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

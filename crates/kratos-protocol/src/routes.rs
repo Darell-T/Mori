@@ -8,6 +8,7 @@ pub const USAGE: &str = "/api/usage";
 pub const TOOL_RULES: &str = "/api/tool-rules";
 pub const HELPER_MODELS: &str = "/api/helper-models";
 pub const HELPERS: &str = "/api/helpers";
+pub const HELPER_CLAIM_DELIVERY: &str = "/api/helpers/{id}/claim";
 pub const ADVISOR_SETTINGS: &str = "/api/advisor-settings";
 pub const THREAD_ADVISOR: &str = "/api/threads/{id}/advisor";
 pub const REVIEWS: &str = "/api/reviews";
@@ -77,6 +78,10 @@ pub fn thread_advisor(id: &ThreadId) -> String {
 
 pub fn thread_reviews(id: &ThreadId) -> String {
     fill(THREAD_REVIEWS, &[id.as_str()])
+}
+
+pub fn helper_claim_delivery(id: &ThreadId) -> String {
+    fill(HELPER_CLAIM_DELIVERY, &[id.as_str()])
 }
 
 pub fn review(thread_id: &ThreadId, review_id: &ReviewId) -> String {
@@ -258,6 +263,7 @@ mod tests {
             MessageId::new("m".to_owned()),
         );
         let built = [
+            (HELPER_CLAIM_DELIVERY, helper_claim_delivery(&thread_id)),
             (THREAD, thread(&thread_id)),
             (THREAD_MESSAGES, thread_messages(&thread_id)),
             (THREAD_STOP, thread_stop(&thread_id)),

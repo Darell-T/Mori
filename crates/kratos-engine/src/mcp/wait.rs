@@ -42,10 +42,10 @@ pub(super) fn wait(
     thread_id: ThreadId,
     details: ThreadDetails,
     timeout: Duration,
-) -> Result<WaitOutcome, String> {
+) -> Result<(WaitOutcome, Seq), String> {
     let mut last_seq = details.last_seq;
     if let Some(outcome) = settled(details) {
-        return Ok(outcome);
+        return Ok((outcome, last_seq));
     }
     let deadline = Instant::now() + timeout;
     let mut follower = call.caller.client.follow(thread_id, last_seq);
@@ -61,10 +61,10 @@ pub(super) fn wait(
         };
         last_seq = event.seq;
         if let Some(outcome) = apply_event(&mut reply, event.event) {
-            return Ok(outcome);
+            return Ok((outcome, last_seq));
         }
     }
-    Ok(WaitOutcome::TimedOut { last_seq })
+    Ok((WaitOutcome::TimedOut { last_seq }, last_seq))
 }
 
 fn apply_event(reply: &mut Option<String>, event: ThreadEventBody) -> Option<WaitOutcome> {
@@ -160,6 +160,7 @@ mod tests {
     }
 
     async fn after_events(events: Vec<Value>) -> Value {
+        let expected_seq = Seq::new(10 + events.len() as u64);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client = Client::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
         let app = Router::new().route(
@@ -195,16 +196,15 @@ mod tests {
                 cancelled: &cancelled,
             };
             let details = busy();
-            serde_json::to_value(
-                wait(
-                    &call,
-                    details.thread.id.clone(),
-                    details,
-                    Duration::from_secs(5),
-                )
-                .unwrap(),
+            let (outcome, settled_seq) = wait(
+                &call,
+                details.thread.id.clone(),
+                details,
+                Duration::from_secs(5),
             )
-            .unwrap()
+            .unwrap();
+            assert_eq!(settled_seq, expected_seq);
+            serde_json::to_value(outcome).unwrap()
         })
         .await
         .unwrap();

@@ -5,12 +5,12 @@ use std::sync::Arc;
 use futures_util::StreamExt;
 use kratos_protocol::{
     AgentItem, Helper, HelperEnd, HelperId, HelperKind, HelperMessageDirection, HelperOf,
-    MessageId, MessageInput, MessageOrigin, MessageStatus, PauseReason, Place, Question,
-    RequiredText, Seq, ThreadEventBody, ThreadId, TurnOutcome,
+    HelperRunId, MessageId, MessageInput, MessageOrigin, MessageStatus, PauseReason, Place,
+    Question, RequiredText, Seq, ThreadEventBody, ThreadId, TurnOutcome,
 };
 use kratos_store::{
-    EndHelperThread, HelperThreadEnded, HelperThreadStarted, ProviderThread, Store, StoreError,
-    ThreadWrite,
+    DeliveryClaim, EndHelperThread, HelperThreadEnded, HelperThreadStarted, ProviderThread, Store,
+    StoreError, ThreadWrite,
 };
 use uuid::Uuid;
 
@@ -30,6 +30,7 @@ pub(crate) struct HelperThreads {
 
 struct GivenWork {
     helper: ThreadId,
+    run_id: HelperRunId,
     name: RequiredText,
     role: HelperOf,
     place: Place,
@@ -91,11 +92,12 @@ impl HelperThreads {
             launched_by: None,
         };
         let (thread_id, model) = (work.helper.clone(), work.model.clone());
+        let run_id = work.run_id.clone();
         let told = asked_by_parent(&work);
         let started = self
             .hub
             .write(work.role.parent.clone(), move |write| {
-                let started = write.start_helper_thread(helper)?;
+                let started = write.start_helper_thread(helper, &run_id, work.given_after)?;
                 if started == HelperThreadStarted::Now
                     && let Some(model) = model
                 {
@@ -208,7 +210,12 @@ impl HelperThreads {
                 Ok(ControlFlow::Continue(()))
             }
             HelperProgress::Asked(question) => {
-                self.report(work, asked(work, &question)).await;
+                self.report(
+                    work,
+                    format!("question:{}", question.id),
+                    asked(work, &question),
+                )
+                .await;
                 Ok(ControlFlow::Continue(()))
             }
             HelperProgress::EndsWhenIdle(end) => {
@@ -248,7 +255,8 @@ impl HelperThreads {
                 if let Some(report) = report
                     && work.role.kind != HelperKind::Reviewer
                 {
-                    self.report(work, report).await;
+                    self.report(work, format!("run:{}", work.run_id), report)
+                        .await;
                 }
             }
         }
@@ -294,8 +302,8 @@ impl HelperThreads {
             .value)
     }
 
-    async fn report(&self, work: &GivenWork, text: String) {
-        if let Err(error) = self.send_report(work, text).await {
+    async fn report(&self, work: &GivenWork, key: String, text: String) {
+        if let Err(error) = self.send_report(work, key, text).await {
             eprintln!(
                 "Kratos could not pass the helper {}'s news to thread {}: {error}",
                 work.helper, work.role.parent
@@ -303,7 +311,12 @@ impl HelperThreads {
         }
     }
 
-    async fn send_report(&self, work: &GivenWork, text: String) -> Result<(), ProviderError> {
+    async fn send_report(
+        &self,
+        work: &GivenWork,
+        key: String,
+        text: String,
+    ) -> Result<(), ProviderError> {
         let Some(text) = RequiredText::new(&text) else {
             return Ok(());
         };
@@ -319,17 +332,37 @@ impl HelperThreads {
             .providers
             .agent(provider)
             .map_err(ProviderError::Unavailable)?;
-        agent
+        let message_id = MessageId::new(Uuid::new_v4().to_string());
+        let helper = work.helper.clone();
+        let claim_key = key.clone();
+        let report_id = message_id.clone();
+        let claim = self
+            .hub
+            .write(parent.clone(), move |write| {
+                write.claim_helper_delivery_for_follow(&helper, &claim_key, &report_id)
+            })
+            .await?
+            .value;
+        if claim == DeliveryClaim::Taken {
+            return Ok(());
+        }
+        let sent = agent
             .send(
-                parent,
-                MessageId::new(Uuid::new_v4().to_string()),
+                parent.clone(),
+                message_id.clone(),
                 vec![MessageInput::Text { text }],
                 MessageOrigin::HelperReport {
                     helper: work.helper.clone(),
                 },
             )
-            .await
-            .map(drop)
+            .await;
+        let helper = work.helper.clone();
+        self.hub
+            .write(parent, move |write| {
+                write.cancel_helper_report_if_wait_claimed(&helper, &key, &message_id)
+            })
+            .await?;
+        sent.map(drop)
     }
 }
 
@@ -360,6 +393,7 @@ fn work_since(
     let name = RequiredText::new(&thread.thread.title);
     Ok(given_after.zip(name).map(|(given_after, name)| GivenWork {
         helper,
+        run_id: HelperRunId::new(Uuid::new_v4().to_string()),
         name,
         role,
         place: thread.place,

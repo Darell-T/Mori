@@ -6,9 +6,10 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::Response;
 use kratos_protocol::{
-    ChosenModel, CreateThread, HelperKind, HelperModel, HelperOf, MessageId, MessageInput,
-    MessageOrigin, Permission, PlaceRequest, Provider, ProviderModels, ProviderOffer, RequiredText,
-    Seq, SetHelperModel, StartHelper, ThreadId, ThreadSettings,
+    ChosenModel, ClaimHelperDelivery, ClaimHelperDeliveryReply, CreateThread, HelperKind,
+    HelperModel, HelperOf, MessageId, MessageInput, MessageOrigin, Permission, PlaceRequest,
+    Provider, ProviderModels, ProviderOffer, RequiredText, Seq, SetHelperModel, StartHelper,
+    ThreadId, ThreadSettings,
 };
 use kratos_store::{NewPlace, NewThread, ProviderThread};
 use uuid::Uuid;
@@ -17,7 +18,7 @@ use super::acting::{ParentThread, RequestActor, place_request};
 use super::giving_work::ChatGivingWork;
 use super::json::read_json;
 use super::threads::details;
-use super::{ApiError, ServerState, json_reply};
+use super::{ApiError, ServerState, ThreadPath, json_reply, path};
 use crate::helper_threads::{HelperThreads, WorkGiver};
 
 const MODELS_WAIT: Duration = Duration::from_secs(20);
@@ -74,6 +75,38 @@ async fn offer_of(state: &ServerState, provider: Provider) -> ProviderOffer {
         },
     };
     ProviderOffer { provider, models }
+}
+
+pub(super) async fn claim_delivery(
+    State(state): State<ServerState>,
+    actor: RequestActor,
+    id: ThreadPath,
+    body: Body,
+) -> Result<Response, ApiError> {
+    let RequestActor::Thread(acting) = actor else {
+        return Err(ApiError::forbidden());
+    };
+    let helper = path(id)?;
+    let lookup = helper.clone();
+    let role = state
+        .store
+        .call(move |store| store.helper_of(&lookup))
+        .await?;
+    let Some(role) = role.filter(|role| &role.parent == acting.thread_id()) else {
+        return Err(ApiError::forbidden());
+    };
+    let request: ClaimHelperDelivery = read_json(body).await?;
+    let claimed = state
+        .hub
+        .write(role.parent, move |write| {
+            write.claim_helper_delivery_for_wait(&helper, &request)
+        })
+        .await?
+        .value;
+    Ok(json_reply(
+        StatusCode::OK,
+        &ClaimHelperDeliveryReply { claimed },
+    ))
 }
 
 pub(super) async fn start(

@@ -1,17 +1,19 @@
 use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use kratos_api_client::{ApiReply, ClientError};
 use kratos_protocol::{
-    AnswerQuestion, ApprovalDecision, ApprovalId, AskForReview, CreateThread, DecideApproval,
-    Effort, ErrorBody, HelperKind, MessageInput, Permission, Provider, QuestionId, RequiredText,
-    SendMessage, Seq, StartHelper, ThreadDetails, ThreadEvent, ThreadId, ThreadSettings,
-    WorkspaceId, routes,
+    AnswerQuestion, ApprovalDecision, ApprovalId, AskForReview, ClaimHelperDelivery, CreateThread,
+    DecideApproval, Effort, ErrorBody, HelperKind, MessageInput, Permission, Provider, QuestionId,
+    RequiredText, SendMessage, Seq, StartHelper, ThreadDetails, ThreadEvent, ThreadId,
+    ThreadSettings, WorkspaceId, routes,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::wait::WaitOutcome;
 use super::{Call, MAX_WAIT_SECONDS, transcript, wait};
 
 type Answer = Result<Value, String>;
@@ -257,8 +259,48 @@ fn wait_for_turn(call: &Call, arguments: Value) -> Answer {
         ));
     }
     let details: ThreadDetails = parse(call.get(&routes::thread(&thread_id))?)?;
-    let outcome = wait::wait(call, thread_id, details, Duration::from_secs(seconds))?;
+    let own_helper = details
+        .helper_of
+        .as_ref()
+        .is_some_and(|role| role.parent == call.caller.thread_id);
+    let (outcome, settled_seq) = wait::wait(
+        call,
+        thread_id.clone(),
+        details,
+        Duration::from_secs(seconds),
+    )?;
+    if own_helper {
+        claim_delivery(call, &thread_id, &outcome, settled_seq)?;
+    }
     Ok(serde_json::to_value(outcome).expect("a wait outcome serializes"))
+}
+
+fn claim_delivery(
+    call: &Call,
+    helper: &ThreadId,
+    outcome: &WaitOutcome,
+    settled_seq: Seq,
+) -> Result<(), String> {
+    let claim = |request: ClaimHelperDelivery| {
+        if !call.cancelled.load(Ordering::Relaxed) {
+            call.post(&routes::helper_claim_delivery(helper), &request)?;
+        }
+        Ok::<_, String>(())
+    };
+    match outcome {
+        WaitOutcome::TurnEnded { .. } | WaitOutcome::Paused { .. } => {
+            claim(ClaimHelperDelivery::RunEnd { settled_seq })?;
+        }
+        WaitOutcome::WaitingForInput { questions, .. } => {
+            for question in questions.iter().filter(|question| question.blocking) {
+                claim(ClaimHelperDelivery::Question {
+                    question_id: question.id.clone(),
+                })?;
+            }
+        }
+        WaitOutcome::Idle | WaitOutcome::TimedOut { .. } | WaitOutcome::Archived => {}
+    }
+    Ok(())
 }
 
 fn stop_thread(call: &Call, arguments: Value) -> Answer {

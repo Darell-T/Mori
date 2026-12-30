@@ -2,12 +2,16 @@ use std::path::Path;
 
 use kratos_protocol::{
     Approval, ApprovalDecision, ApprovalId, ApprovalOutcome, ApprovalRequest, AskReason,
-    Continuation, ContinuationId, ContinuationState, CreateThread, CreateWorkspace, ExtraAccess,
+    ClaimHelperDelivery, Continuation, ContinuationId, ContinuationState, CreateThread,
+    CreateWorkspace, ExtraAccess, Helper, HelperEnd, HelperId, HelperKind, HelperOf, HelperRunId,
     MessageId, MessageInput, MessageOrigin, MessageStatus, PauseReason, Provider, Question,
     QuestionId, RequiredText, Seq, ThreadId, ThreadSettings, ThreadStatus, TurnChanges, TurnId,
     TurnOrigin, TurnOutcome, UsageWait,
 };
-use kratos_store::{Enqueued, NewPlace, QueuePlace, Settle, Store, StoreError, ThreadWrite};
+use kratos_store::{
+    DeliveryClaim, EndHelperThread, Enqueued, HelperThreadStarted, NewPlace, NewThread, QueuePlace,
+    Settle, Store, StoreError, ThreadWrite,
+};
 use rusqlite::Connection;
 use serde_json::json;
 use tempfile::TempDir;
@@ -146,6 +150,140 @@ fn archive(store: &mut Store, thread: &ThreadId) {
 }
 
 type Change = fn(&mut ThreadWrite<'_>) -> Result<(), StoreError>;
+
+fn working_helper(home: &Path) -> (Store, ThreadId, ThreadId) {
+    let (mut store, parent) = store_with_thread(home);
+    let lead = store.provider_thread(&parent).unwrap();
+    let role = HelperOf {
+        parent: parent.clone(),
+        kind: HelperKind::Reader,
+    };
+    let request = serde_json::from_value(json!({
+        "workspaceId": lead.thread.workspace_id, "title": "reader", "provider": "codex"
+    }))
+    .unwrap();
+    let place = NewPlace::ProjectFolder {
+        folder: lead.folder,
+    };
+    let helper = store
+        .insert_thread(&NewThread::HelperOf(&role), &request, &place)
+        .unwrap()
+        .id;
+    write(&mut store, &parent, |w| start_run(w, &helper, "first", 0));
+    (store, parent, helper)
+}
+
+fn start_run(
+    w: &mut ThreadWrite<'_>,
+    helper: &ThreadId,
+    run: &str,
+    after: u64,
+) -> Result<(), StoreError> {
+    let reader = Helper {
+        id: HelperId::new(helper.to_string()),
+        name: RequiredText::new("reader").unwrap(),
+        launched_by: None,
+    };
+    let started = w.start_helper_thread(reader, &HelperRunId::new(run.into()), Seq::new(after))?;
+    assert_eq!(started, HelperThreadStarted::Now);
+    Ok(())
+}
+
+#[test]
+fn a_wait_claim_leaves_no_report_for_the_follower() {
+    let home = TempDir::new().unwrap();
+    let (mut store, parent, helper) = working_helper(home.path());
+    let claim = ClaimHelperDelivery::RunEnd {
+        settled_seq: Seq::new(10),
+    };
+    assert!(write(&mut store, &parent, |w| w
+        .claim_helper_delivery_for_wait(&helper, &claim)));
+    let report = MessageId::new("report".into());
+    let result = write(&mut store, &parent, |w| {
+        w.claim_helper_delivery_for_follow(&helper, "run:first", &report)
+    });
+    assert_eq!(result, DeliveryClaim::Taken);
+    assert!(store.pending_messages(&parent).unwrap().is_empty());
+}
+
+#[test]
+fn a_wait_cancels_the_queued_report_and_a_stale_wait_cannot_take_the_next_run() {
+    let home = TempDir::new().unwrap();
+    let (mut store, parent, helper) = working_helper(home.path());
+    let report = MessageId::new("report".into());
+    let claim = ClaimHelperDelivery::RunEnd {
+        settled_seq: Seq::new(10),
+    };
+    write(&mut store, &parent, |w| {
+        w.end_helper_thread(&helper, EndHelperThread::WhenIdle, HelperEnd::Done, None)?;
+        assert_eq!(
+            w.claim_helper_delivery_for_follow(&helper, "run:first", &report)?,
+            DeliveryClaim::Owned
+        );
+        let origin = MessageOrigin::HelperReport {
+            helper: helper.clone(),
+        };
+        w.enqueue_message(&report, text("done"), origin, QueuePlace::Back, MAX_PENDING)
+    });
+    let status = |store: &Store| store.message(&parent, &report).unwrap().unwrap().status;
+    assert_eq!(status(&store), MessageStatus::Queued);
+    assert!(write(&mut store, &parent, |w| w
+        .claim_helper_delivery_for_wait(&helper, &claim)));
+    assert_eq!(status(&store), MessageStatus::Cancelled);
+    write(&mut store, &parent, |w| start_run(w, &helper, "second", 12));
+    assert!(!write(&mut store, &parent, |w| w
+        .claim_helper_delivery_for_wait(&helper, &claim)));
+    let result = write(&mut store, &parent, |w| {
+        w.claim_helper_delivery_for_follow(&helper, "run:second", &MessageId::new("next".into()))
+    });
+    assert_eq!(result, DeliveryClaim::Owned);
+}
+
+#[test]
+fn a_question_claim_during_send_cancels_only_that_notice() {
+    let home = TempDir::new().unwrap();
+    let (mut store, parent, helper) = working_helper(home.path());
+    let notice = MessageId::new("notice".into());
+    let claim = ClaimHelperDelivery::Question {
+        question_id: QuestionId::new("q".into()),
+    };
+    let key = "question:q";
+    let duplicate = write(&mut store, &parent, |w| {
+        assert_eq!(
+            w.claim_helper_delivery_for_follow(&helper, key, &notice)?,
+            DeliveryClaim::Owned
+        );
+        w.claim_helper_delivery_for_follow(&helper, key, &MessageId::new("duplicate".into()))
+    });
+    assert_eq!(duplicate, DeliveryClaim::Taken);
+    assert!(write(&mut store, &parent, |w| w
+        .claim_helper_delivery_for_wait(&helper, &claim)));
+    write(&mut store, &parent, |w| {
+        let origin = MessageOrigin::HelperReport {
+            helper: helper.clone(),
+        };
+        w.enqueue_message(
+            &notice,
+            text("question"),
+            origin,
+            QueuePlace::Back,
+            MAX_PENDING,
+        )
+    });
+    write(&mut store, &parent, |w| {
+        w.cancel_helper_report_if_wait_claimed(&helper, key, &notice)?;
+        let report = MessageId::new("report".into());
+        assert_eq!(
+            w.claim_helper_delivery_for_follow(&helper, "run:first", &report)?,
+            DeliveryClaim::Owned
+        );
+        Ok(())
+    });
+    assert_eq!(
+        store.message(&parent, &notice).unwrap().unwrap().status,
+        MessageStatus::Cancelled
+    );
+}
 
 #[test]
 fn open_prompts_and_running_turns_prevent_idle_close_and_show_in_summaries() {

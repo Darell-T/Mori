@@ -67,7 +67,10 @@ pub use helper_threads::{
     ChosenModel, HelperKind, HelperModel, HelperModels, HelperOf, OfferedModel, ProviderModels,
     ProviderOffer, SetHelperModel, StartHelper,
 };
-pub use helpers::{Helper, HelperEnd, HelperId, HelperMessageDirection};
+pub use helpers::{
+    ClaimHelperDelivery, ClaimHelperDeliveryReply, Helper, HelperEnd, HelperId,
+    HelperMessageDirection, HelperRunId,
+};
 pub use messages::{
     Message, MessageId, MessageInput, MessageOrigin, MessageStatus, QueueFull, SendMessage,
 };
