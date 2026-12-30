@@ -68,7 +68,7 @@ pub(crate) fn composer_glass(corner_radius: f32, content: impl Styled + IntoElem
 }
 
 pub(crate) fn capsule_glass(corner_radius: f32, content: impl Styled + IntoElement) -> Frosted {
-    if theme::uses_backdrop_blur() {
+    if PICTURE.with_borrow(Option::is_some) || theme::uses_backdrop_blur() {
         composer_glass(corner_radius, content)
     } else {
         frosted(corner_radius, content.bg(theme::floating()))
@@ -264,7 +264,12 @@ mod tests {
             bounds: Bounds::default(),
         };
         let samples = || matches!(composer_glass(24., div()).behind, Behind::Picture(_));
-        assert!(over_picture(Some(picture), samples));
+        assert!(over_picture(Some(picture.clone()), samples));
+        let capsule_samples = || matches!(capsule_glass(12., div()).behind, Behind::Picture(_));
+        assert!(over_picture(Some(picture), || theme::drawn_over(
+            Backing::Picture,
+            capsule_samples
+        )));
         assert!(!samples());
         assert!(matches!(
             composer_glass(24., div()).behind,

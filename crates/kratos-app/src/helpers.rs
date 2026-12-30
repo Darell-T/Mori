@@ -312,13 +312,6 @@ impl Helper {
         lines.reduce(Lines::and)
     }
 
-    fn steps_done(&self) -> usize {
-        let parts = self.parts_of_this_run().iter();
-        parts
-            .filter(|part| part.step_id().is_some() && !part.is_running())
-            .count()
-    }
-
     fn is_working(&self) -> bool {
         self.run == Run::Working
     }
@@ -344,10 +337,7 @@ impl Helper {
             edited: self.lines_changed(),
             waits: Waits::Nothing,
             advisor: None,
-            telemetry: Telemetry {
-                steps: self.steps_done(),
-                ..Telemetry::default()
-            },
+            telemetry: Telemetry::default(),
         }
     }
 }
@@ -776,14 +766,14 @@ mod tests {
         let (receipt, tile) = assignment(&mut helpers, (start, 90), first);
         let took = Some(Duration::from_secs(90));
         assert_eq!(receipt, Receipt { edited, took });
-        assert_eq!((tile.edited, tile.telemetry.steps), (Some(edited), 3));
+        assert_eq!(tile.edited, Some(edited));
 
         let later = start + Duration::from_secs(600);
         let (receipt, tile) = assignment(&mut helpers, (later, 5), [reads("r3")]);
         let took = Some(Duration::from_secs(5));
         let edited = Lines::default();
         assert_eq!(receipt, Receipt { edited, took });
-        assert_eq!((tile.edited, tile.telemetry.steps), (None, 1));
+        assert_eq!(tile.edited, None);
         assert_eq!(tile.time(later + Duration::from_secs(60)), "5s");
     }
 

@@ -603,6 +603,14 @@ impl Backdrop {
             Self::Home(_) | Self::Chat(_) => Backing::Picture,
         }
     }
+
+    pub(crate) fn frosted(&self) -> Option<crate::frost::FrostedPicture> {
+        match self {
+            Self::Chat(picture) => Some(picture.frosted()),
+            Self::Home(picture) => Some(picture.frosted()),
+            Self::Glass => None,
+        }
+    }
 }
 
 #[derive(Clone)]
