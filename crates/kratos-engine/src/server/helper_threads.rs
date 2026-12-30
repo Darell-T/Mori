@@ -355,23 +355,6 @@ pub(super) async fn refuse_changes_from_reader(
     }
 }
 
-pub(super) async fn cancel_continue_of_helper(
-    state: &ServerState,
-    thread_id: &ThreadId,
-) -> Result<(), ApiError> {
-    let lookup = thread_id.clone();
-    let role = state
-        .store
-        .call(move |store| store.helper_of(&lookup))
-        .await?;
-    if role.is_some() {
-        helper_threads(state)
-            .cancel_automatic_continue(thread_id)
-            .await?;
-    }
-    Ok(())
-}
-
 pub(super) fn helper_threads(state: &ServerState) -> HelperThreads {
     HelperThreads {
         hub: state.hub.clone(),

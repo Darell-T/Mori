@@ -80,6 +80,17 @@ impl Store {
             .optional()?)
     }
 
+    pub fn helper_run(&self, helper: &ThreadId) -> Result<Option<(HelperRunId, Seq)>, StoreError> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT run_id, started_after_seq FROM helper_runs WHERE thread_id = ?1",
+                [helper.as_str()],
+                |row| Ok((HelperRunId::new(row.get(0)?), Seq::new(row.get(1)?))),
+            )
+            .optional()?)
+    }
+
     pub fn unfinished_helper_threads_of(
         &self,
         parent: &ThreadId,

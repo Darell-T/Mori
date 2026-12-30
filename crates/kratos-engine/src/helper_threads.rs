@@ -4,9 +4,10 @@ use std::sync::Arc;
 
 use futures_util::StreamExt;
 use kratos_protocol::{
-    AgentItem, Helper, HelperEnd, HelperId, HelperKind, HelperMessageDirection, HelperOf,
-    HelperRunId, MessageId, MessageInput, MessageOrigin, MessageStatus, PauseReason, Place,
-    Question, RequiredText, Seq, ThreadEventBody, ThreadId, TurnOutcome,
+    AgentItem, CappedText, CommandPurpose, Helper, HelperEnd, HelperId, HelperKind,
+    HelperMessageDirection, HelperOf, HelperRunId, ItemStatus, MessageId, MessageInput,
+    MessageOrigin, MessageStatus, PauseReason, Place, Question, RequiredText, Seq, ThreadEventBody,
+    ThreadId, TurnOutcome,
 };
 use kratos_store::{
     DeliveryClaim, EndHelperThread, HelperThreadEnded, HelperThreadStarted, ProviderThread, Store,
@@ -54,11 +55,14 @@ enum WatchError {
 
 enum HelperProgress {
     Began,
-    Step(ThreadEventBody),
+    Step {
+        item: AgentItem,
+        reason: Option<String>,
+        summary: String,
+    },
     Said(String),
     Asked(Question),
-    EndsWhenIdle(HelperEnd),
-    Ended(HelperEnd),
+    End(EndHelperThread, HelperEnd),
     Unchanged,
 }
 
@@ -153,19 +157,65 @@ impl HelperThreads {
         parent: &ThreadId,
         helper: ThreadId,
     ) -> Result<(), ProviderError> {
-        self.end(
-            parent,
-            &helper,
-            EndHelperThread::RightAway,
-            HelperEnd::Stopped,
-            None,
-        )
-        .await?;
+        self.stop_run(parent, helper).await.map(drop)
+    }
+
+    async fn stop_run(
+        &self,
+        parent: &ThreadId,
+        helper: ThreadId,
+    ) -> Result<(HelperThreadEnded, ProviderThread), ProviderError> {
+        let ended = self
+            .end(
+                parent,
+                &helper,
+                EndHelperThread::RightAway,
+                HelperEnd::Stopped,
+                None,
+            )
+            .await?;
         let stopped = self.cancel_automatic_continue(&helper).await?;
         if let Ok(agent) = self.providers.agent(stopped.thread.provider) {
             agent.stop(helper).await?;
         }
-        Ok(())
+        Ok((ended, stopped))
+    }
+
+    pub(crate) async fn stop_helper_by_user(
+        &self,
+        parent: &ThreadId,
+        helper: ThreadId,
+    ) -> Result<(), ProviderError> {
+        let lookup = helper.clone();
+        let run = self
+            .store
+            .call(move |store| {
+                let run = store.helper_run(&lookup)?;
+                store.helper_of(&lookup).map(|role| run.zip(role))
+            })
+            .await?;
+        let (ended, thread) = self.stop_run(parent, helper.clone()).await?;
+        let Some(((run_id, after), role)) = run else {
+            return Ok(());
+        };
+        if ended != HelperThreadEnded::Now
+            || matches!(role.kind, HelperKind::Reviewer | HelperKind::Advisor)
+        {
+            return Ok(());
+        }
+        let lookup = helper.clone();
+        let progress = self
+            .store
+            .call(move |store| stopped_progress(store, &lookup, after))
+            .await?;
+        let place = self.where_it_built(role.kind, &thread.place).await;
+        let text = format!(
+            "[Your helper \"{}\" (thread {helper}) was stopped by the user. Do not restart it or redo its work. \
+             Check what it left, and ask the user if the rest of the task depends on it.{place}]\n\n{progress}",
+            thread.thread.title
+        );
+        self.send_report(parent, &helper, format!("run:{run_id}"), text)
+            .await
     }
 
     async fn follow(&self, work: GivenWork) -> Result<(), WatchError> {
@@ -174,11 +224,12 @@ impl HelperThreads {
             .follow(work.helper.clone(), work.given_after)
             .await?;
         let mut last_words = None;
+        let mut last_step = None;
         while let Some(page) = pages.next().await {
             for event in page? {
-                let progress = progress_of(&work.helper, event.event);
+                let progress = progress_of(event.event);
                 if self
-                    .take(&work, progress, &mut last_words)
+                    .take(&work, progress, &mut last_words, &mut last_step)
                     .await?
                     .is_break()
                 {
@@ -194,20 +245,29 @@ impl HelperThreads {
         work: &GivenWork,
         progress: HelperProgress,
         last_words: &mut Option<String>,
+        last_step: &mut Option<String>,
     ) -> Result<ControlFlow<()>, StoreError> {
         match progress {
-            HelperProgress::Unchanged => Ok(ControlFlow::Continue(())),
+            HelperProgress::Unchanged => {}
             HelperProgress::Began => {
                 *last_words = None;
-                Ok(ControlFlow::Continue(()))
+                *last_step = None;
             }
             HelperProgress::Said(text) => {
                 *last_words = Some(text);
-                Ok(ControlFlow::Continue(()))
             }
-            HelperProgress::Step(step) => {
+            HelperProgress::Step {
+                item,
+                reason,
+                summary,
+            } => {
+                *last_step = Some(summary);
+                let step = ThreadEventBody::HelperStep {
+                    helper_id: helper_id(&work.helper),
+                    item,
+                    reason,
+                };
                 self.hub.append(work.role.parent.clone(), step).await?;
-                Ok(ControlFlow::Continue(()))
             }
             HelperProgress::Asked(question) => {
                 self.report(
@@ -216,17 +276,14 @@ impl HelperThreads {
                     asked(work, &question),
                 )
                 .await;
-                Ok(ControlFlow::Continue(()))
             }
-            HelperProgress::EndsWhenIdle(end) => {
-                self.finish(work, EndHelperThread::WhenIdle, end, last_words)
-                    .await
-            }
-            HelperProgress::Ended(end) => {
-                self.finish(work, EndHelperThread::RightAway, end, last_words)
-                    .await
+            HelperProgress::End(when, end) => {
+                return self
+                    .finish(work, when, end, last_words.as_deref(), last_step.as_deref())
+                    .await;
             }
         }
+        Ok(ControlFlow::Continue(()))
     }
 
     async fn finish(
@@ -234,11 +291,12 @@ impl HelperThreads {
         work: &GivenWork,
         when: EndHelperThread,
         end: HelperEnd,
-        last_words: &Option<String>,
+        last_words: Option<&str>,
+        last_step: Option<&str>,
     ) -> Result<ControlFlow<()>, StoreError> {
-        let place = self.where_it_built(work).await;
-        let report = finished(work, &end, last_words.as_deref(), &place);
-        let reply = last_words.as_deref().map(|text| {
+        let place = self.where_it_built(work.role.kind, &work.place).await;
+        let report = finished(work, &end, last_words.or(last_step), &place);
+        let reply = last_words.map(|text| {
             message(
                 helper_id(&work.helper),
                 HelperMessageDirection::FromHelper,
@@ -263,8 +321,8 @@ impl HelperThreads {
         Ok(ControlFlow::Break(()))
     }
 
-    async fn where_it_built(&self, work: &GivenWork) -> String {
-        let (HelperKind::Builder, Place::Worktree(worktree)) = (work.role.kind, &work.place) else {
+    async fn where_it_built(&self, kind: HelperKind, place: &Place) -> String {
+        let (HelperKind::Builder, Place::Worktree(worktree)) = (kind, place) else {
             return String::new();
         };
         let branch = worktree.branch.as_deref().unwrap_or("no branch");
@@ -273,7 +331,8 @@ impl HelperThreads {
             .uncommitted_files(Path::new(&worktree.path))
             .await;
         let not_committed = match uncommitted {
-            Ok(0) | Err(_) => String::new(),
+            Ok(0) => " No uncommitted files.".to_owned(),
+            Err(_) => " The uncommitted file count is unknown.".to_owned(),
             Ok(1) => " 1 file was not committed.".to_owned(),
             Ok(count) => format!(" {count} files were not committed."),
         };
@@ -303,7 +362,10 @@ impl HelperThreads {
     }
 
     async fn report(&self, work: &GivenWork, key: String, text: String) {
-        if let Err(error) = self.send_report(work, key, text).await {
+        if let Err(error) = self
+            .send_report(&work.role.parent, &work.helper, key, text)
+            .await
+        {
             eprintln!(
                 "Kratos could not pass the helper {}'s news to thread {}: {error}",
                 work.helper, work.role.parent
@@ -313,14 +375,14 @@ impl HelperThreads {
 
     async fn send_report(
         &self,
-        work: &GivenWork,
+        parent: &ThreadId,
+        helper: &ThreadId,
         key: String,
         text: String,
     ) -> Result<(), ProviderError> {
         let Some(text) = RequiredText::new(&text) else {
             return Ok(());
         };
-        let parent = work.role.parent.clone();
         let lookup = parent.clone();
         let provider = self
             .store
@@ -333,13 +395,13 @@ impl HelperThreads {
             .agent(provider)
             .map_err(ProviderError::Unavailable)?;
         let message_id = MessageId::new(Uuid::new_v4().to_string());
-        let helper = work.helper.clone();
+        let lookup = helper.clone();
         let claim_key = key.clone();
         let report_id = message_id.clone();
         let claim = self
             .hub
             .write(parent.clone(), move |write| {
-                write.claim_helper_delivery_for_follow(&helper, &claim_key, &report_id)
+                write.claim_helper_delivery_for_follow(&lookup, &claim_key, &report_id)
             })
             .await?
             .value;
@@ -352,13 +414,13 @@ impl HelperThreads {
                 message_id.clone(),
                 vec![MessageInput::Text { text }],
                 MessageOrigin::HelperReport {
-                    helper: work.helper.clone(),
+                    helper: helper.clone(),
                 },
             )
             .await;
-        let helper = work.helper.clone();
+        let helper = helper.clone();
         self.hub
-            .write(parent, move |write| {
+            .write(parent.clone(), move |write| {
                 write.cancel_helper_report_if_wait_claimed(&helper, &key, &message_id)
             })
             .await?;
@@ -451,17 +513,21 @@ fn helper_id(thread_id: &ThreadId) -> HelperId {
     HelperId::new(thread_id.as_str().to_owned())
 }
 
-fn progress_of(helper: &ThreadId, event: ThreadEventBody) -> HelperProgress {
+fn progress_of(event: ThreadEventBody) -> HelperProgress {
     match event {
         ThreadEventBody::TurnStarted { .. } => HelperProgress::Began,
-        ThreadEventBody::ItemCompleted { item, reason, .. } => item_done(helper, item, reason),
+        ThreadEventBody::ItemCompleted { item, reason, .. } => item_done(item, reason),
         ThreadEventBody::TurnCompleted { outcome, .. } => turn_ended(outcome),
         ThreadEventBody::MessageStatusChanged {
             status: MessageStatus::Cancelled | MessageStatus::Draft,
             ..
-        } => HelperProgress::EndsWhenIdle(HelperEnd::Stopped),
-        ThreadEventBody::ThreadPaused { reason } => HelperProgress::Ended(paused(reason)),
-        ThreadEventBody::ThreadArchived => HelperProgress::Ended(HelperEnd::Stopped),
+        } => HelperProgress::End(EndHelperThread::WhenIdle, HelperEnd::Stopped),
+        ThreadEventBody::ThreadPaused { reason } => {
+            HelperProgress::End(EndHelperThread::RightAway, paused(reason))
+        }
+        ThreadEventBody::ThreadArchived => {
+            HelperProgress::End(EndHelperThread::RightAway, HelperEnd::Stopped)
+        }
         ThreadEventBody::QuestionAsked { question } if question.blocking => {
             HelperProgress::Asked(question)
         }
@@ -469,24 +535,102 @@ fn progress_of(helper: &ThreadId, event: ThreadEventBody) -> HelperProgress {
     }
 }
 
-fn item_done(helper: &ThreadId, item: AgentItem, reason: Option<String>) -> HelperProgress {
-    match item {
-        AgentItem::Message { text, .. } | AgentItem::Plan { text, .. } => {
-            HelperProgress::Said(text)
+fn stopped_progress(store: &Store, helper: &ThreadId, after: Seq) -> Result<String, StoreError> {
+    let mut words = None;
+    let mut step = None;
+    for event in store.events_after(helper, after, usize::MAX)? {
+        match progress_of(event.event) {
+            HelperProgress::Said(text) => words = Some(text),
+            HelperProgress::Step { summary, .. } => step = Some(summary),
+            _ => {}
         }
-        item => HelperProgress::Step(ThreadEventBody::HelperStep {
-            helper_id: helper_id(helper),
-            item,
-            reason,
-        }),
+    }
+    Ok(match (words, step) {
+        (Some(words), Some(step)) => format!("{words}\n\n{step}"),
+        (Some(text), None) | (None, Some(text)) => text,
+        (None, None) => "It had not completed any steps yet.".to_owned(),
+    })
+}
+
+fn item_done(item: AgentItem, reason: Option<String>) -> HelperProgress {
+    let step = match item {
+        AgentItem::Message { text, .. } | AgentItem::Plan { text, .. } => {
+            return if text.trim().is_empty() {
+                HelperProgress::Unchanged
+            } else {
+                HelperProgress::Said(text)
+            };
+        }
+        AgentItem::Command {
+            ref command,
+            ref purpose,
+            status,
+            ..
+        } => command_summary(command, purpose, status),
+        AgentItem::FileChanges {
+            ref changes,
+            status,
+            ..
+        } => {
+            let paths: Vec<_> = changes.iter().map(|change| change.path.as_str()).collect();
+            let action = if status == ItemStatus::Completed {
+                "Edited"
+            } else {
+                "Tried to edit"
+            };
+            format!("{action} {}", paths.join(", "))
+        }
+        AgentItem::Other {
+            ref provider_type,
+            ref target,
+            ..
+        } => tool_summary(provider_type, target.as_deref()),
+        AgentItem::Report { .. } => "Prepared a report".to_owned(),
+    };
+    HelperProgress::Step {
+        item,
+        reason,
+        summary: format!(
+            "Latest step: {}.",
+            CappedText::keeping_both_ends(&step, 512).text
+        ),
+    }
+}
+
+fn command_summary(command: &str, purpose: &CommandPurpose, status: ItemStatus) -> String {
+    match (purpose, status) {
+        (CommandPurpose::Read { path }, ItemStatus::Completed) => format!("Read {path}"),
+        (CommandPurpose::Search { query }, ItemStatus::Completed) => {
+            format!("Searched for {query}")
+        }
+        (_, ItemStatus::Completed) => format!("Ran {command}"),
+        _ => format!("Tried to run {command}"),
+    }
+}
+
+fn tool_summary(provider_type: &str, target: Option<&str>) -> String {
+    let tool = provider_type
+        .strip_prefix("tool_use:")
+        .unwrap_or(provider_type);
+    match (tool, target) {
+        ("Read" | "NotebookRead", Some(path)) => format!("Read {path}"),
+        ("Grep" | "Glob" | "WebSearch" | "webSearch", Some(query)) => {
+            format!("Searched for {query}")
+        }
+        (_, Some(target)) => format!("Used {tool} on {target}"),
+        (_, None) => format!("Used {tool}"),
     }
 }
 
 fn turn_ended(outcome: TurnOutcome) -> HelperProgress {
     match outcome {
-        TurnOutcome::Completed => HelperProgress::EndsWhenIdle(HelperEnd::Done),
-        TurnOutcome::Interrupted => HelperProgress::Ended(HelperEnd::Stopped),
-        TurnOutcome::Failed { error } => HelperProgress::Ended(HelperEnd::Failed { why: error }),
+        TurnOutcome::Completed => HelperProgress::End(EndHelperThread::WhenIdle, HelperEnd::Done),
+        TurnOutcome::Interrupted => {
+            HelperProgress::End(EndHelperThread::RightAway, HelperEnd::Stopped)
+        }
+        TurnOutcome::Failed { error } => {
+            HelperProgress::End(EndHelperThread::RightAway, HelperEnd::Failed { why: error })
+        }
     }
 }
 

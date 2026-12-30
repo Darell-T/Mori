@@ -37,17 +37,65 @@ pub(super) enum WaitOutcome {
     },
 }
 
-pub(super) fn wait(
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct WaitResult {
+    pub(super) thread_id: ThreadId,
+    #[serde(flatten)]
+    pub(super) outcome: WaitOutcome,
+    #[serde(skip)]
+    pub(super) settled_seq: Seq,
+    #[serde(skip)]
+    pub(super) own_helper: bool,
+}
+
+pub(super) fn all(
     call: &Call,
-    thread_id: ThreadId,
+    mut threads: Vec<ThreadDetails>,
+    deadline: Instant,
+) -> Result<Vec<WaitResult>, String> {
+    let wait_one = |details: ThreadDetails| {
+        let thread_id = details.thread.id.clone();
+        let own_helper = details
+            .helper_of
+            .as_ref()
+            .is_some_and(|role| role.parent == call.caller.thread_id);
+        let (outcome, settled_seq) = wait(call, details, deadline)?;
+        Ok(WaitResult {
+            thread_id,
+            outcome,
+            settled_seq,
+            own_helper,
+        })
+    };
+    if threads.len() == 1 {
+        return wait_one(threads.remove(0)).map(|result| vec![result]);
+    }
+    std::thread::scope(|scope| {
+        let mut pending = Vec::with_capacity(threads.len());
+        for details in threads {
+            let handle = std::thread::Builder::new()
+                .spawn_scoped(scope, move || wait_one(details))
+                .map_err(|error| format!("Cannot start wait: {error}"))?;
+            pending.push(handle);
+        }
+        pending
+            .into_iter()
+            .map(|handle| handle.join().map_err(|_| "Thread wait failed".to_owned())?)
+            .collect()
+    })
+}
+
+fn wait(
+    call: &Call,
     details: ThreadDetails,
-    timeout: Duration,
+    deadline: Instant,
 ) -> Result<(WaitOutcome, Seq), String> {
+    let thread_id = details.thread.id.clone();
     let mut last_seq = details.last_seq;
     if let Some(outcome) = settled(details) {
         return Ok((outcome, last_seq));
     }
-    let deadline = Instant::now() + timeout;
     let mut follower = call.caller.client.follow(thread_id, last_seq);
     let mut reply = None;
     while let Some(left) = deadline.checked_duration_since(Instant::now()) {
@@ -135,6 +183,7 @@ fn settled(details: ThreadDetails) -> Option<WaitOutcome> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
     use axum::extract::WebSocketUpgrade;
@@ -146,9 +195,9 @@ mod tests {
     use super::*;
     use crate::mcp::Caller;
 
-    fn busy() -> ThreadDetails {
+    fn busy(id: &str) -> ThreadDetails {
         serde_json::from_value(json!({
-            "id": "target", "workspaceId": "workspace", "title": "work", "provider": "codex",
+            "id": id, "workspaceId": "workspace", "title": "work", "provider": "codex",
             "createdAt": "2026-10-30T12:00:00.000Z", "updatedAt": "2026-10-30T12:00:00.000Z",
             "place": { "kind": "projectFolder" },
             "settings": { "model": null, "permission": "askMe", "planMode": false,
@@ -160,6 +209,15 @@ mod tests {
     }
 
     async fn after_events(events: Vec<Value>) -> Value {
+        let results = after_subscriptions(vec![busy("target")], events).await;
+        json!(results[0].outcome)
+    }
+
+    async fn after_subscriptions(
+        threads: Vec<ThreadDetails>,
+        events: Vec<Value>,
+    ) -> Vec<WaitResult> {
+        let subscribed = Arc::new(tokio::sync::Barrier::new(threads.len()));
         let expected_seq = Seq::new(10 + events.len() as u64);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client = Client::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
@@ -170,13 +228,13 @@ mod tests {
                     let Some(Ok(Message::Text(subscription))) = socket.recv().await else {
                         panic!("the follower must subscribe before reading events");
                     };
-                    assert_eq!(
-                        serde_json::from_str::<Value>(&subscription).unwrap(),
-                        json!({ "type": "subscribe", "threadId": "target", "after": 10 })
-                    );
+                    let request: Value = serde_json::from_str(&subscription).unwrap();
+                    assert_eq!(request["type"], "subscribe");
+                    assert_eq!(request["after"], 10);
+                    subscribed.wait().await;
                     for (index, event) in events.into_iter().enumerate() {
                         let message = json!({ "type": "event", "event": {
-                            "threadId": "target", "seq": index + 11,
+                            "threadId": request["threadId"], "seq": index + 11,
                             "at": "2026-10-30T12:00:00.000Z", "event": event
                         }});
                         socket
@@ -195,21 +253,32 @@ mod tests {
                 caller: &caller,
                 cancelled: &cancelled,
             };
-            let details = busy();
-            let (outcome, settled_seq) = wait(
-                &call,
-                details.thread.id.clone(),
-                details,
-                Duration::from_secs(5),
-            )
-            .unwrap();
-            assert_eq!(settled_seq, expected_seq);
-            serde_json::to_value(outcome).unwrap()
+            let results = all(&call, threads, Instant::now() + Duration::from_secs(5)).unwrap();
+            for result in &results {
+                assert_eq!(result.settled_seq, expected_seq);
+            }
+            results
         })
         .await
         .unwrap();
         server.abort();
         outcome
+    }
+
+    #[tokio::test]
+    async fn a_batch_subscribes_to_both_threads_before_either_can_finish() {
+        let results = after_subscriptions(
+            vec![busy("b"), busy("a")],
+            vec![json!({ "kind": "thread.archived" })],
+        )
+        .await;
+        assert_eq!(
+            json!(results),
+            json!([
+                {"threadId": "b", "state": "archived"},
+                {"threadId": "a", "state": "archived"}
+            ])
+        );
     }
 
     #[tokio::test]

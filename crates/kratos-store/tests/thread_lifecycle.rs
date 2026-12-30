@@ -231,6 +231,11 @@ fn a_wait_cancels_the_queued_report_and_a_stale_wait_cannot_take_the_next_run() 
         .claim_helper_delivery_for_wait(&helper, &claim)));
     assert_eq!(status(&store), MessageStatus::Cancelled);
     write(&mut store, &parent, |w| start_run(w, &helper, "second", 12));
+    assert_eq!(store.helper_run(&parent).unwrap(), None);
+    assert_eq!(
+        store.helper_run(&helper).unwrap(),
+        Some((HelperRunId::new("second".into()), Seq::new(12)))
+    );
     assert!(!write(&mut store, &parent, |w| w
         .claim_helper_delivery_for_wait(&helper, &claim)));
     let result = write(&mut store, &parent, |w| {

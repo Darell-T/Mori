@@ -37,6 +37,10 @@ impl ChatStops {
         (counts.begun == counts.finished).then_some(StopsBegun(counts.begun))
     }
 
+    pub(super) fn is_stopping(&self, chat: &ThreadId) -> bool {
+        self.begun_unless_stopping(chat).is_none()
+    }
+
     pub(super) fn none_begun_since(&self, chat: &ThreadId, earlier: StopsBegun) -> bool {
         StopsBegun(self.counts_of(chat).begun) == earlier
     }
@@ -71,10 +75,10 @@ mod tests {
         let first = stops.begin(&chat);
         let second = stops.begin(&chat);
         drop(first);
-        assert!(stops.begun_unless_stopping(&chat).is_none());
+        assert!(stops.is_stopping(&chat));
         drop(second);
 
-        assert!(stops.begun_unless_stopping(&chat).is_some());
+        assert!(!stops.is_stopping(&chat));
         assert!(!stops.none_begun_since(&chat, before));
     }
 }

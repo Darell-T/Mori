@@ -19,7 +19,9 @@ use tempfile::TempDir;
 
 use super::claude_threads::{claude_control, first_process_received};
 use super::mcp::Mcp;
-use super::running_engine::{RunningEngine, WAIT, post, thread_details, wait_for_turn};
+use super::running_engine::{
+    RunningEngine, WAIT, fake_codex_at, post, thread_details, wait_for_turn,
+};
 use super::thread_places::{git, new_repository, place_of, workspace_at, worktree_count};
 
 const KEEPS_WORKING: &str = "wait";
@@ -514,14 +516,38 @@ fn helpers_never_go_past_what_their_parent_may_do() {
 fn stopping_the_chat_stops_its_helpers_without_waking_it() {
     let chat = chat(yolo(), PlaceRequest::ProjectFolder);
     chat.use_sonnet_low_for(HelperKind::Reader);
+    chat.use_sonnet_low_for(HelperKind::Builder);
     let reader = chat.start(HelperKind::Reader, KEEPS_WORKING);
+    let builder = chat.start(HelperKind::Builder, KEEPS_WORKING);
     wait_for_turn(&chat.client, &reader.thread, true);
+    wait_for_turn(&chat.client, &builder.thread, true);
     let stopped = chat
         .client
         .post(&routes::thread_stop(&chat.parent.id), &json!({}))
         .unwrap();
     assert_eq!(stopped.status, 200, "{}", stopped.body);
     wait_for_turn(&chat.client, &reader.thread, false);
+    wait_for_turn(&chat.client, &builder.thread, false);
+    assert_eq!(
+        chat.wait_for_ends(2),
+        [HelperEnd::Stopped, HelperEnd::Stopped]
+    );
+    assert!(chat.reports().is_empty());
+}
+
+#[test]
+fn a_lead_stopping_its_builder_gets_no_handoff() {
+    let chat = chat(yolo(), PlaceRequest::ProjectFolder);
+    chat.use_sonnet_low_for(HelperKind::Builder);
+    let builder = chat.start(HelperKind::Builder, KEEPS_WORKING);
+    wait_for_turn(&chat.client, &builder.thread, true);
+    let stopped = chat
+        .engine
+        .agent(&chat.parent.id)
+        .post(&routes::thread_stop(&builder.thread.id), &json!({}))
+        .unwrap();
+    assert_eq!(stopped.status, 200, "{}", stopped.body);
+    wait_for_turn(&chat.client, &builder.thread, false);
     assert_eq!(chat.wait_for_ends(1), [HelperEnd::Stopped]);
     assert!(chat.reports().is_empty());
 }
@@ -839,7 +865,7 @@ fn retrying_a_draft_on_a_helper_reports_the_result_back_to_the_parent() {
     assert_eq!(stopped.status, 200, "{}", stopped.body);
     wait_for_turn(&chat.client, &reader.thread, false);
     assert_eq!(chat.wait_for_ends(1), [HelperEnd::Stopped]);
-    assert!(chat.reports().is_empty());
+    assert!(chat.wait_for_reports(1)[0].contains("was stopped by the user."));
 
     let details = thread_details(&chat.client, &reader.thread);
     assert_eq!(details.drafts.len(), 1, "stopped follow-up becomes a draft");
@@ -866,8 +892,8 @@ fn retrying_a_draft_on_a_helper_reports_the_result_back_to_the_parent() {
         std::thread::sleep(Duration::from_millis(5));
     }
 
-    let reports = chat.wait_for_reports(1);
-    assert!(reports[0].contains("word"), "{reports:?}");
+    let reports = chat.wait_for_reports(2);
+    assert!(reports[1].contains("word"), "{reports:?}");
     assert_eq!(chat.wait_for_ends(2)[1], HelperEnd::Done);
 }
 
@@ -900,6 +926,7 @@ fn stopping_a_helper_before_its_turn_starts_marks_it_stopped() {
     assert!(details.queue.is_empty());
     assert_eq!(details.drafts.len(), 1);
     assert_eq!(chat.wait_for_ends(1), [HelperEnd::Stopped]);
+    assert!(chat.wait_for_reports(1)[0].contains("It had not completed any steps yet."));
 }
 
 #[test]
@@ -962,16 +989,20 @@ fn handing_off_a_helper_to_another_provider_reports_its_answer_to_the_parent() {
 }
 
 fn start_on_codex(chat: &Chat) -> Thread {
+    codex_helper(chat, HelperKind::Reader)
+}
+
+fn codex_helper(chat: &Chat, kind: HelperKind) -> Thread {
     let reply = chat.ask_as(
         &chat.parent.id,
-        &json!({ "kind": "reader", "name": "Check the parser", "task": FINISHES, "provider": "codex" }),
+        &json!({ "kind": kind, "name": "Check the parser", "task": FINISHES, "provider": "codex" }),
     );
     assert_eq!(reply.status, 200, "{}", reply.body);
     chat.engine.start_turn();
     reply.parse::<ThreadDetails>().unwrap().thread
 }
 
-fn delegate(chat: &Chat) -> (Mcp, Thread) {
+fn start_lead(chat: &Chat) {
     let message = post(&chat.client, &chat.parent, "delegate");
     let log = chat.engine.fake_claude_log();
     first_process_received(&log);
@@ -981,9 +1012,105 @@ fn delegate(chat: &Chat) -> (Mcp, Thread) {
         json!({ "message": { "type": "user", "isReplay": true, "uuid": message.id } }),
     );
     wait_for_turn(&chat.client, &chat.parent, true);
+}
+
+fn delegate(chat: &Chat) -> (Mcp, Thread) {
+    start_lead(chat);
     let helper = start_on_codex(chat);
     wait_for_turn(&chat.client, &helper, true);
     (Mcp::start(&chat.engine, &chat.parent), helper)
+}
+
+fn ran_command(chat: &Chat, command: &str) {
+    chat.engine.fake_codex_request(codex_control::emit(
+        "item/completed",
+        json!({ "threadId": "thread-A", "turnId": "turn-1", "completedAtMs": 0,
+                "item": { "type": "commandExecution", "id": command, "command": command,
+                          "commandActions": [], "cwd": chat.workspace.path,
+                          "status": "completed", "exitCode": 0, "aggregatedOutput": "" } }),
+    ));
+}
+
+#[test]
+fn a_helper_without_a_reply_reports_its_latest_completed_step() {
+    let chat = chat(yolo(), PlaceRequest::ProjectFolder);
+    start_on_codex(&chat);
+    ran_command(&chat, "cargo check");
+    ran_command(&chat, "cargo test");
+    chat.engine
+        .fake_codex_request(codex_control::complete("thread-A", "turn-1", "completed"));
+    let reports = chat.wait_for_reports(1);
+    assert!(
+        reports[0].contains("Latest step: Ran cargo test."),
+        "{reports:?}"
+    );
+    assert!(!reports[0].contains("It left no message."));
+}
+
+#[test]
+fn a_user_stopping_one_builder_leaves_the_lead_running_with_one_handoff() {
+    let chat = chat(yolo(), PlaceRequest::ProjectFolder);
+    start_lead(&chat);
+    let turn = thread_details(&chat.client, &chat.parent).running_turn;
+    let builder = codex_helper(&chat, HelperKind::Builder);
+    wait_for_turn(&chat.client, &builder, true);
+    let Place::Worktree(copy) = place_of(&chat.client, &builder) else {
+        panic!("the builder has a worktree");
+    };
+    fs::write(Path::new(&copy.path).join("parser.rs"), "work in progress").unwrap();
+    ran_command(&chat, "cargo check");
+    chat.engine.fake_codex_request(codex_control::emit(
+        "item/completed",
+        json!({ "threadId": "thread-A", "turnId": "turn-1", "completedAtMs": 0,
+                "item": { "type": "agentMessage", "id": "r1", "text": "Parser checked" } }),
+    ));
+    let stop = || {
+        let stopped = chat
+            .client
+            .post(&routes::thread_stop(&builder.id), &json!({}))
+            .unwrap();
+        assert_eq!(stopped.status, 200, "{}", stopped.body);
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(stop);
+        chat.engine.fake_codex_held("turn/interrupt", 1);
+        chat.engine.fake_codex_request(codex_control::complete(
+            "thread-A",
+            "turn-1",
+            "interrupted",
+        ));
+    });
+    wait_for_turn(&chat.client, &builder, false);
+    stop();
+    assert_eq!(chat.wait_for_ends(1), [HelperEnd::Stopped]);
+    let lead = thread_details(&chat.client, &chat.parent);
+    assert_eq!(lead.running_turn, turn);
+    assert_eq!(chat.reports().len(), 1);
+    assert_eq!(lead.queue.len(), 1);
+    assert_eq!(
+        lead.queue[0].origin,
+        MessageOrigin::HelperReport {
+            helper: builder.id.clone()
+        }
+    );
+    let [MessageInput::Text { text }] = lead.queue[0].input.as_slice() else {
+        panic!("a single text handoff");
+    };
+    let report = text.as_str();
+    for fact in [
+        &format!(
+            "\"Check the parser\" (thread {}) was stopped by the user.",
+            builder.id
+        ),
+        "Do not restart it or redo its work. Check what it left, and ask the user if the rest of the task depends on it.",
+        &copy.path,
+        copy.branch.as_deref().unwrap(),
+        "1 file was not committed.",
+        "Latest step: Ran cargo check.",
+        "Parser checked",
+    ] {
+        assert!(report.contains(fact), "missing {fact} in {report}");
+    }
 }
 
 fn waiting_lead(chat: &Chat) -> Mcp {
@@ -1054,6 +1181,78 @@ fn mcp_wait_returns_the_reply_without_an_extra_helper_report() {
     assert_eq!(outcome["state"], "turnEnded");
     assert_eq!(outcome["reply"], "Parser checked");
     assert_no_active_reports(&chat);
+}
+
+fn batch_wait(chat: &Chat) -> (Mcp, [ThreadId; 2], u16) {
+    let (mut mcp, first) = delegate(chat);
+    let port = codex_control::read_port(&chat.engine.fake_codex_control_file()).unwrap();
+    let second = start_on_codex(chat);
+    wait_for_turn(&chat.client, &second, true);
+    let ids = [first.id, second.id];
+    mcp.write(json!({
+        "jsonrpc": "2.0", "id": "batch", "method": "tools/call",
+        "params": { "name": "wait_for_turn", "arguments": { "threadIds": ids, "timeoutSeconds": 30 } }
+    }));
+    let (short, refused) = mcp.tool(
+        "wait_for_turn",
+        json!({ "threadIds": ids, "timeoutSeconds": 1 }),
+    );
+    assert!(!refused, "{short}");
+    for (index, id) in ids.iter().enumerate() {
+        assert_eq!(short["results"][index]["threadId"], json!(id));
+        assert_eq!(short["results"][index]["state"], "timedOut");
+    }
+    finish_with_reply(chat);
+    (mcp, ids, port)
+}
+
+fn finish_first_helper(port: u16) {
+    let request = codex_control::complete("thread-A", "turn-1", "completed");
+    let answer = fake_codex_at(port, request.method, request.params).unwrap();
+    assert!(answer.get("error").is_none(), "{answer}");
+}
+
+#[test]
+fn mcp_batch_wait_returns_both_results_in_input_order_without_duplicate_reports() {
+    let chat = chat(yolo(), PlaceRequest::ProjectFolder);
+    let (mut mcp, ids, port) = batch_wait(&chat);
+    finish_first_helper(port);
+    let answer = mcp.answer_to(&json!("batch"));
+    assert_eq!(answer["result"]["isError"], false, "{answer}");
+    let outcome: Value =
+        serde_json::from_str(answer["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        outcome,
+        json!({ "results": [
+        { "threadId": ids[0], "state": "turnEnded", "outcome": { "outcome": "completed" }, "reply": null },
+        { "threadId": ids[1], "state": "turnEnded", "outcome": { "outcome": "completed" }, "reply": "Parser checked" }
+    ] })
+    );
+    assert_eq!(chat.wait_for_ends(2), [HelperEnd::Done, HelperEnd::Done]);
+    assert_no_active_reports(&chat);
+}
+
+#[test]
+fn cancelling_an_mcp_batch_wait_preserves_even_the_already_finished_helpers_report() {
+    let chat = chat(yolo(), PlaceRequest::ProjectFolder);
+    let (mut mcp, ids, port) = batch_wait(&chat);
+    assert!(chat.wait_for_reports(1)[0].contains("Parser checked"));
+    mcp.write(
+        json!({ "jsonrpc": "2.0", "method": "notifications/cancelled",
+                      "params": { "requestId": "batch" } }),
+    );
+    let answer = mcp.answer_to(&json!("batch"));
+    assert_eq!(answer["result"]["content"][0]["text"], "Cancelled");
+    finish_first_helper(port);
+    assert_eq!(chat.wait_for_reports(2).len(), 2);
+    let lead = thread_details(&chat.client, &chat.parent);
+    assert_eq!(lead.queue.len(), 2);
+    for helper in ids {
+        assert!(lead.queue.iter().any(|message| message.origin
+            == MessageOrigin::HelperReport {
+                helper: helper.clone()
+            }));
+    }
 }
 
 #[test]
@@ -1179,8 +1378,10 @@ fn wait_until_scheduled(chat: &Chat, thread: &Thread) {
 fn a_helper_that_continues_after_a_usage_limit_reports_its_answer() {
     let chat = chat(yolo(), PlaceRequest::ProjectFolder);
     let helper = start_on_codex(&chat);
+    ran_command(&chat, "cargo check");
     let resets_at = stop_at_the_usage_limit(&chat, Duration::from_secs(4));
     wait_until_scheduled(&chat, &helper);
+    assert!(chat.wait_for_reports(1)[0].contains("Latest step: Ran cargo check."));
     chat.engine
         .fake_codex("test/rateLimits", codex_usage(true, 0, resets_at));
 
