@@ -364,16 +364,12 @@ pub(super) fn events_until(
     thread_id: &ThreadId,
     after: Seq,
     until: Seq,
-    deadline: Instant,
 ) -> Result<Vec<ThreadEvent>, String> {
     let mut events = Vec::new();
     let mut last = after;
     while last < until {
         if call.cancelled.load(Ordering::Relaxed) {
             return Err("Cancelled".to_owned());
-        }
-        if Instant::now() >= deadline {
-            break;
         }
         let page: Vec<ThreadEvent> =
             parse(call.get(&routes::thread_events_after(thread_id, last))?)?;

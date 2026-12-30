@@ -1899,6 +1899,30 @@ fn a_wait_waits_for_a_queued_follow_up_turn_and_returns_its_final_reply() {
 }
 
 #[test]
+fn a_wait_returns_the_pause_when_a_queued_follow_up_is_refused_before_it_starts() {
+    let chat = chat(yolo(), PlaceRequest::ProjectFolder);
+    let (mut mcp, helper) = delegate(&chat);
+    post(&chat.client, &helper, "and add one more check");
+    start_waiting(&mut mcp, &helper);
+
+    said(&chat, "First turn reply");
+    complete_first_turn(&chat);
+    chat.engine.fake_codex_held("turn/start", 2);
+    chat.engine
+        .fake_codex_request(codex_control::refuse("turn/start", -32000, "reset"));
+
+    let outcome = waited(&mut mcp);
+    assert_eq!(outcome["state"], "paused", "{outcome}");
+    assert_eq!(
+        outcome["reason"]["reason"], "deliveryUncertain",
+        "{outcome}"
+    );
+    assert_eq!(outcome["reply"], "First turn reply", "{outcome}");
+    assert!(matches!(chat.wait_for_ends(1)[0], HelperEnd::Failed { .. }));
+    assert_no_active_reports(&chat);
+}
+
+#[test]
 fn of_two_waits_on_one_blocking_question_only_one_returns_it() {
     let chat = chat(yolo(), PlaceRequest::ProjectFolder);
     let (mut first, helper) = delegate(&chat);

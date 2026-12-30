@@ -1,4 +1,10 @@
-use std::{collections::HashMap, env, path::PathBuf};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    env,
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -40,10 +46,13 @@ struct OpenMenu {
     highlighted: usize,
 }
 
+type SkillsOf = (PathBuf, Option<kratos_protocol::ThreadId>);
+
 pub(super) struct Mentions {
     pub(super) home: Option<PathBuf>,
     local: HashMap<PathBuf, Vec<Skill>>,
     remote: HashMap<kratos_protocol::ThreadId, kratos_protocol::ThreadSkills>,
+    merged: RefCell<HashMap<SkillsOf, Rc<[Skill]>>>,
     picked: Picked,
     menu: MentionMenu,
     scroll: Glide,
@@ -55,6 +64,7 @@ impl Mentions {
             home: (mode == RunMode::Live).then(env::home_dir).flatten(),
             local: HashMap::new(),
             remote: HashMap::new(),
+            merged: RefCell::default(),
             picked: Picked::default(),
             menu: MentionMenu::Closed,
             scroll: Glide::new(),
@@ -63,6 +73,18 @@ impl Mentions {
 
     pub(super) fn forget_menu(&mut self) {
         self.menu = MentionMenu::Closed;
+    }
+
+    fn merge(&self, folder: &Path, thread: Option<&kratos_protocol::ThreadId>) -> Rc<[Skill]> {
+        let local = self
+            .local
+            .get(folder)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        match thread.and_then(|thread| self.remote.get(thread)) {
+            Some(remote) => skills::merge_remote(local, remote).into(),
+            None => local.into(),
+        }
     }
 }
 
@@ -128,20 +150,26 @@ impl Shell {
             .unwrap_or_else(|| self.panes.folder.clone())
     }
 
-    fn skills_for(&self, input: &Entity<TextareaState>) -> Vec<Skill> {
-        let local = self
-            .mentions
-            .local
-            .get(&self.skill_folder(input))
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        match self
-            .skill_remote(input)
-            .and_then(|thread| self.mentions.remote.get(&thread))
-        {
-            Some(remote) => skills::merge_remote(local, remote),
-            None => local.to_vec(),
+    fn skills_for(&self, input: &Entity<TextareaState>) -> Rc<[Skill]> {
+        self.mentions
+            .merged
+            .borrow_mut()
+            .entry((self.skill_folder(input), self.skill_remote(input)))
+            .or_insert_with_key(|(folder, thread)| self.mentions.merge(folder, thread.as_ref()))
+            .clone()
+    }
+
+    fn merge_skills_on_screen(&self) {
+        for input in [&self.new_thread.message, &self.reply, &self.side_reply] {
+            self.skills_for(input);
         }
+    }
+
+    fn skills_changed(&mut self, cx: &mut Context<Self>) {
+        self.mentions.merged.get_mut().clear();
+        self.merge_skills_on_screen();
+        self.refill_mentions();
+        cx.notify();
     }
 
     fn open_mentions(&mut self, input: Entity<TextareaState>, typing: Typing) {
@@ -197,6 +225,7 @@ impl Shell {
         thread: Option<kratos_protocol::ThreadId>,
         cx: &mut Context<Self>,
     ) {
+        self.merge_skills_on_screen();
         let Some(thread) = thread else {
             return;
         };
@@ -206,8 +235,7 @@ impl Shell {
             |shell, (result, thread), cx| {
                 if let Ok(skills) = result {
                     shell.mentions.remote.insert(thread, skills);
-                    shell.refill_mentions();
-                    cx.notify();
+                    shell.skills_changed(cx);
                 }
             },
         );
@@ -233,8 +261,7 @@ impl Shell {
             shell
                 .update(cx, |shell, cx| {
                     shell.mentions.local.insert(looked_in, found);
-                    shell.refill_mentions();
-                    cx.notify();
+                    shell.skills_changed(cx);
                 })
                 .ok();
         })
@@ -329,13 +356,14 @@ impl Shell {
 
     pub(super) fn tags_in(&self, input: &Entity<TextareaState>, cx: &App) -> Vec<Tag> {
         let text = input.read(cx).value();
-        let skills = self.skills_for(input);
         let mut tags = self.mentions.picked.tags(&text);
-        tags.extend(
-            mention::named(&text, &skills)
-                .into_iter()
-                .map(|(range, _)| Tag { range, icon: None }),
-        );
+        if text.contains('/') {
+            tags.extend(
+                mention::named(&text, &self.skills_for(input))
+                    .into_iter()
+                    .map(|(range, _)| Tag { range, icon: None }),
+            );
+        }
         tags
     }
 
