@@ -354,10 +354,7 @@ impl Shell {
                 &mut self.defaults
             }
         };
-        match choice {
-            Choice::Model(selected) => defaults.set_model(selected),
-            Choice::Effort(selected) => defaults.set_effort(selected),
-        }
+        defaults.choose(choice);
         if !matches!(self.place(), Place::Thread(_)) {
             self.schedule_save(cx);
         }
@@ -500,6 +497,7 @@ impl Shell {
             line,
             self.takeover_pill(thread, cx),
             self.alert_in(thread, cx),
+            self.helper_out_of_usage(thread, cx),
         ]
         .into_iter()
         .flatten()

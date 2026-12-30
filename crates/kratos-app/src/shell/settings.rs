@@ -286,6 +286,8 @@ impl Shell {
             self.handle_reviewer_change(change, cx);
         } else if let Change::Advisor(change) = change {
             self.handle_advisor_change(change, cx);
+        } else if let Change::CodeWriter(code_writer) = change {
+            self.save_code_writer(code_writer, cx);
         } else if !self.apply_default_change(change, cx) {
             self.apply_appearance_change(change, window, cx);
         }
@@ -383,6 +385,7 @@ impl Shell {
             | Change::ToolRule(_)
             | Change::BringBack(_)
             | Change::Project(_)
+            | Change::CodeWriter(_)
             | Change::Reviewer(_)
             | Change::Advisor(_)
             | Change::Section(_) => {
@@ -427,6 +430,7 @@ impl Shell {
             | Change::Plan(_)
             | Change::Shell(_)
             | Change::Connect(_)
+            | Change::CodeWriter(_)
             | Change::HelperSameAsChat(_)
             | Change::Reviewer(_)
             | Change::Advisor(_)

@@ -13,8 +13,8 @@ use kratos_protocol::{
 use crate::{
     agent::Turn,
     engine,
-    helper_tiles::{Tile, Waits},
-    live::{End, Part, WorkClock},
+    helper_tiles::{Telemetry, Tile, Waits},
+    live::{End, Lines, Part, WorkClock},
     provider::{Model, ModelIcon, Provider},
     trouble::Trouble,
 };
@@ -40,6 +40,12 @@ impl TalkKind {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Receipt {
+    pub(crate) edited: Lines,
+    pub(crate) took: Option<Duration>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Talk {
     pub(crate) helper: HelperId,
@@ -48,6 +54,7 @@ pub(crate) struct Talk {
     pub(crate) model: Option<Model>,
     pub(crate) kind: TalkKind,
     pub(crate) text: SharedString,
+    pub(crate) receipt: Receipt,
 }
 
 impl Talk {
@@ -62,6 +69,7 @@ impl Talk {
             model,
             kind: TalkKind::Heard,
             text,
+            receipt: Receipt::default(),
         }
     }
 
@@ -121,6 +129,7 @@ pub(crate) enum News {
     NotAboutHelpers,
     Changed,
     Talked(Talk),
+    Finished(HelperId, Receipt),
 }
 
 #[derive(Default)]
@@ -193,6 +202,22 @@ impl Helper {
             model: self.model(),
             kind,
             text,
+            receipt: match kind {
+                TalkKind::Finished | TalkKind::Failed => self.receipt(),
+                TalkKind::Asked
+                | TalkKind::Told
+                | TalkKind::Replied
+                | TalkKind::Wondered
+                | TalkKind::Heard
+                | TalkKind::Advised(_) => Receipt::default(),
+            },
+        }
+    }
+
+    fn receipt(&self) -> Receipt {
+        Receipt {
+            edited: self.turn.lines_changed().unwrap_or_default(),
+            took: self.clock.so_far(self.heard_at),
         }
     }
 
@@ -225,7 +250,12 @@ impl Helper {
                     id: format!("helper-reply-{count}"),
                     text: text.clone(),
                 });
-                self.talk(TalkKind::Replied, text.into())
+                let kind = if self.run == Run::Done {
+                    TalkKind::Finished
+                } else {
+                    TalkKind::Replied
+                };
+                self.talk(kind, text.into())
             }
         }
     }
@@ -274,6 +304,10 @@ impl Helper {
             edited: self.turn.lines_changed(),
             waits: Waits::Nothing,
             advisor: None,
+            telemetry: Telemetry {
+                steps: self.turn.live.steps_done(),
+                ..Telemetry::default()
+            },
         }
     }
 }
@@ -304,9 +338,7 @@ impl Helpers {
             } => self.with(helper_id, at, |helper| {
                 helper.step(item.clone(), reason.clone(), at);
             }),
-            ThreadEventBody::HelperEnded { helper_id, end } => {
-                self.with(helper_id, at, |helper| helper.end(end.clone(), at))
-            }
+            ThreadEventBody::HelperEnded { helper_id, end } => self.ended(helper_id, end, at),
             ThreadEventBody::HandedOff { from, to, .. } => {
                 self.handed_off(engine::subscription_of(*from), engine::subscription_of(*to));
                 News::NotAboutHelpers
@@ -427,6 +459,24 @@ impl Helpers {
         helper.heard_at = at;
         change(helper);
         News::Changed
+    }
+
+    fn ended(&mut self, id: &HelperId, end: &HelperEnd, at: SystemTime) -> News {
+        let news = self.with(id, at, |helper| helper.end(end.clone(), at));
+        let finished = self
+            .get(id)
+            .filter(|helper| helper.run == Run::Done && helper.answer().is_some())
+            .map(|helper| (helper.launcher.clone(), helper.receipt()));
+        match finished {
+            None => news,
+            Some((Launcher::MainAgent, receipt)) => News::Finished(id.clone(), receipt),
+            Some((Launcher::Helper(launcher), receipt)) => {
+                if let Some(launcher) = self.get_mut(&launcher) {
+                    launcher.turn.live.helper_finished(id, receipt);
+                }
+                news
+            }
+        }
     }
 
     fn started(&mut self, started: StartedHelper, in_charge: Provider, at: SystemTime) -> News {

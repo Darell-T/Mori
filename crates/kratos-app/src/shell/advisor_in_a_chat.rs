@@ -1,8 +1,8 @@
-use gpui::{Entity, TestAppContext, VisualTestContext};
+use gpui::{Entity, TestAppContext, VisualTestContext, px, size};
 use kratos_protocol::{
-    AdviceWeight, AdvisorSettings, AdvisorStatus, Helper, HelperId, MessageId, MessageInput,
-    MessageOrigin, MessageStatus, Provider, RequiredText, ThreadEventBody, TurnChanges, TurnId,
-    TurnOutcome,
+    AdviceWeight, AdvisorLooks, AdvisorSettings, AdvisorStatus, Helper, HelperId, MessageId,
+    MessageInput, MessageOrigin, MessageStatus, Provider, RequiredText, ThreadEventBody,
+    TurnChanges, TurnId, TurnOutcome,
 };
 use serde_json::{Value, json};
 
@@ -300,4 +300,81 @@ fn its_settings_are_saved(cx: &mut TestAppContext) {
     let sent: AdvisorSettings =
         serde_json::from_str(&bodies(&engine, SETTINGS)[1]).expect("settings");
     assert!(sent.watches.includes_chat() && sent.watches.includes_builders());
+}
+
+#[gpui::test]
+fn each_advisor_control_saves_its_own_setting(cx: &mut TestAppContext) {
+    let (shell, engine, cx) = with_engine(cx);
+    let on = AdvisorSettings {
+        is_on: true,
+        looks: AdvisorLooks::AfterEveryStep,
+        ..AdvisorSettings::default()
+    };
+    cx.simulate_resize(size(px(1400.), px(1800.)));
+    shell.update_in(cx, |shell, window, cx| {
+        shell.show_helper_models(Ok(kratos_protocol::HelperModels::default()));
+        shell.settings.section = Section::Agents;
+        shell.navigate_to(Place::Settings, window, cx);
+    });
+    shows_settings(&shell, on, cx);
+    engine.answer(SETTINGS, 200, &json!(on));
+    click("advisor", cx);
+    let wanted = [
+        (
+            "advisor-watches-readers",
+            AdvisorSettings {
+                also_watches: on.also_watches.with_readers(true),
+                ..on
+            },
+        ),
+        (
+            "advisor-watches-reviewers",
+            AdvisorSettings {
+                also_watches: on.also_watches.with_reviewers(true),
+                ..on
+            },
+        ),
+        (
+            "advisor-interval-10",
+            AdvisorSettings {
+                review_interval: 10,
+                ..on
+            },
+        ),
+        (
+            "advisor-restart-stop",
+            AdvisorSettings {
+                continue_severity: AdviceWeight::Stop,
+                ..on
+            },
+        ),
+        (
+            "advisor-quiet-0",
+            AdvisorSettings {
+                immune_turns: 0,
+                ..on
+            },
+        ),
+        (
+            "advisor-notes-5",
+            AdvisorSettings {
+                max_notes_per_update: 5,
+                ..on
+            },
+        ),
+    ];
+    for (saved, (button, wanted)) in wanted.into_iter().enumerate() {
+        click(button, cx);
+        wait_until(&shell, cx, |_| bodies(&engine, SETTINGS).len() == saved + 1);
+        let sent: AdvisorSettings =
+            serde_json::from_str(&bodies(&engine, SETTINGS)[saved]).expect("settings");
+        assert_eq!(sent, wanted, "{button}");
+    }
+    assert!(has("advisor-rules-file", cx));
+    let at_the_end = AdvisorSettings {
+        looks: AdvisorLooks::WhenTaskEnds,
+        ..on
+    };
+    shows_settings(&shell, at_the_end, cx);
+    assert!(!has("advisor-interval-10", cx), "it looks once");
 }

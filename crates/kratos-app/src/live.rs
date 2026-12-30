@@ -19,7 +19,7 @@ use crate::{
     answers::{AnswerSheet, AnsweredBy, Decision},
     compacted::{CompactEnd, ContextSize},
     diff::{Diff, Line},
-    helpers::{Talk, TalkKind},
+    helpers::{Receipt, Talk, TalkKind},
     motion,
     plan::{PlanStage, Proposal},
     provider::{Model, Provider},
@@ -509,6 +509,26 @@ impl Live {
                 talk.model = model;
             }
         }
+    }
+
+    pub(crate) fn helper_finished(&mut self, id: &HelperId, receipt: Receipt) -> bool {
+        let reply = self.parts.iter_mut().rev().find_map(|part| match part {
+            Part::Talk(talk) if talk.helper == *id && talk.kind == TalkKind::Replied => Some(talk),
+            _ => None,
+        });
+        let Some(reply) = reply else {
+            return false;
+        };
+        reply.kind = TalkKind::Finished;
+        reply.receipt = receipt;
+        true
+    }
+
+    pub(crate) fn steps_done(&self) -> usize {
+        self.parts
+            .iter()
+            .filter(|part| part.step_id().is_some() && !part.is_running())
+            .count()
     }
 
     pub(crate) fn talk(&mut self, talk: Talk) {

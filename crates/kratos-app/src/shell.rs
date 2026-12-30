@@ -124,7 +124,7 @@ use crate::{
     file_peek::FilePeek,
     helper_bar::HelperBar,
     helper_panel::HelperPanel,
-    helper_tiles::{HelperTiles, Room},
+    helper_tiles::HelperTiles,
     home::home,
     keys::{self, AppCommand, HistoryStep, PaneCommand, TabCommand},
     markdown::{InlineCode, Scope},
@@ -229,6 +229,7 @@ pub(crate) struct Shell {
     advisor: Entity<AdvisorLabel>,
     side_advisor: Entity<AdvisorLabel>,
     review_menu: Entity<ReviewMenu>,
+    helper_handoff: Entity<ModelPicker>,
     helper_tiles: Entity<HelperTiles>,
     helper_panels: [Entity<HelperPanel>; 2],
     helper_bar: Entity<HelperBar>,
@@ -401,6 +402,7 @@ impl Shell {
             advisor,
             side_advisor,
             review_menu: reviewing::review_menu(cx),
+            helper_handoff: helper_picking::helper_handoff(window, cx),
             helper_tiles,
             helper_panels,
             helper_bar,
@@ -783,13 +785,10 @@ impl Shell {
             None => PromptSlot::Empty,
         };
         let is_main = thread.kind == ThreadKind::OnItsOwn;
-        let tiles = self.helper_tiles.clone().into_any_element();
-        let helpers = match self.helper_tiles.read(cx).room().filter(|_| is_main) {
-            None => HelperSlot::Empty,
-            Some(Room::BehindMessageBox) => HelperSlot::BehindMessageBox(tiles),
-            Some(Room::NamesOnly | Room::Little | Room::Plenty) => {
-                HelperSlot::AboveMessageBox(tiles)
-            }
+        let helpers = if is_main && self.helper_tiles.read(cx).is_shown() {
+            HelperSlot::BehindMessageBox(self.helper_tiles.clone().into_any_element())
+        } else {
+            HelperSlot::Empty
         };
         AboveReply {
             prompt,

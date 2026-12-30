@@ -510,6 +510,7 @@ impl Turn {
             now: said(step.tool.running()),
             before: said(step.tool.verb(end)),
             target: reason.clone().unwrap_or_else(|| target.clone()),
+            icon: Some(step.tool.icon()),
         }
     }
 
@@ -608,6 +609,7 @@ pub(crate) struct StepWords {
     pub(crate) now: SharedString,
     pub(crate) before: SharedString,
     pub(crate) target: SharedString,
+    pub(crate) icon: Option<Icon>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

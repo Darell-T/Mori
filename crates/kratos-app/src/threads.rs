@@ -6,10 +6,11 @@ use std::{
 use gpui::SharedString;
 use kratos_api_client::Followed;
 use kratos_protocol::{
-    AgentItem, Approval, ChatReviewChoice, ContextLimit, ContinuationState, HelperId, LiveUpdate,
-    MessageId, MessageInput, MessageOrigin, MessageStatus, PauseReason, Provider as EngineProvider,
-    QuestionId, Review, ReviewId, Seq, ThreadEvent, ThreadEventBody, ThreadRelation,
-    ThreadSettings, Timestamp, TurnId, TurnOrigin, WorkProof, after_note,
+    AgentItem, Approval, ChatReviewChoice, ContextLimit, Continuation, ContinuationId,
+    ContinuationState, HelperId, LiveUpdate, MessageId, MessageInput, MessageOrigin, MessageStatus,
+    PauseReason, Provider as EngineProvider, QuestionId, Review, ReviewId, Seq, ThreadEvent,
+    ThreadEventBody, ThreadRelation, ThreadSettings, Timestamp, TurnId, TurnOrigin, WorkProof,
+    after_note,
 };
 
 use crate::{
@@ -21,19 +22,20 @@ use crate::{
     compacted::{CompactEnd, ContextSize},
     effort::Effort,
     engine,
-    helpers::{Helper, Helpers, News, Talk, TalkKind},
+    helpers::{Helper, Helpers, News, Receipt, Talk, TalkKind},
     live::{self, Live, Note, Part, QuestionStage},
     markdown::{Kept, without_backticks},
     motion::Glide,
     nearby::NearbyEntries,
     notifications::Headline,
+    picker::Choice,
     plan::{self, PlanStage, PlanWork, Proposal, StartedBy},
     proof::CheckedWork,
     provider::{Model, Provider},
     review::ShownReview,
     saved::SessionCard,
     selection::TextSelection,
-    takeover::{AgentName, Takeover},
+    takeover::Takeover,
     test_runs::TestsNow,
 };
 
@@ -78,6 +80,13 @@ impl ThreadDefaults {
 
     pub(crate) fn use_listed_model(&mut self) {
         self.set_model(self.model.as_listed());
+    }
+
+    pub(crate) fn choose(&mut self, choice: Choice) {
+        match choice {
+            Choice::Model(model) => self.set_model(model),
+            Choice::Effort(effort) => self.set_effort(effort),
+        }
     }
 
     pub(crate) fn set_effort(&mut self, effort: Effort) {
@@ -150,7 +159,7 @@ impl WorkspaceTarget {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum ContextLevel {
     #[default]
     Unknown,
@@ -301,19 +310,19 @@ pub(crate) enum Allowance {
     },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum GoesOn {
     ByItself,
+    WhenYouAsk(ContinuationId),
     WhenYouSend,
 }
 
-impl From<&ContinuationState> for GoesOn {
-    fn from(state: &ContinuationState) -> Self {
-        match state {
+impl From<&Continuation> for GoesOn {
+    fn from(continuation: &Continuation) -> Self {
+        match continuation.state {
             ContinuationState::Scheduled | ContinuationState::Sent { .. } => Self::ByItself,
-            ContinuationState::AwaitingUser { .. } | ContinuationState::Cancelled { .. } => {
-                Self::WhenYouSend
-            }
+            ContinuationState::AwaitingUser { .. } => Self::WhenYouAsk(continuation.id.clone()),
+            ContinuationState::Cancelled { .. } => Self::WhenYouSend,
         }
     }
 }
@@ -929,15 +938,38 @@ impl Thread {
                 from_model,
                 to_model,
             } => {
-                let from = AgentName::of(*from, from_model.as_ref());
-                let to = AgentName::of(*to, to_model.as_ref());
+                let before = (*from, from_model.as_ref());
+                let after = (*to, to_model.as_ref());
+                let takeover = if self.kind.is_helper() {
+                    Takeover::of_a_helper(before, after)
+                } else {
+                    Takeover::between(before, after)
+                };
+                self.moved_to(engine::chosen_model(*to, to_model.as_ref(), None));
                 self.context = ContextLevel::Unknown;
                 self.backend.allowance = Allowance::Available;
-                self.put_before_what_you_sent(Entry::TookOver(Takeover { from, to }));
+                self.put_before_what_you_sent(Entry::TookOver(takeover));
                 true
             }
             _ => false,
         }
+    }
+
+    fn moved_to(&mut self, model: Model) {
+        let is_news = self.backend.history == History::Shown
+            && self.in_charge().model.subscription != model.subscription;
+        let LastSent::With(sent) = self.backend.last_sent else {
+            return;
+        };
+        if !is_news {
+            return;
+        }
+        let mut moved = sent;
+        moved.set_model(model);
+        if self.defaults == sent {
+            self.defaults = moved;
+        }
+        self.backend.last_sent = LastSent::With(moved);
     }
 
     fn work_proven(&mut self, proof: &WorkProof) -> bool {
@@ -1052,6 +1084,14 @@ impl Thread {
                 }
                 true
             }
+            News::Finished(id, receipt) => {
+                self.entries
+                    .iter_mut()
+                    .rev()
+                    .filter_map(Entry::turn_mut)
+                    .any(|turn| turn.live.helper_finished(&id, receipt));
+                true
+            }
         }
     }
 
@@ -1103,6 +1143,7 @@ impl Thread {
                     model: self.advisor.model_on(agent),
                     kind: TalkKind::Advised(*weight),
                     text: words_in(input).into(),
+                    receipt: Receipt::default(),
                 };
                 self.backend.advice.push((message_id.clone(), advice));
             }
@@ -1187,11 +1228,14 @@ impl Thread {
                 Allowance::UsedUp { resets_at, .. },
             ) => Allowance::UsedUp {
                 resets_at: continuation.resets_at.clone().or(resets_at.clone()),
-                goes_on: GoesOn::from(&continuation.state),
+                goes_on: GoesOn::from(continuation),
             },
-            (ThreadEventBody::ThreadResumed | ThreadEventBody::TurnStarted { .. }, _) => {
-                Allowance::Available
-            }
+            (
+                ThreadEventBody::ThreadPaused { .. }
+                | ThreadEventBody::ThreadResumed
+                | ThreadEventBody::TurnStarted { .. },
+                _,
+            ) => Allowance::Available,
             _ => return,
         };
     }
@@ -1615,6 +1659,12 @@ impl Thread {
             .rev()
             .filter_map(Entry::turn_mut)
             .find_map(|turn| turn.live.question_stage_mut(id))
+    }
+
+    pub(crate) fn known_effort(&self) -> Option<Effort> {
+        let is_read = self.backend.history != History::Unread;
+        let has_levels = !self.defaults.model.efforts.is_empty();
+        (is_read && has_levels).then(|| self.defaults.effort())
     }
 
     pub(crate) fn is_busy(&self) -> bool {

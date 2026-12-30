@@ -2,10 +2,11 @@ use std::time::Duration;
 
 use gpui::{Entity, Focusable as _, Modifiers, TestAppContext, VisualTestContext, px, size};
 use kratos_protocol::{
-    AccessLimit, ApprovalDecision, ApprovalId, AskedIn, CappedText, Helper, HelperEnd, HelperId,
-    HelperKind, HelperMessageDirection, HelperModel, HelperModels, MessageId, MessageInput,
-    MessageOrigin, Permission, Question, QuestionId, RequiredText, ThreadEventBody, TurnId,
-    TurnOrigin,
+    AccessLimit, AgentItem, ApprovalDecision, ApprovalId, AskedIn, CappedText, CodeWriter,
+    FileChange, FileChangeKind, Helper, HelperEnd, HelperId, HelperKind, HelperMessageDirection,
+    HelperModel, HelperModels, ItemStatus, MessageId, MessageInput, MessageOrigin, PauseReason,
+    Permission, Question, QuestionId, RequiredText, ThreadEventBody, TurnChanges, TurnId,
+    TurnOrigin, TurnOutcome,
 };
 use serde_json::json;
 
@@ -21,7 +22,7 @@ use crate::{
     helper_tiles::Tile,
     helpers::{Run, TalkKind},
     kept::Kept,
-    live::{Part, sample_event},
+    live::{Lines, Part, sample_event},
     provider::{Maker, ModelIcon, Provider},
     side_panel::PanelTab,
     threads::{Entry, Place, ThreadId},
@@ -337,7 +338,7 @@ fn a_report_never_looks_like_you_or_repeats_the_answer(cx: &mut TestAppContext) 
     assert_eq!(yours(&shell, CHAT, cx), before);
     let heard = lines(&shell, CHAT, cx);
     assert_eq!(heard.len(), 2, "{heard:?}");
-    assert_eq!(heard[1], (TalkKind::Replied, "There are 6.".to_owned()));
+    assert_eq!(heard[1], (TalkKind::Finished, "There are 6.".to_owned()));
 }
 
 #[gpui::test]
@@ -554,8 +555,8 @@ fn a_helper_that_failed_or_stopped_works_again_and_is_told_once_per_result(
         heard[1..],
         [
             (TalkKind::Failed, why),
-            (TalkKind::Replied, "There are 6.".to_owned()),
-            (TalkKind::Replied, "There are 7.".to_owned()),
+            (TalkKind::Finished, "There are 6.".to_owned()),
+            (TalkKind::Finished, "There are 7.".to_owned()),
         ]
     );
 }
@@ -717,4 +718,306 @@ fn a_helper_tile_is_ready_for_your_words_even_before_its_chat_is_read(cx: &mut T
     wait_until(&shell, cx, |shell| helper_thread(shell).is_some());
     let helper = shell.read_with(cx, |shell, _| helper_thread(shell).expect("its chat"));
     assert!(is_steering(&shell, helper, cx));
+}
+
+const STOP_HELPER: &str = "/api/threads/h/stop";
+const STOP_CHAT: &str = "/api/threads/t/stop";
+
+fn point_at(name: &'static str, cx: &mut VisualTestContext) {
+    let place = cx.debug_bounds(name).expect("it is drawn");
+    cx.simulate_mouse_move(place.center(), None, Modifiers::none());
+    settle(cx);
+}
+
+fn only_the_helper_stopped(shell: &Entity<Shell>, engine: &FakeEngine, cx: &mut VisualTestContext) {
+    wait_until(shell, cx, |_| engine.heard("POST", STOP_HELPER) == 1);
+    assert_eq!(engine.heard("POST", STOP_CHAT), 0);
+    shell.read_with(cx, |shell, _| {
+        assert!(shell.thread(CHAT).expect("the chat").is_busy());
+    });
+}
+
+#[gpui::test]
+fn stop_on_a_column_stops_only_that_helper(cx: &mut TestAppContext) {
+    let (shell, engine, helper, cx) = with_helper(cx);
+    begins_a_turn(&shell, helper, cx);
+    click("helper-stop-h", cx);
+    assert_eq!(
+        engine.heard("POST", STOP_HELPER),
+        0,
+        "it waits for a pointer"
+    );
+    shell.update(cx, |shell, cx| {
+        shell.toggle_panel();
+        cx.notify();
+    });
+    settle(cx);
+    point_at("helper-h", cx);
+    click("helper-stop-h", cx);
+    only_the_helper_stopped(&shell, &engine, cx);
+    shell.read_with(cx, |shell, _| {
+        assert!(!shell.panes.dock.is_panel_open(), "nothing else opened");
+    });
+    hear(&shell, CHAT, [ended(HelperEnd::Stopped)], cx);
+    assert!(!has("helper-stop-h", cx), "it is over");
+}
+
+#[gpui::test]
+fn a_helper_can_be_stopped_before_its_chat_is_read(cx: &mut TestAppContext) {
+    let (shell, engine, cx) = with_engine(cx);
+    shell.update(cx, |shell, cx| {
+        assert!(shell.helper_chat(&id()).is_none());
+        shell.stop_helper(&id(), cx);
+    });
+    only_the_helper_stopped(&shell, &engine, cx);
+}
+
+#[gpui::test]
+fn stop_in_the_side_panel_stops_only_that_helper(cx: &mut TestAppContext) {
+    for (view, button) in [
+        (PanelTab::Helper(id()), "helper-panel-stop"),
+        (PanelTab::Helpers, "helper-row-stop-h"),
+    ] {
+        let (shell, engine, helper, cx) = with_helper(cx);
+        begins_a_turn(&shell, helper, cx);
+        shell.update_in(cx, |shell, window, cx| {
+            shell.show_helpers(view.clone(), window, cx);
+        });
+        settle(cx);
+        click(button, cx);
+        only_the_helper_stopped(&shell, &engine, cx);
+        shell.read_with(cx, |shell, _| {
+            assert!(
+                shell.panes.panel.shows(view.clone()),
+                "it stays where it was"
+            );
+        });
+        hear(&shell, CHAT, [ended(HelperEnd::Stopped)], cx);
+        assert!(!has(button, cx), "it is over");
+    }
+}
+
+#[gpui::test]
+fn a_finished_helper_leaves_a_receipt_in_one_line(cx: &mut TestAppContext) {
+    let (shell, _engine, _helper, cx) = with_helper(cx);
+    let edits = ThreadEventBody::HelperStep {
+        helper_id: id(),
+        item: AgentItem::FileChanges {
+            id: "e".into(),
+            status: ItemStatus::Completed,
+            changes: vec![FileChange {
+                path: "panes.rs".into(),
+                kind: FileChangeKind::Update { move_path: None },
+                diff: CappedText::new("@@ -1,1 +1,2 @@\n-old\n+new\n+more\n", 4096),
+            }],
+        },
+        reason: None,
+    };
+    hear(&shell, CHAT, [edits], cx);
+    assert_eq!(tile(&shell, cx).telemetry.steps, 1);
+    hear(
+        &shell,
+        CHAT,
+        finishes_with("There are 6.\n\nAll in panes.rs."),
+        cx,
+    );
+    let receipt = shell.update(cx, |shell, _| {
+        let turn = shell.thread_mut(CHAT).and_then(|chat| chat.last_turn());
+        match turn.expect("a turn").live.parts.last() {
+            Some(Part::Talk(talk)) => talk.receipt,
+            other => panic!("{other:?} is no talk"),
+        }
+    });
+    let edited = Lines::Counted {
+        added: 2,
+        removed: 1,
+    };
+    assert_eq!(receipt.edited, edited);
+    assert!(receipt.took.is_some());
+    shell.update(cx, |shell, cx| {
+        let chat = shell.thread(CHAT).expect("the chat");
+        chat.transcript.scroll_to_bottom();
+        cx.notify();
+    });
+    settle(cx);
+    assert!(has("talk-receipt-2-1", cx) && has("talk-words-2-1", cx));
+    assert!(!has("talk-whole-2-1", cx));
+    click("talk-2-1", cx);
+    assert!(has("talk-whole-2-1", cx) && has("open-helper-2-1", cx));
+}
+
+fn used_up() -> ThreadEventBody {
+    ThreadEventBody::ThreadPaused {
+        reason: PauseReason::UsageLimit {
+            turn_id: TurnId::new("turn".into()),
+            resets_at: None,
+        },
+    }
+}
+
+fn continuation(state: serde_json::Value) -> serde_json::Value {
+    let mut continuation = json!({
+        "id": "c", "turnId": "turn", "resetsAt": null,
+        "waitsOn": { "provider": "antigravity", "account": null, "limitIds": [] },
+    });
+    for (key, value) in state.as_object().expect("a state") {
+        continuation[key] = value.clone();
+    }
+    continuation
+}
+
+fn goes_on(state: serde_json::Value) -> ThreadEventBody {
+    let continuation = serde_json::from_value(continuation(state)).expect("a continuation");
+    ThreadEventBody::ContinuationChanged { continuation }
+}
+
+fn out_of_usage(
+    cx: &mut TestAppContext,
+) -> (Entity<Shell>, FakeEngine, ThreadId, &mut VisualTestContext) {
+    let (shell, engine, helper, cx) = with_helper(cx);
+    begins_a_turn(&shell, helper, cx);
+    click("helper-h", cx);
+    let fails = ThreadEventBody::TurnCompleted {
+        turn_id: TurnId::new("turn".into()),
+        outcome: TurnOutcome::Failed {
+            error: "usage limit".into(),
+        },
+        changes: TurnChanges::default(),
+        context: None,
+        thought_ms: 0,
+    };
+    let asks = goes_on(json!({ "state": "awaitingUser", "why": "no other builder" }));
+    hear(&shell, helper, [fails, used_up(), asks], cx);
+    (shell, engine, helper, cx)
+}
+
+#[gpui::test]
+fn a_helper_out_of_usage_can_be_stopped(cx: &mut TestAppContext) {
+    let (shell, engine, helper, cx) = out_of_usage(cx);
+    let card = cx.debug_bounds("choice-card").expect("the choices");
+    for choice in [
+        "helper-usage-pick",
+        "helper-usage-wait",
+        "helper-usage-stop",
+    ] {
+        let choice = cx.debug_bounds(choice).expect("a choice");
+        assert!(card.contains(&choice.center()));
+    }
+    assert!(!has("alert", cx), "it is said once");
+    click("helper-usage-stop", cx);
+    only_the_helper_stopped(&shell, &engine, cx);
+    let interrupted = ThreadEventBody::ThreadPaused {
+        reason: PauseReason::Interrupted,
+    };
+    hear(&shell, helper, [interrupted], cx);
+    assert!(!has("choice-card", cx));
+}
+
+#[gpui::test]
+fn a_helper_out_of_usage_can_wait_until_the_reset(cx: &mut TestAppContext) {
+    let (shell, engine, helper, cx) = out_of_usage(cx);
+    let path = "/api/continuations/c/schedule";
+    let scheduled = json!({ "state": "scheduled" });
+    engine.answer(path, 200, &continuation(scheduled.clone()));
+    click("helper-usage-wait", cx);
+    wait_until(&shell, cx, |_| engine.heard("POST", path) == 1);
+    hear(&shell, helper, [goes_on(scheduled)], cx);
+    click("helper-usage-wait", cx);
+    assert_eq!(engine.heard("POST", path), 1, "it already waits");
+}
+
+#[gpui::test]
+fn a_helper_out_of_usage_goes_on_with_the_builder_you_pick(cx: &mut TestAppContext) {
+    let (shell, engine, helper, cx) = out_of_usage(cx);
+    let path = "/api/threads/h/handoff";
+    engine.answer(path, 200, &helper_details());
+    click("helper-usage-pick", cx);
+    assert!(has("models", cx));
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    wait_until(&shell, cx, |_| engine.heard("POST", path) == 1);
+    let sent = &engine.sent_to(path)[0];
+    assert!(!sent.contains("antigravity"), "its limit is hit: {sent}");
+    assert_eq!(engine.heard("POST", "/api/threads/t/handoff"), 0);
+    shell.read_with(cx, |shell, _| {
+        let chat = shell.thread(CHAT).expect("the chat");
+        assert_eq!(chat.awaiting_takeover(), None, "the chat keeps its model");
+        assert!(shell.thread(helper).expect("the helper").is_busy());
+    });
+    assert!(!has("choice-card", cx));
+}
+
+#[gpui::test]
+fn a_helper_that_moved_by_itself_says_so_quietly(cx: &mut TestAppContext) {
+    let (shell, _engine, helper, cx) = with_helper(cx);
+    let moved = ThreadEventBody::HandedOff {
+        from: kratos_protocol::Provider::Antigravity,
+        to: kratos_protocol::Provider::Claude,
+        from_model: RequiredText::new("claude-opus-4-6-thinking"),
+        to_model: RequiredText::new("claude-opus-4-6"),
+    };
+    hear(&shell, helper, [moved], cx);
+    shell.read_with(cx, |shell, _| {
+        let chat = shell.thread(helper).expect("the helper");
+        let said = chat.entries.iter().find_map(|entry| match entry {
+            Entry::TookOver(takeover) => Some(takeover.headline()),
+            _ => None,
+        });
+        assert_eq!(
+            said,
+            Some("Continued with Opus 4.6 on Claude after Antigravity hit its limit".into())
+        );
+        assert_eq!(chat.in_charge().model.subscription, Provider::Claude);
+        assert_eq!(chat.awaiting_takeover(), None);
+    });
+}
+
+const CODE_WRITER: &str = "/api/helper-models/code-writer";
+
+fn shows_helper_settings(shell: &Entity<Shell>, cx: &mut VisualTestContext) {
+    shell.update_in(cx, |shell, window, cx| {
+        shell.settings.helpers.models = Kept::Read(HelperModels::default());
+        shell.navigate_to(Place::Settings, window, cx);
+    });
+    settle(cx);
+}
+
+#[gpui::test]
+fn settings_choose_who_writes_the_code(cx: &mut TestAppContext) {
+    let (shell, engine, cx) = with_engine(cx);
+    let builders = HelperModels {
+        code_writer: CodeWriter::Builders,
+        ..HelperModels::default()
+    };
+    engine.answer(CODE_WRITER, 200, &json!(builders));
+    shows_helper_settings(&shell, cx);
+    assert!(has("code-writer-lead-decides", cx));
+    click("code-writer-builders", cx);
+    wait_until(&shell, cx, |_| engine.heard("PUT", CODE_WRITER) == 1);
+    assert_eq!(
+        engine.sent_to(CODE_WRITER),
+        [r#"{"codeWriter":"builders"}"#]
+    );
+    wait_until(
+        &shell,
+        cx,
+        |shell| matches!(&shell.settings.helpers.models, Kept::Read(saved) if *saved == builders),
+    );
+}
+
+#[gpui::test]
+fn a_code_writer_that_was_not_saved_goes_back(cx: &mut TestAppContext) {
+    let (shell, engine, cx) = with_engine(cx);
+    engine.answer(CODE_WRITER, 409, &json!({ "error": "no" }));
+    shows_helper_settings(&shell, cx);
+    shell.update(cx, |shell, cx| {
+        shell.save_code_writer(CodeWriter::Builders, cx);
+        let models = &shell.settings.helpers.models;
+        let shown = models.saved().map(|saved| saved.code_writer);
+        assert_eq!(shown, Some(CodeWriter::Builders), "shown at once");
+    });
+    wait_until(&shell, cx, |shell| {
+        matches!(&shell.settings.helpers.models, Kept::NotSaved { saved, .. }
+            if saved.code_writer == CodeWriter::LeadDecides)
+    });
 }

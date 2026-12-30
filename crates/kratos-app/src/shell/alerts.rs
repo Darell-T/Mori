@@ -119,7 +119,7 @@ fn chat_used_up(thread: &Thread) -> Option<Alert> {
     let reason = match (goes_on, resets_at) {
         (GoesOn::ByItself, Some(at)) => format!("Chat resumes {}.", resume_time(&at, &now)),
         (GoesOn::ByItself, None) => "Chat resumes when it resets.".to_owned(),
-        (GoesOn::WhenYouSend, _) => outage.resets(&now),
+        (GoesOn::WhenYouAsk(_) | GoesOn::WhenYouSend, _) => outage.resets(&now),
     };
     Some(Alert::UsedUp {
         provider: thread.in_charge().model.subscription,

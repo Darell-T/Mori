@@ -7,7 +7,7 @@ use gpui::{
     px, rgb,
 };
 use gpui_base::input::TextareaState;
-use kratos_protocol::HelperKind;
+use kratos_protocol::{CodeWriter, HelperKind};
 
 use crate::{
     access::{self, Access},
@@ -100,6 +100,7 @@ pub(crate) enum Change {
     ComposerQuota,
     ToolRule(ToolRuleChange),
     Connect(Provider),
+    CodeWriter(CodeWriter),
     HelperSameAsChat(HelperKind),
     Reviewer(ReviewerChange),
     Advisor(AdvisorChange),

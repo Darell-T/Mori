@@ -1,16 +1,23 @@
 use gpui::{
-    AnyElement, InteractiveElement as _, IntoElement as _, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, div,
+    AnyElement, Div, InteractiveElement as _, IntoElement as _, ParentElement as _, SharedString,
+    StatefulInteractiveElement as _, Styled as _, div, px,
 };
-use kratos_protocol::{AdvisorLooks, AdvisorSettings, AdvisorWatches};
+use kratos_protocol::{
+    AdviceWeight, AdvisorHelpers, AdvisorLooks, AdvisorSettings, AdvisorWatches,
+};
 
 use crate::{
     helper_models::RunsOn,
     kept::Kept,
     settings_page::{Change, OnChange, on_pick, option_button, row, segmented},
+    theme,
     ui::Fold,
     unfolding_row::UnfoldingRow,
 };
+
+const STEPS_BETWEEN_LOOKS: [u8; 5] = [1, 2, 3, 5, 10];
+const QUIET_TURNS: [u8; 5] = [0, 1, 2, 3, 5];
+const MOST_NOTES: [u8; 5] = [1, 2, 3, 4, 5];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Looks {
@@ -23,6 +30,11 @@ pub(crate) enum AdvisorChange {
     OpenOrClose,
     Looks(Looks),
     Watches(AdvisorWatches),
+    AlsoWatches(AdvisorHelpers),
+    ReviewInterval(u8),
+    ContinueSeverity(AdviceWeight),
+    ImmuneTurns(u8),
+    MaxNotesPerUpdate(u8),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -61,6 +73,26 @@ impl AdvisorChoices {
                 ..saved
             },
             AdvisorChange::Watches(watches) => AdvisorSettings { watches, ..saved },
+            AdvisorChange::AlsoWatches(also_watches) => AdvisorSettings {
+                also_watches,
+                ..saved
+            },
+            AdvisorChange::ReviewInterval(review_interval) => AdvisorSettings {
+                review_interval,
+                ..saved
+            },
+            AdvisorChange::ContinueSeverity(continue_severity) => AdvisorSettings {
+                continue_severity,
+                ..saved
+            },
+            AdvisorChange::ImmuneTurns(immune_turns) => AdvisorSettings {
+                immune_turns,
+                ..saved
+            },
+            AdvisorChange::MaxNotesPerUpdate(max_notes_per_update) => AdvisorSettings {
+                max_notes_per_update,
+                ..saved
+            },
         };
         (wanted != saved).then_some(wanted)
     }
@@ -96,7 +128,7 @@ pub(crate) fn advisor_row(
     let mut rows = vec![when_row(saved, on_change)];
     if saved.is_on {
         rows.push(row("Runs on", "", runs_on.choices));
-        rows.push(who_row(saved.watches, on_change));
+        rows.extend(watching_rows(saved, on_change));
     }
     let unfolding = UnfoldingRow {
         name: "advisor",
@@ -147,31 +179,140 @@ fn when_row(saved: AdvisorSettings, on_change: &OnChange) -> AnyElement {
     row("When it looks", detail, segmented(choices))
 }
 
-fn who_row(watches: AdvisorWatches, on_change: &OnChange) -> AnyElement {
+fn watching_rows(saved: AdvisorSettings, on_change: &OnChange) -> Vec<AnyElement> {
+    let mut rows = vec![who_row(saved, on_change)];
+    if saved.looks == AdvisorLooks::AfterEveryStep {
+        let steps = numbers(
+            ("advisor-interval", STEPS_BETWEEN_LOOKS),
+            saved.review_interval,
+            AdvisorChange::ReviewInterval,
+            on_change,
+        );
+        rows.push(row("How often", "Steps between looks.", steps));
+    }
+    rows.push(restart_row(saved.continue_severity, on_change));
+    let quiet = numbers(
+        ("advisor-quiet", QUIET_TURNS),
+        saved.immune_turns,
+        AdvisorChange::ImmuneTurns,
+        on_change,
+    );
+    rows.push(row(
+        "Quiet after advice",
+        "Steps the agent gets before it speaks up again.",
+        quiet,
+    ));
+    let notes = numbers(
+        ("advisor-notes", MOST_NOTES),
+        saved.max_notes_per_update,
+        AdvisorChange::MaxNotesPerUpdate,
+        on_change,
+    );
+    rows.push(row(
+        "Notes per look",
+        "The most it says in one look.",
+        notes,
+    ));
+    rows.push(rules_row());
+    rows
+}
+
+fn who_row(saved: AdvisorSettings, on_change: &OnChange) -> AnyElement {
+    let AdvisorSettings {
+        watches,
+        also_watches,
+        ..
+    } = saved;
+    let (readers, reviewers) = (
+        also_watches.includes_readers(),
+        also_watches.includes_reviewers(),
+    );
     let choices = [
         (
-            "The chat",
+            "Chat",
             "advisor-watches-chat",
             watches.includes_chat(),
-            after_a_click_on_chat(watches),
+            AdvisorChange::Watches(after_a_click_on_chat(watches)),
         ),
         (
             "Builders",
             "advisor-watches-builders",
             watches.includes_builders(),
-            after_a_click_on_builders(watches),
+            AdvisorChange::Watches(after_a_click_on_builders(watches)),
+        ),
+        (
+            "Readers",
+            "advisor-watches-readers",
+            readers,
+            AdvisorChange::AlsoWatches(also_watches.with_readers(!readers)),
+        ),
+        (
+            "Reviewers",
+            "advisor-watches-reviewers",
+            reviewers,
+            AdvisorChange::AlsoWatches(also_watches.with_reviewers(!reviewers)),
         ),
     ]
-    .map(|(words, name, is_watched, after)| {
+    .map(|(words, name, is_watched, change)| {
         option_button((name, 0), is_watched, div().child(words))
+            .debug_selector(|| name.to_owned())
+            .on_click(on_pick(on_change, Change::Advisor(change)))
+            .into_any_element()
+    });
+    row("Watches", "", segmented(choices))
+}
+
+fn restart_row(saved: AdviceWeight, on_change: &OnChange) -> AnyElement {
+    let choices = [
+        (AdviceWeight::Note, "Note", "advisor-restart-note"),
+        (AdviceWeight::Concern, "Concern", "advisor-restart-concern"),
+        (AdviceWeight::Stop, "Stop", "advisor-restart-stop"),
+    ]
+    .map(|(weight, words, name)| {
+        option_button((name, 0), weight == saved, div().child(words))
             .debug_selector(|| name.to_owned())
             .on_click(on_pick(
                 on_change,
-                Change::Advisor(AdvisorChange::Watches(after)),
+                Change::Advisor(AdvisorChange::ContinueSeverity(weight)),
             ))
             .into_any_element()
     });
-    row("Who it watches", "", segmented(choices))
+    row(
+        "Restart on",
+        "The mildest advice that restarts a finished agent.",
+        segmented(choices),
+    )
+}
+
+fn numbers(
+    (name, choices): (&'static str, [u8; 5]),
+    saved: u8,
+    change: fn(u8) -> AdvisorChange,
+    on_change: &OnChange,
+) -> Div {
+    segmented(choices.map(|number| {
+        option_button(
+            (name, usize::from(number)),
+            number == saved,
+            div().child(number.to_string()),
+        )
+        .debug_selector(|| format!("{name}-{number}"))
+        .on_click(on_pick(on_change, Change::Advisor(change(number))))
+        .into_any_element()
+    }))
+}
+
+fn rules_row() -> AnyElement {
+    row(
+        "Rules file",
+        "Loaded from your project, .mori/BABYSITTER.md, or your Kratos folder.",
+        div()
+            .debug_selector(|| "advisor-rules-file".to_owned())
+            .font_family(theme::MONO_FONT)
+            .text_size(px(12.5))
+            .text_color(theme::text_muted())
+            .child("BABYSITTER.md"),
+    )
 }
 
 #[cfg(test)]
@@ -220,5 +361,80 @@ mod tests {
         );
         let same = AdvisorChange::Looks(Looks::At(AdvisorLooks::WhenTaskEnds));
         assert_eq!(advisor.wanted(same), None);
+    }
+
+    #[test]
+    fn each_choice_changes_only_its_own_setting() {
+        let on = AdvisorSettings {
+            is_on: true,
+            looks: AdvisorLooks::AfterEveryStep,
+            watches: AdvisorWatches::Chat,
+            also_watches: AdvisorHelpers::None,
+            review_interval: 1,
+            continue_severity: AdviceWeight::Concern,
+            immune_turns: 3,
+            max_notes_per_update: 1,
+        };
+        let advisor = AdvisorChoices {
+            kept: Kept::Read(on),
+            ..AdvisorChoices::default()
+        };
+        let both = AdvisorHelpers::None.with_readers(true).with_reviewers(true);
+        for (change, wanted) in [
+            (
+                AdvisorChange::Watches(AdvisorWatches::ChatAndBuilders),
+                AdvisorSettings {
+                    watches: AdvisorWatches::ChatAndBuilders,
+                    ..on
+                },
+            ),
+            (
+                AdvisorChange::AlsoWatches(both),
+                AdvisorSettings {
+                    also_watches: AdvisorHelpers::ReadersAndReviewers,
+                    ..on
+                },
+            ),
+            (
+                AdvisorChange::ReviewInterval(5),
+                AdvisorSettings {
+                    review_interval: 5,
+                    ..on
+                },
+            ),
+            (
+                AdvisorChange::ContinueSeverity(AdviceWeight::Stop),
+                AdvisorSettings {
+                    continue_severity: AdviceWeight::Stop,
+                    ..on
+                },
+            ),
+            (
+                AdvisorChange::ImmuneTurns(0),
+                AdvisorSettings {
+                    immune_turns: 0,
+                    ..on
+                },
+            ),
+            (
+                AdvisorChange::MaxNotesPerUpdate(4),
+                AdvisorSettings {
+                    max_notes_per_update: 4,
+                    ..on
+                },
+            ),
+        ] {
+            assert_eq!(advisor.wanted(change), Some(wanted), "{change:?}");
+        }
+        for same in [
+            AdvisorChange::Watches(on.watches),
+            AdvisorChange::AlsoWatches(on.also_watches),
+            AdvisorChange::ReviewInterval(on.review_interval),
+            AdvisorChange::ContinueSeverity(on.continue_severity),
+            AdvisorChange::ImmuneTurns(on.immune_turns),
+            AdvisorChange::MaxNotesPerUpdate(on.max_notes_per_update),
+        ] {
+            assert_eq!(advisor.wanted(same), None, "{same:?}");
+        }
     }
 }
