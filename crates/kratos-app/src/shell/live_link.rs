@@ -843,6 +843,7 @@ mod tests {
         assert!(said.contains("The port is taken."), "{said}");
         let grok = missing(&off(), Provider::GrokBuild.default_model()).expect("nothing runs");
         assert!(grok.contains("cannot run Grok"), "{grok}");
+        assert!(grok.contains("Antigravity"), "{grok}");
         assert!(missing(&EngineState::Checking, claude).is_some());
         let restarting = missing(&EngineState::Restarting, claude).expect("nothing runs");
         assert!(restarting.contains("restarting"), "{restarting}");
@@ -864,14 +865,5 @@ mod tests {
             assert_eq!(trouble.title, "Message may not have arrived");
             assert!(!trouble.advice.is_empty());
         }
-    }
-
-    #[test]
-    fn unsupported_provider_message_mentions_antigravity() {
-        let grok = missing(&off(), Provider::GrokBuild.default_model()).expect("nothing runs");
-        assert!(
-            grok.contains("Antigravity"),
-            "unsupported-provider guidance omits Antigravity: {grok}"
-        );
     }
 }

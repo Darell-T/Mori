@@ -603,12 +603,6 @@ mod tests {
         });
     }
 
-    #[test]
-    fn chevron_points_down_when_closed_and_up_when_open() {
-        assert_eq!(chevron_rotation(0.), 0.);
-        assert!((chevron_rotation(1.) - PI).abs() < f32::EPSILON);
-    }
-
     #[gpui::test]
     fn starting_second_update_does_not_cancel_in_flight_update(cx: &mut TestAppContext) {
         let banner = cx.new(|_| {

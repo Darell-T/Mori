@@ -208,12 +208,10 @@ fn a_projects_command_of_many_lines_stays_on_its_row(cx: &mut TestAppContext) {
     let command = writes_files_then_tests();
     projects(&engine, &json!({ "from": "user", "command": command }));
     shell.update_in(cx, |shell, window, cx| shell.show_projects(window, cx));
-    for _ in 0..200 {
-        settle(cx);
-        if has("project-0", cx) {
-            break;
-        }
-    }
+    wait_until(&shell, cx, |_| {
+        engine.heard("GET", "/api/project-tests") >= 1
+    });
+    settle(cx);
     assert!(height("project-command", cx) <= gpui::px(24.));
 }
 
@@ -262,12 +260,10 @@ fn clearing_your_command_shows_the_one_kratos_found(cx: &mut TestAppContext) {
     let (shell, engine, cx) = with_engine(cx);
     projects(&engine, &json!({ "from": "user", "command": "make old" }));
     shell.update_in(cx, |shell, window, cx| shell.show_projects(window, cx));
-    for _ in 0..200 {
-        settle(cx);
-        if has("project-0", cx) {
-            break;
-        }
-    }
+    wait_until(&shell, cx, |_| {
+        engine.heard("GET", "/api/project-tests") >= 1
+    });
+    settle(cx);
     click("project-0", cx);
     projects(
         &engine,
@@ -500,12 +496,10 @@ fn a_projects_command_and_when_it_runs_are_saved(cx: &mut TestAppContext) {
         &json!({ "from": "project", "command": "cargo test" }),
     );
     shell.update_in(cx, |shell, window, cx| shell.show_projects(window, cx));
-    for _ in 0..200 {
-        settle(cx);
-        if has("project-0", cx) {
-            break;
-        }
-    }
+    wait_until(&shell, cx, |_| {
+        engine.heard("GET", "/api/project-tests") >= 1
+    });
+    settle(cx);
     click("project-0", cx);
     click("run-tests-filesChanged", cx);
     let path = "/api/workspaces/w/tests";

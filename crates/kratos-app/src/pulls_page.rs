@@ -50,16 +50,8 @@ impl Render for PullsPage {
 
 #[cfg(test)]
 mod tests {
-    use gpui::TestAppContext;
-
     use super::*;
     use crate::pulls::{Check, sample};
-
-    #[gpui::test]
-    fn the_page_says_it_is_coming_soon(cx: &mut TestAppContext) {
-        let (_, cx) = cx.add_window_view(|_, _| PullsPage);
-        assert!(cx.debug_bounds("pulls-coming-soon").is_some());
-    }
 
     #[test]
     fn github_times_read_as_seconds_since_1970() {

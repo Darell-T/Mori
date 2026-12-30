@@ -892,6 +892,7 @@ mod tests {
     fn a_working_chat_grows_a_line_that_says_what_it_does_and_shrinks_back(
         cx: &mut TestAppContext,
     ) {
+        let _clock = motion::hold_clock();
         let rows = vec![
             sample_row(1, "kratos", RowActivity::Resting),
             sample_row(2, "kratos", RowActivity::Finished),

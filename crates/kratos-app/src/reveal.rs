@@ -538,4 +538,45 @@ mod tests {
             assert!(end.is_none_or(|end| end == reveal.end_in(&text)));
         }
     }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(96))]
+
+        #[test]
+        fn reveal_is_monotonic_valid_utf8_and_converges(
+            chunks in proptest::collection::vec("\\PC{1,24}", 1..10),
+            step_ms in proptest::collection::vec(1u64..80, 1..12),
+        ) {
+            let start = Instant::now();
+            let mut now = start;
+            let mut text = String::new();
+            let mut reveal = Reveal::default();
+            let mut last_end = 0usize;
+            for (i, chunk) in chunks.iter().enumerate() {
+                let before = text.len();
+                text.push_str(chunk);
+                reveal = reveal.words_arrived(before, now);
+                let dt = Duration::from_millis(step_ms[i % step_ms.len()]);
+                now += dt;
+                reveal = reveal.moved(&text, now);
+                let end = reveal.end_in(&text);
+                proptest::prop_assert!(end >= last_end);
+                proptest::prop_assert!(end <= text.len());
+                proptest::prop_assert!(text.is_char_boundary(end));
+                last_end = end;
+            }
+            for _ in 0..400 {
+                now += Duration::from_millis(32);
+                reveal = reveal.moved(&text, now);
+                let end = reveal.end_in(&text);
+                proptest::prop_assert!(end >= last_end);
+                proptest::prop_assert!(text.is_char_boundary(end));
+                last_end = end;
+                if reveal == Reveal::default() {
+                    break;
+                }
+            }
+            proptest::prop_assert_eq!(reveal.end_in(&text), text.len());
+        }
+    }
 }

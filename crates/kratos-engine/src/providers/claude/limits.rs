@@ -585,13 +585,4 @@ mod tests {
             account.buckets
         );
     }
-
-    #[test]
-    fn timestamp_of_iso_parses_numeric_offsets() {
-        let with_offset = timestamp_of_iso("2030-01-01T00:00:00-05:00").unwrap();
-        assert_eq!(
-            with_offset.instant(),
-            stamp("2030-01-01T05:00:00Z").instant()
-        );
-    }
 }

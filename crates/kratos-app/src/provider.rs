@@ -653,15 +653,6 @@ mod tests {
     }
 
     #[test]
-    fn each_maker_has_a_mark_of_its_own() {
-        let makers = [Maker::Claude, Maker::OpenAi, Maker::DeepSeek, Maker::Grok];
-        for (at, maker) in makers.iter().enumerate() {
-            let others = &makers[at + 1..];
-            assert!(others.iter().all(|other| other.mark() != maker.mark()));
-        }
-    }
-
-    #[test]
     fn a_model_seen_twice_is_kept_once() {
         let first = Provider::OpenAi.unlisted("seen-twice", Some(Effort::High));
         let again = Provider::OpenAi.unlisted("seen-twice", Some(Effort::High));

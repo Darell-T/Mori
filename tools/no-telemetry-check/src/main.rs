@@ -24,10 +24,32 @@ const NAMES_THAT_NEVER_LEAVE_THE_MACHINE: [&str; 7] = [
 ];
 const ALLOWLIST: &str = "tools/no-telemetry-check/allowed.txt";
 
+fn root_from_args() -> Result<PathBuf, String> {
+    let mut args = std::env::args_os().skip(1);
+    let Some(flag) = args.next() else {
+        return Ok(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
+    };
+    if flag != "--root" {
+        return Err(format!("unknown argument {}", flag.to_string_lossy()));
+    }
+    let Some(path) = args.next() else {
+        return Err("--root requires a folder path".to_owned());
+    };
+    if args.next().is_some() {
+        return Err("expected at most --root <path>".to_owned());
+    }
+    Ok(PathBuf::from(path))
+}
+
 fn main() -> ExitCode {
-    let tool = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let root = tool.join("../..");
-    match check(&root, &tool.join("allowed.txt")) {
+    let root = match root_from_args() {
+        Ok(root) => root,
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match check(&root, &root.join(ALLOWLIST)) {
         Ok(summary) => {
             println!("{summary}");
             ExitCode::SUCCESS

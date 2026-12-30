@@ -6,8 +6,31 @@ const ASSETS: &str = "crates/kratos-app/assets";
 const ICONS: &str = "crates/kratos-app/assets/icons";
 const SOURCES: &str = "crates/kratos-app/src";
 
+fn root_from_args() -> Result<PathBuf, String> {
+    let mut args = std::env::args_os().skip(1);
+    let Some(flag) = args.next() else {
+        return Ok(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
+    };
+    if flag != "--root" {
+        return Err(format!("unknown argument {}", flag.to_string_lossy()));
+    }
+    let Some(path) = args.next() else {
+        return Err("--root requires a folder path".to_owned());
+    };
+    if args.next().is_some() {
+        return Err("expected at most --root <path>".to_owned());
+    }
+    Ok(PathBuf::from(path))
+}
+
 fn main() -> ExitCode {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let root = match root_from_args() {
+        Ok(root) => root,
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::FAILURE;
+        }
+    };
     match check(&root) {
         Ok(summary) => {
             println!("{summary}");

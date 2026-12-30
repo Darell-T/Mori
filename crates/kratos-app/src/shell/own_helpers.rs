@@ -229,7 +229,7 @@ fn a_helper_inside_the_agent_has_no_chat_of_its_own(cx: &mut TestAppContext) {
     engine.answer("/api/threads/h", 404, &json!({ "error": "no such thread" }));
     hear(&shell, CHAT, [started()], cx);
     click("helper-h", cx);
-    std::thread::sleep(Duration::from_millis(60));
+    wait_until(&shell, cx, |_| engine.heard("GET", "/api/threads/h") >= 1);
     settle(cx);
     assert!(has("helper-talk", cx) && !has("helper-chat", cx));
 }

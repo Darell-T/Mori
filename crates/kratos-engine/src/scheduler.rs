@@ -868,4 +868,76 @@ mod tests {
             Readiness::AccountChanged
         );
     }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(128))]
+
+        #[test]
+        fn auto_schedule_only_accepts_five_hour_future_resets(
+            window_minutes in proptest::option::of(proptest::prop_oneof![
+                proptest::prelude::Just(60i64),
+                proptest::prelude::Just(300i64),
+                proptest::prelude::Just(10_080i64),
+            ]),
+            used_percent in 0i32..=100i32,
+            in_future in proptest::prelude::any::<bool>(),
+        ) {
+            let now = Timestamp::try_from(SOON.to_owned()).expect("soon").instant();
+            let reset_str = if in_future { LATER } else { SOON };
+            let win = UsageWindow {
+                used_percent,
+                window_minutes,
+                resets_at: Some(Timestamp::try_from(reset_str.to_owned()).expect("reset")),
+            };
+            let acct = account(Allowance::Blocked, vec![bucket("codex", Some(win), None)]);
+            let assessed = assess_usage(Provider::Codex, Some(&acct));
+            let refusal = auto_schedule_refusal(
+                Provider::Codex,
+                &assessed.spent,
+                assessed.resets_at.as_ref(),
+                now,
+            );
+            let should_schedule = used_percent >= 100
+                && window_minutes == Some(AUTOMATIC_WINDOW_MINUTES)
+                && in_future;
+            proptest::prop_assert_eq!(refusal.is_none(), should_schedule);
+        }
+
+        #[test]
+        fn may_continue_never_returns_ready_when_blocked_or_waited_bucket_spent(
+            used_a in 0i32..=100i32,
+            used_b in 0i32..=100i32,
+            allowance in proptest::prop_oneof![
+                proptest::prelude::Just(Allowance::Allowed),
+                proptest::prelude::Just(Allowance::Blocked),
+            ],
+            account_id in proptest::prop_oneof![
+                proptest::prelude::Just("acct-1"),
+                proptest::prelude::Just("acct-2"),
+            ],
+        ) {
+            let waits_on = UsageWait {
+                provider: Provider::Codex,
+                account: Some("acct-1".into()),
+                limit_ids: vec!["codex".into()],
+            };
+            let mut acct = account(
+                allowance.clone(),
+                vec![
+                    bucket("codex", Some(window(300, used_a, LATER)), None),
+                    bucket("other", Some(window(300, used_b, LATER)), None),
+                ],
+            );
+            acct.account = Some(account_id.into());
+            let readiness = may_continue(&waits_on, Some(&acct));
+            let expected = if account_id != "acct-1" {
+                Readiness::AccountChanged
+            } else if allowance == Allowance::Blocked || used_a >= 100 {
+                Readiness::StillSpent
+            } else {
+                Readiness::Ready
+            };
+            proptest::prop_assert_eq!(readiness, expected);
+        }
+    }
 }

@@ -393,4 +393,81 @@ mod tests {
         assert!(needs_no_test(&["README.md".into(), "a/LOGO.PNG".into()]));
         assert!(!needs_no_test(&["README.md".into(), "src/a.rs".into()]));
     }
+
+    fn run_result_strategy() -> impl proptest::prelude::Strategy<Value = RunResult> {
+        proptest::prop_oneof![
+            proptest::prelude::Just(RunResult::Passed),
+            proptest::prelude::Just(RunResult::Failed),
+            proptest::prelude::Just(RunResult::FoundNoTests),
+            proptest::prelude::Just(RunResult::Unclear(UnclearResult::NoResultYet)),
+            proptest::prelude::Just(RunResult::Unclear(UnclearResult::LaterStepHidesResult)),
+            proptest::prelude::Just(RunResult::Unclear(UnclearResult::MayNotBeATest)),
+        ]
+    }
+
+    fn freshness_strategy() -> impl proptest::prelude::Strategy<Value = Freshness> {
+        proptest::prop_oneof![
+            proptest::prelude::Just(Freshness::Unchanged),
+            proptest::prelude::Just(Freshness::Unknown),
+            proptest::prelude::Just(Freshness::Changed(vec!["src/lib.rs".into()])),
+        ]
+    }
+
+    fn judged_run_strategy() -> impl proptest::prelude::Strategy<Value = JudgedRun> {
+        use proptest::prelude::Strategy as _;
+        (
+            proptest::prop_oneof![
+                proptest::prelude::Just("cargo test -p a".to_owned()),
+                proptest::prelude::Just("cargo test -p b".to_owned()),
+                proptest::prelude::Just("pytest".to_owned()),
+            ],
+            run_result_strategy(),
+            freshness_strategy(),
+        )
+            .prop_map(|(cmd, result, freshness)| JudgedRun {
+                observed: ObservedRun {
+                    run: TestRun {
+                        command: cmd,
+                        runner: TestRunner::Agent,
+                        exit_code: Some(0),
+                        report: None,
+                        output: CappedText::new("", 64),
+                    },
+                    result,
+                },
+                freshness,
+            })
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(128))]
+
+        #[test]
+        fn deciding_run_never_proves_passed_if_an_unchanged_latest_failure_stands(
+            runs in proptest::collection::vec(judged_run_strategy(), 1..8)
+        ) {
+            let mut latest: Vec<&JudgedRun> = Vec::new();
+            for (i, run) in runs.iter().enumerate() {
+                let superseded = runs[i + 1..]
+                    .iter()
+                    .any(|later| same_command(&later.observed.run.command, &run.observed.run.command));
+                if !superseded {
+                    latest.push(run);
+                }
+            }
+            let decided = deciding_run(runs.clone()).expect("non-empty runs");
+            let proof = proof_of(&decided);
+            let standing_failure = latest
+                .iter()
+                .any(|run| run.observed.result == RunResult::Failed && !matches!(run.freshness, Freshness::Changed(_)));
+            if standing_failure {
+                let is_failed = matches!(proof, TestProof::Failed { .. });
+                proptest::prop_assert!(is_failed);
+            }
+            if matches!(proof, TestProof::Passed { .. }) {
+                proptest::prop_assert_eq!(decided.observed.result, RunResult::Passed);
+                proptest::prop_assert_eq!(decided.freshness, Freshness::Unchanged);
+            }
+        }
+    }
 }

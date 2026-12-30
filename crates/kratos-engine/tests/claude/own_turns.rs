@@ -455,14 +455,14 @@ async fn a_background_command_counts_as_running_until_the_cli_reports_it_gone() 
 #[tokio::test]
 async fn a_message_waiting_for_a_background_command_goes_ahead_when_no_report_turn_follows() {
     let mut harness = Harness::start(Options {
-        report_turn_wait: Duration::from_millis(300),
+        report_turn_wait: Duration::from_millis(500),
         ..Options::default()
     })
     .await;
     let launch = a_command_runs_on_after_the_turn(&mut harness).await;
     change_model(&harness, "claude-opus-test").await;
     harness.send(B, "B").await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
     assert!(
         harness.is_running(&launch),
         "the CLI and its command run on"

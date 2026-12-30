@@ -1528,4 +1528,57 @@ mod tests {
         clock.stop(at(1_008));
         assert_eq!(clock.worked(), Some(Duration::from_secs(12)));
     }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn live_stream_with_random_deltas_and_snapshots_converges_to_completed_reply(
+            chunks in proptest::collection::vec("\\PC{0,20}", 1..8),
+            final_text in "\\PC{0,60}",
+            inject_snapshot in proptest::prelude::any::<bool>(),
+        ) {
+            let mut streamed = Live::new();
+            let mut so_far = String::new();
+            for chunk in &chunks {
+                streamed.apply(delta("m1", chunk));
+                so_far.push_str(chunk);
+            }
+            if inject_snapshot {
+                streamed.apply(Followed::Live(LiveUpdate::Snapshot {
+                    turn_id: turn(),
+                    replies: vec![ReplySoFar {
+                        item_id: "m1".into(),
+                        text: so_far,
+                    }],
+                    hooks: Vec::new(),
+                }));
+            }
+            let item_done = ThreadEventBody::ItemCompleted {
+                turn_id: turn(),
+                item: AgentItem::Message {
+                    id: "m1".into(),
+                    text: final_text,
+                },
+                reason: None,
+            };
+            let turn_done = ThreadEventBody::TurnCompleted {
+                turn_id: turn(),
+                outcome: TurnOutcome::Completed,
+                changes: kratos_protocol::TurnChanges::default(),
+                context: None,
+                thought_ms: 0,
+            };
+            streamed.apply(sample_event(item_done.clone()));
+            streamed.apply(sample_event(turn_done.clone()));
+
+            let mut cold = Live::new();
+            cold.apply(sample_event(item_done));
+            cold.apply(sample_event(turn_done));
+
+            proptest::prop_assert_eq!(texts(&streamed), texts(&cold));
+            proptest::prop_assert_eq!(&streamed.end, &Some(End::Done));
+            proptest::prop_assert!(!streamed.apply(delta("m2", "after end")));
+        }
+    }
 }

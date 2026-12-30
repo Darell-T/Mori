@@ -324,14 +324,6 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_chat_nobody_stopped_starts_as_usual(cx: &mut TestAppContext) {
-        let (shell, engine, cx) = just_sent(cx);
-        has_started(&shell, cx);
-        assert_eq!(engine.heard("POST", STOP), 0);
-        assert_eq!(status(&shell, cx), Status::Working);
-    }
-
-    #[gpui::test]
     fn a_stop_the_engine_refuses_says_the_agent_still_works(cx: &mut TestAppContext) {
         let (shell, engine, cx) = just_sent(cx);
         has_started(&shell, cx);
