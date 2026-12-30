@@ -26,8 +26,10 @@ kratos-test-runs.workspace = true
 percent-encoding.workspace = true
 pulldown-cmark.workspace = true
 reqwest_client.workspace = true
+semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+toml.workspace = true
 
 # In-app dictation and Do Not Disturb status. The version GPUI already builds.
 [target.'cfg(windows)'.dependencies.windows]

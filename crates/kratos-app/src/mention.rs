@@ -236,7 +236,7 @@ mod tests {
         Skill {
             name: name.to_owned().into(),
             about: SharedString::default(),
-            file: format!("/skills/{name}/SKILL.md").into(),
+            source: crate::skills::SkillSource::File(format!("/skills/{name}/SKILL.md").into()),
         }
     }
 

@@ -15,7 +15,6 @@ pub(crate) enum RowId {
     Todo(usize),
     Thinking,
     Thought,
-    Stopped,
     Checks,
     Actions,
 }

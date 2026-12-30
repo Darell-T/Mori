@@ -19,8 +19,8 @@ use kratos_protocol::{
     ReviewOverview, ReviewSettings, RunTests, RunningTests, SavedToolRule, SendMessage, Seq,
     ServerMessage, SetChatAdvisor, SetChatReviewChoice, SetHelperModel, SetProjectReviewFile,
     SetProjectTests, SetToolRule, StartSideChat, ThreadChanges, ThreadDetails, ThreadEvent,
-    ThreadId, ThreadRelation, ThreadSettings, ThreadStatus, ThreadSummary, Timestamp, UsageReport,
-    Workspace, WorkspaceId, engine_home, routes,
+    ThreadId, ThreadRelation, ThreadSettings, ThreadSkills, ThreadStatus, ThreadSummary, Timestamp,
+    UsageReport, Workspace, WorkspaceId, engine_home, routes,
 };
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -283,6 +283,10 @@ impl Engine {
         settings: &AdvisorSettings,
     ) -> Result<AdvisorSettings, ClientError> {
         self.put_json(routes::ADVISOR_SETTINGS, settings)
+    }
+
+    pub(crate) fn thread_skills(&self, thread: &ThreadId) -> Result<ThreadSkills, ClientError> {
+        self.get_json(&routes::thread_skills(thread))
     }
 
     pub(crate) fn chat_advisor(&self, thread: &ThreadId) -> Result<ChatAdvisor, ClientError> {

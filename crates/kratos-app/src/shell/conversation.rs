@@ -108,7 +108,7 @@ impl Shell {
             return None;
         }
         input.update(cx, |state, cx| state.clean(window, cx));
-        let (text, skills) = self.point_at_mentions(&text);
+        let (text, skills) = self.point_at_mentions(&input, &text);
         let mut files = std::mem::take(self.attached_files_mut());
         files.extend(skills);
         self.keep_draft(cx);

@@ -155,17 +155,13 @@ pub(crate) fn planned<'a>(
     if let (Some(step), InChat::Shown(advisor)) = (now, in_chat) {
         placed.now(work, step, advisor, (turn, entry, scope));
     }
-    if status == Status::Stopped && stage == Stage::Over {
-        placed.row(RowId::Stopped, ROW_HEIGHT, || stopped().into_any_element());
-    }
     if let Some(checks) = checks {
         placed.row(RowId::Checks, ROW_HEIGHT, || checks);
     }
-    if is_answered(turn, status) {
+    let offered = offered(turn, status, prompt);
+    if !offered.is_empty() {
         placed.row(RowId::Actions, ACTION_SIDE, move || {
-            let offered = [(Icon::COPY, Act::Copy), (Icon::RETRY, Act::Retry)];
-            let offered = &offered[..prompt.offers()];
-            actions(entry, offered, is_last, turn_group(entry), scope).into_any_element()
+            actions(entry, &offered, is_last, turn_group(entry), scope).into_any_element()
         });
     }
     Planned {
@@ -178,29 +174,21 @@ fn is_answered(turn: &Turn, status: Status) -> bool {
     matches!(status, Status::Done | Status::Stopped) && !turn.live.only_compacted()
 }
 
-impl Prompt {
-    fn offers(self) -> usize {
-        match self {
-            Self::YourMessage => 2,
-            Self::NoMessage => 1,
-        }
+fn offered(turn: &Turn, status: Status, prompt: Prompt) -> Vec<(Icon, Act)> {
+    if !is_answered(turn, status) {
+        return Vec::new();
     }
+    let has_words = status != Status::Stopped || !turn.text().is_empty();
+    let copy = has_words.then_some((Icon::COPY, Act::Copy));
+    let retry = (prompt == Prompt::YourMessage).then_some((Icon::RETRY, Act::Retry));
+    copy.into_iter().chain(retry).collect()
 }
 
 pub(crate) fn helpers_side(turn: &Turn, entry: usize, scope: &Scope) -> Vec<AnyElement> {
-    let (shown, status) = turn.progress(scope.thread.folder);
+    let (shown, _) = turn.progress(scope.thread.folder);
     let (mut placed, _) = steps::rows(turn, shown, (entry, Stage::Over), scope);
     placed.work_on_now(turn, entry, scope);
-    if status == Status::Stopped {
-        placed.row(RowId::Stopped, ROW_HEIGHT, || stopped().into_any_element());
-    }
     placed.pieces.into_iter().map(Piece::drawn).collect()
-}
-
-fn stopped() -> Div {
-    status_row(Icon::STOP.render(11., theme::text_faint()))
-        .text_color(theme::text_faint())
-        .child("Stopped")
 }
 
 pub(super) fn part(
@@ -573,32 +561,67 @@ mod tests {
 
     struct TurnView(Turn, f32);
 
+    fn in_scope<T>(look: impl FnOnce(&Scope) -> T) -> T {
+        let act: OnAct = Rc::new(|_: usize, _: Act, _: &mut Window, _: &mut App| {});
+        let style = crate::code::CodeStyle::kratos(theme::Appearance::Dark);
+        look(&Scope {
+            style: &style,
+            act: &act,
+            copied: None,
+            code: markdown::InlineCode::Plain,
+            text_size: markdown::TEXT_SIZE,
+            files: &ProjectFileLinks::nowhere(),
+            thread: approval_box::ThreadRules::nowhere(),
+            selection: None,
+            kept: &markdown::Kept::default(),
+            peek: None,
+        })
+    }
+
+    fn place(prompt: Prompt) -> Position {
+        Position {
+            entry: 0,
+            is_last: true,
+            prompt,
+            status: InChat::Shown(None),
+        }
+    }
+
     impl Render for TurnView {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            let act: OnAct = Rc::new(|_: usize, _: Act, _: &mut Window, _: &mut App| {});
-            let style = crate::code::CodeStyle::kratos(theme::Appearance::Dark);
-            let scope = Scope {
-                style: &style,
-                act: &act,
-                copied: None,
-                code: markdown::InlineCode::Plain,
-                text_size: markdown::TEXT_SIZE,
-                files: &ProjectFileLinks::nowhere(),
-                thread: approval_box::ThreadRules::nowhere(),
-                selection: None,
-                kept: &markdown::Kept::default(),
-                peek: None,
-            };
-            let place = Position {
-                entry: 0,
-                is_last: true,
-                prompt: Prompt::YourMessage,
-                status: InChat::Shown(None),
-            };
-            let turn = planned(&self.0, place, None, &scope);
-            let drawn = turn.draw(RowStretch::whole(), |_, row| row);
+            let drawn = in_scope(|scope| {
+                planned(&self.0, place(Prompt::YourMessage), None, scope)
+                    .draw(RowStretch::whole(), |_, row| row)
+            });
             div().w(px(self.1)).child(drawn)
         }
+    }
+
+    fn stopped(parts: Vec<Part>) -> Turn {
+        let mut turn = Turn::live();
+        turn.live.parts = parts;
+        turn.live.end = Some(End::Stopped);
+        turn.fold_or_unfold();
+        turn
+    }
+
+    fn reply(text: &str) -> Part {
+        Part::Reply {
+            id: "r1".into(),
+            text: text.into(),
+        }
+    }
+
+    fn row_ids(turn: &Turn, prompt: Prompt) -> Vec<RowId> {
+        in_scope(|scope| {
+            let rows = planned(turn, place(prompt), None, scope).rows();
+            rows.iter().map(|row| row.id).collect()
+        })
+    }
+
+    fn offers(turn: &Turn, prompt: Prompt) -> Vec<Act> {
+        let offered = offered(turn, turn.status(), prompt);
+        offered.into_iter().map(|(_, act)| act).collect()
     }
 
     fn command(state: StepState, exit_code: Option<i32>) -> Part {
@@ -785,5 +808,54 @@ mod tests {
             cx.debug_bounds("plan-link").expect("a link").size.width
         };
         assert!(width("Keep each pane's width apart") > width("Panes") * 2.);
+    }
+
+    #[gpui::test]
+    fn a_stopped_turn_without_a_reply_settles_quietly_and_offers_only_retry(
+        cx: &mut TestAppContext,
+    ) {
+        let _clock = crate::motion::hold_clock();
+        let turn = stopped(vec![command(StepState::Running, None)]);
+        assert_eq!(
+            row_ids(&turn, Prompt::YourMessage),
+            [RowId::Fold, RowId::Step(0), RowId::Actions]
+        );
+        assert_eq!(
+            row_ids(&turn, Prompt::NoMessage),
+            [RowId::Fold, RowId::Step(0)],
+            "no empty row of buttons"
+        );
+        assert_eq!(offers(&turn, Prompt::YourMessage), [Act::Retry]);
+        let (shown, _) = turn.progress(std::path::Path::new(""));
+        let [Shown::Call(call)] = shown.as_slice() else {
+            panic!("only the command shows: {shown:?}");
+        };
+        assert_eq!(call.tool.verb(call.end), "Did not finish");
+        let (_, cx) = cx.add_window_view(|_, _| TurnView(turn, 600.));
+        let names = ["call-0-0", "action-0-0", "action-0-1"];
+        assert_eq!(all(&names, cx), [true, true, false]);
+    }
+
+    #[gpui::test]
+    fn a_stopped_turn_with_part_of_a_reply_offers_copy_and_retry(cx: &mut TestAppContext) {
+        let _clock = crate::motion::hold_clock();
+        let turn = stopped(vec![reply("Half of an ans")]);
+        assert_eq!(
+            row_ids(&turn, Prompt::YourMessage),
+            [RowId::Block(0, 1), RowId::Actions]
+        );
+        assert_eq!(offers(&turn, Prompt::YourMessage), [Act::Copy, Act::Retry]);
+        assert_eq!(offers(&turn, Prompt::NoMessage), [Act::Copy]);
+        let (_, cx) = cx.add_window_view(|_, _| TurnView(turn, 600.));
+        assert_eq!(all(&["action-0-0", "action-0-1"], cx), [true, true]);
+    }
+
+    #[test]
+    fn a_stopped_helper_shows_only_its_work() {
+        let mut turn = Turn::of_a_helper();
+        turn.live.parts = vec![command(StepState::Running, None)];
+        turn.live.end = Some(End::Stopped);
+        let drawn = in_scope(|scope| helpers_side(&turn, 0, scope).len());
+        assert_eq!(drawn, 1);
     }
 }

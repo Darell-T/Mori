@@ -223,3 +223,138 @@ fn a_file_made_after_the_first_look_is_listed(cx: &mut TestAppContext) {
     cx.simulate_input("@made");
     wait_for("mention-made_later.rs", cx);
 }
+
+#[gpui::test]
+fn home_lists_skills_without_a_project(cx: &mut TestAppContext) {
+    let home = project();
+    cx.executor().allow_parking();
+    let (shell, cx) = open_threads(cx, [2]);
+    shell.update_in(cx, |shell, window, cx| {
+        shell.navigate_to(Place::Home, window, cx);
+        shell.mentions.home = Some(home.path().to_owned());
+        shell.new_thread.message.focus_handle(cx).focus(window, cx);
+    });
+    settle(cx);
+    shell.read_with(cx, |shell, _| {
+        assert!(shell.panes.folder.as_os_str().is_empty())
+    });
+    cx.simulate_input("/");
+    wait_for("mention-review", cx);
+    assert!(is_listed("mention-commit", cx));
+}
+
+#[gpui::test]
+fn a_provider_command_is_tagged_and_sent_without_files(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (shell, cx) = open_threads(cx, [2]);
+    let engine = crate::engine::fake::FakeEngine::start();
+    engine.answer("/api/threads/t/skills", 200, &serde_json::json!({
+        "skills": [],
+        "slashCommands": [{"name":"explain","description":"Explain","argumentHint":"","aliases":[],"builtin":true}]
+    }));
+    shell.update_in(cx, |shell, window, cx| {
+        shell.engine.connect(engine.engine());
+        shell.threads[0].set_remote(kratos_protocol::ThreadId::new("t".into()));
+        shell.reply.focus_handle(cx).focus(window, cx);
+    });
+    settle(cx);
+    cx.simulate_input("/exp");
+    wait_for("mention-explain", cx);
+    press("tab", cx);
+    shell.read_with(cx, |shell, cx| {
+        assert_eq!(shell.tags_in(&shell.reply, cx)[0].range, 0..8);
+    });
+    press("enter", cx);
+    shell.read_with(cx, |shell, _| {
+        assert!(shell.threads[0].entries.iter().any(|entry|
+            matches!(entry, Entry::You { text, files } if text.as_ref() == "/explain" && files.is_empty())
+        ));
+    });
+}
+
+#[gpui::test]
+fn helper_composer_uses_the_helpers_provider_skills_and_disabled_state(cx: &mut TestAppContext) {
+    let folder = project();
+    let (shell, cx) = open(cx, &folder);
+    let engine = crate::engine::fake::FakeEngine::start();
+    let review_path = folder
+        .path()
+        .join(".codex/skills/review/SKILL.md")
+        .to_string_lossy()
+        .into_owned();
+    engine.answer("/api/threads/lead/skills", 200, &serde_json::json!({
+        "skills": [],
+        "slashCommands": [{"name":"lead-only","description":"Lead command","argumentHint":"","aliases":[],"builtin":true}]
+    }));
+    engine.answer("/api/threads/builder/skills", 200, &serde_json::json!({
+        "skills": [{"name":"review","description":"Disabled","path":review_path,"enabled":false}],
+        "slashCommands": [{"name":"builder-only","description":"Builder command","argumentHint":"","aliases":[],"builtin":true}]
+    }));
+    let helper_id = kratos_protocol::HelperId::new("builder".into());
+    let workspace = crate::threads::WorkspaceTarget::Project {
+        name: "project".into(),
+        folder: folder.path().to_path_buf(),
+        place: crate::threads::ProjectPlace::LocalCheckout,
+    };
+    shell.update_in(cx, |shell, window, cx| {
+        shell.engine.connect(engine.engine());
+        let lead = shell.threads[0].id;
+        let model = shell.threads[0].defaults.model;
+        let lead_remote = kratos_protocol::ThreadId::new("lead".into());
+        shell.threads[0].workspace = workspace.clone();
+        shell.threads[0].set_remote(lead_remote.clone());
+        let builder_local = shell.threads.new_id();
+        let mut builder = crate::threads::Thread::new(builder_local, "Builder".into(), model);
+        builder.workspace = workspace.clone();
+        builder.kind = crate::threads::ThreadKind::HelperOf {
+            parent: lead_remote,
+            main_agent: (crate::provider::Provider::Claude, None),
+        };
+        builder.set_remote(kratos_protocol::ThreadId::new("builder".into()));
+        shell.threads.add_first(builder);
+        shell.apply_live_events(
+            lead,
+            vec![crate::live::sample_event(
+                kratos_protocol::ThreadEventBody::HelperStarted {
+                    helper: kratos_protocol::Helper {
+                        id: helper_id.clone(),
+                        name: kratos_protocol::RequiredText::new("Builder").unwrap(),
+                        launched_by: None,
+                    },
+                },
+            )],
+            cx,
+        );
+        shell.navigate_to(Place::Thread(lead), window, cx);
+        shell.show_helpers(
+            crate::side_panel::PanelTab::Helper(helper_id.clone()),
+            window,
+            cx,
+        );
+    });
+    settle(cx);
+
+    shell.update_in(cx, |shell, window, cx| {
+        shell.reply.focus_handle(cx).focus(window, cx);
+    });
+    settle(cx);
+    cx.simulate_input("/");
+    wait_for("mention-lead-only", cx);
+    wait_for("mention-review", cx);
+    assert!(!is_listed("mention-builder-only", cx));
+
+    shell.update_in(cx, |shell, window, cx| {
+        shell.side_reply.focus_handle(cx).focus(window, cx);
+    });
+    settle(cx);
+    cx.simulate_input("/");
+    wait_for("mention-builder-only", cx);
+    assert!(!is_listed("mention-lead-only", cx));
+    assert!(!is_listed("mention-review", cx));
+    shell.read_with(cx, |shell, _| {
+        let (_, files) = shell.point_at_mentions(&shell.side_reply, "/review");
+        assert!(files.is_empty(), "disabled builder skill must not attach");
+        let (_, lead_files) = shell.point_at_mentions(&shell.reply, "/review");
+        assert_eq!(lead_files.len(), 1);
+    });
+}

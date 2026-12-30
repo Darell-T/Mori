@@ -75,8 +75,9 @@ impl Actor {
         }
     }
 
-    fn on_agent_delta(&self, key: &ServerKey, delta: types::AgentMessageDeltaNotification) {
+    fn on_agent_delta(&mut self, key: &ServerKey, delta: types::AgentMessageDeltaNotification) {
         if let Some(thread_id) = self.thread_of(key, &delta.thread_id) {
+            self.clear_hooks(&thread_id);
             self.hub.publish(
                 &thread_id,
                 LiveUpdate::ReplyDelta {
@@ -132,6 +133,7 @@ impl Actor {
         let Some(thread_id) = self.thread_of(key, &delta.thread_id) else {
             return;
         };
+        self.clear_hooks(&thread_id);
         let part = (delta.item_id, delta.summary_index);
         let heading = self
             .turn_work_mut(&thread_id)
@@ -221,6 +223,7 @@ impl Actor {
             return;
         }
         if matches!(started.item, types::ThreadItem::Reasoning { .. }) {
+            self.clear_hooks(&thread_id);
             let turn_id = TurnId::new(started.turn_id);
             let heading = None;
             self.hub
@@ -228,6 +231,7 @@ impl Actor {
             return;
         }
         if let Some(item) = wire::agent_item(&started.item) {
+            self.clear_hooks(&thread_id);
             let reason = self
                 .turn_work_mut(&thread_id)
                 .and_then(|work| work.thinking.step_began(&item));

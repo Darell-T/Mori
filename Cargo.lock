@@ -3378,9 +3378,11 @@ dependencies = [
  "proptest 1.12.0",
  "pulldown-cmark",
  "reqwest_client",
+ "semver",
  "serde",
  "serde_json",
  "tempfile",
+ "toml 0.8.23",
  "windows 0.61.3",
  "windows-sys 0.61.2",
 ]

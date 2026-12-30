@@ -1,4 +1,10 @@
-use std::{env, path::PathBuf};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    env,
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -18,6 +24,7 @@ use crate::{
     skills::{self, Skill},
     text_box::Tag,
     theme,
+    threads::Thread,
 };
 
 const WIDTH: f32 = 400.;
@@ -39,9 +46,13 @@ struct OpenMenu {
     highlighted: usize,
 }
 
+type SkillsOf = (PathBuf, Option<kratos_protocol::ThreadId>);
+
 pub(super) struct Mentions {
-    home: Option<PathBuf>,
-    skills: Vec<Skill>,
+    pub(super) home: Option<PathBuf>,
+    local: HashMap<PathBuf, Vec<Skill>>,
+    remote: HashMap<kratos_protocol::ThreadId, kratos_protocol::ThreadSkills>,
+    merged: RefCell<HashMap<SkillsOf, Rc<[Skill]>>>,
     picked: Picked,
     menu: MentionMenu,
     scroll: Glide,
@@ -51,7 +62,9 @@ impl Mentions {
     pub(super) fn new(mode: RunMode) -> Self {
         Self {
             home: (mode == RunMode::Live).then(env::home_dir).flatten(),
-            skills: Vec::new(),
+            local: HashMap::new(),
+            remote: HashMap::new(),
+            merged: RefCell::default(),
             picked: Picked::default(),
             menu: MentionMenu::Closed,
             scroll: Glide::new(),
@@ -60,6 +73,18 @@ impl Mentions {
 
     pub(super) fn forget_menu(&mut self) {
         self.menu = MentionMenu::Closed;
+    }
+
+    fn merge(&self, folder: &Path, thread: Option<&kratos_protocol::ThreadId>) -> Rc<[Skill]> {
+        let local = self
+            .local
+            .get(folder)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        match thread.and_then(|thread| self.remote.get(thread)) {
+            Some(remote) => skills::merge_remote(local, remote).into(),
+            None => local.into(),
+        }
     }
 }
 
@@ -76,22 +101,75 @@ impl Shell {
         };
         match &self.mentions.menu {
             MentionMenu::Dismissed { start } if *start == typing.range.start => return,
-            MentionMenu::Open(open) if open.typing.sign == typing.sign => {}
-            _ => self.look_again_for(typing.sign, cx),
+            MentionMenu::Open(open) if open.input == *input && open.typing.sign == typing.sign => {}
+            _ => self.look_again_for(input, typing.sign, cx),
         }
         self.open_mentions(input.clone(), typing);
     }
 
-    fn look_again_for(&mut self, sign: Sign, cx: &mut Context<Self>) {
+    fn look_again_for(
+        &mut self,
+        input: &Entity<TextareaState>,
+        sign: Sign,
+        cx: &mut Context<Self>,
+    ) {
         match sign {
             Sign::Skill => {
-                self.find_skills(cx);
-                if let Some(chat) = self.current().map(|thread| thread.id) {
+                self.find_skills_for(self.skill_folder(input), cx);
+                self.refresh_remote_skills_for(self.skill_remote(input), cx);
+                if *input == self.reply
+                    && let Some(chat) = self.current().map(|thread| thread.id)
+                {
                     self.ask_about_advisor(chat, cx);
                 }
             }
             Sign::File => self.ensure_project_files(cx),
         }
+    }
+
+    fn skill_thread(&self, input: &Entity<TextareaState>) -> Option<&Thread> {
+        if *input == self.new_thread.message {
+            None
+        } else if *input == self.side_reply {
+            self.chat_in_panel().or_else(|| self.current())
+        } else {
+            self.current()
+        }
+    }
+
+    fn skill_remote(&self, input: &Entity<TextareaState>) -> Option<kratos_protocol::ThreadId> {
+        self.skill_thread(input)
+            .and_then(|chat| chat.remote().cloned())
+    }
+
+    fn skill_folder(&self, input: &Entity<TextareaState>) -> PathBuf {
+        self.skill_thread(input)
+            .map(|chat| chat.workspace.working_folder())
+            .filter(|folder| !folder.as_os_str().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.panes.folder.clone())
+    }
+
+    fn skills_for(&self, input: &Entity<TextareaState>) -> Rc<[Skill]> {
+        self.mentions
+            .merged
+            .borrow_mut()
+            .entry((self.skill_folder(input), self.skill_remote(input)))
+            .or_insert_with_key(|(folder, thread)| self.mentions.merge(folder, thread.as_ref()))
+            .clone()
+    }
+
+    fn merge_skills_on_screen(&self) {
+        for input in [&self.new_thread.message, &self.reply, &self.side_reply] {
+            self.skills_for(input);
+        }
+    }
+
+    fn skills_changed(&mut self, cx: &mut Context<Self>) {
+        self.mentions.merged.get_mut().clear();
+        self.merge_skills_on_screen();
+        self.refill_mentions();
+        cx.notify();
     }
 
     fn open_mentions(&mut self, input: Entity<TextareaState>, typing: Typing) {
@@ -109,11 +187,12 @@ impl Shell {
         match typing.sign {
             Sign::Skill => {
                 let takes_commands = typing.range.start == 0 && *input == self.reply;
+                let skills = self.skills_for(input);
                 mention::skills(
                     self.commands()
                         .filter(|_| takes_commands)
                         .unwrap_or_default(),
-                    &self.mentions.skills,
+                    &skills,
                     &typing.query,
                 )
             }
@@ -132,14 +211,47 @@ impl Shell {
             .then(|| vec![Choice::Aside, Choice::Advisor(advisor)])
     }
 
+    pub(super) fn refresh_remote_skills(&mut self, cx: &mut Context<Self>) {
+        self.refresh_remote_skills_for(self.skill_remote(&self.reply), cx);
+    }
+
+    pub(super) fn refresh_side_skills(&mut self, cx: &mut Context<Self>) {
+        self.find_skills_for(self.skill_folder(&self.side_reply), cx);
+        self.refresh_remote_skills_for(self.skill_remote(&self.side_reply), cx);
+    }
+
+    fn refresh_remote_skills_for(
+        &mut self,
+        thread: Option<kratos_protocol::ThreadId>,
+        cx: &mut Context<Self>,
+    ) {
+        self.merge_skills_on_screen();
+        let Some(thread) = thread else {
+            return;
+        };
+        self.spawn_engine(
+            cx,
+            move |engine| (engine.thread_skills(&thread), thread),
+            |shell, (result, thread), cx| {
+                if let Ok(skills) = result {
+                    shell.mentions.remote.insert(thread, skills);
+                    shell.skills_changed(cx);
+                }
+            },
+        );
+    }
+
     pub(super) fn find_skills(&mut self, cx: &mut Context<Self>) {
+        self.find_skills_for(self.panes.folder.clone(), cx);
+    }
+
+    fn find_skills_for(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
         if self.mode == RunMode::Test
             && self.mentions.home.is_none()
-            && self.panes.folder.as_os_str().is_empty()
+            && folder.as_os_str().is_empty()
         {
             return;
         }
-        let folder = self.panes.folder.clone();
         let home = self.mentions.home.clone();
         cx.spawn(async move |shell, cx| {
             let looked_in = folder.clone();
@@ -148,11 +260,8 @@ impl Shell {
                 .await;
             shell
                 .update(cx, |shell, cx| {
-                    if shell.panes.folder == looked_in {
-                        shell.mentions.skills = found;
-                        shell.refill_mentions();
-                        cx.notify();
-                    }
+                    shell.mentions.local.insert(looked_in, found);
+                    shell.skills_changed(cx);
                 })
                 .ok();
         })
@@ -248,19 +357,28 @@ impl Shell {
     pub(super) fn tags_in(&self, input: &Entity<TextareaState>, cx: &App) -> Vec<Tag> {
         let text = input.read(cx).value();
         let mut tags = self.mentions.picked.tags(&text);
-        tags.extend(
-            mention::named(&text, &self.mentions.skills)
-                .into_iter()
-                .map(|(range, _)| Tag { range, icon: None }),
-        );
+        if text.contains('/') {
+            tags.extend(
+                mention::named(&text, &self.skills_for(input))
+                    .into_iter()
+                    .map(|(range, _)| Tag { range, icon: None }),
+            );
+        }
         tags
     }
 
-    pub(super) fn point_at_mentions(&self, text: &str) -> (SharedString, Vec<SharedString>) {
+    pub(super) fn point_at_mentions(
+        &self,
+        input: &Entity<TextareaState>,
+        text: &str,
+    ) -> (SharedString, Vec<SharedString>) {
+        let skills = self.skills_for(input);
         let mut files: Vec<SharedString> = Vec::new();
-        for (_, skill) in mention::named(text, &self.mentions.skills) {
-            if !files.contains(&skill.file) {
-                files.push(skill.file.clone());
+        for (_, skill) in mention::named(text, &skills) {
+            if let Some(file) = skill.file()
+                && !files.contains(file)
+            {
+                files.push(file.clone());
             }
         }
         (self.mentions.picked.with_whole_paths(text).into(), files)
