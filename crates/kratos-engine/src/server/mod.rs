@@ -436,6 +436,7 @@ impl From<PlaceError> for ApiError {
             | PlaceError::BeingEdited
             | PlaceError::PartialCommitDuring(_)
             | PlaceError::UnresolvedConflicts
+            | PlaceError::SeededSnapshotInHistory
             | PlaceError::IndexInUse(_)) => ApiError::new(StatusCode::CONFLICT, conflict),
             refused => ApiError::bad_request(refused.to_string()),
         }

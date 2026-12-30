@@ -42,8 +42,8 @@ pub use reviews::TaskToReview;
 pub use side_chats::Promoted;
 pub use threads::{ActiveThreadState, NewThread, ProviderThread, ThreadLifecycle};
 pub use worktrees::{
-    Checkout, KratosWorktree, NewPlace, Removal, RemovalEnd, WorktreeClaim, WorktreeReservation,
-    WorktreeState,
+    Checkout, KratosWorktree, NewPlace, Removal, RemovalEnd, WorktreeBase, WorktreeClaim,
+    WorktreeReservation, WorktreeState,
 };
 pub use write::ThreadWrite;
 

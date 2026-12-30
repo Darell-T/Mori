@@ -176,6 +176,7 @@ fn a_new_worktree_is_a_branch_named_after_the_title_that_the_project_never_shows
     let root = TempDir::new().unwrap();
     let repository = new_repository(&root);
     let head = git(&repository, &["rev-parse", "HEAD"]);
+    std::fs::write(repository.join("local.txt"), "uncommitted").unwrap();
     let engine = RunningEngine::start(&root.path().join("kratos"));
     let workspace = workspace_at(&engine, &repository);
     let thread = create(
@@ -194,8 +195,10 @@ fn a_new_worktree_is_a_branch_named_after_the_title_that_the_project_never_shows
     assert_eq!(PathBuf::from(&worktree.path), expected);
     assert_eq!(resolved(&codex_folder(&engine, &thread)), expected);
     assert_eq!(git(&expected, &["rev-parse", "HEAD"]), head);
+    assert_eq!(worktree.base.as_deref(), Some(head.as_str()));
+    assert!(!expected.join("local.txt").exists());
     assert_eq!(git(&repository, &["branch", "--show-current"]), "main");
-    assert_eq!(git(&repository, &["status", "--porcelain"]), "");
+    assert_eq!(git(&repository, &["status", "--porcelain"]), "?? local.txt");
 }
 
 #[test]

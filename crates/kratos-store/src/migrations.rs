@@ -2,7 +2,7 @@ use rusqlite::{Connection, TransactionBehavior};
 
 use crate::OpenError;
 
-const STEPS: [&str; 23] = [
+const STEPS: [&str; 24] = [
     include_str!("../migrations/0001_workspaces_and_threads.sql"),
     include_str!("../migrations/0002_codex_threads.sql"),
     include_str!("../migrations/0003_claude_threads.sql"),
@@ -26,9 +26,10 @@ const STEPS: [&str; 23] = [
     include_str!("../migrations/0021_advisor.sql"),
     include_str!("../migrations/0022_chat_changes.sql"),
     include_str!("../migrations/0023_helper_runs.sql"),
+    include_str!("../migrations/0024_worktree_seeded_base.sql"),
 ];
 
-pub const SCHEMA_VERSION: u32 = 23;
+pub const SCHEMA_VERSION: u32 = 24;
 const _: () = assert!(STEPS.len() == SCHEMA_VERSION as usize);
 
 pub(crate) fn schema_version(connection: &Connection) -> rusqlite::Result<u32> {

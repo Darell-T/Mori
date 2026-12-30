@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use kratos_process::command_without_window;
-use kratos_protocol::ThreadDiff;
-use kratos_store::ProviderThread;
+use kratos_protocol::{Place, ThreadDiff};
+use kratos_store::{ProviderThread, WorktreeBase};
 use uuid::Uuid;
 
 use super::git::{self, CHECKOUT, Capped};
@@ -155,6 +155,30 @@ impl Worktrees {
 
     pub(super) fn scratch_index(&self) -> ScratchIndex {
         ScratchIndex(self.scratch.join(format!("index-{}", Uuid::new_v4())))
+    }
+
+    pub(super) async fn seeded_base(
+        &self,
+        folder: &Path,
+        head: &str,
+    ) -> Result<WorktreeBase, PlaceError> {
+        self.refuse_unmerged(folder).await?;
+        let scratch = self.scratch_index();
+        self.seed_private_index(folder, head, &scratch).await?;
+        self.stage_folder(folder, &scratch).await?;
+        let tree = self
+            .git
+            .run_in_index(folder, &["write-tree"], git::QUICK, &scratch)
+            .await?;
+        let args = ["rev-parse", &format!("{head}^{{tree}}")];
+        let head_tree = self.git.run(folder, &args, git::QUICK).await?;
+        if tree == head_tree {
+            return Ok(WorktreeBase::Head(head.to_owned()));
+        }
+        Ok(WorktreeBase::SeededDirty {
+            head: head.to_owned(),
+            synthetic: self.git.commit_tree(folder, &tree, head).await?,
+        })
     }
 
     pub(crate) async fn commit(
@@ -421,6 +445,7 @@ impl Worktrees {
 
     pub(crate) async fn pull_request(
         &self,
+        store: &StoreThread,
         thread: &ProviderThread,
         title: &str,
         body: &str,
@@ -431,6 +456,7 @@ impl Worktrees {
             .await?
             .ok_or_else(|| PlaceError::NotARepository(folder.display().to_string()))?;
         let _one_at_a_time = self.lock_repo(&repository.shared).await;
+        self.refuse_seeded_snapshot(store, thread, folder).await?;
         let branch = self.validate_pr_branch(folder).await?;
         let push = ["push", "--set-upstream", "origin", &branch];
         self.git.run(folder, &push, CHECKOUT).await?;
@@ -443,6 +469,27 @@ impl Worktrees {
         ];
         let created = self.gh(folder, &args).await?;
         Ok(created.lines().last().unwrap_or_default().trim().to_owned())
+    }
+
+    async fn refuse_seeded_snapshot(
+        &self,
+        store: &StoreThread,
+        thread: &ProviderThread,
+        folder: &Path,
+    ) -> Result<(), PlaceError> {
+        let Place::Worktree(worktree) = &thread.place else {
+            return Ok(());
+        };
+        let id = worktree.id.clone();
+        let Some(synthetic) = store.call(move |s| s.seeded_synthetic_base(&id)).await? else {
+            return Ok(());
+        };
+        let args = ["merge-base", "--is-ancestor", &synthetic, "HEAD"];
+        match self.git.run(folder, &args, git::QUICK).await {
+            Ok(_) => Err(PlaceError::SeededSnapshotInHistory),
+            Err(error) if error.exited_with(1) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
     }
 
     async fn validate_pr_branch(&self, folder: &Path) -> Result<String, PlaceError> {

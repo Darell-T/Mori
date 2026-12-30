@@ -1,6 +1,8 @@
 use std::collections::HashSet;
+use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
+use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -9,8 +11,8 @@ use kratos_api_client::Client;
 use kratos_protocol::{
     ContinuationState, CreateThread, Effort, HelperEnd, HelperKind, HelperMessageDirection,
     HelperOf, MessageInput, MessageOrigin, MessageStatus, Permission, Place, PlaceRequest,
-    Provider, ProviderModels, ProviderOffer, RequiredText, Thread, ThreadDetails, ThreadEvent,
-    ThreadEventBody, ThreadId, ThreadSettings, Workspace, routes,
+    Provider, ProviderModels, ProviderOffer, RequiredText, Thread, ThreadDetails, ThreadDiff,
+    ThreadEvent, ThreadEventBody, ThreadId, ThreadSettings, Workspace, routes,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -18,7 +20,7 @@ use tempfile::TempDir;
 use super::claude_threads::{claude_control, first_process_received};
 use super::mcp::Mcp;
 use super::running_engine::{RunningEngine, WAIT, post, thread_details, wait_for_turn};
-use super::thread_places::{new_repository, place_of, workspace_at};
+use super::thread_places::{git, new_repository, place_of, workspace_at, worktree_count};
 
 const KEEPS_WORKING: &str = "wait";
 const FINISHES: &str = "look at the parser";
@@ -261,26 +263,11 @@ fn a_builder_gets_its_own_copy_that_starts_from_the_parents_commit() {
     let Place::Worktree(parents) = place_of(&chat.client, &chat.parent) else {
         panic!("the parent works in a worktree");
     };
-    std::fs::write(format!("{}/only-here.txt", parents.path), "new").unwrap();
-    for arguments in [
-        &["add", "."][..],
-        &[
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@example.com",
-            "commit",
-            "-m",
-            "step",
-        ][..],
-    ] {
-        let ran = Command::new("git")
-            .current_dir(&parents.path)
-            .args(arguments)
-            .output()
-            .unwrap();
-        assert!(ran.status.success(), "{ran:?}");
-    }
+    let parent = Path::new(&parents.path);
+    fs::write(parent.join("only-here.txt"), "new").unwrap();
+    git(parent, &["add", "."]);
+    git(parent, &["commit", "-m", "step"]);
+    let head = git(parent, &["rev-parse", "HEAD"]);
 
     let builders = [
         chat.start(HelperKind::Builder, FINISHES),
@@ -297,11 +284,10 @@ fn a_builder_gets_its_own_copy_that_starts_from_the_parents_commit() {
     assert_ne!(copies[0].path, copies[1].path);
     for copy in &copies {
         assert_ne!(copy.path, parents.path);
-        assert!(
-            std::path::Path::new(&copy.path)
-                .join("only-here.txt")
-                .exists()
-        );
+        let folder = Path::new(&copy.path);
+        assert_eq!(copy.base.as_deref(), Some(head.as_str()));
+        assert_eq!(git(folder, &["rev-parse", "HEAD"]), head);
+        assert!(folder.join("only-here.txt").exists());
     }
     let reports = chat.wait_for_reports(2).join("\n");
     for copy in &copies {
@@ -311,6 +297,157 @@ fn a_builder_gets_its_own_copy_that_starts_from_the_parents_commit() {
         );
     }
     assert!(chat.root.path().exists());
+}
+
+#[test]
+fn a_builder_sees_the_parents_uncommitted_files_but_only_its_own_diff() {
+    let chat = chat(yolo(), PlaceRequest::ProjectFolder);
+    chat.use_sonnet_low_for(HelperKind::Builder);
+    let parent = Path::new(&chat.workspace.path);
+    fs::write(parent.join("staged.txt"), "staged").unwrap();
+    git(parent, &["add", "staged.txt"]);
+    fs::write(parent.join("README.md"), "unstaged").unwrap();
+    fs::write(parent.join("notes.txt"), "untracked").unwrap();
+    let binary = vec![0u8; 4 * 1024 * 1024 + 1];
+    fs::write(parent.join("large.bin"), &binary).unwrap();
+    fs::write(parent.join(".gitignore"), "ignored.txt\n").unwrap();
+    fs::write(parent.join("ignored.txt"), "private").unwrap();
+    let head = git(parent, &["rev-parse", "HEAD"]);
+    let index = fs::read(parent.join(".git/index")).unwrap();
+
+    let builder = chat.start(HelperKind::Builder, FINISHES);
+    let Place::Worktree(copy) = &builder.place else {
+        panic!("a builder works in its own copy");
+    };
+    let folder = Path::new(&copy.path);
+    let snapshot = git(folder, &["rev-parse", "HEAD"]);
+    assert_eq!(copy.base.as_deref(), Some(snapshot.as_str()));
+    assert_eq!(git(folder, &["rev-parse", "HEAD^"]), head);
+    assert_eq!(
+        git(folder, &["log", "-1", "--format=%an <%ae> %cn <%ce> %s"]),
+        "Kratos <kratos@local> Kratos <kratos@local> Kratos working tree snapshot"
+    );
+    assert_eq!(git(parent, &["rev-parse", "HEAD"]), head);
+    assert_eq!(fs::read(parent.join(".git/index")).unwrap(), index);
+    for path in [parent, folder] {
+        assert_eq!(
+            fs::read_to_string(path.join("staged.txt")).unwrap(),
+            "staged"
+        );
+        assert_eq!(
+            fs::read_to_string(path.join("README.md")).unwrap(),
+            "unstaged"
+        );
+        assert_eq!(
+            fs::read_to_string(path.join("notes.txt")).unwrap(),
+            "untracked"
+        );
+        assert!(fs::read(path.join("large.bin")).unwrap() == binary);
+    }
+    assert!(!folder.join("ignored.txt").exists());
+    let diff = || {
+        chat.client
+            .get(&routes::thread_diff(&builder.thread.id))
+            .unwrap()
+            .parse::<ThreadDiff>()
+            .unwrap()
+    };
+    let initial = diff();
+    assert_eq!(initial.base, snapshot);
+    assert!(initial.patch.is_empty() && !initial.truncated);
+
+    fs::write(folder.join("notes.txt"), "builder").unwrap();
+    let patch = diff().patch;
+    assert_eq!(patch.matches("diff --git").count(), 1, "{patch}");
+    assert!(
+        patch.contains("-untracked") && patch.contains("+builder"),
+        "{patch}"
+    );
+    assert_eq!(
+        fs::read_to_string(parent.join("notes.txt")).unwrap(),
+        "untracked"
+    );
+}
+
+#[test]
+fn a_builder_refuses_an_unresolved_merge_before_creating_a_worktree() {
+    let chat = chat(yolo(), PlaceRequest::ProjectFolder);
+    chat.use_sonnet_low_for(HelperKind::Builder);
+    let parent = Path::new(&chat.workspace.path);
+    git(parent, &["switch", "-c", "feature"]);
+    fs::write(parent.join("README.md"), "feature\n").unwrap();
+    git(parent, &["commit", "-am", "feature"]);
+    git(parent, &["switch", "main"]);
+    fs::write(parent.join("README.md"), "main\n").unwrap();
+    git(parent, &["commit", "-am", "main"]);
+    let merge = Command::new("git")
+        .current_dir(parent)
+        .args(["merge", "feature"])
+        .output()
+        .unwrap();
+    assert!(!merge.status.success());
+    let unmerged = git(parent, &["ls-files", "--unmerged"]);
+    assert!(!unmerged.is_empty());
+
+    let request = json!({ "kind": "builder", "name": "Build", "task": FINISHES });
+    let reply = chat.ask_as(&chat.parent.id, &request);
+    assert_eq!(reply.status, 409, "{}", reply.body);
+    assert!(
+        reply.body["error"]
+            .as_str()
+            .unwrap()
+            .contains("unresolved merge conflicts")
+    );
+    assert_eq!(git(parent, &["ls-files", "--unmerged"]), unmerged);
+    assert_eq!(worktree_count(parent), 1);
+}
+
+#[test]
+fn a_builder_can_only_push_after_removing_the_snapshot_from_its_history() {
+    let chat = chat(yolo(), PlaceRequest::ProjectFolder);
+    chat.use_sonnet_low_for(HelperKind::Builder);
+    let parent = Path::new(&chat.workspace.path);
+    let remote = chat.root.path().join("remote.git");
+    let origin = remote.to_str().unwrap();
+    git(parent, &["clone", "--bare", ".", origin]);
+    git(parent, &["remote", "add", "origin", origin]);
+    fs::write(parent.join("private.txt"), "uncommitted").unwrap();
+    let builder = chat.start(HelperKind::Builder, FINISHES);
+    let Place::Worktree(copy) = &builder.place else {
+        panic!("a builder works in its own copy");
+    };
+    let folder = Path::new(&copy.path);
+    let open = || {
+        chat.client
+            .post(
+                &routes::thread_pull_request(&builder.thread.id),
+                &json!({"title":"Build","body":""}),
+            )
+            .unwrap()
+    };
+    let refused = || {
+        let reply = open();
+        assert_eq!(reply.status, 409, "{}", reply.body);
+        assert!(reply.body["error"].as_str().unwrap().contains("snapshot"));
+        assert_eq!(
+            git(&remote, &["branch", "--format=%(refname:short)"]),
+            "main"
+        );
+        assert!(chat.engine.fake_gh_runs().is_empty());
+    };
+    refused();
+    fs::write(folder.join("README.md"), "builder").unwrap();
+    git(folder, &["commit", "-am", "builder"]);
+    refused();
+
+    git(folder, &["rebase", "--onto", "main", "HEAD^"]);
+    let reply = open();
+    assert_eq!(reply.status, 201, "{}", reply.body);
+    let branch = copy.branch.as_deref().unwrap();
+    assert_eq!(
+        git(&remote, &["rev-parse", branch]),
+        git(folder, &["rev-parse", "HEAD"])
+    );
 }
 
 #[test]

@@ -11,7 +11,8 @@ use kratos_protocol::{
 };
 use kratos_store::{
     BackupId, Checkout, DirectoryError, NewPlace, OpenError, Removal, RemovalEnd, RestoreError,
-    SCHEMA_VERSION, Store, StoreError, WorktreeClaim, WorktreeReservation, WorktreeState, restore,
+    SCHEMA_VERSION, Store, StoreError, WorktreeBase, WorktreeClaim, WorktreeReservation,
+    WorktreeState, restore,
 };
 use rusqlite::Connection;
 use rusqlite::types::Value;
@@ -42,6 +43,7 @@ const STEPS: [&str; SCHEMA_VERSION as usize] = [
     include_str!("../migrations/0021_advisor.sql"),
     include_str!("../migrations/0022_chat_changes.sql"),
     include_str!("../migrations/0023_helper_runs.sql"),
+    include_str!("../migrations/0024_worktree_seeded_base.sql"),
 ];
 
 fn home() -> TempDir {
@@ -101,6 +103,10 @@ fn seed_thread(store: &mut Store, title: &str) -> Thread {
             },
         )
         .unwrap()
+}
+
+fn clean_base() -> WorktreeBase {
+    WorktreeBase::Head("0000000".into())
 }
 
 fn borrowed_at(reservation: &WorktreeReservation) -> NewPlace {
@@ -865,7 +871,8 @@ fn a_reserved_worktree_stays_reserved_until_a_thread_uses_it_or_git_never_made_i
         repository: "/work/repo/.git".into(),
         branch: "chat".into(),
     };
-    let reserved = store.reserve_worktree(&reservation, "0000000").unwrap();
+    let reserved = store.reserve_worktree(&reservation, &clean_base()).unwrap();
+    assert_eq!(store.seeded_synthetic_base(&reserved).unwrap(), None);
     let unknown = WorkspaceId::new("gone".into());
 
     let failed = store.create_thread(
@@ -874,7 +881,7 @@ fn a_reserved_worktree_stays_reserved_until_a_thread_uses_it_or_git_never_made_i
     );
     assert!(matches!(failed, Err(StoreError::UnknownWorkspace(_))));
     assert!(matches!(
-        store.reserve_worktree(&reservation, "0000000"),
+        store.reserve_worktree(&reservation, &clean_base()),
         Err(StoreError::WorktreeTaken(_))
     ));
 
@@ -887,7 +894,7 @@ fn a_reserved_worktree_stays_reserved_until_a_thread_uses_it_or_git_never_made_i
     store.release_reservation(&reserved).unwrap();
     assert!(
         matches!(
-            store.reserve_worktree(&reservation, "0000000"),
+            store.reserve_worktree(&reservation, &clean_base()),
             Err(StoreError::WorktreeTaken(_))
         ),
         "a worktree a thread uses is no longer a reservation to release"
@@ -897,15 +904,23 @@ fn a_reserved_worktree_stays_reserved_until_a_thread_uses_it_or_git_never_made_i
         path: "/work/repo/.kratos-worktrees/never-made".into(),
         ..reservation
     };
-    let never_made = store.reserve_worktree(&other, "0000000").unwrap();
+    let never_made = store.reserve_worktree(&other, &clean_base()).unwrap();
     store.release_reservation(&never_made).unwrap();
-    store.reserve_worktree(&other, "0000000").unwrap();
+    let base = WorktreeBase::SeededDirty {
+        head: "original".into(),
+        synthetic: "snapshot".into(),
+    };
+    let seeded = store.reserve_worktree(&other, &base).unwrap();
+    assert_eq!(
+        store.seeded_synthetic_base(&seeded).unwrap().as_deref(),
+        Some("snapshot")
+    );
 }
 
 #[test]
 fn a_version_8_database_an_earlier_build_made_still_records_worktrees() {
     let home = home();
-    drop(Store::open(home.path()).unwrap());
+    database_at_version(home.path(), 8);
     let connection = Connection::open(live_database(home.path())).unwrap();
     connection
         .execute_batch(
@@ -927,19 +942,16 @@ fn a_version_8_database_an_earlier_build_made_still_records_worktrees() {
         .unwrap();
     drop(connection);
     let mut store = Store::open(home.path()).unwrap();
-    let workspace = store
-        .create_workspace(&workspace_request("repo", "/work/repo"))
-        .unwrap();
     let reservation = WorktreeReservation {
         path: "/work/repo/.kratos-worktrees/chat".into(),
         repository: "/work/repo/.git".into(),
         branch: "chat".into(),
     };
 
-    let id = store.reserve_worktree(&reservation, "0000000").unwrap();
+    let id = store.reserve_worktree(&reservation, &clean_base()).unwrap();
     store
         .create_thread(
-            &thread_request(&workspace.id, "chat", "codex"),
+            &thread_request(&WorkspaceId::new("workspace-1".into()), "chat", "codex"),
             &NewPlace::Created(id.clone()),
         )
         .unwrap();
@@ -993,7 +1005,7 @@ fn a_worktree_is_removed_only_once_every_thread_in_it_is_archived_and_no_thread_
         repository: "/work/repo/.git".into(),
         branch: "chat".into(),
     };
-    let id = store.reserve_worktree(&reservation, "0000000").unwrap();
+    let id = store.reserve_worktree(&reservation, &clean_base()).unwrap();
     let thread = store
         .create_thread(
             &thread_request(&workspace.id, "chat", "codex"),
@@ -1036,7 +1048,7 @@ fn a_worktree_is_removed_only_once_every_thread_in_it_is_archived_and_no_thread_
 
     store.end_removal(&id, RemovalEnd::Removed).unwrap();
     assert_eq!(store.begin_removal(&id).unwrap(), Removal::Done);
-    store.reserve_worktree(&reservation, "0000000").unwrap();
+    store.reserve_worktree(&reservation, &clean_base()).unwrap();
 }
 
 #[test]
@@ -1051,7 +1063,7 @@ fn a_reservation_a_removal_keeps_stays_a_reservation_no_thread_can_join() {
         repository: "/work/repo/.git".into(),
         branch: "leftover".into(),
     };
-    let id = store.reserve_worktree(&reservation, "0000000").unwrap();
+    let id = store.reserve_worktree(&reservation, &clean_base()).unwrap();
     assert_eq!(
         store.begin_removal(&id).unwrap(),
         Removal::Started {
@@ -1085,7 +1097,7 @@ fn a_worktree_another_checkout_replaced_while_its_removal_was_blocked_can_be_clo
         repository: "/work/repo/.git".into(),
         branch: "chat".into(),
     };
-    let id = store.reserve_worktree(&reservation, "0000000").unwrap();
+    let id = store.reserve_worktree(&reservation, &clean_base()).unwrap();
     let thread = store
         .create_thread(
             &thread_request(&workspace.id, "chat", "codex"),
@@ -1121,7 +1133,7 @@ fn a_transition_from_the_wrong_state_changes_nothing_and_a_refused_take_names_th
         repository: "/work/repo/.git".into(),
         branch: "chat".into(),
     };
-    let id = store.reserve_worktree(&reservation, "0000000").unwrap();
+    let id = store.reserve_worktree(&reservation, &clean_base()).unwrap();
 
     store.end_removal(&id, RemovalEnd::Removed).unwrap();
     store.close_replaced_worktree(&id).unwrap();

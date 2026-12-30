@@ -14,7 +14,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
 use kratos_protocol::{Ownership, Place, PlaceRequest, WorktreeId};
-use kratos_store::{Checkout, KratosWorktree, NewPlace, StoreError, WorktreeReservation};
+use kratos_store::{
+    Checkout, KratosWorktree, NewPlace, StoreError, WorktreeBase, WorktreeReservation,
+};
 
 use crate::store_thread::StoreThread;
 use git::{CHECKOUT, Git};
@@ -99,9 +101,14 @@ pub(crate) enum PlaceError {
     PartialCommitDuring(work::Underway),
     #[error(
         "This folder has unresolved merge conflicts. Resolve them in git and mark them resolved, \
-         then commit again."
+         then try again."
     )]
     UnresolvedConflicts,
+    #[error(
+        "This branch includes a snapshot of uncommitted work. To open a pull request, \
+         rebase the builder's commits onto clean history without the snapshot."
+    )]
+    SeededSnapshotInHistory,
     #[error("Another git command or program is using the index at {0}. Commit again once it ends.")]
     IndexInUse(String),
     #[error(
@@ -223,7 +230,7 @@ impl Worktrees {
                 .borrow(store, project, Path::new(path.as_str()))
                 .await
                 .map(NewPlace::Borrowed),
-            PlaceRequest::NewWorktree => self.create(store, project, project, title).await,
+            PlaceRequest::NewWorktree => self.create(store, project, None, title).await,
         }
     }
 
@@ -234,7 +241,8 @@ impl Worktrees {
         copied_folder: &Path,
         title: &str,
     ) -> Result<NewPlace, PlaceError> {
-        self.create(store, project, copied_folder, title).await
+        self.create(store, project, Some(copied_folder), title)
+            .await
     }
 
     async fn borrow(
@@ -275,12 +283,16 @@ impl Worktrees {
         &self,
         store: &StoreThread,
         project: &Path,
-        copied_folder: &Path,
+        copied_folder: Option<&Path>,
         title: &str,
     ) -> Result<NewPlace, PlaceError> {
         let repository = self.repository_of(project).await?;
         let _one_at_a_time = self.lock_repo(&repository.shared).await;
-        let base = self.head_commit(copied_folder).await?;
+        let head = self.head_commit(copied_folder.unwrap_or(project)).await?;
+        let base = match copied_folder {
+            Some(folder) => self.seeded_base(folder, &head).await?,
+            None => WorktreeBase::Head(head),
+        };
         let folder = repository.top.join(WORKTREES_FOLDER);
         ignore_everything_in(&folder).await?;
         let stem = branch_stem(title);
@@ -310,7 +322,7 @@ impl Worktrees {
         repository: &Repository,
         path: &Path,
         name: &str,
-        base: &str,
+        base: &WorktreeBase,
     ) -> Result<Option<WorktreeId>, PlaceError> {
         if tokio::fs::symlink_metadata(path).await.is_ok() {
             return Ok(None);
@@ -328,7 +340,9 @@ impl Worktrees {
             Err(StoreError::WorktreeTaken(_)) => return Ok(None),
             reserved => reserved?,
         };
-        let made = self.finish_make(repository, path, name, base, &id).await;
+        let made = self
+            .finish_make(repository, path, name, base.base(), &id)
+            .await;
         if matches!(made, Ok(None)) || tokio::fs::symlink_metadata(path).await.is_err() {
             store
                 .call(move |store| store.release_reservation(&id))

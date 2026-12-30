@@ -52,6 +52,28 @@ pub struct Checkout {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorktreeBase {
+    Head(String),
+    SeededDirty { head: String, synthetic: String },
+}
+
+impl WorktreeBase {
+    pub fn base(&self) -> &str {
+        match self {
+            Self::Head(head) => head,
+            Self::SeededDirty { synthetic, .. } => synthetic,
+        }
+    }
+
+    pub fn seeded_head(&self) -> Option<&str> {
+        match self {
+            Self::Head(_) => None,
+            Self::SeededDirty { head, .. } => Some(head),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorktreeReservation {
     pub path: String,
     pub repository: String,
@@ -118,19 +140,20 @@ impl Store {
     pub fn reserve_worktree(
         &self,
         reservation: &WorktreeReservation,
-        base: &str,
+        base: &WorktreeBase,
     ) -> Result<WorktreeId, StoreError> {
         let id = WorktreeId::new(Uuid::new_v4().to_string());
         let inserted = self.connection.execute(
-            "INSERT INTO worktrees (id, path, repository, branch, base, ownership, state, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'createdByKratos', ?6, ?7)
+            "INSERT INTO worktrees (id, path, repository, branch, base, seeded_head, ownership, state, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'createdByKratos', ?7, ?8)
              ON CONFLICT (path) WHERE state != 'removed' DO NOTHING",
             params![
                 id.as_str(),
                 reservation.path,
                 reservation.repository,
                 reservation.branch,
-                base,
+                base.base(),
+                base.seeded_head(),
                 WorktreeState::Creating.as_sql_str(),
                 timestamp_now()?.as_str()
             ],
@@ -139,6 +162,17 @@ impl Store {
             return Err(StoreError::WorktreeTaken(reservation.path.clone()));
         }
         Ok(id)
+    }
+
+    pub fn seeded_synthetic_base(&self, id: &WorktreeId) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT base FROM worktrees WHERE id = ?1 AND seeded_head IS NOT NULL",
+                [id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     pub fn unfinished_worktrees(&self) -> Result<Vec<KratosWorktree>, StoreError> {
