@@ -1037,6 +1037,7 @@ mod tests {
                 name: "Kratos Dark".into(),
                 source: Source::Kratos,
                 palette: Palette::KRATOS_DARK,
+                code: crate::code::CodePalette::for_appearance(Appearance::Dark),
             }]),
             choice: ThemeChoice {
                 glass,

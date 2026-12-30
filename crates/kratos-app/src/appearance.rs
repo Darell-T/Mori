@@ -165,6 +165,7 @@ mod tests {
         Theme {
             name: name.to_owned().into(),
             source,
+            code: crate::code::CodePalette::for_appearance(palette.appearance),
             palette,
         }
     }

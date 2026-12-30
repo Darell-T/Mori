@@ -1114,8 +1114,8 @@ fn code_card(title: Div, body: AnyElement) -> AnyElement {
     div()
         .rounded(px(10.))
         .border_1()
-        .border_color(theme::ink(0.08))
-        .bg(theme::well(0.65))
+        .border_color(theme::ink(0.15))
+        .bg(theme::surface(1.))
         .overflow_hidden()
         .child(title)
         .child(body)
@@ -1160,7 +1160,8 @@ fn code_title(fence: &Fence, target: Option<(FileLink, &str, &OnAct, &SharedStri
         .flex()
         .items_center()
         .border_b_1()
-        .border_color(theme::ink(0.05))
+        .border_color(theme::ink(0.09))
+        .bg(theme::ink(0.04))
         .text_size(px(11.5))
         .text_color(theme::text_muted())
         .child(label)
@@ -1232,8 +1233,10 @@ fn code_body(
     let mut scroll_pane = div()
         .id(SharedString::from(format!("{id}-body")))
         .track_scroll(&scroll)
+        .flex()
+        .min_w_0()
         .overflow_x_scroll()
-        .on_scroll_wheel(move |event, _, cx| {
+        .on_scroll_wheel(move |event, window, cx| {
             let max_x = shift_scroll.max_offset().x;
             if max_x <= px(0.) || !event.modifiers.shift {
                 return;
@@ -1243,6 +1246,7 @@ fn code_body(
                 let offset = shift_scroll.offset();
                 let next_x = (offset.x + dy).clamp(-max_x, px(0.));
                 shift_scroll.set_offset(point(next_x, offset.y));
+                window.refresh();
                 cx.stop_propagation();
             }
         })
@@ -1256,73 +1260,124 @@ fn code_body(
     div()
         .flex()
         .flex_col()
+        .bg(style.surface)
         .child(div().relative().children(behind).child(scroll_pane))
         .child(code_scrollbar(scroll))
         .into_any_element()
 }
 
 fn code_scrollbar(scroll: gpui::ScrollHandle) -> impl IntoElement {
-    let jump = scroll.clone();
-    div().h(px(6.)).mx(px(10.)).mb(px(4.)).child(
-        canvas(
-            |bounds, _, _| bounds,
-            move |bounds, _, window, _| {
-                let max_x = f32::from(scroll.max_offset().x);
-                let view_w = f32::from(scroll.bounds().size.width);
-                let track_w = f32::from(bounds.size.width);
-                if max_x <= 1. || view_w <= 0. || track_w <= 0. {
-                    return;
-                }
-                let total_w = view_w + max_x;
-                let thumb_w = (track_w * (view_w / total_w)).clamp(24., track_w);
-                let ratio = (-f32::from(scroll.offset().x) / max_x).clamp(0., 1.);
-                let thumb_x = (track_w - thumb_w) * ratio;
-                window.paint_quad(
-                    gpui::fill(
-                        Bounds::new(
-                            point(bounds.left(), bounds.top() + px(1.5)),
-                            size(bounds.size.width, px(3.)),
-                        ),
-                        theme::ink(0.06),
-                    )
-                    .corner_radii(px(2.)),
-                );
-                window.paint_quad(
-                    gpui::fill(
-                        Bounds::new(
-                            point(bounds.left() + px(thumb_x), bounds.top() + px(1.5)),
-                            size(px(thumb_w), px(3.)),
-                        ),
-                        theme::ink(0.28),
-                    )
-                    .corner_radii(px(2.)),
-                );
-                let click_scroll = jump;
-                window.on_mouse_event(move |event: &gpui::MouseDownEvent, phase, _, cx| {
-                    if !phase.bubble() || !bounds.contains(&event.position) {
+    let track = theme::ink(0.11);
+    let thumb = theme::ink(0.43);
+    div()
+        .h(px(10.))
+        .mx(px(10.))
+        .mb(px(4.))
+        .debug_selector(|| "code-scrollbar".to_owned())
+        .child(
+            canvas(
+                |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+                move |bounds, hitbox, window, _| {
+                    let max_x = f32::from(scroll.max_offset().x);
+                    let view_w = f32::from(scroll.bounds().size.width);
+                    let track_w = f32::from(bounds.size.width);
+                    if max_x <= 1. || view_w <= 0. || track_w <= 0. {
                         return;
                     }
-                    let max_x = f32::from(click_scroll.max_offset().x);
-                    let width = f32::from(bounds.size.width);
-                    if max_x <= 1. || width <= 0. {
-                        return;
-                    }
-                    let along =
-                        ((f32::from(event.position.x - bounds.left())) / width).clamp(0., 1.);
-                    let offset = click_scroll.offset();
-                    click_scroll.set_offset(point(px(-(along * max_x)), offset.y));
-                    cx.stop_propagation();
-                });
-            },
+                    let total_w = view_w + max_x;
+                    let thumb_w = (track_w * (view_w / total_w)).max(24.).min(track_w);
+                    let ratio = (-f32::from(scroll.offset().x) / max_x).clamp(0., 1.);
+                    let thumb_x = (track_w - thumb_w) * ratio;
+                    let bar = |x, width, color| {
+                        gpui::fill(
+                            Bounds::new(
+                                point(bounds.left() + px(x), bounds.top() + px(2.)),
+                                size(px(width), px(6.)),
+                            ),
+                            color,
+                        )
+                        .corner_radii(px(3.))
+                    };
+                    window.paint_quad(bar(0., track_w, track));
+                    window.paint_quad(bar(thumb_x, thumb_w, thumb));
+                    window.set_cursor_style(CursorStyle::PointingHand, &hitbox);
+                    window.on_mouse_event(
+                        move |event: &gpui::MouseDownEvent, phase, window, cx| {
+                            if !phase.bubble()
+                                || event.button != gpui::MouseButton::Left
+                                || !hitbox.is_hovered(window)
+                            {
+                                return;
+                            }
+                            let along = f32::from(event.position.x - bounds.left()) / track_w;
+                            scroll.set_offset(point(px(-along * max_x), scroll.offset().y));
+                            window.refresh();
+                            cx.stop_propagation();
+                        },
+                    );
+                },
+            )
+            .size_full(),
         )
-        .size_full(),
-    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::language::Language;
+
+    #[gpui::test]
+    fn wide_code_scrolls_with_trackpad_shift_wheel_and_track_click(cx: &mut gpui::TestAppContext) {
+        use gpui::{
+            Context, Modifiers, Render, ScrollDelta, ScrollHandle, ScrollWheelEvent, Window,
+        };
+
+        struct Card(ScrollHandle, String);
+
+        impl Render for Card {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let lines = code::read_lines(&self.1, Language::named("rust").expect("Rust"), &[]);
+                let body = code_body(
+                    &lines,
+                    [],
+                    (TextId::default(), &"wide".into()),
+                    &CodeStyle::kratos(theme::Appearance::Dark),
+                    None,
+                    self.0.clone(),
+                );
+                div().w(px(240.)).child(code_card(div(), body))
+            }
+        }
+
+        let scroll = ScrollHandle::new();
+        let (card, cx) =
+            cx.add_window_view(|_, _| Card(scroll.clone(), "let value = 42; ".repeat(32)));
+        cx.simulate_resize(size(px(320.), px(160.)));
+        assert!(scroll.max_offset().x > px(0.));
+        for (delta, shift) in [(point(-32., 0.), false), (point(0., -32.), true)] {
+            let before = scroll.offset().x;
+            cx.simulate_event(ScrollWheelEvent {
+                position: scroll.bounds().center(),
+                delta: ScrollDelta::Pixels(delta.map(px)),
+                modifiers: Modifiers {
+                    shift,
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            cx.run_until_parked();
+            assert!(scroll.offset().x < before);
+        }
+        let track = cx.debug_bounds("code-scrollbar").expect("scrollbar");
+        cx.simulate_click(track.center(), Modifiers::none());
+        assert!((scroll.offset().x + scroll.max_offset().x / 2.).abs() < px(1.));
+        card.update(cx, |card, cx| {
+            card.1 = "let x = 1;".into();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(scroll.max_offset().x, px(0.));
+    }
 
     fn text(inline: &str) -> Inline {
         Inline {

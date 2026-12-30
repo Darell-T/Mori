@@ -140,7 +140,6 @@ use crate::{
     test_row::{StopTests, TestRow},
     text_size::{self, SizeStep, scaled},
     theme::{self, Backing},
-    theme_catalog,
     thread_list::ThreadList,
     thread_view::{Jumps, composer_place, thread},
     threads::{Place, Thread, ThreadDefaults, ThreadId, ThreadKind},
@@ -278,11 +277,10 @@ impl Shell {
         let reply = composer_input(composer::REPLY_ROWS, conversation::REPLY_HINT, window, cx);
         let side_reply = side_chat::composer_input(window, cx);
         message.update(cx, |state, cx| crate::text_box::type_in(state, window, cx));
-        let system_appearance = map_window_appearance(window.appearance());
         text_size::set(saved.text_size);
-        let code_style = zed::code_style(saved.theme.appearance(system_appearance)).scaled();
-        let panes = PaneState::new(&project, &saved, &code_style, window, cx);
         let appearance = AppearanceState::new(&saved, window, cx);
+        let code_style = zed::code_style(appearance.selected_theme()).scaled();
+        let panes = PaneState::new(&project, &saved, &code_style, window, cx);
         let picker = cx.new(|cx| {
             let mut picker = ModelPicker::new(window, cx);
             picker.favorites = saved.favorites.clone();
@@ -579,14 +577,10 @@ impl Shell {
     }
 
     fn apply_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let appearance = self.appearance.showing();
-        let name = self.appearance.theme_choice.name(appearance);
-        theme::set(
-            theme_catalog::find(&self.appearance.themes, name, appearance).palette,
-            self.appearance.theme_choice.glass,
-        );
+        let selected = self.appearance.selected_theme();
+        theme::set(selected.palette, self.appearance.theme_choice.glass);
         window.set_background_appearance(theme::backdrop());
-        self.code_style = zed::code_style(appearance).scaled();
+        self.code_style = zed::code_style(selected).scaled();
         cx.set_focus_ring(theme::focus_ring());
         self.panes
             .terminal
@@ -594,6 +588,8 @@ impl Shell {
         self.panes
             .git
             .update(cx, |git, _| git.set_style(&self.code_style));
+        self.file_peek
+            .update(cx, |peek, _| peek.set_style(&self.code_style));
         for page in self.pulls.pages() {
             page.update(cx, |page, _| page.set_style(&self.code_style));
         }

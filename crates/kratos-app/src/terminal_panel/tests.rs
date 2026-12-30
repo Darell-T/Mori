@@ -14,12 +14,32 @@ use gpui::{
     point, px,
 };
 
-use super::{LINE_HEIGHT, TerminalEvent, TerminalPanel};
+use super::{TerminalEvent, TerminalPanel};
 use crate::{
     code::CodeStyle,
     terminal::{self, ShellKind},
     theme::Appearance,
 };
+
+#[gpui::test]
+fn changing_terminal_style_updates_colors_and_hit_testing(cx: &mut TestAppContext) {
+    let (panel, cx) = cx.add_window_view(|_, cx| {
+        TerminalPanel::new(Default::default(), &CodeStyle::kratos(Appearance::Dark), cx)
+    });
+    panel.update(cx, |panel, _| {
+        let mut light = CodeStyle::kratos(Appearance::Light);
+        light.terminal_size = 20.;
+        panel.grid.set(gpui::Bounds::new(
+            point(px(0.), px(0.)),
+            gpui::size(px(160.), px(120.)),
+        ));
+        let position = point(px(8.), px(40.));
+        assert_eq!(panel.cell_at(position, 0).0.line, Line(2));
+        panel.set_style(&light);
+        assert_eq!(panel.style.palette, light.palette);
+        assert_eq!(panel.cell_at(position, 0).0.line, Line(1));
+    });
+}
 
 fn shell() -> ShellKind {
     terminal::shells()
@@ -189,7 +209,7 @@ fn ctrl_click_on_a_printed_path_opens_the_file_at_its_line(cx: &mut TestAppConte
         let cell = panel.cell.get();
         point(
             grid.origin.x + px(cell * 3.5),
-            grid.origin.y + px(LINE_HEIGHT * (row as f32 + 0.5)),
+            grid.origin.y + px(panel.style.line_height * (row as f32 + 0.5)),
         )
     });
     cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::secondary_key());

@@ -613,7 +613,7 @@ mod tests {
     impl Render for TurnView {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             let act: OnAct = Rc::new(|_: usize, _: Act, _: &mut Window, _: &mut App| {});
-            let style = crate::zed::code_style(theme::Appearance::Dark);
+            let style = crate::code::CodeStyle::kratos(theme::Appearance::Dark);
             let scope = Scope {
                 style: &style,
                 act: &act,

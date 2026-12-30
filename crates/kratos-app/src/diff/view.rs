@@ -3,7 +3,7 @@ use std::{ops::Range, rc::Rc};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, Div, Hsla, InteractiveElement, MouseButton, ParentElement, Rgba, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px, rgba,
+    StatefulInteractiveElement, Styled, Window, div, px,
 };
 
 use super::{
@@ -56,21 +56,17 @@ struct Look {
 }
 
 fn look(line: &Line) -> Option<Look> {
-    match line {
-        Line::Same(_) => None,
-        Line::Removed(_) => Some(Look {
-            wash: rgba(0xE0705A1A),
-            strong: rgba(0xE0705A47),
-            bar: rgba(0xE0705ACC),
-            sign: "−",
-        }),
-        Line::Added(_) => Some(Look {
-            wash: rgba(0x7FC48A17),
-            strong: rgba(0x7FC48A40),
-            bar: rgba(0x7FC48ACC),
-            sign: "+",
-        }),
-    }
+    let (color, sign) = match line {
+        Line::Same(_) => return None,
+        Line::Removed(_) => (theme::coral(), "−"),
+        Line::Added(_) => (theme::green(), "+"),
+    };
+    Some(Look {
+        wash: theme::with_alpha(color, 0.11),
+        strong: theme::with_alpha(color, 0.27),
+        bar: theme::with_alpha(color, 0.85),
+        sign,
+    })
 }
 
 pub(crate) fn read_only(diff: &Diff, style: &CodeStyle) -> Columns {

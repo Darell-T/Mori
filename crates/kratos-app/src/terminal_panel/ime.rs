@@ -5,7 +5,7 @@ use gpui::{
     Bounds, Context, EntityInputHandler, Pixels, Point, UTF16Selection, Window, point, px, size,
 };
 
-use super::{LINE_HEIGHT, TerminalPanel};
+use super::TerminalPanel;
 
 impl TerminalPanel {
     fn type_text(&mut self, text: &str, cx: &mut Context<Self>) {
@@ -111,9 +111,9 @@ impl EntityInputHandler for TerminalPanel {
         let width = px(self.cell.get());
         let at = point(
             grid.origin.x + width * cursor.column.0 as f32,
-            grid.origin.y + px(LINE_HEIGHT) * row as f32,
+            grid.origin.y + px(self.style.line_height) * row as f32,
         );
-        Some(Bounds::new(at, size(width, px(LINE_HEIGHT))))
+        Some(Bounds::new(at, size(width, px(self.style.line_height))))
     }
 
     fn character_index_for_point(

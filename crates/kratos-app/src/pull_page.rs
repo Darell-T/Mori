@@ -819,7 +819,7 @@ mod tests {
     fn open_page(cx: &mut TestAppContext) -> (Entity<PullPage>, &mut VisualTestContext) {
         cx.executor().allow_parking();
         let pull = pulls::sample(12);
-        let style = crate::zed::code_style(theme::Appearance::Dark);
+        let style = crate::code::CodeStyle::kratos(theme::Appearance::Dark);
         cx.add_window_view(|window, cx| {
             gpui_base::init(cx);
             PullPage::new("no-such-folder".into(), pull, style, window, cx)

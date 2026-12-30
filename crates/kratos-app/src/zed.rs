@@ -7,25 +7,20 @@ use gpui::{Hsla, Rgba};
 use serde_json::{Map, Value};
 
 use crate::{
-    code::{CodeStyle, Paint, Token},
-    theme::Appearance,
+    code::{CodePalette, CodeStyle, Paint, Token},
+    theme::{Appearance, Palette},
+    theme_catalog::Theme,
 };
 
-pub(crate) fn code_style(appearance: Appearance) -> CodeStyle {
-    let kratos = CodeStyle::kratos(appearance);
-    let Some(dirs) = Dirs::find() else {
-        return kratos;
-    };
-    let Some(settings) = read_jsonc(&dirs.config.join("settings.json")) else {
-        return kratos;
-    };
-    let Some(name) = theme_name(&settings, appearance) else {
-        return with_buffer_font(kratos, &settings);
-    };
-    let theme = theme_entries(&dirs).find_map(|entry| match_theme(&entry, &name, appearance));
-    match theme {
-        Some(theme) => style_from(kratos, &theme, &settings, &name),
-        None => with_buffer_font(kratos, &settings),
+pub(crate) fn settings() -> Option<Value> {
+    read_jsonc(&Dirs::find()?.config.join("settings.json"))
+}
+
+pub(crate) fn code_style(theme: &Theme) -> CodeStyle {
+    let style = CodeStyle::new(theme.code);
+    match settings() {
+        Some(settings) => with_buffer_font(style, &settings),
+        None => style,
     }
 }
 
@@ -97,18 +92,6 @@ fn json_files(dir: &Path) -> impl Iterator<Item = PathBuf> + use<> {
         })
 }
 
-fn theme_name(settings: &Value, appearance: Appearance) -> Option<String> {
-    let theme = settings.get("theme")?;
-    let key = match appearance {
-        Appearance::Light => "light",
-        Appearance::Dark => "dark",
-    };
-    theme
-        .as_str()
-        .or_else(|| theme.get(key)?.as_str())
-        .map(str::to_owned)
-}
-
 pub(crate) fn theme_appearance(theme: &Value) -> Option<Appearance> {
     match theme.get("appearance")?.as_str()? {
         "light" => Some(Appearance::Light),
@@ -116,25 +99,13 @@ pub(crate) fn theme_appearance(theme: &Value) -> Option<Appearance> {
     }
 }
 
-fn match_theme(theme: &Value, name: &str, appearance: Appearance) -> Option<Value> {
-    if theme.get("name").and_then(Value::as_str) != Some(name) {
-        return None;
-    }
-    if theme_appearance(theme)? != appearance {
-        return None;
-    }
-    theme.get("style").cloned()
-}
-
-#[cfg(test)]
-fn find_theme(file: &Value, name: &str, appearance: Appearance) -> Option<Value> {
-    file.get("themes")?
-        .as_array()?
-        .iter()
-        .find_map(|theme| match_theme(theme, name, appearance))
-}
-
-fn style_from(base: CodeStyle, theme: &Value, settings: &Value, name: &str) -> CodeStyle {
+pub(crate) fn code_palette(
+    theme: &Value,
+    palette: Palette,
+    settings: &Value,
+    name: &str,
+) -> CodePalette {
+    let mut style = CodePalette::for_appearance(palette.appearance);
     let overrides = settings
         .get("theme_overrides")
         .and_then(|overrides| overrides.get(name));
@@ -143,37 +114,43 @@ fn style_from(base: CodeStyle, theme: &Value, settings: &Value, name: &str) -> C
             .and_then(|overrides| overrides.get(key))
             .or_else(|| theme.get(key))
     };
+    style.plain = lookup("editor.foreground")
+        .and_then(color)
+        .unwrap_or_else(|| palette.text.into());
+    style.line_number = lookup("editor.line_number")
+        .and_then(color)
+        .unwrap_or_else(|| palette.text_faint.into());
+    style.surface = lookup("editor.background")
+        .and_then(color)
+        .or_else(|| lookup("background").and_then(color))
+        .unwrap_or_else(|| palette.background.into());
+    style.surface.a = 1.;
+    apply_syntax(&mut style, theme, overrides);
+    for (index, name) in ANSI.into_iter().enumerate() {
+        if let Some(paint) = lookup(&format!("terminal.ansi.{name}")).and_then(color) {
+            style.ansi[index] = paint;
+        }
+    }
+    style
+}
+
+fn apply_syntax(style: &mut CodePalette, theme: &Value, overrides: Option<&Value>) {
     let syntax = |name: &str| {
         overrides
             .and_then(|overrides| overrides.get("syntax")?.get(name))
             .or_else(|| theme.get("syntax")?.get(name))
     };
-    let defaults = base.clone();
-    let mut style = base;
-    style.plain = lookup("editor.foreground")
-        .and_then(color)
-        .unwrap_or(defaults.plain);
-    style.line_number = lookup("editor.line_number")
-        .and_then(color)
-        .unwrap_or(defaults.line_number);
-    style.surface = lookup("background").and_then(color);
     for (index, (_, name)) in Token::ALL.into_iter().enumerate() {
         if let Some(entry) = syntax(name) {
             style.tokens[index] = Paint {
                 color: entry
                     .get("color")
                     .and_then(color)
-                    .unwrap_or(defaults.tokens[index].color),
+                    .unwrap_or(style.tokens[index].color),
                 italic: entry.get("font_style").and_then(Value::as_str) == Some("italic"),
             };
         }
     }
-    for (index, name) in ANSI.into_iter().enumerate() {
-        if let Some(paint) = lookup(&format!("terminal.ansi.{name}")).and_then(color) {
-            style.ansi[index] = paint;
-        }
-    }
-    with_buffer_font(style, settings)
 }
 
 const ANSI: [&str; 16] = [
@@ -204,6 +181,13 @@ fn with_buffer_font(mut style: CodeStyle, settings: &Value) -> CodeStyle {
     }
     if let Some(spacing) = settings.get("buffer_line_height").and_then(spacing) {
         style.spacing = spacing;
+    }
+    if let Some(size) = settings
+        .get("terminal")
+        .and_then(|terminal| terminal.get("font_size"))
+        .and_then(Value::as_f64)
+    {
+        style.terminal_size = size.clamp(1., 256.) as f32;
     }
     style.terminal_font = settings
         .get("terminal")
@@ -318,52 +302,29 @@ mod tests {
     }
 
     #[test]
-    fn the_theme_can_be_a_name_or_a_dark_and_light_choice() {
-        assert_eq!(
-            theme_name(&serde_json::json!({ "theme": "Prism" }), Appearance::Light).as_deref(),
-            Some("Prism")
-        );
-        let choice =
-            serde_json::json!({ "theme": { "mode": "system", "dark": "Night", "light": "Day" } });
-        assert_eq!(
-            theme_name(&choice, Appearance::Dark).as_deref(),
-            Some("Night")
-        );
-        assert_eq!(
-            theme_name(&choice, Appearance::Light).as_deref(),
-            Some("Day")
-        );
-    }
-
-    #[test]
-    fn a_zed_theme_colors_code_only_on_its_own_appearance() {
-        let file = serde_json::json!({ "themes": [
-            { "name": "Prism", "appearance": "dark", "style": { "editor.foreground": "#f7f1ff" } }
-        ] });
-        assert!(find_theme(&file, "Prism", Appearance::Dark).is_some());
-        assert_eq!(find_theme(&file, "Prism", Appearance::Light), None);
-    }
-
-    #[test]
     fn the_users_overrides_win_over_the_theme() {
-        let file = serde_json::json!({ "themes": [
-            { "name": "Other", "appearance": "dark", "style": {} },
-            { "name": "Prism", "appearance": "dark", "style": {
-                "editor.foreground": "#f7f1ff",
-                "syntax": {
-                    "keyword": { "color": "#fc618d" },
-                    "comment": { "color": "#69676c", "font_style": "italic" }
-                }
-            } }
-        ] });
+        let theme = serde_json::json!({
+            "background": "#111111",
+            "editor.background": "#12345680",
+            "editor.foreground": "#f7f1ff",
+            "syntax": {
+                "keyword": { "color": "#fc618d" },
+                "comment": { "color": "#69676c", "font_style": "italic" }
+            }
+        });
         let settings = serde_json::json!({
             "buffer_font_family": "Geist Mono",
             "buffer_font_size": 14,
+            "terminal": { "font_family": "Terminal Mono", "font_size": 16 },
             "theme_overrides": { "Prism": { "editor.foreground": "#ffffff" } }
         });
-        let theme = find_theme(&file, "Prism", Appearance::Dark).expect("found");
         let kratos = CodeStyle::kratos(Appearance::Dark);
-        let style = style_from(kratos.clone(), &theme, &settings, "Prism");
+        let palette = code_palette(&theme, Palette::KRATOS_DARK, &settings, "Prism");
+        let style = with_buffer_font(CodeStyle::new(palette), &settings);
+        assert_eq!(style.surface, gpui::rgb(0x123456).into());
+        assert_eq!(style.size, 14.);
+        assert_eq!(style.terminal_size, 16.);
+        assert_eq!(style.terminal_font.as_ref(), "Terminal Mono");
         assert_eq!(style.plain, Hsla::white(), "the override wins");
         assert_eq!(
             style.paint(Token::Keyword).color,
