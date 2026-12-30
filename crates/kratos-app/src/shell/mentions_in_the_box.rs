@@ -223,3 +223,51 @@ fn a_file_made_after_the_first_look_is_listed(cx: &mut TestAppContext) {
     cx.simulate_input("@made");
     wait_for("mention-made_later.rs", cx);
 }
+
+#[gpui::test]
+fn home_lists_skills_without_a_project(cx: &mut TestAppContext) {
+    let home = project();
+    cx.executor().allow_parking();
+    let (shell, cx) = open_threads(cx, [2]);
+    shell.update_in(cx, |shell, window, cx| {
+        shell.navigate_to(Place::Home, window, cx);
+        shell.mentions.home = Some(home.path().to_owned());
+        shell.new_thread.message.focus_handle(cx).focus(window, cx);
+    });
+    settle(cx);
+    shell.read_with(cx, |shell, _| {
+        assert!(shell.panes.folder.as_os_str().is_empty())
+    });
+    cx.simulate_input("/");
+    wait_for("mention-review", cx);
+    assert!(is_listed("mention-commit", cx));
+}
+
+#[gpui::test]
+fn a_provider_command_is_tagged_and_sent_without_files(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (shell, cx) = open_threads(cx, [2]);
+    let engine = crate::engine::fake::FakeEngine::start();
+    engine.answer("/api/threads/t/skills", 200, &serde_json::json!({
+        "skills": [],
+        "slashCommands": [{"name":"explain","description":"Explain","argumentHint":"","aliases":[],"builtin":true}]
+    }));
+    shell.update_in(cx, |shell, window, cx| {
+        shell.engine.connect(engine.engine());
+        shell.threads[0].set_remote(kratos_protocol::ThreadId::new("t".into()));
+        shell.reply.focus_handle(cx).focus(window, cx);
+    });
+    settle(cx);
+    cx.simulate_input("/exp");
+    wait_for("mention-explain", cx);
+    press("tab", cx);
+    shell.read_with(cx, |shell, cx| {
+        assert_eq!(shell.tags_in(&shell.reply, cx)[0].range, 0..8);
+    });
+    press("enter", cx);
+    shell.read_with(cx, |shell, _| {
+        assert!(shell.threads[0].entries.iter().any(|entry|
+            matches!(entry, Entry::You { text, files } if text.as_ref() == "/explain" && files.is_empty())
+        ));
+    });
+}

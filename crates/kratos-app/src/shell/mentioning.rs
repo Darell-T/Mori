@@ -39,8 +39,18 @@ struct OpenMenu {
     highlighted: usize,
 }
 
+enum RemoteSkills {
+    None,
+    Loaded {
+        thread: kratos_protocol::ThreadId,
+        skills: kratos_protocol::ThreadSkills,
+    },
+}
+
 pub(super) struct Mentions {
-    home: Option<PathBuf>,
+    pub(super) home: Option<PathBuf>,
+    local: Vec<Skill>,
+    remote: RemoteSkills,
     skills: Vec<Skill>,
     picked: Picked,
     menu: MentionMenu,
@@ -51,6 +61,8 @@ impl Mentions {
     pub(super) fn new(mode: RunMode) -> Self {
         Self {
             home: (mode == RunMode::Live).then(env::home_dir).flatten(),
+            local: Vec::new(),
+            remote: RemoteSkills::None,
             skills: Vec::new(),
             picked: Picked::default(),
             menu: MentionMenu::Closed,
@@ -86,6 +98,7 @@ impl Shell {
         match sign {
             Sign::Skill => {
                 self.find_skills(cx);
+                self.refresh_remote_skills(cx);
                 if let Some(chat) = self.current().map(|thread| thread.id) {
                     self.ask_about_advisor(chat, cx);
                 }
@@ -132,6 +145,40 @@ impl Shell {
             .then(|| vec![Choice::Aside, Choice::Advisor(advisor)])
     }
 
+    fn rebuild_skills(&mut self) {
+        let mentions = &mut self.mentions;
+        mentions.skills = match &mentions.remote {
+            RemoteSkills::None => mentions.local.clone(),
+            RemoteSkills::Loaded { skills, .. } => skills::merge_remote(&mentions.local, skills),
+        };
+        self.refill_mentions();
+    }
+
+    pub(super) fn refresh_remote_skills(&mut self, cx: &mut Context<Self>) {
+        let active = self.current().and_then(|chat| chat.remote()).cloned();
+        if let RemoteSkills::Loaded { thread, .. } = &self.mentions.remote
+            && active.as_ref() != Some(thread)
+        {
+            self.mentions.remote = RemoteSkills::None;
+            self.rebuild_skills();
+        }
+        let Some(thread) = active else {
+            return;
+        };
+        self.spawn_engine(
+            cx,
+            move |engine| (engine.thread_skills(&thread), thread),
+            |shell, (result, thread), _| {
+                if let Ok(skills) = result
+                    && shell.current().and_then(|chat| chat.remote()) == Some(&thread)
+                {
+                    shell.mentions.remote = RemoteSkills::Loaded { thread, skills };
+                    shell.rebuild_skills();
+                }
+            },
+        );
+    }
+
     pub(super) fn find_skills(&mut self, cx: &mut Context<Self>) {
         if self.mode == RunMode::Test
             && self.mentions.home.is_none()
@@ -149,8 +196,8 @@ impl Shell {
             shell
                 .update(cx, |shell, cx| {
                     if shell.panes.folder == looked_in {
-                        shell.mentions.skills = found;
-                        shell.refill_mentions();
+                        shell.mentions.local = found;
+                        shell.rebuild_skills();
                         cx.notify();
                     }
                 })
@@ -259,8 +306,10 @@ impl Shell {
     pub(super) fn point_at_mentions(&self, text: &str) -> (SharedString, Vec<SharedString>) {
         let mut files: Vec<SharedString> = Vec::new();
         for (_, skill) in mention::named(text, &self.mentions.skills) {
-            if !files.contains(&skill.file) {
-                files.push(skill.file.clone());
+            if let Some(file) = skill.file()
+                && !files.contains(file)
+            {
+                files.push(file.clone());
             }
         }
         (self.mentions.picked.with_whole_paths(text).into(), files)

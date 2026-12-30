@@ -43,6 +43,7 @@ impl Shell {
     }
 
     fn read_what_is_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_remote_skills(cx);
         self.ask_about_tests(cx);
         if let Place::Thread(id) = self.place() {
             self.ask_about_reviews(id, cx);
