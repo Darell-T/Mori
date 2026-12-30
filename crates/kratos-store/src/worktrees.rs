@@ -65,7 +65,7 @@ impl WorktreeBase {
         }
     }
 
-    pub fn seeded_head(&self) -> Option<&str> {
+    fn seeded_head(&self) -> Option<&str> {
         match self {
             Self::Head(_) => None,
             Self::SeededDirty { head, .. } => Some(head),
@@ -164,15 +164,16 @@ impl Store {
         Ok(id)
     }
 
-    pub fn seeded_synthetic_base(&self, id: &WorktreeId) -> Result<Option<String>, StoreError> {
-        Ok(self
-            .connection
-            .query_row(
-                "SELECT base FROM worktrees WHERE id = ?1 AND seeded_head IS NOT NULL",
-                [id.as_str()],
-                |row| row.get(0),
-            )
-            .optional()?)
+    pub fn seeded_synthetic_bases_in_repo(
+        &self,
+        repository: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        let mut statement = self.connection.prepare(
+            "SELECT DISTINCT base FROM worktrees
+             WHERE repository = ?1 AND seeded_head IS NOT NULL",
+        )?;
+        let bases = statement.query_map([repository], |row| row.get(0))?;
+        Ok(bases.collect::<Result<_, _>>()?)
     }
 
     pub fn unfinished_worktrees(&self) -> Result<Vec<KratosWorktree>, StoreError> {

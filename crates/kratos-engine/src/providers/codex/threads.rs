@@ -15,7 +15,7 @@ use super::recovery::{EndingTurn, RecordedTurnEnd, SettlingTurn};
 use super::started_commands::StartedCommands;
 use crate::providers::changes::ChangesRecorder;
 use crate::providers::instructions::PromptRole;
-use crate::providers::runaway::{RunawayGuard, RunawayLimits};
+use crate::providers::runaway::RunawayGuard;
 use crate::providers::running_hooks::RunningHooks;
 use crate::providers::stops::{StopRequest, answer_stops};
 
@@ -334,14 +334,14 @@ impl TurnState {
     pub(super) fn starting(
         message_id: MessageId,
         purpose: TurnPurpose,
-        limits: RunawayLimits,
+        runaway: RunawayGuard,
     ) -> TurnState {
         TurnState::Starting {
             message_id,
             completed_before_answer: HashMap::new(),
             work: TurnWork {
                 purpose,
-                runaway: RunawayGuard::new(limits),
+                runaway,
                 stop: StopRequest::default(),
                 changes: ChangesRecorder::default(),
                 context: None,

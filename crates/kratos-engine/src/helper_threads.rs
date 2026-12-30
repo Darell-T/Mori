@@ -7,7 +7,7 @@ use kratos_protocol::{
     AgentItem, CappedText, CommandPurpose, HandOffThread, Helper, HelperEnd, HelperId, HelperKind,
     HelperMessageDirection, HelperOf, HelperRunId, ItemStatus, MessageId, MessageInput,
     MessageOrigin, MessageStatus, PauseReason, Place, Provider, Question, RequiredText, Seq,
-    ThreadEventBody, ThreadId, TurnOutcome,
+    ThreadEvent, ThreadEventBody, ThreadId, TurnOutcome,
 };
 use kratos_store::{
     DeliveryClaim, EndHelperThread, HelperThreadEnded, HelperThreadStarted, ProviderThread, Store,
@@ -48,6 +48,7 @@ struct GivenWork {
 pub(crate) enum WorkGiver {
     User,
     Agent { thread_id: ThreadId, asked: String },
+    Continuation,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -69,6 +70,73 @@ enum HelperProgress {
     Asked(Question),
     End(EndHelperThread, HelperEnd),
     Unchanged,
+}
+
+#[derive(Default)]
+pub(crate) enum LastHeard {
+    #[default]
+    Nothing,
+    Step(String),
+    Words {
+        text: String,
+        step: Option<String>,
+    },
+}
+
+impl LastHeard {
+    pub(crate) fn from_events(events: impl IntoIterator<Item = ThreadEvent>) -> LastHeard {
+        let mut heard = LastHeard::default();
+        for event in events {
+            heard.hear(event.event);
+        }
+        heard
+    }
+
+    pub(crate) fn hear(&mut self, event: ThreadEventBody) {
+        self.note(&progress_of(event));
+    }
+
+    pub(crate) fn words(&self) -> Option<&str> {
+        match self {
+            LastHeard::Words { text, .. } => Some(text),
+            LastHeard::Nothing | LastHeard::Step(_) => None,
+        }
+    }
+
+    pub(crate) fn latest(&self) -> Option<&str> {
+        match self {
+            LastHeard::Nothing => None,
+            LastHeard::Step(text) | LastHeard::Words { text, .. } => Some(text),
+        }
+    }
+
+    fn note(&mut self, progress: &HelperProgress) {
+        match (progress, self) {
+            (HelperProgress::Began, heard) => *heard = LastHeard::Nothing,
+            (HelperProgress::Said(text), heard) => {
+                *heard = LastHeard::Words {
+                    text: text.clone(),
+                    step: std::mem::take(heard).into_step(),
+                };
+            }
+            (HelperProgress::Step { summary, .. }, LastHeard::Words { step, .. }) => {
+                *step = Some(summary.clone());
+            }
+            (HelperProgress::Step { summary, .. }, heard) => {
+                *heard = LastHeard::Step(summary.clone());
+            }
+            (HelperProgress::Asked(_) | HelperProgress::End(..) | HelperProgress::Unchanged, _) => {
+            }
+        }
+    }
+
+    fn into_step(self) -> Option<String> {
+        match self {
+            LastHeard::Nothing => None,
+            LastHeard::Step(step) => Some(step),
+            LastHeard::Words { step, .. } => step,
+        }
+    }
 }
 
 impl HelperThreads {
@@ -219,7 +287,7 @@ impl HelperThreads {
              Check what it left, and ask the user if the rest of the task depends on it.{place}]\n\n{progress}",
             thread.thread.title
         );
-        self.send_report(parent, &helper, format!("run:{run_id}"), text)
+        self.send_report(parent, &helper, format!("user-stop:{run_id}"), text)
             .await
     }
 
@@ -228,13 +296,10 @@ impl HelperThreads {
             .hub
             .follow(work.helper.clone(), work.given_after)
             .await?;
-        let mut last_words = None;
-        let mut last_step = None;
+        let mut heard = LastHeard::default();
         let mut tried_providers = vec![work.provider];
         while let Some(page) = pages.next().await {
-            let ending = self
-                .apply_page(&work, page?, &mut last_words, &mut last_step)
-                .await?;
+            let ending = self.apply_page(&work, page?, &mut heard).await?;
             let Some((when, end)) = ending else { continue };
             let Some((when, end)) = self
                 .resolve_end(&work, &mut tried_providers, when, end)
@@ -242,17 +307,7 @@ impl HelperThreads {
             else {
                 continue;
             };
-            if self
-                .finish(
-                    &work,
-                    when,
-                    end,
-                    last_words.as_deref(),
-                    last_step.as_deref(),
-                )
-                .await?
-                .is_break()
-            {
+            if self.finish(&work, when, end, &heard).await?.is_break() {
                 break;
             }
         }
@@ -262,20 +317,17 @@ impl HelperThreads {
     async fn apply_page(
         &self,
         work: &GivenWork,
-        page: Vec<kratos_protocol::ThreadEvent>,
-        last_words: &mut Option<String>,
-        last_step: &mut Option<String>,
+        page: Vec<ThreadEvent>,
+        heard: &mut LastHeard,
     ) -> Result<Option<(EndHelperThread, HelperEnd)>, StoreError> {
         let mut ending = None;
         for event in page {
-            match progress_of(event.event) {
+            let progress = progress_of(event.event);
+            heard.note(&progress);
+            match progress {
                 HelperProgress::End(when, end) => ending = Some((when, end)),
-                HelperProgress::Began => {
-                    ending = None;
-                    *last_words = None;
-                    *last_step = None;
-                }
-                other => self.take(work, other, last_words, last_step).await?,
+                HelperProgress::Began => ending = None,
+                other => self.take(work, other).await?,
             }
         }
         Ok(ending)
@@ -358,24 +410,13 @@ impl HelperThreads {
             .flatten()
     }
 
-    async fn take(
-        &self,
-        work: &GivenWork,
-        progress: HelperProgress,
-        last_words: &mut Option<String>,
-        last_step: &mut Option<String>,
-    ) -> Result<(), StoreError> {
+    async fn take(&self, work: &GivenWork, progress: HelperProgress) -> Result<(), StoreError> {
         match progress {
-            HelperProgress::Unchanged | HelperProgress::End(..) | HelperProgress::Began => {}
-            HelperProgress::Said(text) => {
-                *last_words = Some(text);
-            }
-            HelperProgress::Step {
-                item,
-                reason,
-                summary,
-            } => {
-                *last_step = Some(summary);
+            HelperProgress::Unchanged
+            | HelperProgress::End(..)
+            | HelperProgress::Began
+            | HelperProgress::Said(_) => {}
+            HelperProgress::Step { item, reason, .. } => {
                 let step = ThreadEventBody::HelperStep {
                     helper_id: helper_id(&work.helper),
                     item,
@@ -400,12 +441,11 @@ impl HelperThreads {
         work: &GivenWork,
         when: EndHelperThread,
         end: HelperEnd,
-        last_words: Option<&str>,
-        last_step: Option<&str>,
+        heard: &LastHeard,
     ) -> Result<ControlFlow<()>, StoreError> {
         let place = self.where_it_built(work.role.kind, &work.place).await;
-        let report = finished(work, &end, last_words.or(last_step), &place);
-        let reply = last_words.map(|text| {
+        let report = finished(work, &end, heard.latest(), &place);
+        let reply = heard.words().map(|text| {
             message(
                 helper_id(&work.helper),
                 HelperMessageDirection::FromHelper,
@@ -613,16 +653,12 @@ fn first_sign_of_work(
 
 fn asked_by_parent(work: &GivenWork) -> Option<ThreadEventBody> {
     match &work.giver {
-        WorkGiver::Agent { thread_id, asked }
-            if *thread_id == work.role.parent && !asked.is_empty() =>
-        {
-            Some(message(
-                helper_id(&work.helper),
-                HelperMessageDirection::ToHelper,
-                asked,
-            ))
-        }
-        WorkGiver::Agent { .. } | WorkGiver::User => None,
+        WorkGiver::Agent { thread_id, asked } if *thread_id == work.role.parent => Some(message(
+            helper_id(&work.helper),
+            HelperMessageDirection::ToHelper,
+            asked,
+        )),
+        WorkGiver::Agent { .. } | WorkGiver::User | WorkGiver::Continuation => None,
     }
 }
 
@@ -653,19 +689,20 @@ fn progress_of(event: ThreadEventBody) -> HelperProgress {
 }
 
 fn stopped_progress(store: &Store, helper: &ThreadId, after: Seq) -> Result<String, StoreError> {
-    let mut words = None;
-    let mut step = None;
+    let mut heard = LastHeard::default();
     for event in store.events_after(helper, after, usize::MAX)? {
-        match progress_of(event.event) {
-            HelperProgress::Said(text) => words = Some(text),
-            HelperProgress::Step { summary, .. } => step = Some(summary),
-            _ => {}
+        let progress = progress_of(event.event);
+        if !matches!(progress, HelperProgress::Began) {
+            heard.note(&progress);
         }
     }
-    Ok(match (words, step) {
-        (Some(words), Some(step)) => format!("{words}\n\n{step}"),
-        (Some(text), None) | (None, Some(text)) => text,
-        (None, None) => "It had not completed any steps yet.".to_owned(),
+    Ok(match heard {
+        LastHeard::Words {
+            text,
+            step: Some(step),
+        } => format!("{text}\n\n{step}"),
+        LastHeard::Words { text, step: None } | LastHeard::Step(text) => text,
+        LastHeard::Nothing => "It had not completed any steps yet.".to_owned(),
     })
 }
 

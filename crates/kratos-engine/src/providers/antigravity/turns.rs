@@ -198,7 +198,8 @@ impl Actor {
         };
         let turn_id = TurnId::new(uuid::Uuid::new_v4().to_string());
         thread.sent_lead_prompt = sent;
-        let turn = Turn::new(turn_id, prompt_id, purpose, settings, self.settings.runaway);
+        let runaway = self.settings.runaway.begin_turn(thread_id, &message.origin);
+        let turn = Turn::new(turn_id, prompt_id, purpose, settings, runaway);
         self.record_start(thread_id, message.id, turn).await;
     }
 

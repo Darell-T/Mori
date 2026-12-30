@@ -1,16 +1,39 @@
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use kratos_api_client::ClientError;
+use kratos_api_client::{ClientError, ThreadFollower};
 use kratos_protocol::{
-    AgentItem, Approval, PauseReason, Question, Seq, ThreadDetails, ThreadEventBody, ThreadId,
-    TurnOutcome,
+    Approval, ClaimHelperDelivery, HelperDeliveryClaim, HelperRunState, PauseReason, Question, Seq,
+    ThreadDetails, ThreadEvent, ThreadEventBody, ThreadId, TurnOutcome, routes,
 };
 use serde::Serialize;
 
 use super::Call;
+use super::tools::{events_after, parse};
+use crate::helper_threads::LastHeard;
 
 const CANCEL_CHECK: Duration = Duration::from_secs(1);
+const RUN_END_CHECK: Duration = Duration::from_millis(200);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Waited {
+    OwnHelper,
+    OtherThread,
+}
+
+impl Waited {
+    fn may_still_continue(self, outcome: &WaitOutcome) -> bool {
+        self == Waited::OwnHelper
+            && matches!(
+                outcome,
+                WaitOutcome::Paused { .. }
+                    | WaitOutcome::TurnEnded {
+                        outcome: TurnOutcome::Failed { .. },
+                        ..
+                    }
+            )
+    }
+}
 
 #[derive(Serialize)]
 #[serde(
@@ -32,6 +55,9 @@ pub(super) enum WaitOutcome {
         outcome: TurnOutcome,
         reply: Option<String>,
     },
+    AlreadyDelivered {
+        note: &'static str,
+    },
     TimedOut {
         last_seq: Seq,
     },
@@ -44,9 +70,48 @@ pub(super) struct WaitResult {
     #[serde(flatten)]
     pub(super) outcome: WaitOutcome,
     #[serde(skip)]
-    pub(super) settled_seq: Seq,
+    settled_seq: Seq,
     #[serde(skip)]
-    pub(super) own_helper: bool,
+    kind: Waited,
+}
+
+impl WaitResult {
+    pub(super) fn claims(&self) -> Vec<HelperDeliveryClaim> {
+        if self.kind == Waited::OtherThread {
+            return Vec::new();
+        }
+        let deliveries = match &self.outcome {
+            WaitOutcome::TurnEnded { .. } | WaitOutcome::Paused { .. } => {
+                vec![ClaimHelperDelivery::RunEnd {
+                    settled_seq: self.settled_seq,
+                }]
+            }
+            WaitOutcome::WaitingForInput { questions, .. } => questions
+                .iter()
+                .filter(|question| question.blocking)
+                .map(|question| ClaimHelperDelivery::Question {
+                    question_id: question.id.clone(),
+                })
+                .collect(),
+            WaitOutcome::Idle
+            | WaitOutcome::TimedOut { .. }
+            | WaitOutcome::Archived
+            | WaitOutcome::AlreadyDelivered { .. } => Vec::new(),
+        };
+        deliveries
+            .into_iter()
+            .map(|delivery| HelperDeliveryClaim {
+                helper: self.thread_id.clone(),
+                delivery,
+            })
+            .collect()
+    }
+
+    pub(super) fn delivered_by(&mut self, note: &'static str) {
+        if matches!(self.outcome, WaitOutcome::TurnEnded { .. }) {
+            self.outcome = WaitOutcome::AlreadyDelivered { note };
+        }
+    }
 }
 
 pub(super) fn all(
@@ -56,16 +121,16 @@ pub(super) fn all(
 ) -> Result<Vec<WaitResult>, String> {
     let wait_one = |details: ThreadDetails| {
         let thread_id = details.thread.id.clone();
-        let own_helper = details
-            .helper_of
-            .as_ref()
-            .is_some_and(|role| role.parent == call.caller.thread_id);
-        let (outcome, settled_seq) = wait(call, details, deadline)?;
+        let kind = match &details.helper_of {
+            Some(role) if role.parent == call.caller.thread_id => Waited::OwnHelper,
+            _ => Waited::OtherThread,
+        };
+        let (outcome, settled_seq) = wait(call, details, kind, deadline)?;
         Ok(WaitResult {
             thread_id,
             outcome,
             settled_seq,
-            own_helper,
+            kind,
         })
     };
     if threads.len() == 1 {
@@ -89,82 +154,145 @@ pub(super) fn all(
 fn wait(
     call: &Call,
     details: ThreadDetails,
+    kind: Waited,
     deadline: Instant,
 ) -> Result<(WaitOutcome, Seq), String> {
-    let thread_id = details.thread.id.clone();
-    let mut last_seq = details.last_seq;
+    let is_working = details.helper_run == HelperRunState::Working;
+    let mut watch = Watch {
+        call,
+        kind,
+        thread_id: details.thread.id.clone(),
+        last_seq: details.last_seq,
+        heard: LastHeard::default(),
+        undecided: None,
+    };
     if let Some(outcome) = settled(details) {
-        return Ok((outcome, last_seq));
+        if !is_working || !kind.may_still_continue(&outcome) {
+            return Ok((outcome, watch.last_seq));
+        }
+        watch.undecided = Some(outcome);
     }
-    let mut follower = call.caller.client.follow(thread_id, last_seq);
-    let mut reply = None;
+    let client = &call.caller.client;
+    let mut follower = client.follow(watch.thread_id.clone(), watch.last_seq);
     while let Some(left) = deadline.checked_duration_since(Instant::now()) {
         if call.cancelled.load(Ordering::Relaxed) {
             return Err("Cancelled".to_owned());
         }
-        let event = match follower.next_event(left.min(CANCEL_CHECK)) {
-            Ok(event) => event,
-            Err(ClientError::TimedOut(_)) => continue,
-            Err(error) => return Err(format!("Kratos is unreachable: {error}")),
-        };
-        last_seq = event.seq;
-        if let Some(outcome) = apply_event(&mut reply, event.event) {
-            return Ok((outcome, last_seq));
+        if let Some(outcome) = watch.next_outcome(&mut follower, left)? {
+            return Ok((outcome, watch.last_seq));
         }
     }
+    let last_seq = watch.last_seq;
     Ok((WaitOutcome::TimedOut { last_seq }, last_seq))
 }
 
-fn apply_event(reply: &mut Option<String>, event: ThreadEventBody) -> Option<WaitOutcome> {
-    match event {
-        ThreadEventBody::ItemCompleted {
-            item: AgentItem::Message { text, .. },
-            ..
-        } => {
-            *reply = Some(text);
-            None
+struct Watch<'a> {
+    call: &'a Call<'a>,
+    kind: Waited,
+    thread_id: ThreadId,
+    last_seq: Seq,
+    heard: LastHeard,
+    undecided: Option<WaitOutcome>,
+}
+
+impl Watch<'_> {
+    fn next_outcome(
+        &mut self,
+        follower: &mut ThreadFollower,
+        left: Duration,
+    ) -> Result<Option<WaitOutcome>, String> {
+        let check = if self.undecided.is_none() {
+            CANCEL_CHECK
+        } else if self.run_ended()? {
+            return Ok(self.undecided.take());
+        } else {
+            RUN_END_CHECK
+        };
+        match follower.next_event(left.min(check)) {
+            Ok(event) => self.take_in(event),
+            Err(ClientError::TimedOut(_)) => Ok(None),
+            Err(error) => Err(format!("Kratos is unreachable: {error}")),
         }
-        ThreadEventBody::TurnCompleted { outcome, .. } => Some(WaitOutcome::TurnEnded {
-            outcome,
-            reply: reply.take(),
-        }),
-        ThreadEventBody::ApprovalRequested { approval } => Some(WaitOutcome::WaitingForInput {
-            approvals: vec![approval],
-            questions: Vec::new(),
-        }),
-        ThreadEventBody::QuestionAsked { question } => Some(WaitOutcome::WaitingForInput {
-            approvals: Vec::new(),
-            questions: vec![question],
-        }),
-        ThreadEventBody::ThreadPaused { reason } => Some(WaitOutcome::Paused { reason }),
-        ThreadEventBody::ThreadArchived => Some(WaitOutcome::Archived),
-        ThreadEventBody::UserMessage { .. }
-        | ThreadEventBody::MessageQueued { .. }
-        | ThreadEventBody::HandedOff { .. }
-        | ThreadEventBody::ContextCompacted { .. }
-        | ThreadEventBody::CompactFailed { .. }
-        | ThreadEventBody::HelperStarted { .. }
-        | ThreadEventBody::HelperModelKnown { .. }
-        | ThreadEventBody::HelperMessaged { .. }
-        | ThreadEventBody::HelperStep { .. }
-        | ThreadEventBody::HelperEnded { .. }
-        | ThreadEventBody::WorkProven { .. }
-        | ThreadEventBody::ReviewChanged { .. }
-        | ThreadEventBody::ReviewChoiceChanged { .. }
-        | ThreadEventBody::AdvisorChanged { .. }
-        | ThreadEventBody::MessageStatusChanged { .. }
-        | ThreadEventBody::TurnStarted { .. }
-        | ThreadEventBody::ItemCompleted { .. }
-        | ThreadEventBody::ApprovalDecided { .. }
-        | ThreadEventBody::ApprovalClosed { .. }
-        | ThreadEventBody::QuestionAnswered { .. }
-        | ThreadEventBody::QuestionClosed { .. }
-        | ThreadEventBody::ThreadResumed
-        | ThreadEventBody::ThreadRestored
-        | ThreadEventBody::SettingsChanged { .. }
-        | ThreadEventBody::ProviderError { .. }
-        | ThreadEventBody::ContinuationChanged { .. }
-        | ThreadEventBody::ProviderSession { .. } => None,
+    }
+
+    fn run_ended(&self) -> Result<bool, String> {
+        let details: ThreadDetails = parse(self.call.get(&routes::thread(&self.thread_id))?)?;
+        Ok(details.helper_run == HelperRunState::NotWorking && details.last_seq <= self.last_seq)
+    }
+
+    fn take_in(&mut self, event: ThreadEvent) -> Result<Option<WaitOutcome>, String> {
+        self.last_seq = event.seq;
+        if matches!(event.event, ThreadEventBody::TurnStarted { .. }) {
+            self.undecided = None;
+        }
+        let Some(outcome) = self.outcome_of(&event.event)? else {
+            self.heard.hear(event.event);
+            return Ok(None);
+        };
+        if self.kind.may_still_continue(&outcome) {
+            self.undecided.get_or_insert(outcome);
+            return Ok(None);
+        }
+        Ok(Some(outcome))
+    }
+
+    fn reply(&self) -> Result<Option<String>, String> {
+        if let Some(words) = self.heard.words() {
+            return Ok(Some(words.to_owned()));
+        }
+        let (stored, _) = events_after(self.call, &self.thread_id, Seq::BEFORE_FIRST)?;
+        let settled = stored
+            .into_iter()
+            .take_while(|event| event.seq <= self.last_seq);
+        Ok(LastHeard::from_events(settled).latest().map(str::to_owned))
+    }
+
+    fn outcome_of(&self, event: &ThreadEventBody) -> Result<Option<WaitOutcome>, String> {
+        Ok(match event {
+            ThreadEventBody::TurnCompleted { outcome, .. } => Some(WaitOutcome::TurnEnded {
+                outcome: outcome.clone(),
+                reply: self.reply()?,
+            }),
+            ThreadEventBody::ApprovalRequested { approval } => Some(WaitOutcome::WaitingForInput {
+                approvals: vec![approval.clone()],
+                questions: Vec::new(),
+            }),
+            ThreadEventBody::QuestionAsked { question } => Some(WaitOutcome::WaitingForInput {
+                approvals: Vec::new(),
+                questions: vec![question.clone()],
+            }),
+            ThreadEventBody::ThreadPaused { reason } => Some(WaitOutcome::Paused {
+                reason: reason.clone(),
+            }),
+            ThreadEventBody::ThreadArchived => Some(WaitOutcome::Archived),
+            ThreadEventBody::UserMessage { .. }
+            | ThreadEventBody::MessageQueued { .. }
+            | ThreadEventBody::HandedOff { .. }
+            | ThreadEventBody::ContextCompacted { .. }
+            | ThreadEventBody::CompactFailed { .. }
+            | ThreadEventBody::HelperStarted { .. }
+            | ThreadEventBody::HelperModelKnown { .. }
+            | ThreadEventBody::HelperMessaged { .. }
+            | ThreadEventBody::HelperStep { .. }
+            | ThreadEventBody::HelperEnded { .. }
+            | ThreadEventBody::WorkProven { .. }
+            | ThreadEventBody::ReviewChanged { .. }
+            | ThreadEventBody::ReviewChoiceChanged { .. }
+            | ThreadEventBody::AdvisorChanged { .. }
+            | ThreadEventBody::MessageStatusChanged { .. }
+            | ThreadEventBody::TurnStarted { .. }
+            | ThreadEventBody::ItemCompleted { .. }
+            | ThreadEventBody::ApprovalDecided { .. }
+            | ThreadEventBody::ApprovalClosed { .. }
+            | ThreadEventBody::QuestionAnswered { .. }
+            | ThreadEventBody::QuestionClosed { .. }
+            | ThreadEventBody::ThreadResumed
+            | ThreadEventBody::ThreadRestored
+            | ThreadEventBody::SettingsChanged { .. }
+            | ThreadEventBody::ProviderError { .. }
+            | ThreadEventBody::ContinuationChanged { .. }
+            | ThreadEventBody::ProviderSession { .. } => None,
+        })
     }
 }
 

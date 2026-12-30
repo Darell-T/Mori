@@ -23,7 +23,7 @@ use crate::hub::Hub;
 use crate::mcp::McpServer;
 use crate::providers::ProviderError;
 use crate::providers::commands::{CommandClient, forward_common_methods};
-use crate::providers::runaway::RunawayLimits;
+use crate::providers::runaway::RunawayTracker;
 use crate::store_thread::StoreThread;
 use crate::usage::{LimitStop, UsageTracker};
 
@@ -33,7 +33,7 @@ const QUEUED_COMMANDS: usize = 64;
 
 #[derive(Clone, Debug)]
 pub struct AntigravitySettings {
-    pub runaway: RunawayLimits,
+    pub runaway: RunawayTracker,
     pub program: PathBuf,
     pub args: Vec<OsString>,
     pub usage_args: Vec<OsString>,

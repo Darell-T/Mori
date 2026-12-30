@@ -4,13 +4,13 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use kratos_process::command_without_window;
-use kratos_protocol::{Place, ThreadDiff};
+use kratos_protocol::ThreadDiff;
 use kratos_store::{ProviderThread, WorktreeBase};
 use uuid::Uuid;
 
 use super::git::{self, CHECKOUT, Capped};
 use super::index_lock::{IndexLock, PreparedReplacement};
-use super::{PlaceError, Worktrees, resolved, resolved_from_git};
+use super::{PlaceError, Worktrees, resolved, resolved_from_git, text};
 use crate::store_thread::StoreThread;
 
 const MAX_PATCH_BYTES: usize = 4 * 1024 * 1024;
@@ -456,7 +456,8 @@ impl Worktrees {
             .await?
             .ok_or_else(|| PlaceError::NotARepository(folder.display().to_string()))?;
         let _one_at_a_time = self.lock_repo(&repository.shared).await;
-        self.refuse_seeded_snapshot(store, thread, folder).await?;
+        self.refuse_seeded_snapshot(store, &repository.shared, folder)
+            .await?;
         let branch = self.validate_pr_branch(folder).await?;
         let push = ["push", "--set-upstream", "origin", &branch];
         self.git.run(folder, &push, CHECKOUT).await?;
@@ -474,22 +475,37 @@ impl Worktrees {
     async fn refuse_seeded_snapshot(
         &self,
         store: &StoreThread,
-        thread: &ProviderThread,
+        repository: &Path,
         folder: &Path,
     ) -> Result<(), PlaceError> {
-        let Place::Worktree(worktree) = &thread.place else {
-            return Ok(());
-        };
-        let id = worktree.id.clone();
-        let Some(synthetic) = store.call(move |s| s.seeded_synthetic_base(&id)).await? else {
-            return Ok(());
-        };
-        let args = ["merge-base", "--is-ancestor", &synthetic, "HEAD"];
-        match self.git.run(folder, &args, git::QUICK).await {
-            Ok(_) => Err(PlaceError::SeededSnapshotInHistory),
-            Err(error) if error.exited_with(1) => Ok(()),
-            Err(error) => Err(error.into()),
+        let repository = text(repository)?;
+        let recorded = store
+            .call(move |store| store.seeded_synthetic_bases_in_repo(&repository))
+            .await?;
+        for synthetic in self.still_present(folder, &recorded).await? {
+            let args = ["merge-base", "--is-ancestor", &synthetic, "HEAD"];
+            match self.git.run(folder, &args, git::QUICK).await {
+                Ok(_) => return Err(PlaceError::SeededSnapshotInHistory),
+                Err(error) if error.exited_with(1) => {}
+                Err(error) => return Err(error.into()),
+            }
         }
+        Ok(())
+    }
+
+    async fn still_present(
+        &self,
+        folder: &Path,
+        commits: &[String],
+    ) -> Result<Vec<String>, PlaceError> {
+        let mut present = Vec::new();
+        for some in batches(commits, PATHSPEC_CHARS) {
+            let mut args = vec!["rev-list", "--no-walk", "--ignore-missing"];
+            args.extend(some.iter().map(String::as_str));
+            let listed = self.git.run(folder, &args, git::QUICK).await?;
+            present.extend(listed.lines().map(str::to_owned));
+        }
+        Ok(present)
     }
 
     async fn validate_pr_branch(&self, folder: &Path) -> Result<String, PlaceError> {

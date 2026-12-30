@@ -129,7 +129,8 @@ impl Actor {
         };
         attached.access = access;
         attached.file_items.clear();
-        attached.turn = TurnState::starting(message_id.clone(), purpose, self.settings.runaway);
+        let runaway = self.settings.runaway.begin_turn(thread_id, &message.origin);
+        attached.turn = TurnState::starting(message_id.clone(), purpose, runaway);
         let request = StartRequest {
             thread_id: thread_id.clone(),
             message_id,

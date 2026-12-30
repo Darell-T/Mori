@@ -12,7 +12,7 @@ use super::steps::Steps;
 use crate::providers::changes::ChangesRecorder;
 use crate::providers::instructions::SentLeadPrompt;
 use crate::providers::requests::WaitingMap;
-use crate::providers::runaway::{RunawayGuard, RunawayLimits};
+use crate::providers::runaway::RunawayGuard;
 use crate::providers::stops::StopRequest;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,10 +131,10 @@ impl Turn {
         working_on: PromptId,
         purpose: TurnPurpose,
         settings: ThreadSettings,
-        limits: RunawayLimits,
+        runaway: RunawayGuard,
     ) -> Self {
         Self {
-            runaway: RunawayGuard::new(limits),
+            runaway,
             cycle: ResponseCycle::Idle,
             id,
             working_on,

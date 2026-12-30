@@ -9,19 +9,22 @@ mod common;
 use std::time::Duration;
 
 use common::{
-    EventFeed, TestEnv, WAIT, another_thread, message_id, poll_until, stored_message, text_input,
-    thread_details,
+    EventFeed, HOUR, ManualClock, RESET, SchedulerState, TestEnv, WAIT, another_thread, at,
+    message_id, poll_until, stored_message, text_input, thread_details,
 };
-use kratos_engine::providers::ProviderError;
 use kratos_engine::providers::antigravity::{self, AntigravityProvider, AntigravitySettings};
+use kratos_engine::providers::{ProviderError, Providers};
 use kratos_engine::usage::UsageTracker;
 use kratos_protocol::{
     AgentItem, Approval, ApprovalDecision, ApprovalRequest, CodeWriter, CompactStart,
-    CompactedSize, LiveUpdate, Message, MessageOrigin, MessageStatus, PauseReason, Permission,
-    Provider, Seq, SetToolRule, ThreadEventBody, ThreadSettings, ToolRule, TurnOutcome,
+    CompactedSize, ContinuationState, LiveUpdate, Message, MessageOrigin, MessageStatus,
+    PauseReason, Permission, Provider, RequiredText, Seq, SetToolRule, ThreadEventBody,
+    ThreadSettings, ToolRule, TurnOutcome,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
+
+const USAGE_GROUPS: &str = "usage-groups.json";
 
 struct Chat {
     env: TestEnv,
@@ -52,24 +55,38 @@ async fn start_opening_slowly(env: TestEnv, delay: Duration) -> Chat {
 }
 
 async fn start_with(env: TestEnv, delay: Duration, stop_timeout: Duration) -> Chat {
-    start_configured(env, delay, stop_timeout, Default::default(), Vec::new()).await
+    let usage = UsageTracker::default();
+    start_configured(
+        env,
+        usage,
+        delay,
+        stop_timeout,
+        Default::default(),
+        Vec::new(),
+    )
+    .await
 }
 
 async fn start_configured(
     env: TestEnv,
+    usage: UsageTracker,
     delay: Duration,
     stop_timeout: Duration,
     runaway: kratos_engine::providers::runaway::RunawayLimits,
     args: Vec<std::ffi::OsString>,
 ) -> Chat {
     let settings = AntigravitySettings {
-        runaway,
+        runaway: runaway.into(),
         program: fake_agents::executable("fake-acp"),
         args,
         usage_args: vec!["usage".into()],
         models_args: vec!["models".into()],
         env_set: vec![
             ("FAKE_ACP_LOG".into(), env.root.path().join("log").into()),
+            (
+                "FAKE_ACP_USAGE_GROUPS".into(),
+                env.root.path().join(USAGE_GROUPS).into(),
+            ),
             (
                 "FAKE_ACP_OPEN_DELAY_MS".into(),
                 delay.as_millis().to_string().into(),
@@ -80,7 +97,6 @@ async fn start_configured(
         idle_close: Duration::from_secs(1800),
         mcp: None,
     };
-    let usage = UsageTracker::default();
     let (sender, stops) = tokio::sync::mpsc::unbounded_channel();
     let provider = antigravity::start(
         settings,
@@ -1069,6 +1085,7 @@ async fn runaway_chat(args: Vec<std::ffi::OsString>) -> Chat {
     );
     start_configured(
         env,
+        UsageTracker::default(),
         Duration::ZERO,
         Duration::from_secs(5),
         common::TEST_LIMITS,
@@ -1142,4 +1159,72 @@ async fn quota_exhaustion_pauses_the_turn_and_notifies_the_scheduler() {
             resets_at: None
         })
     );
+}
+
+fn report_usage(root: &std::path::Path, claude_left: f64, claude_resets: &str) {
+    let groups = json!([
+        { "name": "Claude Models", "buckets": [
+            { "window": "5h", "remaining_fraction": claude_left, "reset_time": claude_resets },
+        ]},
+        { "name": "Gemini Models", "buckets": [
+            { "window": "weekly", "remaining_fraction": 0.0, "reset_time": "2100-01-06T00:00:00Z" },
+        ]},
+    ]);
+    std::fs::write(root.join(USAGE_GROUPS), groups.to_string()).unwrap();
+}
+
+#[tokio::test]
+async fn a_claude_chat_waits_only_for_the_claude_models_though_gemini_is_spent_for_longer() {
+    let settings = ThreadSettings {
+        model: RequiredText::new("claude-sonnet-5-5"),
+        ..ThreadSettings::default()
+    };
+    let env = TestEnv::open(tempfile::tempdir().unwrap(), None, "antigravity", settings);
+    let root = env.root.path().to_owned();
+    report_usage(&root, 0.0, "2100-01-01T00:00:00Z");
+    let clock = ManualClock::starting_at(at(RESET - 2 * HOUR));
+    let mut chat = start_configured(
+        env,
+        UsageTracker::with_clock(clock.clone()),
+        Duration::ZERO,
+        Duration::from_secs(5),
+        Default::default(),
+        Vec::new(),
+    )
+    .await;
+    let (_, no_stops) = tokio::sync::mpsc::unbounded_channel();
+    let stops = std::mem::replace(&mut chat.stops, no_stops);
+    let mut scheduler = SchedulerState::Stopped(stops);
+    let absent = || "not running in this test".to_owned();
+    let providers = Providers::new(Err(absent()), Err(absent()), Ok(chat.provider.clone()));
+    scheduler
+        .start(
+            chat.env.hub.clone(),
+            chat.env.store.clone(),
+            chat.usage.clone(),
+            providers,
+        )
+        .await;
+
+    chat.send("m1", "rate limited").await;
+    let scheduled = chat.events.next_continuation().await;
+    assert_eq!(scheduled.state, ContinuationState::Scheduled);
+    assert_eq!(scheduled.waits_on.limit_ids, ["Claude Models"]);
+    clock.wait_for_wake_up_at(at(RESET)).await;
+
+    report_usage(&root, 0.0, "2100-01-01T01:00:00Z");
+    clock.advance_to(at(RESET));
+    let again = chat.events.next_continuation().await;
+    assert_eq!(again.state, ContinuationState::Scheduled);
+    assert_eq!(again.waits_on.limit_ids, ["Claude Models"]);
+    clock.wait_for_wake_up_at(at(RESET + HOUR)).await;
+
+    report_usage(&root, 1.0, "2100-01-01T06:00:00Z");
+    clock.advance_to(at(RESET + HOUR));
+    let sent = chat.events.next_continuation().await;
+    assert!(
+        matches!(sent.state, ContinuationState::Sent { .. }),
+        "{sent:?}"
+    );
+    assert_eq!(chat.turn_end().await.0, TurnOutcome::Completed);
 }

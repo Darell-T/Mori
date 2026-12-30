@@ -2,8 +2,8 @@ use std::time::{Duration, Instant};
 
 use kratos_claude_client::{Claude, PermissionMode, SessionId};
 use kratos_protocol::{
-    ContextLimit, ContextReport, MessageId, ReportFormat, SlashCommand, ThreadSettings, Timestamp,
-    TurnId,
+    ContextLimit, ContextReport, MessageId, MessageOrigin, ReportFormat, SlashCommand,
+    ThreadSettings, Timestamp, TurnId,
 };
 use tokio::sync::oneshot;
 use tokio::task::AbortHandle;
@@ -15,7 +15,7 @@ use super::todos::TodoList;
 use crate::providers::changes::ChangesRecorder;
 use crate::providers::instructions::PromptRole;
 use crate::providers::restarts::backoff_wait;
-use crate::providers::runaway::{RunawayAction, RunawayGuard, RunawayLimits, StopCause};
+use crate::providers::runaway::{RunawayAction, RunawayGuard, StopCause};
 use crate::providers::running_hooks::RunningHooks;
 pub(super) use crate::providers::stops::StopId;
 
@@ -224,10 +224,10 @@ impl SessionWork {
         &mut self,
         turn_id: TurnId,
         settings: ThreadSettings,
-        limits: RunawayLimits,
+        runaway: RunawayGuard,
     ) {
         self.turn.get_or_insert_with(|| {
-            RunningTurn::new(turn_id, TurnKind::BackgroundReport, settings, limits)
+            RunningTurn::new(turn_id, TurnKind::BackgroundReport, settings, runaway)
         });
     }
 
@@ -235,10 +235,11 @@ impl SessionWork {
         &mut self,
         turn_id: TurnId,
         settings: ThreadSettings,
-        limits: RunawayLimits,
+        runaway: RunawayGuard,
     ) {
-        self.turn
-            .get_or_insert_with(|| RunningTurn::new(turn_id, TurnKind::Messages, settings, limits));
+        self.turn.get_or_insert_with(|| {
+            RunningTurn::new(turn_id, TurnKind::Messages, settings, runaway)
+        });
     }
 
     fn settings(&self) -> Option<&ThreadSettings> {
@@ -267,6 +268,7 @@ impl SessionWork {
         Some(JoinedTurn::New {
             id: super::wire::turn_of(&first.message_id),
             settings: first.settings.clone(),
+            origin: first.origin.clone(),
         })
     }
 
@@ -391,6 +393,7 @@ pub(super) enum JoinedTurn {
     New {
         id: TurnId,
         settings: ThreadSettings,
+        origin: MessageOrigin,
     },
 }
 
@@ -553,6 +556,7 @@ pub(super) struct InFlight {
     pub native: String,
     pub scope: MessageScope,
     pub settings: ThreadSettings,
+    pub origin: MessageOrigin,
 }
 
 #[derive(Default)]
@@ -681,7 +685,7 @@ impl RunningTurn {
         id: TurnId,
         kind: TurnKind,
         settings: ThreadSettings,
-        limits: RunawayLimits,
+        runaway: RunawayGuard,
     ) -> RunningTurn {
         RunningTurn {
             id,
@@ -689,7 +693,7 @@ impl RunningTurn {
             settings,
             requests: WaitingRequests::default(),
             rejection: Rejection::None,
-            runaway: RunawayGuard::new(limits),
+            runaway,
             last_counted_message: CountedMessage::None,
             answering_model: None,
             changes: ChangesRecorder::default(),
@@ -897,6 +901,7 @@ impl ThreadState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::providers::runaway::RunawayTracker;
 
     const FIRST_WAIT: Duration = Duration::from_secs(1);
 
@@ -964,6 +969,7 @@ mod tests {
             native: id.to_owned(),
             scope: MessageScope::Session,
             settings: ThreadSettings::default(),
+            origin: MessageOrigin::User,
         });
         message_id
     }
@@ -1000,7 +1006,7 @@ mod tests {
         work.note_turn_started(
             TurnId::new("turn".to_owned()),
             ThreadSettings::default(),
-            RunawayLimits::default(),
+            RunawayTracker::default().untracked(),
         );
         let steered = sent(&mut work, "b");
         let (reply, _answer) = stop_waiter();
@@ -1067,7 +1073,7 @@ mod tests {
         work.note_turn_started(
             TurnId::new("turn".to_owned()),
             ThreadSettings::default(),
-            RunawayLimits::default(),
+            RunawayTracker::default().untracked(),
         );
         assert!(work.requests_mut().is_some());
 

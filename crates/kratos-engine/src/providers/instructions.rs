@@ -1,5 +1,5 @@
 use kratos_protocol::{CodeWriter, ThreadId};
-use kratos_store::{Store, StoreError};
+use kratos_store::StoreError;
 
 use crate::store_thread::StoreThread;
 
@@ -13,16 +13,6 @@ pub(crate) enum PromptRole {
 pub(crate) enum SentLeadPrompt {
     NotSent,
     Sent(CodeWriter),
-}
-
-pub(crate) fn role_for_thread(
-    store: &Store,
-    thread_id: &ThreadId,
-) -> Result<PromptRole, StoreError> {
-    Ok(match store.lead_code_writer(thread_id)? {
-        Some(writer) => PromptRole::Lead(writer),
-        None => PromptRole::Subordinate,
-    })
 }
 
 const COMMON: &str = r#"You lead this Mori chat (MCP server kratos). Handle quick questions, requested commands and narrow searches yourself. Use start_helper(kind: "reader") for broad read-only research, multi-file audits or independent searches best run in parallel.
@@ -39,7 +29,8 @@ impl PromptRole {
         thread_id: &ThreadId,
     ) -> Result<Self, StoreError> {
         let id = thread_id.clone();
-        store.call(move |store| role_for_thread(store, &id)).await
+        let writer = store.call(move |store| store.lead_code_writer(&id)).await?;
+        Ok(writer.map_or(Self::Subordinate, Self::Lead))
     }
 
     fn instructions(self, provider: &str) -> Option<String> {

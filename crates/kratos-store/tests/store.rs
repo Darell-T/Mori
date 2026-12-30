@@ -874,7 +874,9 @@ fn a_reserved_worktree_stays_reserved_until_a_thread_uses_it_or_git_never_made_i
         branch: "chat".into(),
     };
     let reserved = store.reserve_worktree(&reservation, &clean_base()).unwrap();
-    assert_eq!(store.seeded_synthetic_base(&reserved).unwrap(), None);
+    let snapshots =
+        |store: &Store, repository: &str| store.seeded_synthetic_bases_in_repo(repository).unwrap();
+    assert_eq!(snapshots(&store, "/work/repo/.git"), [""; 0]);
     let unknown = WorkspaceId::new("gone".into());
 
     let failed = store.create_thread(
@@ -912,11 +914,9 @@ fn a_reserved_worktree_stays_reserved_until_a_thread_uses_it_or_git_never_made_i
         head: "original".into(),
         synthetic: "snapshot".into(),
     };
-    let seeded = store.reserve_worktree(&other, &base).unwrap();
-    assert_eq!(
-        store.seeded_synthetic_base(&seeded).unwrap().as_deref(),
-        Some("snapshot")
-    );
+    store.reserve_worktree(&other, &base).unwrap();
+    assert_eq!(snapshots(&store, "/work/repo/.git"), ["snapshot"]);
+    assert_eq!(snapshots(&store, "/work/other/.git"), [""; 0]);
 }
 
 #[test]

@@ -117,6 +117,15 @@ fn last_text(prompt: &Value) -> &str {
 }
 
 fn usage() -> Value {
+    let groups = std::env::var_os("FAKE_ACP_USAGE_GROUPS")
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .map_or_else(usual_groups, |groups| {
+            serde_json::from_str(&groups).expect("the usage groups are JSON")
+        });
+    json!({ "status":"SUCCESS", "command": { "name":"usage", "data": { "groups":groups } } })
+}
+
+fn usual_groups() -> Value {
     let mut groups = vec![json!({
         "name": "Gemini Models",
         "buckets": [{
@@ -129,7 +138,7 @@ fn usage() -> Value {
             "buckets":[{"window":"5h", "remaining_fraction":remaining.parse::<f64>().expect("fraction")}]
         }));
     }
-    json!({ "status":"SUCCESS", "command": { "name":"usage", "data": { "groups":groups } } })
+    groups.into()
 }
 
 fn log(line: &str) {

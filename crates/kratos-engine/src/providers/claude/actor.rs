@@ -716,8 +716,11 @@ mod tests {
             .get_mut(&env.thread_id)
             .and_then(ThreadState::open_mut)
         {
-            open.work
-                .start_background_turn(turn_id, ThreadSettings::default(), Default::default());
+            open.work.start_background_turn(
+                turn_id,
+                ThreadSettings::default(),
+                crate::providers::runaway::RunawayTracker::default().untracked(),
+            );
         }
         if let Some(turn) = env
             .actor

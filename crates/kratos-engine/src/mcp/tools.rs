@@ -4,16 +4,16 @@ use std::time::{Duration, Instant};
 
 use kratos_api_client::{ApiReply, ClientError};
 use kratos_protocol::{
-    AnswerQuestion, ApprovalDecision, ApprovalId, AskForReview, ClaimHelperDelivery, CreateThread,
-    DecideApproval, Effort, ErrorBody, HelperKind, MessageInput, Permission, Provider, QuestionId,
-    RequiredText, SendMessage, Seq, StartHelper, ThreadDetails, ThreadEvent, ThreadId,
-    ThreadSettings, WorkspaceId, routes,
+    AnswerQuestion, ApprovalDecision, ApprovalId, AskForReview, ClaimHelperDeliveries,
+    ClaimHelperDeliveriesReply, CreateThread, DecideApproval, DeliveryOutcome, Effort, ErrorBody,
+    HelperKind, MessageInput, Permission, Provider, QuestionId, RequiredText, SendMessage, Seq,
+    StartHelper, ThreadDetails, ThreadEvent, ThreadId, ThreadSettings, WorkspaceId, routes,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::wait::WaitOutcome;
+use super::wait::WaitResult;
 use super::{Call, MAX_WAIT_SECONDS, transcript, wait};
 
 type Answer = Result<Value, String>;
@@ -275,13 +275,11 @@ fn wait_for_turn(call: &Call, arguments: Value) -> Answer {
     let ids = args.targets(&call.caller.thread_id)?;
     let deadline = wait_deadline(args.timeout_seconds)?;
     let details = fetch_wait_details(call, ids)?;
-    let results = wait::all(call, details, deadline)?;
+    let mut results = wait::all(call, details, deadline)?;
     if call.cancelled.load(Ordering::Relaxed) {
         return Err("Cancelled".to_owned());
     }
-    for result in results.iter().filter(|result| result.own_helper) {
-        claim_delivery(call, &result.thread_id, &result.outcome, result.settled_seq)?;
-    }
+    claim_deliveries(call, &mut results)?;
     if args.thread_id.is_some() {
         return Ok(json!(results[0].outcome));
     }
@@ -309,30 +307,29 @@ fn fetch_wait_details(call: &Call, ids: &[ThreadId]) -> Result<Vec<ThreadDetails
     Ok(details)
 }
 
-fn claim_delivery(
-    call: &Call,
-    helper: &ThreadId,
-    outcome: &WaitOutcome,
-    settled_seq: Seq,
-) -> Result<(), String> {
-    let claim = |request: ClaimHelperDelivery| {
-        if !call.cancelled.load(Ordering::Relaxed) {
-            call.post(&routes::helper_claim_delivery(helper), &request)?;
+fn claim_deliveries(call: &Call, results: &mut [WaitResult]) -> Result<(), String> {
+    let (waits, claims): (Vec<usize>, Vec<_>) = results
+        .iter()
+        .enumerate()
+        .flat_map(|(wait, result)| result.claims().into_iter().map(move |claim| (wait, claim)))
+        .unzip();
+    if claims.is_empty() {
+        return Ok(());
+    }
+    let ClaimHelperDeliveriesReply { outcomes } = parse(call.post(
+        routes::HELPER_CLAIM_DELIVERIES,
+        &ClaimHelperDeliveries { claims },
+    )?)?;
+    for (wait, outcome) in waits.into_iter().zip(outcomes) {
+        match outcome {
+            DeliveryOutcome::Claimed | DeliveryOutcome::NoSuchRun => {}
+            DeliveryOutcome::AlreadyClaimedByWait => results[wait].delivered_by(
+                "Another wait_for_turn call already returned this result. Use read_thread to see it again.",
+            ),
+            DeliveryOutcome::AlreadyDeliveredByFollow => results[wait].delivered_by(
+                "This helper's report already went to you as a message. Use read_thread to see it again.",
+            ),
         }
-        Ok::<_, String>(())
-    };
-    match outcome {
-        WaitOutcome::TurnEnded { .. } | WaitOutcome::Paused { .. } => {
-            claim(ClaimHelperDelivery::RunEnd { settled_seq })?;
-        }
-        WaitOutcome::WaitingForInput { questions, .. } => {
-            for question in questions.iter().filter(|question| question.blocking) {
-                claim(ClaimHelperDelivery::Question {
-                    question_id: question.id.clone(),
-                })?;
-            }
-        }
-        WaitOutcome::Idle | WaitOutcome::TimedOut { .. } | WaitOutcome::Archived => {}
     }
     Ok(())
 }
@@ -368,7 +365,7 @@ fn me(call: &Call) -> Result<ThreadDetails, String> {
     parse(call.get(&routes::thread(&call.caller.thread_id))?)
 }
 
-fn events_after(
+pub(super) fn events_after(
     call: &Call,
     thread_id: &ThreadId,
     after: Seq,
@@ -387,7 +384,7 @@ fn events_after(
 }
 
 impl Call<'_> {
-    fn get(&self, path: &str) -> Answer {
+    pub(super) fn get(&self, path: &str) -> Answer {
         reply_body(self.caller.client.get(path))
     }
 
@@ -408,7 +405,7 @@ fn reply_body(reply: Result<ApiReply, ClientError>) -> Answer {
     Err(format!("Kratos refused ({}): {reason}", reply.status))
 }
 
-fn parse<T: DeserializeOwned>(value: Value) -> Result<T, String> {
+pub(super) fn parse<T: DeserializeOwned>(value: Value) -> Result<T, String> {
     serde_json::from_value(value)
         .map_err(|error| format!("Kratos sent an answer this server cannot read: {error}"))
 }

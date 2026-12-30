@@ -456,6 +456,69 @@ fn a_builder_can_only_push_after_removing_the_snapshot_from_its_history() {
 }
 
 #[test]
+fn a_parent_cannot_open_a_pull_request_with_its_builders_snapshot_merged_in() {
+    let chat = chat(yolo(), PlaceRequest::ProjectFolder);
+    chat.use_sonnet_low_for(HelperKind::Builder);
+    let parent = Path::new(&chat.workspace.path);
+    let remote = chat.root.path().join("remote.git");
+    let origin = remote.to_str().unwrap();
+    git(parent, &["clone", "--bare", ".", origin]);
+    git(parent, &["remote", "add", "origin", origin]);
+    git(parent, &["checkout", "-b", "feature"]);
+    fs::write(parent.join("private.txt"), "uncommitted").unwrap();
+    let builder = chat.start(HelperKind::Builder, FINISHES);
+    let Place::Worktree(copy) = &builder.place else {
+        panic!("a builder works in its own copy");
+    };
+    let folder = Path::new(&copy.path);
+    fs::write(folder.join("README.md"), "builder").unwrap();
+    git(folder, &["commit", "-am", "builder"]);
+    let built = git(folder, &["rev-parse", "HEAD"]);
+    fs::remove_file(parent.join("private.txt")).unwrap();
+    let clean = git(parent, &["rev-parse", "HEAD"]);
+    let open = || {
+        chat.client
+            .post(
+                &routes::thread_pull_request(&chat.parent.id),
+                &json!({"title":"Build","body":""}),
+            )
+            .unwrap()
+    };
+
+    git(
+        parent,
+        &[
+            "merge",
+            "--no-ff",
+            "-m",
+            "merge",
+            copy.branch.as_deref().unwrap(),
+        ],
+    );
+    let refused = open();
+    assert_eq!(refused.status, 409, "{}", refused.body);
+    assert!(
+        refused.body["error"].as_str().unwrap().contains("snapshot"),
+        "{}",
+        refused.body
+    );
+    assert_eq!(
+        git(&remote, &["branch", "--format=%(refname:short)"]),
+        "main"
+    );
+    assert!(chat.engine.fake_gh_runs().is_empty());
+
+    git(parent, &["reset", "--hard", &clean]);
+    git(parent, &["cherry-pick", &built]);
+    let opened = open();
+    assert_eq!(opened.status, 201, "{}", opened.body);
+    assert_eq!(
+        git(&remote, &["rev-parse", "feature"]),
+        git(parent, &["rev-parse", "HEAD"])
+    );
+}
+
+#[test]
 fn a_builders_report_says_how_many_files_it_did_not_commit() {
     let chat = chat(yolo(), PlaceRequest::NewWorktree);
     chat.use_sonnet_low_for(HelperKind::Builder);
@@ -1062,29 +1125,8 @@ fn a_user_stopping_one_builder_leaves_the_lead_running_with_one_handoff() {
     };
     fs::write(Path::new(&copy.path).join("parser.rs"), "work in progress").unwrap();
     ran_command(&chat, "cargo check");
-    chat.engine.fake_codex_request(codex_control::emit(
-        "item/completed",
-        json!({ "threadId": "thread-A", "turnId": "turn-1", "completedAtMs": 0,
-                "item": { "type": "agentMessage", "id": "r1", "text": "Parser checked" } }),
-    ));
-    let stop = || {
-        let stopped = chat
-            .client
-            .post(&routes::thread_stop(&builder.id), &json!({}))
-            .unwrap();
-        assert_eq!(stopped.status, 200, "{}", stopped.body);
-    };
-    std::thread::scope(|scope| {
-        scope.spawn(stop);
-        chat.engine.fake_codex_held("turn/interrupt", 1);
-        chat.engine.fake_codex_request(codex_control::complete(
-            "thread-A",
-            "turn-1",
-            "interrupted",
-        ));
-    });
-    wait_for_turn(&chat.client, &builder, false);
-    stop();
+    said(&chat, "Parser checked");
+    stop_as_the_user(&chat, &builder);
     assert_eq!(chat.wait_for_ends(1), [HelperEnd::Stopped]);
     let lead = thread_details(&chat.client, &chat.parent);
     assert_eq!(lead.running_turn, turn);
@@ -1116,28 +1158,74 @@ fn a_user_stopping_one_builder_leaves_the_lead_running_with_one_handoff() {
     }
 }
 
+fn stop_as_the_user(chat: &Chat, builder: &Thread) {
+    let stop = || {
+        let stopped = chat
+            .client
+            .post(&routes::thread_stop(&builder.id), &json!({}))
+            .unwrap();
+        assert_eq!(stopped.status, 200, "{}", stopped.body);
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(stop);
+        chat.engine.fake_codex_held("turn/interrupt", 1);
+        chat.engine.fake_codex_request(codex_control::complete(
+            "thread-A",
+            "turn-1",
+            "interrupted",
+        ));
+    });
+    wait_for_turn(&chat.client, builder, false);
+    stop();
+}
+
+#[test]
+fn a_lead_waiting_on_a_builder_the_user_stops_still_gets_the_handoff() {
+    let chat = chat(yolo(), PlaceRequest::ProjectFolder);
+    start_lead(&chat);
+    let builder = codex_helper(&chat, HelperKind::Builder);
+    wait_for_turn(&chat.client, &builder, true);
+    let Place::Worktree(copy) = place_of(&chat.client, &builder) else {
+        panic!("the builder has a worktree");
+    };
+    let mut mcp = Mcp::start(&chat.engine, &chat.parent);
+    start_waiting(&mut mcp, &builder);
+    ran_command(&chat, "cargo check");
+    said(&chat, "Parser checked");
+
+    stop_as_the_user(&chat, &builder);
+
+    let outcome = waited(&mut mcp);
+    assert_eq!(outcome["state"], "turnEnded", "{outcome}");
+    assert_eq!(outcome["outcome"]["outcome"], "interrupted", "{outcome}");
+    chat.wait_for_reports(1);
+    let queue = thread_details(&chat.client, &chat.parent).queue;
+    let [handoff] = queue.as_slice() else {
+        panic!("one handoff, not {queue:?}");
+    };
+    let [MessageInput::Text { text }] = handoff.input.as_slice() else {
+        panic!("a single text handoff");
+    };
+    for fact in [
+        "was stopped by the user.",
+        "Do not restart it or redo its work",
+        &copy.path,
+        "Latest step: Ran cargo check.",
+        "Parser checked",
+    ] {
+        assert!(text.as_str().contains(fact), "missing {fact} in {text:?}");
+    }
+}
+
 fn waiting_lead(chat: &Chat) -> Mcp {
     let (mut mcp, helper) = delegate(chat);
-    mcp.write(json!({
-        "jsonrpc": "2.0", "id": "wait", "method": "tools/call",
-        "params": { "name": "wait_for_turn", "arguments": { "threadId": helper.id, "timeoutSeconds": 30 } }
-    }));
-    let (short, refused) = mcp.tool(
-        "wait_for_turn",
-        json!({ "threadId": helper.id, "timeoutSeconds": 1 }),
-    );
-    assert!(!refused && short["state"] == "timedOut", "{short}");
+    start_waiting(&mut mcp, &helper);
     mcp
 }
 
 fn finish_with_reply(chat: &Chat) {
-    chat.engine.fake_codex_request(codex_control::emit(
-        "item/completed",
-        json!({ "threadId": "thread-A", "turnId": "turn-1", "completedAtMs": 0,
-                "item": { "type": "agentMessage", "id": "r1", "text": "Parser checked" } }),
-    ));
-    chat.engine
-        .fake_codex_request(codex_control::complete("thread-A", "turn-1", "completed"));
+    said(chat, "Parser checked");
+    complete_first_turn(chat);
     assert_eq!(chat.wait_for_ends(1), [HelperEnd::Done]);
 }
 
@@ -1313,13 +1401,176 @@ fn mcp_wait_takes_a_blocking_question_but_leaves_the_run_report() {
 fn only_the_parent_thread_can_claim_a_helper_delivery() {
     let chat = chat(yolo(), PlaceRequest::ProjectFolder);
     let helper = start_on_codex(&chat);
-    let path = routes::helper_claim_delivery(&helper.id);
-    let claim = json!({ "kind": "runEnd", "settledSeq": 10 });
     let other = chat.engine.create_thread_of(Provider::Claude);
     for client in [&chat.engine.agent(&other.id), &chat.client] {
-        let reply = client.post(&path, &claim).unwrap();
+        let reply = claim_run_ends(client, &[&helper.id]);
         assert_eq!(reply.status, 403, "{}", reply.body);
     }
+}
+
+fn claim_run_ends(client: &Client, helpers: &[&ThreadId]) -> kratos_api_client::ApiReply {
+    let claims: Vec<Value> = helpers
+        .iter()
+        .map(|helper| json!({ "helper": helper, "kind": "runEnd", "settledSeq": 1_000 }))
+        .collect();
+    client
+        .post(
+            routes::HELPER_CLAIM_DELIVERIES,
+            &json!({ "claims": claims }),
+        )
+        .unwrap()
+}
+
+#[test]
+fn a_batch_with_someone_elses_helper_claims_none_of_them() {
+    let chat = chat(yolo(), PlaceRequest::ProjectFolder);
+    let (_mcp, helper) = delegate(&chat);
+    finish_with_reply(&chat);
+    chat.wait_for_reports(1);
+    let other = chat.engine.create_thread_of(Provider::Claude);
+    let lead = chat.engine.agent(&chat.parent.id);
+
+    let refused = claim_run_ends(&lead, &[&helper.id, &other.id]);
+    assert_eq!(refused.status, 403, "{}", refused.body);
+    let queue = thread_details(&chat.client, &chat.parent).queue;
+    assert_eq!(queue.len(), 1, "the report still waits for the lead");
+
+    let claimed = claim_run_ends(&lead, &[&helper.id, &helper.id]);
+    assert_eq!(claimed.status, 200, "{}", claimed.body);
+    assert_eq!(
+        claimed.body,
+        json!({ "outcomes": ["claimed", "alreadyClaimedByWait"] })
+    );
+    assert_no_active_reports(&chat);
+}
+
+#[test]
+fn a_report_the_lead_already_read_is_not_claimed_again() {
+    let chat = chat(yolo(), PlaceRequest::ProjectFolder);
+    let helper = start_on_codex(&chat);
+    wait_for_turn(&chat.client, &helper, true);
+    finish_with_reply(&chat);
+    chat.wait_for_reports(1);
+    let log = chat.engine.fake_claude_log();
+    let report = first_process_received(&log)
+        .into_iter()
+        .find(|frame| frame["type"] == "user")
+        .expect("the report reached the lead");
+    claude_control(
+        &log,
+        "test/emit",
+        json!({ "message": { "type": "user", "isReplay": true, "uuid": report["uuid"] } }),
+    );
+    wait_for_turn(&chat.client, &chat.parent, true);
+    let before = chat.parent_events();
+
+    let lead = chat.engine.agent(&chat.parent.id);
+    let reply = claim_run_ends(&lead, &[&helper.id]);
+
+    assert_eq!(
+        reply.body,
+        json!({ "outcomes": ["alreadyDeliveredByFollow"] })
+    );
+    assert_eq!(chat.parent_events(), before, "the report stays accepted");
+}
+
+#[test]
+fn of_two_waits_on_one_helper_only_one_returns_its_reply() {
+    let chat = chat(yolo(), PlaceRequest::ProjectFolder);
+    let (mut first, helper) = delegate(&chat);
+    let mut second = Mcp::start(&chat.engine, &chat.parent);
+    for mcp in [&mut first, &mut second] {
+        start_waiting(mcp, &helper);
+    }
+    finish_with_reply(&chat);
+
+    let mut outcomes = [waited(&mut first), waited(&mut second)];
+    outcomes.sort_by_key(|outcome| outcome["state"].to_string());
+
+    assert_eq!(outcomes[0]["state"], "alreadyDelivered", "{outcomes:?}");
+    assert!(outcomes[0].get("reply").is_none(), "{outcomes:?}");
+    assert!(
+        outcomes[0]["note"]
+            .as_str()
+            .unwrap()
+            .contains("read_thread")
+    );
+    assert_eq!(outcomes[1]["state"], "turnEnded", "{outcomes:?}");
+    assert_eq!(outcomes[1]["reply"], "Parser checked");
+    assert_no_active_reports(&chat);
+}
+
+#[test]
+fn a_wait_returns_a_reply_the_helper_wrote_before_the_lead_waited() {
+    let chat = chat(yolo(), PlaceRequest::ProjectFolder);
+    let (mut mcp, helper) = delegate(&chat);
+    said(&chat, "Parser checked");
+    ran_command(&chat, "cargo test");
+    wait_until_heard(&chat, &helper, "cargo test");
+    start_waiting(&mut mcp, &helper);
+    complete_first_turn(&chat);
+
+    let outcome = waited(&mut mcp);
+    assert_eq!(outcome["state"], "turnEnded", "{outcome}");
+    assert_eq!(outcome["reply"], "Parser checked");
+    assert_no_active_reports(&chat);
+}
+
+#[test]
+fn a_wait_on_a_helper_without_a_reply_returns_its_latest_step() {
+    let chat = chat(yolo(), PlaceRequest::ProjectFolder);
+    let (mut mcp, helper) = delegate(&chat);
+    ran_command(&chat, "cargo check");
+    wait_until_heard(&chat, &helper, "cargo check");
+    start_waiting(&mut mcp, &helper);
+    ran_command(&chat, "cargo test");
+    complete_first_turn(&chat);
+
+    let outcome = waited(&mut mcp);
+    assert_eq!(outcome["state"], "turnEnded", "{outcome}");
+    assert_eq!(outcome["reply"], "Latest step: Ran cargo test.");
+    assert_no_active_reports(&chat);
+}
+
+fn said(chat: &Chat, text: &str) {
+    chat.engine.fake_codex_request(codex_control::emit(
+        "item/completed",
+        json!({ "threadId": "thread-A", "turnId": "turn-1", "completedAtMs": 0,
+                "item": { "type": "agentMessage", "id": "r1", "text": text } }),
+    ));
+}
+
+fn complete_first_turn(chat: &Chat) {
+    chat.engine
+        .fake_codex_request(codex_control::complete("thread-A", "turn-1", "completed"));
+}
+
+fn wait_until_heard(chat: &Chat, helper: &Thread, words: &str) {
+    super::handoff::wait_until("showed the step", || {
+        chat.events_of(&helper.id).iter().any(|event| {
+            matches!(event, ThreadEventBody::ItemCompleted { item, .. }
+                if serde_json::to_string(item).unwrap().contains(words))
+        })
+    });
+}
+
+fn start_waiting(mcp: &mut Mcp, helper: &Thread) {
+    mcp.write(json!({
+        "jsonrpc": "2.0", "id": "wait", "method": "tools/call",
+        "params": { "name": "wait_for_turn", "arguments": { "threadId": helper.id, "timeoutSeconds": 30 } }
+    }));
+    let (short, refused) = mcp.tool(
+        "wait_for_turn",
+        json!({ "threadId": helper.id, "timeoutSeconds": 1 }),
+    );
+    assert!(!refused && short["state"] == "timedOut", "{short}");
+}
+
+fn waited(mcp: &mut Mcp) -> Value {
+    let answer = mcp.answer_to(&json!("wait"));
+    let result = &answer["result"];
+    assert_eq!(result["isError"], false, "{answer}");
+    serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
 }
 
 fn codex_usage(allowed: bool, used: u8, resets_at: u64) -> Value {

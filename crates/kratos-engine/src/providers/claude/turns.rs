@@ -129,6 +129,7 @@ impl Actor {
                 MessageScope::Session
             },
             settings,
+            origin: message.origin.clone(),
         });
         let (thread_id, message_id) = (thread_id.clone(), message.id.clone());
         let content = wire::user_content(message);
@@ -337,7 +338,7 @@ impl Actor {
         {
             open.report = None;
             open.work
-                .start_background_turn(turn_id, settings, self.settings.runaway);
+                .start_background_turn(turn_id, settings, self.settings.runaway.untracked());
         }
     }
 
@@ -391,9 +392,16 @@ impl Actor {
                 StopAtTurnEnd::Ended(waiters) => answer_stops(waiters),
                 StopAtTurnEnd::InterruptAgain(waiters) => self.interrupt(thread_id, waiters),
             },
-            (None, JoinedTurn::New { id, settings }) => {
-                open.work
-                    .note_turn_started(id, settings, self.settings.runaway);
+            (
+                None,
+                JoinedTurn::New {
+                    id,
+                    settings,
+                    origin,
+                },
+            ) => {
+                let runaway = self.settings.runaway.begin_turn(thread_id, &origin);
+                open.work.note_turn_started(id, settings, runaway);
             }
             (None, JoinedTurn::Running(_)) => {}
         }

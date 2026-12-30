@@ -34,7 +34,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use kratos_protocol::routes::{
     ADVISOR_SETTINGS, AGENTS_GET_READY, APPROVAL, CLAUDE_CLI, CLAUDE_CLI_UPDATE,
-    CONTINUATION_SCHEDULE, EVENTS, HEALTH, HELPER_CLAIM_DELIVERY, HELPER_CODE_WRITER,
+    CONTINUATION_SCHEDULE, EVENTS, HEALTH, HELPER_CLAIM_DELIVERIES, HELPER_CODE_WRITER,
     HELPER_MODELS, HELPERS, MESSAGE, MESSAGE_DISCARD, MESSAGE_RETRY, MESSAGE_STEER, MODELS,
     PROJECT_TESTS, QUESTION, REVIEW, REVIEW_SETTINGS, REVIEWS, THREAD, THREAD_ADVISOR,
     THREAD_ARCHIVE, THREAD_CHANGES, THREAD_COMMIT, THREAD_COMPACT, THREAD_CONTEXT, THREAD_DIFF,
@@ -52,6 +52,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::chat_changes::RunningTurns;
 use crate::hub::Hub;
 use crate::providers::codex::CodexProvider;
+use crate::providers::runaway::RunawayTracker;
 use crate::providers::{Agent, ProviderError, Providers};
 use crate::scheduler::{SchedulerError, SchedulerHandle};
 use crate::store_thread::StoreThread;
@@ -80,6 +81,7 @@ pub struct ServerState {
     pub chat_stops: ChatStops,
     pub test_runs: TestRuns,
     pub running_turns: RunningTurns,
+    pub runaway: RunawayTracker,
 }
 
 impl ServerState {
@@ -232,7 +234,10 @@ fn agent_routes() -> Router<ServerState> {
         .route(APPROVAL, post(agents::decide))
         .route(QUESTION, post(agents::answer))
         .route(HELPERS, post(helper_threads::start))
-        .route(HELPER_CLAIM_DELIVERY, post(helper_threads::claim_delivery))
+        .route(
+            HELPER_CLAIM_DELIVERIES,
+            post(helper_threads::claim_deliveries),
+        )
         .route(REVIEWS, post(reviews::ask))
         .route(MODELS, get(helper_threads::offered_models))
         .route(EVENTS, get(socket::events))

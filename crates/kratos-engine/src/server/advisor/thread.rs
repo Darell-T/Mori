@@ -92,6 +92,7 @@ pub(super) async fn retire(state: &ServerState, watched: &ThreadId) -> Result<()
         agent.stop(advisor.clone()).await?;
         agent.close_thread(advisor.clone()).await?;
     }
+    state.runaway.forget(&advisor);
     match state
         .hub
         .write(advisor, |write| write.archive().map(drop))

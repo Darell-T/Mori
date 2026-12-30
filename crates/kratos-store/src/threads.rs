@@ -195,6 +195,7 @@ impl Store {
             place: thread.place,
             side_chat_of: self.side_chat_of(thread_id)?,
             helper_of: self.helper_of(thread_id)?,
+            helper_run: self.helper_run_state(thread_id)?,
             settings: thread.settings,
             queue: self.pending_messages(thread_id)?,
             drafts: self.drafts(thread_id)?,

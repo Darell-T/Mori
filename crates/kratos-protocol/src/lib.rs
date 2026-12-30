@@ -68,8 +68,9 @@ pub use helper_threads::{
     ProviderModels, ProviderOffer, SetCodeWriter, SetHelperModel, StartHelper, after_note,
 };
 pub use helpers::{
-    ClaimHelperDelivery, ClaimHelperDeliveryReply, Helper, HelperEnd, HelperId,
-    HelperMessageDirection, HelperRunId,
+    ClaimHelperDeliveries, ClaimHelperDeliveriesReply, ClaimHelperDelivery, DeliveryOutcome,
+    Helper, HelperDeliveryClaim, HelperEnd, HelperId, HelperMessageDirection, HelperRunId,
+    HelperRunState,
 };
 pub use messages::{
     Message, MessageId, MessageInput, MessageOrigin, MessageStatus, QueueFull, SendMessage,

@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{QuestionId, RequiredText, Seq};
+use crate::{QuestionId, RequiredText, Seq, ThreadId};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
@@ -14,8 +14,40 @@ pub enum ClaimHelperDelivery {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ClaimHelperDeliveryReply {
-    pub claimed: bool,
+#[serde(rename_all = "camelCase")]
+pub struct HelperDeliveryClaim {
+    pub helper: ThreadId,
+    #[serde(flatten)]
+    pub delivery: ClaimHelperDelivery,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ClaimHelperDeliveries {
+    pub claims: Vec<HelperDeliveryClaim>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DeliveryOutcome {
+    Claimed,
+    AlreadyClaimedByWait,
+    AlreadyDeliveredByFollow,
+    NoSuchRun,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaimHelperDeliveriesReply {
+    pub outcomes: Vec<DeliveryOutcome>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HelperRunState {
+    #[default]
+    NotWorking,
+    Working,
 }
 
 string_id! {

@@ -67,6 +67,14 @@ fn applies_to(limit: &str, model: &str) -> bool {
     }
 }
 
+pub(crate) fn antigravity_bucket_for(model: &str) -> Option<&'static str> {
+    match model.to_ascii_lowercase().split_once('-') {
+        Some(("claude", _)) => Some("Claude Models"),
+        Some(("gemini", _)) => Some("Gemini Models"),
+        _ => None,
+    }
+}
+
 pub(crate) fn provider_has_quota_for(
     provider: Provider,
     model: &str,
@@ -75,19 +83,15 @@ pub(crate) fn provider_has_quota_for(
     if account.provider != provider || account.allowance != Allowance::Allowed {
         return false;
     }
-    let model = model.to_ascii_lowercase();
     if provider == Provider::Antigravity {
-        let group = match model.split_once('-') {
-            Some(("claude", _)) => "Claude Models",
-            Some(("gemini", _)) => "Gemini Models",
-            _ => return false,
-        };
+        let group = antigravity_bucket_for(model);
         return account
             .buckets
             .iter()
-            .find(|bucket| bucket.limit_id == group)
+            .find(|bucket| Some(bucket.limit_id.as_str()) == group)
             .is_some_and(|bucket| spent_window(bucket).is_none());
     }
+    let model = model.to_ascii_lowercase();
     account
         .buckets
         .iter()
@@ -169,6 +173,20 @@ mod tests {
             read_at: Timestamp::now().unwrap(),
             account: None,
             plan: None,
+        }
+    }
+
+    #[test]
+    fn antigravity_buckets_go_by_the_model_family() {
+        for (model, bucket) in [
+            ("claude-opus-4-6-thinking", Some("Claude Models")),
+            ("CLAUDE-sonnet-5-5", Some("Claude Models")),
+            ("gemini-4-neon", Some("Gemini Models")),
+            ("claude", None),
+            ("gpt-5.4", None),
+            ("", None),
+        ] {
+            assert_eq!(antigravity_bucket_for(model), bucket, "{model}");
         }
     }
 

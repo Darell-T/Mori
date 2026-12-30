@@ -197,7 +197,7 @@ impl Harness {
             ),
         ];
         let settings = ClaudeSettings {
-            runaway: options.runaway,
+            runaway: options.runaway.into(),
             protected: ProtectedFolders::new(
                 env.root.path().join("kratos"),
                 Some(env.root.path().join("home/.codex")),

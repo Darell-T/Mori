@@ -136,7 +136,7 @@ impl Harness {
         let mut extra_args = vec!["--control-file".into(), control_file.clone().into()];
         extra_args.extend(options.fake_args);
         let settings = CodexSettings {
-            runaway: options.runaway,
+            runaway: options.runaway.into(),
             program: fake_agents::executable("fake-codex"),
             extra_args,
             env_set: Vec::new(),

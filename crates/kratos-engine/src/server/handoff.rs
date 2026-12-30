@@ -27,13 +27,9 @@ pub(super) async fn hand_off(
     helpers
         .hand_off(stored, request, role.as_ref().map(|role| role.kind))
         .await?;
-    if let Some(role) = role {
-        let giver = WorkGiver::Agent {
-            thread_id: role.parent,
-            asked: String::new(),
-        };
+    if role.is_some() {
         helpers
-            .follow_if_helper_works(&thread_id, before, giver)
+            .follow_if_helper_works(&thread_id, before, WorkGiver::Continuation)
             .await?;
     }
     details(&state, thread_id, None).await

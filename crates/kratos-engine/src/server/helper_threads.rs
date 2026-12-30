@@ -6,7 +6,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::Response;
 use kratos_protocol::{
-    ChosenModel, ClaimHelperDelivery, ClaimHelperDeliveryReply, CreateThread, HelperKind,
+    ChosenModel, ClaimHelperDeliveries, ClaimHelperDeliveriesReply, CreateThread, HelperKind,
     HelperModel, HelperOf, MessageId, MessageInput, MessageOrigin, Permission, PlaceRequest,
     Provider, ProviderModels, ProviderOffer, RequiredText, Seq, SetCodeWriter, SetHelperModel,
     StartHelper, ThreadId, ThreadSettings,
@@ -18,7 +18,7 @@ use super::acting::{ParentThread, RequestActor, place_request};
 use super::giving_work::ChatGivingWork;
 use super::json::read_json;
 use super::threads::details;
-use super::{ApiError, ServerState, ThreadPath, json_reply, path};
+use super::{ApiError, ServerState, json_reply};
 use crate::helper_threads::{HelperThreads, WorkGiver};
 
 const MODELS_WAIT: Duration = Duration::from_secs(20);
@@ -83,35 +83,42 @@ async fn offer_of(state: &ServerState, provider: Provider) -> ProviderOffer {
     ProviderOffer { provider, models }
 }
 
-pub(super) async fn claim_delivery(
+pub(super) async fn claim_deliveries(
     State(state): State<ServerState>,
     actor: RequestActor,
-    id: ThreadPath,
     body: Body,
 ) -> Result<Response, ApiError> {
     let RequestActor::Thread(acting) = actor else {
         return Err(ApiError::forbidden());
     };
-    let helper = path(id)?;
-    let lookup = helper.clone();
-    let role = state
+    let ClaimHelperDeliveries { claims } = read_json(body).await?;
+    let parent = acting.thread_id().clone();
+    let helpers: Vec<ThreadId> = claims.iter().map(|claim| claim.helper.clone()).collect();
+    let roles = state
         .store
-        .call(move |store| store.helper_of(&lookup))
+        .call(move |store| {
+            helpers
+                .iter()
+                .map(|helper| store.helper_of(helper))
+                .collect::<Result<Vec<_>, _>>()
+        })
         .await?;
-    let Some(role) = role.filter(|role| &role.parent == acting.thread_id()) else {
+    let owns_all = roles
+        .iter()
+        .all(|role| role.as_ref().is_some_and(|role| role.parent == parent));
+    if !owns_all {
         return Err(ApiError::forbidden());
-    };
-    let request: ClaimHelperDelivery = read_json(body).await?;
-    let claimed = state
+    }
+    let outcomes = state
         .hub
-        .write(role.parent, move |write| {
-            write.claim_helper_delivery_for_wait(&helper, &request)
+        .write(parent, move |write| {
+            write.claim_helper_deliveries_for_wait(&claims)
         })
         .await?
         .value;
     Ok(json_reply(
         StatusCode::OK,
-        &ClaimHelperDeliveryReply { claimed },
+        &ClaimHelperDeliveriesReply { outcomes },
     ))
 }
 
