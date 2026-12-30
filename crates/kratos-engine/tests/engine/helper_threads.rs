@@ -889,8 +889,9 @@ fn wait_until_scheduled(chat: &Chat, thread: &Thread) {
 #[test]
 fn a_helper_that_continues_after_a_usage_limit_reports_its_answer() {
     let chat = chat(yolo(), PlaceRequest::ProjectFolder);
-    start_on_codex(&chat);
-    let resets_at = stop_at_the_usage_limit(&chat, Duration::from_secs(2));
+    let helper = start_on_codex(&chat);
+    let resets_at = stop_at_the_usage_limit(&chat, Duration::from_secs(4));
+    wait_until_scheduled(&chat, &helper);
     chat.engine
         .fake_codex("test/rateLimits", codex_usage(true, 0, resets_at));
 

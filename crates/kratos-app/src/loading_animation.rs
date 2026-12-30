@@ -344,6 +344,7 @@ mod tests {
     #[gpui::test]
     fn a_shimmer_shapes_its_words_once_and_keeps_moving(cx: &mut gpui::TestAppContext) {
         use crate::perf::{Counted, work_done_by};
+        let _clock = motion::hold_clock();
         let mut shown = None;
         let first = work_done_by(|| {
             let (view, cx) = cx.add_window_view(|_, _| Installing);

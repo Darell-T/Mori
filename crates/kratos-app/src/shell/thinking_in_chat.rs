@@ -143,6 +143,7 @@ fn thinking_shows_in_the_chat_at_once_and_only_there(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn the_line_scrolls_away_with_the_chat_and_is_never_pinned(cx: &mut TestAppContext) {
+    let _clock = motion::hold_clock();
     let (shell, cx) = sent(30, cx);
     settle(cx);
     assert!(has("live-line", cx));
@@ -320,6 +321,7 @@ fn the_chat_rests_once_the_last_word_has_eased_in(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn words_nobody_sees_do_not_keep_the_chat_moving(cx: &mut TestAppContext) {
+    let _clock = motion::hold_clock();
     let (shell, cx) = open_threads(cx, [60]);
     start_turn(&shell, 0, cx);
     writes_calmly(&shell, cx);
@@ -333,6 +335,7 @@ fn words_nobody_sees_do_not_keep_the_chat_moving(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn less_motion_means_a_still_note_that_shows_at_once(cx: &mut TestAppContext) {
+    let _clock = motion::hold_clock();
     cx.update(|cx| cx.set_reduce_motion(true));
     let (_shell, cx) = sent(4, cx);
     settle(cx);

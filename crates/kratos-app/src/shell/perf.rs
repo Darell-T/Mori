@@ -100,6 +100,7 @@ fn within(counts: &Counts, counted: Counted, baseline: std::ops::RangeInclusive<
 
 #[gpui::test]
 fn a_live_line_tick_draws_no_shell_and_no_transcript(cx: &mut TestAppContext) {
+    let _clock = motion::hold_clock();
     let (shell, cx) = open_threads(cx, [30]);
     start_turn(&shell, 0, cx);
     shell.update(cx, |shell, cx| {
@@ -221,6 +222,7 @@ fn end_of(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> f32 {
 
 #[gpui::test]
 fn a_burst_of_words_is_written_calmly_and_the_chat_glides_along(cx: &mut TestAppContext) {
+    let _clock = motion::hold_clock();
     let (shell, cx) = open_threads(cx, [12]);
     start_turn(&shell, 0, cx);
     settle(cx);

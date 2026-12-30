@@ -1,9 +1,9 @@
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Anchor, Anchored, AnchoredPositionMode, Animation, AnimationExt as _, AnyElement, App, Div,
-    ElementId, FocusHandle, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    ParentElement, Pixels, Point, Rgba, SharedString, Stateful, StatefulInteractiveElement, Styled,
-    Window, anchored, deferred, div, ease_out_quint, fade_out_when_removed, px,
+    Anchor, Anchored, AnchoredPositionMode, AnimationExt as _, AnyElement, App, Div, ElementId,
+    FocusHandle, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
+    Pixels, Point, Rgba, SharedString, Stateful, StatefulInteractiveElement, Styled, Window,
+    anchored, deferred, div, ease_out_quint, fade_out_when_removed, px,
 };
 
 use std::{rc::Rc, time::Duration};
@@ -118,7 +118,7 @@ fn cascade(index: usize, row: AnyElement, from: f32) -> AnyElement {
         .child(row)
         .with_animation(
             ("menu-row-in", index),
-            Animation::new(Duration::from_secs_f32(total)),
+            motion::timed(Duration::from_secs_f32(total)),
             move |row, done| {
                 let shown = ease(((done * total - delay) / ROW_IN).clamp(0., 1.));
                 row.opacity(shown)

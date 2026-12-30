@@ -168,6 +168,10 @@ pub(crate) fn beat(window: &Window, cx: &mut App) -> f32 {
 
 #[cfg(test)]
 pub(crate) fn let_a_beat_pass(cx: &mut gpui::VisualTestContext) {
+    assert!(
+        HELD.with(Cell::get).is_some(),
+        "call motion::hold_clock() before let_a_beat_pass"
+    );
     advance(EACH_BEAT);
     cx.executor().advance_clock(EACH_BEAT);
     cx.run_until_parked();
@@ -306,8 +310,20 @@ impl ComposerGlide {
 }
 pub(crate) const HOVER: Duration = Duration::from_millis(120);
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "motion.rs is the single place that constructs GPUI animations"
+)]
+pub(crate) fn timed(duration: Duration) -> Animation {
+    Animation::new(duration)
+}
+
+pub(crate) fn looping(duration: Duration) -> Animation {
+    timed(duration).repeat()
+}
+
 pub(crate) fn appear(duration: Duration) -> Animation {
-    Animation::new(duration).with_easing(ease_out_quint())
+    timed(duration).with_easing(ease_out_quint())
 }
 
 pub(crate) const FADE_OUT: Duration = Duration::from_millis(190);
@@ -334,7 +350,7 @@ pub(crate) fn rise_in<E: IntoElement + Styled + 'static>(
     let delay = RISE_STAGGER * (order as u32).min(RISE_MAX_ORDER);
     let total = RISE_DURATION + delay;
     let lead = delay.as_secs_f32() / total.as_secs_f32();
-    element.with_animation(id, Animation::new(total), move |element, elapsed| {
+    element.with_animation(id, timed(total), move |element, elapsed| {
         let shown = if cfg!(test) {
             1.
         } else {
