@@ -151,6 +151,15 @@ fn shown(messages: usize, cx: &mut VisualTestContext) -> Vec<(usize, Pixels)> {
         .collect()
 }
 
+fn drawn_entries(messages: usize, cx: &mut VisualTestContext) -> Vec<(usize, Pixels)> {
+    (0..messages)
+        .filter_map(|entry| {
+            let bounds = cx.debug_bounds(format!("entry-{entry}").leak())?;
+            Some((entry, bounds.top()))
+        })
+        .collect()
+}
+
 fn same_place(top: Pixels, expected: Pixels) -> bool {
     f32::from(top - expected).abs() <= 1.
 }
@@ -485,12 +494,12 @@ fn a_dot_jumps_to_its_turn(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_very_long_chat_draws_only_what_is_near_the_screen(cx: &mut TestAppContext) {
     let (_shell, cx) = open_threads(cx, [300]);
-    let drawn = shown(300, cx);
+    let drawn = drawn_entries(300, cx);
     assert_eq!(drawn.last().map(|(entry, _)| *entry), Some(299));
     assert!(drawn.len() < 40, "{} messages are drawn", drawn.len());
     scroll(4000., cx);
     assert!(cx.debug_bounds("entry-299").is_none());
-    let drawn = shown(300, cx);
+    let drawn = drawn_entries(300, cx);
     assert!(drawn.first().is_some_and(|(_, top)| *top < px(0.)));
     assert!(drawn.last().is_some_and(|(_, top)| *top > px(900.)));
 }
