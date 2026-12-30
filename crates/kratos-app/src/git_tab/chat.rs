@@ -4,7 +4,7 @@ use gpui::{AppContext as _, Context, Rgba, SharedString};
 use kratos_api_client::ClientError;
 use kratos_protocol::{ChangedFile, ChangedFileStatus, ChangesBaseline, ThreadChanges};
 
-use super::GitTab;
+use super::{GitTab, aiming::Aiming};
 use crate::{
     diff::Diff,
     engine::Engine,
@@ -75,8 +75,8 @@ impl ChatFile {
         match self.status {
             ChangedFileStatus::Added => ("A", theme::green()),
             ChangedFileStatus::Untracked => ("U", theme::green()),
-            ChangedFileStatus::Modified => ("M", theme::orange()),
-            ChangedFileStatus::Renamed { .. } => ("R", theme::orange()),
+            ChangedFileStatus::Modified => ("M", theme::text_soft()),
+            ChangedFileStatus::Renamed { .. } => ("R", theme::text_soft()),
             ChangedFileStatus::Deleted => ("D", theme::coral()),
         }
     }
@@ -144,6 +144,10 @@ impl Default for ChatChanges {
 }
 
 impl ChatChanges {
+    pub(super) fn chat(&self) -> Option<ThreadId> {
+        self.chat
+    }
+
     pub(super) fn files(&self) -> Option<&[ChatFile]> {
         match &self.read {
             Reading::Read(files) => Some(files),
@@ -213,10 +217,12 @@ impl GitTab {
             return;
         }
         if !is_same_chat {
+            self.leave_chat();
             self.chat.chat = chat;
             self.chat.read = source.before_reading();
             self.show(Showing::ThisChat, cx);
             self.keep_open_change();
+            self.compare_with_seen();
             self.wanted = None;
             self.edition += 1;
             self.look_again(cx);
@@ -227,6 +233,11 @@ impl GitTab {
     }
 
     pub(crate) fn show(&mut self, showing: Showing, cx: &mut Context<Self>) {
+        self.aiming = Aiming::Settled;
+        self.turn_to(showing, cx);
+    }
+
+    pub(super) fn turn_to(&mut self, showing: Showing, cx: &mut Context<Self>) {
         if showing == self.showing {
             return;
         }
@@ -240,6 +251,7 @@ impl GitTab {
         }
         if is_same_scope || showing == Showing::ThisChat {
             self.keep_open_change();
+            self.see_open_file();
             self.aim_editor(cx);
         }
         cx.notify();
@@ -255,6 +267,7 @@ impl GitTab {
     }
 
     pub(crate) fn follow_edit(&mut self, path: String, cx: &mut Context<Self>) {
+        self.aiming = Aiming::Settled;
         self.wanted = Some(Wanted::new(path));
         self.files_were_edited(cx);
     }
@@ -293,8 +306,10 @@ impl GitTab {
                 self.keep_open_change();
                 self.aim_editor(cx);
             }
+            self.compare_with_seen();
             cx.notify();
         }
+        self.keep_aiming(cx);
         if self.showing == Showing::ThisChat {
             self.open_wanted(cx);
         }

@@ -620,6 +620,7 @@ mod tests {
                 thread: approval_box::ThreadRules::nowhere(),
                 selection: None,
                 kept: &markdown::Kept::default(),
+                peek: None,
             };
             let place = Position {
                 entry: 0,

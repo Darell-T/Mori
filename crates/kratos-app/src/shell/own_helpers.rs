@@ -418,8 +418,8 @@ fn an_approval_open_in_the_side_panel_is_not_shown_twice(cx: &mut TestAppContext
     begins_a_turn(&shell, helper, cx);
     hear(&shell, helper, [asks_to_run("cargo publish")], cx);
     assert!(has("helper-h-Allow", cx));
-    shell.update(cx, |shell, cx| {
-        shell.show_helpers(PanelTab::Helper(id()), cx)
+    shell.update_in(cx, |shell, window, cx| {
+        shell.show_helpers(PanelTab::Helper(id()), window, cx);
     });
     settle(cx);
     assert!(has("approval-box", cx) && has("helper-h", cx));
@@ -620,4 +620,101 @@ fn a_helper_shows_who_made_its_model_once_that_is_known(cx: &mut TestAppContext)
     assert_eq!(tile.agent, Provider::Antigravity);
     let label = tile.model.map(|model| model.label());
     assert_eq!(label, Some("Opus 5.5 in Antigravity".into()));
+}
+
+fn beside_an_open_panel(
+    cx: &mut TestAppContext,
+) -> (Entity<Shell>, FakeEngine, ThreadId, &mut VisualTestContext) {
+    let (shell, engine, helper, cx) = with_helper(cx);
+    begins_a_turn(&shell, helper, cx);
+    shell.update(cx, |shell, cx| {
+        shell.show_tab(PanelTab::Files);
+        cx.notify();
+    });
+    settle(cx);
+    (shell, engine, helper, cx)
+}
+
+fn is_steering(shell: &Entity<Shell>, helper: ThreadId, cx: &mut VisualTestContext) -> bool {
+    shell.update_in(cx, |shell, window, cx| {
+        shell.chat_in_panel().map(|chat| chat.id) == Some(helper)
+            && shell.side_reply.focus_handle(cx).is_focused(window)
+    })
+}
+
+#[gpui::test]
+fn a_click_on_the_helper_bar_opens_the_helper_ready_for_your_words(cx: &mut TestAppContext) {
+    let (shell, _engine, helper, cx) = beside_an_open_panel(cx);
+    let bar = cx.debug_bounds("helper-bar").expect("the helper works");
+    let panel = cx.debug_bounds("side-panel").expect("the panel");
+    assert_eq!(bar.bottom(), panel.bottom(), "it is the panel's last line");
+    assert_eq!(bar.size.width, panel.size.width);
+    for gone in ["helper-bar-show", "helper-bar-follow", "helper-bar-allow"] {
+        assert!(!has(gone, cx), "{gone} is no button here");
+    }
+    assert!(!has("helper-bar-needs-you", cx), "it only works");
+    click("helper-bar", cx);
+    shell.read_with(cx, |shell, _| {
+        assert!(shell.panes.panel.shows(PanelTab::Helper(id())));
+    });
+    assert!(is_steering(&shell, helper, cx));
+    assert!(!has("helper-bar", cx), "you are looking at that helper");
+    cx.simulate_input("Look at the tabs too");
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    shell.read_with(cx, |shell, _| {
+        let helper = shell.thread(helper).expect("the helper");
+        let (words, _) = &helper.reply_mode.queued()[0];
+        assert_eq!(words, "Look at the tabs too");
+        let chat = shell.thread(CHAT).expect("the chat");
+        assert!(chat.reply_mode.queued().is_empty(), "the helper hears it");
+    });
+
+    shell.update(cx, |shell, cx| {
+        shell.show_tab(PanelTab::Files);
+        cx.notify();
+    });
+    settle(cx);
+    assert!(has("helper-bar", cx), "it is back once you look elsewhere");
+}
+
+#[gpui::test]
+fn the_helper_bar_allows_in_place_and_opens_from_anywhere_else(cx: &mut TestAppContext) {
+    let (shell, engine, helper, cx) = beside_an_open_panel(cx);
+    hear(&shell, helper, [asks_to_run("cargo publish")], cx);
+    assert!(has("helper-bar-needs-you", cx));
+    click("helper-bar-allow", cx);
+    wait_until(&shell, cx, |_| {
+        !engine.sent_to("/api/approvals/a1").is_empty()
+    });
+    shell.read_with(cx, |shell, _| {
+        let panel = &shell.panes.panel;
+        assert!(!panel.has(&PanelTab::Helper(id())), "nothing else opened");
+    });
+    click("helper-bar", cx);
+    assert!(has("approval-box", cx) && is_steering(&shell, helper, cx));
+}
+
+#[gpui::test]
+fn a_helper_that_ended_leaves_the_bar(cx: &mut TestAppContext) {
+    let (shell, _engine, _helper, cx) = beside_an_open_panel(cx);
+    assert!(has("helper-bar", cx));
+    hear(&shell, CHAT, [ended(HelperEnd::Done)], cx);
+    assert!(!has("helper-bar", cx));
+}
+
+#[gpui::test]
+fn a_helper_tile_is_ready_for_your_words_even_before_its_chat_is_read(cx: &mut TestAppContext) {
+    let (shell, _engine, cx) = with_engine(cx);
+    shell.update(cx, |shell, cx| {
+        shell.apply_live_events(CHAT, vec![sample_event(started())], cx);
+        cx.notify();
+    });
+    shell.update_in(cx, |shell, window, cx| {
+        assert!(shell.helper_chat(&id()).is_none(), "it is still being read");
+        shell.show_helpers(PanelTab::Helper(id()), window, cx);
+    });
+    wait_until(&shell, cx, |shell| helper_thread(shell).is_some());
+    let helper = shell.read_with(cx, |shell, _| helper_thread(shell).expect("its chat"));
+    assert!(is_steering(&shell, helper, cx));
 }

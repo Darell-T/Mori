@@ -71,7 +71,10 @@ fn the_message_box_wraps_to_its_width_after_the_panel_covered_the_chat(cx: &mut 
     let before = text_height(cx);
 
     change(&shell, cx, |shell| shell.panes.dock.toggle_panel_full());
-    assert!(cx.debug_bounds("message-text").is_none());
+    assert!(cx.debug_bounds("reply-box").is_none());
+    let (pill, text) = ("reply-pill", "message-text");
+    let [pill, text] = [pill, text].map(|name| cx.debug_bounds(name).expect(name));
+    assert!(pill.contains(&text.center()), "the pill has the words now");
     change(&shell, cx, |shell| shell.panes.dock.toggle_panel_full());
     add(".", &reply, cx);
     assert_eq!(text_height(cx), before);

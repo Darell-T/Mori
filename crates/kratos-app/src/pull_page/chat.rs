@@ -158,6 +158,7 @@ impl PullPage {
             thread: ThreadRules::nowhere(),
             selection: None,
             kept: &self.kept,
+            peek: None,
         };
         let mut written = 0;
         let mut groups = 0;

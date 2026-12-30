@@ -159,6 +159,7 @@ pub(crate) struct Contents<'a> {
     pub(crate) change_to: &'a dyn Fn(&str) -> Option<&'a Diff>,
     pub(crate) search: &'a ProjectSearch,
     pub(crate) width: f32,
+    pub(crate) room_below: f32,
 }
 
 pub(crate) fn files_tab(contents: &Contents, style: &CodeStyle, actions: &Actions) -> Div {
@@ -203,7 +204,7 @@ pub(crate) fn reader(contents: &Contents, style: &CodeStyle, actions: &Actions) 
             Some(doc) => side.child(header(doc, contents, actions)).child(body(
                 &doc.view,
                 style,
-                &doc.scroll,
+                (&doc.scroll, contents.room_below),
                 actions,
             )),
             None => side.child(notice(
@@ -421,7 +422,7 @@ fn found(results: &Results, actions: &Actions) -> Vec<AnyElement> {
     rows
 }
 
-fn read(full: &Path, path: &str) -> Result<Vec<SharedString>, Unreadable> {
+pub(crate) fn read(full: &Path, path: &str) -> Result<Vec<SharedString>, Unreadable> {
     let size = fs::metadata(full)
         .map_err(|error| unreadable(&error, path))?
         .len();
@@ -463,13 +464,18 @@ fn unreadable(error: &std::io::Error, path: &str) -> Unreadable {
     }
 }
 
-fn body(view: &FileView, style: &CodeStyle, scroll: &Glide, actions: &Actions) -> AnyElement {
+fn body(
+    view: &FileView,
+    style: &CodeStyle,
+    (scroll, room_below): (&Glide, f32),
+    actions: &Actions,
+) -> AnyElement {
     match &view.lines {
         Ok(lines) => {
             let style = style.reading(Language::of_file(&view.path));
             let columns = code(lines, view.marks, &style, actions.pick.clone());
             scroll
-                .over(columns.scrolling(&scroll.handle))
+                .over(columns.scrolling(&scroll.handle).pb(px(room_below)))
                 .into_any_element()
         }
         Err(why) => notice(why.title, why.detail.clone()).into_any_element(),

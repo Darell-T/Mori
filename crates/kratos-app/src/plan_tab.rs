@@ -34,6 +34,7 @@ pub(crate) struct Contents<'a> {
     pub(crate) work: PlanWork,
     pub(crate) decisions: &'a [Decision],
     pub(crate) scroll: &'a ScrollHandle,
+    pub(crate) room_below: f32,
 }
 
 pub(crate) fn plan_tab(contents: &Contents, scope: &Scope, act: &OnPlanAct) -> impl IntoElement {
@@ -255,7 +256,8 @@ fn foot(contents: &Contents, act: &OnPlanAct) -> impl IntoElement {
     div()
         .flex_none()
         .px(px(14.))
-        .py(px(9.))
+        .pt(px(9.))
+        .pb(px(9. + contents.room_below))
         .flex()
         .items_center()
         .gap(px(8.))

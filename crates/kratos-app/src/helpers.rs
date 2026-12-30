@@ -493,6 +493,10 @@ impl Condition {
             Self::Failed | Self::Done | Self::Stopped | Self::WaitsForFixes => false,
         }
     }
+
+    pub(crate) fn needs_you(self) -> bool {
+        matches!(self, Self::NeedsApproval | Self::HasQuestion)
+    }
 }
 
 impl Tile {

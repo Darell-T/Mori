@@ -123,7 +123,7 @@ impl PanelTab {
     }
 }
 
-fn needs_you_dot() -> Div {
+pub(crate) fn needs_you_dot() -> Div {
     dot(theme::orange())
 }
 

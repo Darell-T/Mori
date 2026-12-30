@@ -129,7 +129,11 @@ impl Shell {
         self.sync_panes_folder(window, cx);
         self.keep_panel_tabs();
         self.place_terminal(cx);
+        self.file_peek.update(cx, |peek, cx| {
+            peek.look_in(&self.panes.folder, &self.code_style, cx);
+        });
         self.settle_side_box(window, cx);
+        self.settle_steering(window, cx);
         self.settle_dictation(window, cx);
         self.show_message_hints(window, cx);
         self.settle_question_box(window, cx);
@@ -314,6 +318,7 @@ impl Shell {
             .when(flying, |root| {
                 root.child(div().absolute().inset_0().child(self.blocks.clone()))
             })
+            .child(self.file_peek.clone())
             .when(covers_window, |root| {
                 let overlay = regions.of(Region::Overlay).draw(Motion::AtRest, window);
                 root.child(div().absolute().inset_0().child(overlay))

@@ -444,8 +444,8 @@ fn the_side_panel_goes_back_to_its_tabs(cx: &mut TestAppContext) {
     settle(cx);
     assert!(has("panel-files", cx) && !has("helper-talk", cx));
     assert!(has("panel-helper-Widths", cx) && !has("panel-changes", cx));
-    shell.update(cx, |shell, cx| {
-        shell.show_helpers(PanelTab::Helper(id("Widths")), cx);
+    shell.update_in(cx, |shell, window, cx| {
+        shell.show_helpers(PanelTab::Helper(id("Widths")), window, cx);
         shell.toggle_panel();
         shell.toggle_panel();
     });

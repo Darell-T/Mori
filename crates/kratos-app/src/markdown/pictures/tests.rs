@@ -54,6 +54,7 @@ impl Render for Reply {
             },
             selection: Some(&self.selection),
             kept: &self.kept,
+            peek: None,
         };
         div()
             .w(px(self.width))

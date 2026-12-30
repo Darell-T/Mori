@@ -1,11 +1,15 @@
+use std::time::SystemTime;
+
 use gpui::{
-    AnyElement, Context, IntoElement as _, ParentElement as _, Styled as _, Window, div, px,
+    AnyElement, Context, IntoElement as _, ParentElement as _, SharedString, Styled as _, Window,
+    div, px,
 };
 use kratos_protocol::HelperId;
 
 use super::{Shell, side_chat::SideBox};
 use crate::{
     agent::Act,
+    helper_bar::most_pressing,
     helper_panel::{Contents, helpers_chat, helpers_talk},
     helper_tiles::{HelperAct, Room, Tile, Waits},
     helpers::Helper,
@@ -20,6 +24,16 @@ fn waits_for(chat: &Thread) -> Waits {
         None if chat.open_question().is_some() => Waits::Answer,
         None => Waits::Nothing,
     }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) enum Steering {
+    #[default]
+    Nothing,
+    WaitsForItsChat {
+        helper: HelperId,
+        written: SharedString,
+    },
 }
 
 const SHORT_WINDOW: f32 = 640.;
@@ -69,6 +83,18 @@ impl Shell {
                 .map_or(Contents::Nothing, |tab| self.helper_contents(tab));
             panel.update(cx, |panel, _| panel.show(contents, color));
         }
+        let pressing = self.helper_for_bar();
+        self.helper_bar
+            .update(cx, |bar, _| bar.show(pressing, color));
+    }
+
+    fn helper_for_bar(&self) -> Option<Tile> {
+        let elsewhere = self
+            .helpers_here()
+            .into_iter()
+            .filter(|tile| !self.is_on_show(&PanelTab::Helper(tile.id.clone())))
+            .collect();
+        most_pressing(elsewhere, SystemTime::now())
     }
 
     pub(super) fn has_helpers(&self) -> bool {
@@ -179,28 +205,62 @@ impl Shell {
         }
     }
 
-    pub(super) fn show_helpers(&mut self, view: PanelTab, cx: &mut Context<Self>) {
+    pub(super) fn show_helpers(
+        &mut self,
+        view: PanelTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.panes.steering = Steering::Nothing;
         if let PanelTab::Helper(id) = &view {
             self.load_helper_chat(id, cx);
             if let Some(chat) = self.helper_chat(id) {
                 chat.transcript.scroll_to_bottom();
             }
+            self.panes.steering = Steering::WaitsForItsChat {
+                helper: id.clone(),
+                written: self.reply.read(cx).value(),
+            };
         }
         self.show_tab(view);
         self.panes.helper_scroll[0].scroll_to_bottom();
+        self.settle_steering(window, cx);
         cx.notify();
     }
 
-    pub(super) fn hear_helpers(&mut self, act: &HelperAct, cx: &mut Context<Self>) {
+    pub(super) fn settle_steering(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Steering::WaitsForItsChat { helper, written } = &self.panes.steering else {
+            return;
+        };
+        let is_writing_elsewhere = self.reply.read(cx).value() != *written;
+        if is_writing_elsewhere || !self.is_on_show(&PanelTab::Helper(helper.clone())) {
+            self.panes.steering = Steering::Nothing;
+            return;
+        }
+        let Some(chat) = self.helper_chat(helper).map(|chat| chat.id) else {
+            return;
+        };
+        self.panes.steering = Steering::Nothing;
+        self.select_side_box(SideBox::Helper(chat), window, cx);
+        self.side_reply
+            .update(cx, |reply, cx| crate::text_box::type_in(reply, window, cx));
+    }
+
+    pub(super) fn hear_helpers(
+        &mut self,
+        act: &HelperAct,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match act {
-            HelperAct::Open(id) => self.show_helpers(PanelTab::Helper(id.clone()), cx),
+            HelperAct::Open(id) => self.show_helpers(PanelTab::Helper(id.clone()), window, cx),
             HelperAct::Answer(id, answer) => {
                 if let Some(chat) = self.helper_chat(id).map(|chat| chat.id) {
                     self.answer_waiting(chat, *answer, cx);
                     cx.notify();
                 }
             }
-            HelperAct::OpenAll => self.show_helpers(PanelTab::Helpers, cx),
+            HelperAct::OpenAll => self.show_helpers(PanelTab::Helpers, window, cx),
         }
     }
 

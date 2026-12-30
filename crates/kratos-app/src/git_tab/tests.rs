@@ -5,8 +5,8 @@ use gpui::{Context, Entity, Modifiers, TestAppContext, VisualTestContext, Window
 use kratos_protocol::{ChangedFileStatus, ChangesBaseline, ThreadChanges};
 
 use super::{
-    Attention, ChatSource, Doing, GitEvent, GitTab, Looked, Reading, Said, Showing, Tick, Undo,
-    chat::AFTER_AN_EDIT, is_feature_branch,
+    Afterwards, Attention, ChatSource, Doing, GitEvent, GitTab, Looked, Reading, Said, Showing,
+    Sight, Tick, Undo, chat::AFTER_AN_EDIT, is_feature_branch,
 };
 use crate::cli::run;
 use crate::engine::fake::{CHANGES, FakeEngine, changed_file, changes_to};
@@ -659,7 +659,8 @@ fn go_to(tab: &Entity<GitTab>, folder: &Path, cx: &mut VisualTestContext) {
 fn said(tab: &Entity<GitTab>, cx: &mut VisualTestContext) -> Option<String> {
     tab.read_with(cx, |tab, _| {
         match tab.project.unfinished.commit.activity.said()? {
-            Said::Done(text)
+            Said::Committed(text)
+            | Said::Done(text)
             | Said::CommittedButNotPushed(text)
             | Said::Failed(text)
             | Said::Opened(text) => Some(text.to_string()),
@@ -692,7 +693,7 @@ fn a_commit_that_ends_after_you_left_its_project_stays_with_that_project(cx: &mu
     go_to(&tab, first.path(), cx);
     cx.run_until_parked();
     assert_eq!(message(&tab, cx), "");
-    assert_eq!(said(&tab, cx).as_deref(), Some("Committed."));
+    assert_eq!(said(&tab, cx).as_deref(), Some("Committed · Change a"));
     go_to(&tab, second.path(), cx);
     assert_eq!(message(&tab, cx), "Still writing this");
 }
@@ -883,4 +884,200 @@ fn an_unfinished_comment_waits_on_its_own_file_and_line(cx: &mut TestAppContext)
         *sent.borrow(),
         ["My comments on the changes:\n\n`b.txt:3`\nSay more.\n\n`a.txt:2`\nWhy?"]
     );
+}
+
+fn hover(name: &'static str, cx: &mut VisualTestContext) {
+    let bounds = cx.debug_bounds(name).expect("it is on screen");
+    cx.simulate_mouse_move(bounds.center(), None, Modifiers::none());
+    cx.run_until_parked();
+}
+
+fn wait_for_the_list_to_close(cx: &mut VisualTestContext) {
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(250));
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn the_minimap_names_its_files_when_you_point_at_it_and_a_click_goes_there(
+    cx: &mut TestAppContext,
+) {
+    let folder = repo();
+    let path = folder.path();
+    fs::create_dir_all(path.join("deep/er")).unwrap();
+    fs::write(path.join("a.txt"), "a\nmore\n").unwrap();
+    fs::write(path.join("deep/er/new.txt"), "new\n").unwrap();
+    let (tab, _, cx) = open(path, cx);
+    tab.update(cx, |tab, cx| tab.fit(600., 0., cx));
+    cx.run_until_parked();
+    let strip = cx.debug_bounds("minimap").expect("the strip");
+    assert!(strip.size.width <= gpui::px(20.), "it stays thin");
+    let window = cx.update(|window, _| window.viewport_size());
+    assert_eq!(strip.right(), window.width, "at the right edge");
+    assert!(cx.debug_bounds("changed-0").is_some());
+    assert!(cx.debug_bounds("changed-1").is_some());
+    assert!(cx.debug_bounds("file-list").is_none());
+
+    hover("minimap", cx);
+    let list = cx.debug_bounds("file-list").expect("the names");
+    assert!(list.right() < strip.left(), "it covers no part of the map");
+    assert_eq!(
+        listed(&tab, cx).expect("the files"),
+        ["a.txt", "deep/er/new.txt"]
+    );
+    hover("changed-file-1", cx);
+    wait_for_the_list_to_close(cx);
+    assert!(
+        cx.debug_bounds("file-list").is_some(),
+        "it stays under you on the way"
+    );
+    click_on("changed-file-1", cx);
+    let shown = |cx: &mut VisualTestContext| on_screen(&tab, cx).map(|(path, _)| path);
+    assert_eq!(shown(cx).as_deref(), Some("deep/er/new.txt"));
+
+    cx.simulate_mouse_move(
+        gpui::point(gpui::px(30.), window.height - gpui::px(90.)),
+        None,
+        Modifiers::none(),
+    );
+    wait_for_the_list_to_close(cx);
+    assert!(cx.debug_bounds("file-list").is_none());
+    click_on("changed-0", cx);
+    assert_eq!(
+        shown(cx).as_deref(),
+        Some("a.txt"),
+        "the map itself works too"
+    );
+}
+
+#[gpui::test]
+fn files_for_a_commit_are_still_ticked_from_the_list(cx: &mut TestAppContext) {
+    let folder = repo();
+    fs::write(folder.path().join("a.txt"), "a\nmore\n").unwrap();
+    let (tab, _, cx) = open(folder.path(), cx);
+    tab.update(cx, |tab, cx| tab.fit(600., 0., cx));
+    cx.run_until_parked();
+    assert!(first_file_is_ticked(&tab, cx));
+    hover("minimap", cx);
+    click_on("tick-0", cx);
+    assert!(!first_file_is_ticked(&tab, cx));
+}
+
+fn aimed(tab: &Entity<GitTab>, cx: &mut VisualTestContext) -> Showing {
+    tab.update(cx, GitTab::aim_at_first_files);
+    cx.run_until_parked();
+    tab.read_with(cx, |tab, _| tab.showing)
+}
+
+#[gpui::test]
+fn opening_changes_picks_the_first_scope_that_has_files(cx: &mut TestAppContext) {
+    let folder = repo();
+    let path = folder.path();
+    let engine = FakeEngine::start();
+    let (tab, cx) = open_chat(path, &engine, cx);
+    assert_eq!(aimed(&tab, cx), Showing::ThisChat, "nothing changed at all");
+
+    git(path, &["switch", "--quiet", "--create", "side-work"]);
+    reread(&tab, cx);
+    assert_eq!(
+        aimed(&tab, cx),
+        Showing::ThisChat,
+        "the branch is empty too"
+    );
+
+    fs::write(path.join("a.txt"), "a changed\n").unwrap();
+    git(
+        path,
+        &["commit", "--quiet", "--all", "--message", "Change a"],
+    );
+    reread(&tab, cx);
+    assert_eq!(aimed(&tab, cx), Showing::Repo(Scope::Branch));
+    assert_eq!(listed(&tab, cx), Some(vec!["a.txt".to_owned()]));
+
+    fs::write(path.join("b.txt"), "b changed\n").unwrap();
+    reread(&tab, cx);
+    assert_eq!(aimed(&tab, cx), UNCOMMITTED);
+
+    let edit = changed_file(
+        "b.txt",
+        ChangedFileStatus::Modified,
+        "@@ -1 +1 @@\n-b\n+b changed\n",
+    );
+    engine.answer(CHANGES, 200, &changes_to(vec![edit]));
+    reread(&tab, cx);
+    assert_eq!(aimed(&tab, cx), Showing::ThisChat);
+}
+
+fn commit(tab: &Entity<GitTab>, text: &'static str, cx: &mut VisualTestContext) {
+    write_message(tab, text, cx);
+    tab.update_in(cx, |tab, window, cx| tab.run(Doing::Commit, window, cx));
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn a_commit_leaves_a_receipt_until_you_look_elsewhere(cx: &mut TestAppContext) {
+    let folder = repo();
+    let path = folder.path();
+    fs::write(path.join("a.txt"), "a changed\n").unwrap();
+    fs::write(path.join("b.txt"), "b changed\n").unwrap();
+    let (tab, _, cx) = open(path, cx);
+    tab.update(cx, |tab, cx| {
+        tab.come_into(Sight::InFront, cx);
+        tab.set_tick("b.txt".into(), Tick::LeftOut, cx);
+    });
+    commit(&tab, "Change a\n\nAnd say why.", cx);
+    assert_eq!(said(&tab, cx).as_deref(), Some("Committed · Change a"));
+    assert!(cx.debug_bounds("commit-receipt").is_none());
+    assert!(cx.debug_bounds("changed-0").is_some(), "b.txt is left");
+
+    tab.update(cx, |tab, cx| {
+        tab.set_tick("b.txt".into(), Tick::Included, cx)
+    });
+    commit(&tab, "Change b", cx);
+    assert!(cx.debug_bounds("commit-receipt").is_some());
+    assert!(
+        cx.debug_bounds("minimap").is_none(),
+        "no old lines are left"
+    );
+    let leave =
+        |cx: &mut VisualTestContext| tab.update(cx, |tab, cx| tab.come_into(Sight::Away, cx));
+    assert_eq!(leave(cx), Afterwards::HasNothingLeft);
+    assert_eq!(said(&tab, cx), None);
+    tab.update(cx, |tab, cx| tab.come_into(Sight::InFront, cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("commit-receipt").is_none(), "it is gone");
+    assert_eq!(leave(cx), Afterwards::Stays, "only a receipt goes away");
+}
+
+#[gpui::test]
+fn only_edits_made_since_you_last_looked_are_marked(cx: &mut TestAppContext) {
+    let folder = repo();
+    let engine = FakeEngine::start();
+    let edit = |path: &str, to: &str| {
+        let diff = format!("@@ -1 +1 @@\n-a\n+{to}\n");
+        changed_file(path, ChangedFileStatus::Modified, &diff)
+    };
+    engine.answer(CHANGES, 200, &changes_to(vec![edit("a.txt", "one")]));
+    let (tab, cx) = open_chat(folder.path(), &engine, cx);
+    let unseen = |cx: &mut VisualTestContext| tab.read_with(cx, |tab, _| tab.has_unseen_edits());
+    assert!(!unseen(cx), "what was there before you came is no news");
+
+    let two = vec![edit("a.txt", "two"), edit("b.txt", "one")];
+    engine.answer(CHANGES, 200, &changes_to(two));
+    reread(&tab, cx);
+    assert!(unseen(cx));
+    assert!(cx.debug_bounds("unseen-on-map-0").is_some());
+    tab.update(cx, |tab, cx| tab.come_into(Sight::InFront, cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("unseen-on-map-0").is_none(), "it is open");
+    assert!(cx.debug_bounds("unseen-on-map-1").is_some());
+    click_on("changed-1", cx);
+    assert!(!unseen(cx));
+
+    let three = vec![edit("a.txt", "three"), edit("b.txt", "one")];
+    engine.answer(CHANGES, 200, &changes_to(three));
+    reread(&tab, cx);
+    assert!(unseen(cx), "a.txt changed again behind b.txt");
+    tab.update(cx, |tab, cx| tab.come_into(Sight::Away, cx));
+    assert!(!unseen(cx), "you had the map in front of you");
 }

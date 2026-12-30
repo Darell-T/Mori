@@ -8,30 +8,25 @@ use gpui::{
 use gpui_base::input::TextareaState;
 
 use super::{
-    ChatFile, Doing, GitTab, Reading, Said, Showing, Tick,
+    ChatFile, Doing, GitTab, Reading, Said, Showing,
     comments::Comment,
-    is_feature_branch,
+    is_feature_branch, minimap,
     open_change::{OpenChange, Undo},
     unfinished_comment::UnfinishedComment,
 };
 use crate::{
     assets::Icon,
     code::Columns,
-    diff::{self, Diff, Inline, Review, Shape},
+    diff::{self, Inline, Review, Shape},
     empty_state::{notice, notice_button},
-    file_icon::FileIcon,
     git::{Scope, Snapshot},
     text_box::TextBox,
     theme,
-    ui::{self, hint, list_row, name, note, primary_button, text_button},
+    ui::{self, hint, note, primary_button, text_button},
 };
 
 const BAR: f32 = 36.;
-const LIST_NARROWEST: f32 = 150.;
-const LIST_WIDEST: f32 = 230.;
-const LIST_SHARE: f32 = 0.32;
 const NARROW: f32 = 460.;
-const NARROW_SIDE_BY_SIDE: f32 = 760.;
 const COMMENT_BOX_HEIGHT: f32 = 104.;
 const COMMENT_LINE_HEIGHT: f32 = 34.;
 const COMMENT_WIDTH: f32 = 440.;
@@ -42,6 +37,7 @@ type OnReview<A> = Rc<dyn Fn(A, &mut Window, &mut App)>;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Size {
     pub(super) width: f32,
+    pub(super) room_below: f32,
 }
 
 impl Size {
@@ -49,23 +45,8 @@ impl Size {
         self.width < NARROW
     }
 
-    fn list_width(self) -> f32 {
-        (self.width * LIST_SHARE).clamp(LIST_NARROWEST, LIST_WIDEST)
-    }
-
-    fn is_list_on_top(self, shape: Shape) -> bool {
-        match shape {
-            Shape::Unified => self.is_narrow(),
-            Shape::SideBySide => self.width < NARROW_SIDE_BY_SIDE,
-        }
-    }
-
     fn comment_width(self, shape: Shape) -> f32 {
-        let code = if self.is_list_on_top(shape) {
-            self.width
-        } else {
-            self.width - self.list_width()
-        };
+        let code = self.width - minimap::WIDTH;
         let column = match shape {
             Shape::Unified => code,
             Shape::SideBySide => code / 2.,
@@ -76,14 +57,19 @@ impl Size {
 
 impl Render for GitTab {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let bottom = self.bottom(cx);
+        let room_below = match bottom {
+            Some(_) => 0.,
+            None => self.size.room_below,
+        };
         div()
             .size_full()
             .min_h_0()
             .flex()
             .flex_col()
             .child(self.top_bar(cx))
-            .child(self.middle(cx))
-            .children(self.bottom(cx))
+            .child(self.middle(room_below, cx))
+            .children(bottom)
     }
 }
 
@@ -161,47 +147,25 @@ impl GitTab {
             )
     }
 
-    fn middle(&self, cx: &Context<Self>) -> AnyElement {
+    fn middle(&self, room_below: f32, cx: &Context<Self>) -> AnyElement {
         if let Some(instead) = self.instead_of_files(cx) {
             return filling(instead);
         }
-        let list = self.list(cx);
-        let border = theme::divider();
-        let is_list_on_top = self.size.is_list_on_top(self.fitting_shape());
+        let diffs = self.diffs().unwrap_or_default();
         div()
+            .relative()
             .flex_1()
             .min_h_0()
             .flex()
-            .map(|middle| {
-                let list_side = div().flex().flex_none().flex_col().border_color(border);
-                if is_list_on_top {
-                    middle.flex_col().child(
-                        list_side
-                            .max_h(gpui::relative(0.35))
-                            .border_b_1()
-                            .child(list),
-                    )
-                } else {
-                    middle.child(
-                        list_side
-                            .w(px(self.size.list_width()))
-                            .border_r_1()
-                            .child(list),
-                    )
-                }
-            })
-            .children(self.project.open.as_ref().map(|open| self.change(open, cx)))
+            .children(
+                self.project
+                    .open
+                    .as_ref()
+                    .map(|open| self.change(open, room_below, cx)),
+            )
+            .child(self.minimap(&diffs, cx))
+            .children(self.file_list(&diffs, cx))
             .into_any_element()
-    }
-
-    fn files_in(&self, showing: Showing) -> Option<usize> {
-        match showing {
-            Showing::ThisChat => self.chat.files().map(<[ChatFile]>::len),
-            Showing::Repo(Scope::Uncommitted) => {
-                self.snapshot().map(|snapshot| snapshot.status.files.len())
-            }
-            Showing::Repo(Scope::Branch) => None,
-        }
     }
 
     fn instead_of_files(&self, cx: &Context<Self>) -> Option<Div> {
@@ -214,10 +178,39 @@ impl GitTab {
             (_, Showing::ThisChat) => self.instead_of_chat_files(cx),
             (Reading::Loading, Showing::Repo(_)) => Some(note("Reading the changes…")),
             (Reading::Read(super::Looked { snapshot, .. }), Showing::Repo(scope)) => {
+                if let Some(receipt) = self.receipt() {
+                    return Some(self.receipt_note(receipt, snapshot, cx));
+                }
                 let (title, detail) = nothing_changed(scope, snapshot);
                 snapshot.diffs.is_empty().then(|| notice(title, detail))
             }
         }
+    }
+
+    pub(super) fn receipt(&self) -> Option<&SharedString> {
+        let is_all_committed = self.showing == Showing::Repo(Scope::Uncommitted)
+            && self.files_in(self.showing) == Some(0);
+        match self.project.unfinished.commit.activity.said() {
+            Some(Said::Committed(words)) if is_all_committed => Some(words),
+            _ => None,
+        }
+    }
+
+    fn receipt_note(&self, words: &SharedString, snapshot: &Snapshot, cx: &Context<Self>) -> Div {
+        let branch = is_feature_branch(&snapshot.status.branch, snapshot.base()).then(|| {
+            let tab = cx.weak_entity();
+            let see = Rc::new(move |_: &mut Window, cx: &mut App| {
+                tab.update(cx, |tab, cx| tab.show(Showing::Repo(Scope::Branch), cx))
+                    .ok();
+            });
+            notice_button("see-branch", "See the whole branch", see)
+        });
+        notice(
+            words.clone(),
+            "Nothing is left to review. This goes away when you look at something else.",
+        )
+        .debug_selector(|| "commit-receipt".to_owned())
+        .children(branch)
     }
 
     fn instead_of_chat_files(&self, cx: &Context<Self>) -> Option<Div> {
@@ -265,78 +258,7 @@ impl GitTab {
         )
     }
 
-    fn list(&self, cx: &Context<Self>) -> Stateful<Div> {
-        let diffs = self.diffs().unwrap_or_default();
-        let mut list = div()
-            .id("changes")
-            .flex_1()
-            .min_h_0()
-            .p(px(6.))
-            .flex()
-            .flex_col()
-            .overflow_y_scroll()
-            .children(
-                diffs
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, diff)| self.file_row(index, diff, cx)),
-            );
-        list.style().restrict_scroll_to_axis = Some(true);
-        list
-    }
-
-    fn file_row(&self, index: usize, diff: &Diff, cx: &Context<Self>) -> Stateful<Div> {
-        let path = diff.path.to_string();
-        let file_name = path.rsplit('/').next().unwrap_or(&path).to_owned();
-        let selected = self.open_path() == Some(path.as_str());
-        let in_chat = match self.showing {
-            Showing::ThisChat => self.chat.file(&path),
-            Showing::Repo(_) => None,
-        };
-        let counts = in_chat.map_or_else(
-            || diff::counts(diff),
-            |file| diff::line_counts(file.added, file.removed),
-        );
-        let explained = in_chat.map_or_else(|| path.clone(), ChatFile::explained);
-        list_row(("changed", index), selected)
-            .debug_selector(move || format!("changed-{index}"))
-            .pl(px(8.))
-            .pr(px(8.))
-            .tooltip(hint(explained))
-            .children(self.tick_box(index, &path, cx))
-            .children(in_chat.map(status_badge))
-            .child(FileIcon::file(&file_name).render(14.))
-            .child(name(file_name.into()))
-            .child(
-                counts
-                    .debug_selector(|| "changed-counts".to_owned())
-                    .gap(px(4.))
-                    .text_size(px(10.5)),
-            )
-            .on_click(cx.listener(move |tab, _, _, cx| tab.open(&path, cx)))
-    }
-
-    fn tick_box(&self, index: usize, path: &str, cx: &Context<Self>) -> Option<Stateful<Div>> {
-        if self.showing != Showing::Repo(Scope::Uncommitted) {
-            return None;
-        }
-        let mut files = self.snapshot()?.status.files.iter();
-        let ticked = files.any(|file| file.path == path && self.ticked(file));
-        let other = if ticked {
-            Tick::LeftOut
-        } else {
-            Tick::Included
-        };
-        let path = path.to_owned();
-        Some(
-            checkbox(("tick", index), ticked).on_click(cx.listener(move |tab, _, _, cx| {
-                cx.stop_propagation();
-                tab.set_tick(path.clone(), other, cx);
-            })),
-        )
-    }
-
-    fn change(&self, open: &OpenChange, cx: &Context<Self>) -> Div {
+    fn change(&self, open: &OpenChange, room_below: f32, cx: &Context<Self>) -> Div {
         div()
             .flex_1()
             .min_w_0()
@@ -344,7 +266,7 @@ impl GitTab {
             .flex()
             .flex_col()
             .child(self.change_header(open))
-            .child(self.scroll.over(self.code(open, cx)))
+            .child(self.scroll.over(self.code(open, cx).pb(px(room_below))))
     }
 
     fn change_header(&self, open: &OpenChange) -> Div {
@@ -541,6 +463,7 @@ impl GitTab {
                 .commit
                 .activity
                 .said()
+                .filter(|_| self.receipt().is_none())
                 .map(|said| said_line(said, cx)),
         ]
         .into_iter()
@@ -550,6 +473,7 @@ impl GitTab {
             div()
                 .flex_none()
                 .p(px(8.))
+                .pb(px(8. + self.size.room_below))
                 .flex()
                 .flex_col()
                 .gap(px(6.))
@@ -628,7 +552,7 @@ impl GitTab {
                     .child(button(
                         Doing::Commit,
                         format!("Commit {ticked}").into(),
-                        "Save the ticked files on this branch",
+                        "Save the ticked files on this branch. Point at the strip on the right to choose them",
                     ))
                     .child(button(
                         Doing::CommitAndPush,
@@ -667,9 +591,11 @@ impl GitTab {
                 text_button(doing.id(), label).px(px(8.))
             }
         };
-        button.when(running.is_some_and(|other| other != doing), |button| {
-            button.opacity(0.5)
-        })
+        button
+            .debug_selector(move || doing.id().to_owned())
+            .when(running.is_some_and(|other| other != doing), |button| {
+                button.opacity(0.5)
+            })
     }
 
     fn newer_online(&self, snapshot: &Snapshot) -> Option<AnyElement> {
@@ -770,7 +696,7 @@ fn segment(label: &'static str, chosen: bool) -> Stateful<Div> {
 
 fn said_line(said: &Said, cx: &Context<GitTab>) -> AnyElement {
     match said {
-        Said::Done(text) => message(text.clone(), theme::text_muted()),
+        Said::Committed(text) | Said::Done(text) => message(text.clone(), theme::text_muted()),
         Said::CommittedButNotPushed(why) => message(
             format!("Committed. Push failed: {why}").into(),
             theme::coral(),
@@ -801,7 +727,7 @@ fn message(text: SharedString, color: gpui::Rgba) -> AnyElement {
         .into_any_element()
 }
 
-fn checkbox(id: (&'static str, usize), ticked: bool) -> Stateful<Div> {
+pub(super) fn checkbox(id: (&'static str, usize), ticked: bool) -> Stateful<Div> {
     div()
         .id(id)
         .size(px(14.))
