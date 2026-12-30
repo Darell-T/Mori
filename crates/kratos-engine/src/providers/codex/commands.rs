@@ -122,6 +122,11 @@ impl Actor {
                 reply,
             } => self.discard(thread_id, message_id, reply).await,
             DeferrableCommand::Skills { thread_id, reply } => self.skills(thread_id, reply).await,
+            DeferrableCommand::ForkForSideChat {
+                side_chat,
+                source,
+                reply,
+            } => self.fork_for_side_chat(side_chat, source, reply).await,
             DeferrableCommand::Run {
                 thread_id,
                 command,

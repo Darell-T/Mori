@@ -408,13 +408,16 @@ impl Shell {
         window: &Window,
     ) -> AnyElement {
         let motion = match coverage {
-            Coverage::InView => Motion::at(entering),
-            Coverage::Covered => Motion::Moving,
+            Coverage::InView if self.panes.layout.chat_motion == Motion::AtRest => {
+                Motion::at(entering)
+            }
+            Coverage::InView | Coverage::Covered => Motion::Moving,
         };
         let shown = match self.place() {
             Place::Thread(_) => ChatOverComposer {
                 chat: (coverage == Coverage::InView).then(|| regions.of(Region::Screen).clone()),
                 composer: regions.of(Region::Composer).clone(),
+                composer_insets: self.panes.chat_insets(),
                 motion,
             }
             .into_any_element(),

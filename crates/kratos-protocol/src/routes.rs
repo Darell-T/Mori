@@ -40,6 +40,7 @@ pub const THREAD_RESTORE: &str = "/api/threads/{id}/restore";
 pub const THREAD_HANDOFF: &str = "/api/threads/{id}/handoff";
 pub const THREAD_SIDE_CHATS: &str = "/api/threads/{id}/side-chats";
 pub const THREAD_PROMOTE: &str = "/api/threads/{id}/promote";
+pub const THREAD_BRING_INTO_MAIN: &str = "/api/threads/{id}/bring-into-main";
 pub const THREAD_DIFF: &str = "/api/threads/{id}/diff";
 pub const THREAD_CHANGES: &str = "/api/threads/{id}/changes";
 pub const THREAD_TESTS: &str = "/api/threads/{id}/tests";
@@ -165,6 +166,10 @@ pub fn thread_promote(id: &ThreadId) -> String {
     fill(THREAD_PROMOTE, &[id.as_str()])
 }
 
+pub fn thread_bring_into_main(id: &ThreadId) -> String {
+    fill(THREAD_BRING_INTO_MAIN, &[id.as_str()])
+}
+
 pub fn message(thread_id: &ThreadId, message_id: &MessageId) -> String {
     fill(MESSAGE, &[thread_id.as_str(), message_id.as_str()])
 }
@@ -273,6 +278,7 @@ mod tests {
             (THREAD_HANDOFF, thread_handoff(&thread_id)),
             (THREAD_SIDE_CHATS, thread_side_chats(&thread_id)),
             (THREAD_PROMOTE, thread_promote(&thread_id)),
+            (THREAD_BRING_INTO_MAIN, thread_bring_into_main(&thread_id)),
             (MESSAGE, message(&thread_id, &message_id)),
             (MESSAGE_STEER, message_steer(&thread_id, &message_id)),
             (MESSAGE_RETRY, message_retry(&thread_id, &message_id)),

@@ -134,7 +134,7 @@ pub(crate) fn command_args(launch: &Launch) -> Vec<OsString> {
     if launch.hook_events == HookEvents::Included {
         args.push("--include-hook-events".into());
     }
-    args.push(launch.session.flag().into());
+    args.extend(launch.session.flags().into_iter().map(OsString::from));
     args.push(format!("--permission-mode={}", launch.permission_mode.as_str()).into());
     args.push(format!("--setting-sources={sources}").into());
     if let Some(model) = &launch.model {
@@ -237,6 +237,28 @@ mod tests {
         args.windows(2)
             .find(|pair| pair[0] == flag)
             .map(|pair| pair[1].as_str())
+    }
+
+    #[test]
+    fn a_fork_resumes_its_source_under_a_new_session_id() {
+        let from: SessionId = "00000000-0000-4000-8000-000000000001".parse().unwrap();
+        let new_id: SessionId = "00000000-0000-4000-8000-000000000002".parse().unwrap();
+        let mut launch = new_launch();
+        launch.session = SessionStart::Fork { from, new_id };
+        let args = text_args(&launch);
+        let session: Vec<&str> = args
+            .iter()
+            .map(String::as_str)
+            .filter(|arg| arg.contains("session") || arg.starts_with("--resume"))
+            .collect();
+        assert_eq!(
+            session,
+            [
+                "--resume=00000000-0000-4000-8000-000000000001",
+                "--fork-session",
+                "--session-id=00000000-0000-4000-8000-000000000002",
+            ]
+        );
     }
 
     #[test]

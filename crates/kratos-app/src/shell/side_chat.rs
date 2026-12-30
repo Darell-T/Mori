@@ -2,8 +2,8 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _,
-    IntoElement as _, ParentElement as _, SharedString, StatefulInteractiveElement as _,
+    AnyElement, AppContext as _, Context, Div, Entity, Focusable as _, InteractiveElement as _,
+    IntoElement as _, ParentElement as _, SharedString, Stateful, StatefulInteractiveElement as _,
     Styled as _, Window, div, px,
 };
 use gpui_base::input::{InputEvent, TextareaState};
@@ -18,7 +18,7 @@ use crate::{
     side_panel::PanelTab,
     theme,
     thread_view::{self, title_from},
-    threads::{Place, QueuedMessage, Thread, ThreadId, ThreadKind},
+    threads::{BringBack, Place, QueuedMessage, Thread, ThreadId, ThreadKind},
     ui,
 };
 
@@ -296,7 +296,7 @@ impl Shell {
             move |engine| engine.promote(&remote),
             move |shell, promoted, window, cx| match promoted {
                 Ok(()) => shell.show_promoted(id, window, cx),
-                Err(error) => shell.say_not_promoted(id, &error, cx),
+                Err(error) => shell.say_it_stayed(id, "This is still a side chat", &error, cx),
             },
         );
     }
@@ -312,15 +312,66 @@ impl Shell {
         self.finish_navigation(left, window, cx);
     }
 
-    fn say_not_promoted(
+    fn bring_into_main(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(side_chat) = self.side_chat() else {
+            return;
+        };
+        if side_chat.backend.bring_back == BringBack::OnItsWay {
+            return;
+        }
+        let id = side_chat.id;
+        let Some(remote) = side_chat.remote().cloned() else {
+            return;
+        };
+        let is_asked = self.spawn_engine_in(
+            window,
+            cx,
+            move |engine| engine.bring_side_chat_into_main(&remote),
+            move |shell, brought, window, cx| match brought {
+                Ok(_) => shell.close_brought_back(id, window, cx),
+                Err(error) => {
+                    shell.set_bring_back(id, BringBack::NotAsked);
+                    shell.say_it_stayed(id, "This is not in the main chat yet", &error, cx);
+                }
+            },
+        );
+        if is_asked {
+            self.set_bring_back(id, BringBack::OnItsWay);
+            cx.notify();
+        }
+    }
+
+    fn set_bring_back(&mut self, id: ThreadId, bring_back: BringBack) {
+        if let Some(side_chat) = self.thread_mut(id) {
+            side_chat.backend.bring_back = bring_back;
+        }
+    }
+
+    fn close_brought_back(&mut self, id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(parent) = self.threads.parent_of(id).map(|parent| parent.id) else {
+            return;
+        };
+        let draft = self
+            .thread_mut(id)
+            .map(|side_chat| std::mem::take(&mut side_chat.draft.text));
+        self.drop_thread(id);
+        if let (Some(parent), Some(draft)) = (self.thread_mut(parent), draft) {
+            parent.unsent_side_chat = draft;
+        }
+        if self.place() == Place::Thread(parent) {
+            self.close_panel_tab(&PanelTab::SideChat, window, cx);
+        }
+    }
+
+    fn say_it_stayed(
         &mut self,
         id: ThreadId,
+        title: &'static str,
         error: &kratos_api_client::ClientError,
         cx: &mut Context<Self>,
     ) {
         if let Some(turn) = self.thread_mut(id).and_then(Thread::last_turn) {
-            let trouble =
-                Trouble::new("This is still a side chat", "Try again.").because(error.to_string());
+            let trouble = Trouble::new(title, "Try again.").because(error.to_string());
             turn.live.parts.push(Part::Trouble(trouble));
         }
         cx.notify();
@@ -416,7 +467,7 @@ impl Shell {
             side_chat,
             &scope,
             &Self::jumps_in(id, cx),
-            0.,
+            (0., 0.),
             status,
             (None, Some(composer)),
         )
@@ -428,31 +479,54 @@ impl Shell {
         let promote = Self::action(cx, Self::promote_side_chat);
         div()
             .flex_none()
-            .h(px(36.))
+            .min_h(px(36.))
+            .py(px(4.))
             .pl(px(16.))
             .pr(px(6.))
             .flex()
+            .flex_wrap()
+            .justify_end()
             .items_center()
             .text_size(px(12.5))
             .text_color(theme::text_muted())
-            .child(div().flex_1().min_w_0().truncate().child("Reads only"))
+            .child(div().flex_1().child("Reads only"))
+            .when(side_chat.remote().is_some(), |header| {
+                header
+                    .when(!side_chat.entries.is_empty(), |header| {
+                        header.child(bring_button(side_chat.backend.bring_back, cx))
+                    })
+                    .child(
+                        ui::text_button("side-chat-promote", "Open as its own thread")
+                            .debug_selector(|| "side-chat-promote".to_owned())
+                            .tooltip(ui::hint(
+                                "Turn this into its own thread that can change files",
+                            ))
+                            .on_click(move |_, window, cx| promote(window, cx)),
+                    )
+            })
             .child(
                 ui::text_button("side-chat-start-over", "Start over")
                     .debug_selector(|| "side-chat-start-over".to_owned())
                     .tooltip(ui::hint("Close this side chat and ask something new"))
                     .on_click(move |_, window, cx| start_over(window, cx)),
             )
-            .when(side_chat.remote().is_some(), |header| {
-                header.child(
-                    ui::text_button("side-chat-promote", "Promote to thread")
-                        .debug_selector(|| "side-chat-promote".to_owned())
-                        .tooltip(ui::hint(
-                            "Turn this into its own thread that can change files",
-                        ))
-                        .on_click(move |_, window, cx| promote(window, cx)),
-                )
-            })
             .into_any_element()
+    }
+}
+
+fn bring_button(bring_back: BringBack, cx: &Context<Shell>) -> Stateful<Div> {
+    let name = "side-chat-bring-into-main";
+    match bring_back {
+        BringBack::NotAsked => ui::text_button(name, "Bring into main chat")
+            .debug_selector(move || name.to_owned())
+            .tooltip(ui::hint(
+                "Post a summary into the main chat and close this side chat",
+            ))
+            .on_click(cx.listener(|shell, _, window, cx| shell.bring_into_main(window, cx))),
+        BringBack::OnItsWay => ui::text_button(name, "Bringing into main chat…")
+            .debug_selector(|| "side-chat-bringing".to_owned())
+            .cursor_default()
+            .opacity(0.5),
     }
 }
 
@@ -491,7 +565,10 @@ fn blank(composer: AnyElement) -> AnyElement {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{Modifiers, TestAppContext, VisualTestContext};
+    use gpui::{
+        Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput, TestAppContext,
+        VisualTestContext,
+    };
     use kratos_api_client::Followed;
     use kratos_protocol::{
         AgentItem, LiveUpdate, MessageInput, MessageOrigin, Question, QuestionId, RequiredText,
@@ -505,7 +582,10 @@ mod tests {
         engine::fake::FakeEngine,
         live::Part,
         plan::{PlanStage, Proposal},
-        shell::long_thread::{open_threads, settle},
+        shell::{
+            engine_connection::EngineConnection,
+            long_thread::{open_threads, settle},
+        },
         side_panel::{self, TabSlot},
         threads::Entry,
         title_bar::Waiting,
@@ -967,6 +1047,180 @@ mod tests {
             assert!(shell.threads.side_chat_about(PARENT).is_none());
             assert!(shell.threads.listed().any(|thread| thread.id == id));
         });
+    }
+
+    const BRING: &str = "/api/threads/side/bring-into-main";
+
+    fn brought_back() -> ThreadEventBody {
+        ThreadEventBody::MessageQueued {
+            message_id: kratos_protocol::MessageId::new("brought".into()),
+            input: vec![MessageInput::Text {
+                text: RequiredText::new("Question: Why?\n\nAnswer: Callers use it.").unwrap(),
+            }],
+            origin: MessageOrigin::FromSideChat {
+                side_chat: remote("side"),
+            },
+        }
+    }
+
+    #[gpui::test]
+    fn the_header_offers_all_three_ways_on_even_in_a_narrow_panel(cx: &mut TestAppContext) {
+        let (shell, _engine, cx) = with_engine(cx);
+        ask_aside(&shell, cx);
+        shell.update(cx, |shell, cx| {
+            shell.panes.column_width = side_panel::NARROWEST;
+            cx.notify();
+        });
+        settle(cx);
+        let panel = cx.debug_bounds("side-panel").expect("the panel is open");
+        for button in [
+            "side-chat-bring-into-main",
+            "side-chat-promote",
+            "side-chat-start-over",
+        ] {
+            let place = cx.debug_bounds(button).expect(button);
+            assert!(place.left() >= panel.left(), "{button} leaves the panel");
+            assert!(place.right() <= panel.right(), "{button} leaves the panel");
+        }
+    }
+
+    #[gpui::test]
+    fn a_side_chat_shows_only_its_own_turns(cx: &mut TestAppContext) {
+        let (shell, _engine, cx) = with_engine(cx);
+        let id = ask_aside(&shell, cx);
+        shell.read_with(cx, |shell, _| {
+            let parent = shell.thread(PARENT).expect("the parent");
+            assert!(parent.entries.len() > 2, "the parent has turns to clone");
+            assert!(matches!(
+                shell.thread(id).expect("the side chat").entries.as_slice(),
+                [Entry::You { text, .. }, Entry::Agent(turn)]
+                    if text.as_ref() == QUESTION && turn.live.parts.is_empty()
+            ));
+        });
+        assert!(cx.debug_bounds("takeover").is_none(), "no divider");
+    }
+
+    #[gpui::test]
+    fn bringing_it_back_closes_the_side_chat_and_shows_a_card(cx: &mut TestAppContext) {
+        let (shell, engine, cx) = with_engine(cx);
+        let id = ask_aside(&shell, cx);
+        write_aside(&shell, "half a", cx);
+        click("side-chat-bring-into-main", cx);
+        wait_until(&shell, cx, |shell| shell.thread(id).is_none());
+        settle(cx);
+        assert_eq!(engine.sent_to(BRING).len(), 1);
+        assert!(engine.sent_to("/api/threads/side/archive").is_empty());
+        assert!(cx.debug_bounds("panel-side-chat").is_none());
+        assert!(cx.debug_bounds("side-chat").is_none());
+
+        deliver(&shell, PARENT, brought_back(), cx);
+        shell.update(cx, |shell, cx| {
+            shell.show_newest();
+            cx.notify();
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("from-side-chat").is_some());
+        shell.read_with(cx, |shell, _| {
+            let parent = shell.thread(PARENT).expect("the parent");
+            assert_eq!(parent.unsent_side_chat, "half a");
+            assert!(matches!(
+                parent.entries.last(),
+                Some(Entry::FromSideChat(text))
+                    if text.as_ref() == "Question: Why?\n\nAnswer: Callers use it."
+            ));
+        });
+    }
+
+    #[gpui::test]
+    fn a_refused_bring_back_keeps_the_side_chat_and_says_why(cx: &mut TestAppContext) {
+        let (shell, engine, cx) = with_engine(cx);
+        let id = ask_aside(&shell, cx);
+        let why = "This side chat has nothing to bring back yet.";
+        engine.answer(BRING, 409, &serde_json::json!({ "error": why }));
+        click("side-chat-bring-into-main", cx);
+        wait_until(&shell, cx, |shell| {
+            let turn = shell.thread(id).and_then(|thread| thread.turns().last());
+            turn.is_some_and(|turn| {
+                turn.live.parts.iter().any(
+                    |part| matches!(part, Part::Trouble(trouble) if trouble.said.contains(why)),
+                )
+            })
+        });
+        assert!(cx.debug_bounds("panel-side-chat").is_some());
+    }
+
+    fn double_click(selector: &'static str, cx: &mut VisualTestContext) {
+        let place = cx.debug_bounds(selector).expect(selector);
+        cx.update(|window, cx| {
+            for click_count in [1, 2] {
+                let down = MouseDownEvent {
+                    position: place.center(),
+                    button: MouseButton::Left,
+                    click_count,
+                    ..MouseDownEvent::default()
+                };
+                let up = MouseUpEvent {
+                    position: place.center(),
+                    button: MouseButton::Left,
+                    click_count,
+                    ..MouseUpEvent::default()
+                };
+                window.dispatch_event(PlatformInput::MouseDown(down), cx);
+                window.dispatch_event(PlatformInput::MouseUp(up), cx);
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn a_double_click_brings_the_side_chat_back_once(cx: &mut TestAppContext) {
+        let (shell, engine, cx) = with_engine(cx);
+        let id = ask_aside(&shell, cx);
+        let asked = |shell: &Shell| {
+            let side_chat = shell.thread(id).expect("the side chat");
+            side_chat.backend.bring_back
+        };
+        engine.answer(BRING, 409, &serde_json::json!({ "error": "Not yet." }));
+        double_click("side-chat-bring-into-main", cx);
+        assert_eq!(
+            shell.read_with(cx, |shell, _| asked(shell)),
+            BringBack::OnItsWay
+        );
+        wait_until(&shell, cx, |shell| asked(shell) == BringBack::NotAsked);
+        settle(cx);
+        assert_eq!(engine.sent_to(BRING).len(), 1);
+
+        click("side-chat-bring-into-main", cx);
+        wait_until(&shell, cx, |_| engine.sent_to(BRING).len() == 2);
+    }
+
+    #[gpui::test]
+    fn the_button_is_off_while_the_side_chat_is_on_its_way(cx: &mut TestAppContext) {
+        let (shell, engine, cx) = with_engine(cx);
+        let id = ask_aside(&shell, cx);
+        shell.update(cx, |shell, cx| {
+            shell.set_bring_back(id, BringBack::OnItsWay);
+            cx.notify();
+        });
+        settle(cx);
+        assert!(cx.debug_bounds("side-chat-bringing").is_some());
+        click("side-chat-bringing", cx);
+        assert!(engine.sent_to(BRING).is_empty());
+    }
+
+    #[gpui::test]
+    fn a_side_chat_can_be_brought_back_after_the_engine_was_away(cx: &mut TestAppContext) {
+        let (shell, engine, cx) = with_engine(cx);
+        let id = ask_aside(&shell, cx);
+        shell.update_in(cx, |shell, window, cx| {
+            let connected = std::mem::replace(&mut shell.engine, EngineConnection::new());
+            shell.bring_into_main(window, cx);
+            shell.engine = connected;
+            cx.notify();
+        });
+        settle(cx);
+        click("side-chat-bring-into-main", cx);
+        wait_until(&shell, cx, |shell| shell.thread(id).is_none());
+        assert_eq!(engine.sent_to(BRING).len(), 1);
     }
 
     #[gpui::test]

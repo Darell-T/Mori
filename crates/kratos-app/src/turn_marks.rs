@@ -63,7 +63,7 @@ fn marks(entries: &[Entry]) -> Vec<Mark> {
                     Some(_) | None => text.clone(),
                 },
             }),
-            Entry::Agent(_) | Entry::TookOver(_) => None,
+            Entry::Agent(_) | Entry::TookOver(_) | Entry::FromSideChat(_) => None,
         })
         .collect()
 }
@@ -150,7 +150,7 @@ pub(crate) fn turn_marks(
     Some(
         div()
             .absolute()
-            .left(px(-left_of_chat))
+            .left_0()
             .top(px(VERTICAL_MARGIN))
             .bottom(px(VERTICAL_MARGIN))
             .flex()

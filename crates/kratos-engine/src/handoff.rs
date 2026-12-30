@@ -252,8 +252,10 @@ impl Reader<'_> {
                  anything, reply in two lines: the goal, and your next step."
             }
             Reader::SideChat(_) => {
-                "\nAnswer the user's question, which comes next, in plain text. Do not write a \
-                 plan, and do not ask questions with a tool."
+                "\nTreat the preceding history as context only. While this is a side chat, stay \
+                 read-only. Change no files, run no mutating commands, start no helpers, present \
+                 no plan and use no question tools. Answer the user's next message directly in \
+                 plain text."
             }
         }
     }
@@ -461,6 +463,9 @@ impl Record {
                 thread_id.as_str(),
                 input_text(input)
             )),
+            MessageOrigin::FromSideChat { .. } => self
+                .requests
+                .push(format!("(from the side chat) {}", input_text(input))),
             MessageOrigin::Continuation { .. }
             | MessageOrigin::RunawayWarning
             | MessageOrigin::FinishedPlan
@@ -1217,6 +1222,33 @@ diff --git a/web/app.test.ts b/web/app.test.ts
         assert!(
             !packet(&from_user("Task."), &whole, &from(Provider::Codex)).contains("git status")
         );
+    }
+
+    #[test]
+    fn a_side_chats_hidden_context_never_counts_as_a_request() {
+        let text = |text: &str| MessageInput::Text {
+            text: RequiredText::new(text).unwrap(),
+        };
+        let file = MessageInput::File {
+            path: RequiredText::new("C:/notes/api.md").unwrap(),
+        };
+        let parent = ThreadId::new("parent".into());
+        for hidden in ["[Mori side chat forked from thread parent.]", "A packet."] {
+            let mut record = Record::default();
+            record.queued(
+                &[text(hidden), text("Why?"), file.clone()],
+                &MessageOrigin::SideChat {
+                    parent: parent.clone(),
+                },
+            );
+            assert_eq!(record.requests, [input_text(&[text("Why?"), file.clone()])]);
+        }
+        let mut record = Record::default();
+        record.queued(
+            &[text("Question: Why?")],
+            &MessageOrigin::FromSideChat { side_chat: parent },
+        );
+        assert_eq!(record.requests, ["(from the side chat) Question: Why?"]);
     }
 
     #[test]

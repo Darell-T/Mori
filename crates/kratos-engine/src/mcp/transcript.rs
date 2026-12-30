@@ -101,6 +101,7 @@ fn writer(origin: &MessageOrigin) -> String {
         MessageOrigin::Continuation { .. }
         | MessageOrigin::FinishedPlan
         | MessageOrigin::RunawayWarning => "Kratos".to_owned(),
+        MessageOrigin::FromSideChat { .. } => "a side chat".to_owned(),
         MessageOrigin::Advisor { .. } => "the advisor".to_owned(),
         MessageOrigin::Review { .. } => "Kratos, with what its reviewer found".to_owned(),
         MessageOrigin::Compact => "the user, asking to compact the chat".to_owned(),

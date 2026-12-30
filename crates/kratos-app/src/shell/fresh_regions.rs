@@ -288,6 +288,28 @@ fn a_smaller_window_moves_every_region(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_chat_follows_the_session_card_as_it_leaves(cx: &mut TestAppContext) {
+    let _clock = motion::hold_clock();
+    let (shell, cx) = open_threads(cx, [30]);
+    cx.simulate_resize(size(px(1360.), px(1000.)));
+    super::session_card::tests::give_project(&shell, 0, cx);
+    settle(cx);
+    let _kept = kept(cx);
+    shell.update_in(cx, |shell, window, cx| {
+        shell.toggle_session_card(window, cx)
+    });
+    cx.run_until_parked();
+    for passed in [60, 500] {
+        let leaving = work_done_by(|| {
+            motion::advance(Duration::from_millis(passed));
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+            cx.run_until_parked();
+        });
+        drew(&leaving, &[Counted::ScreenRender, Counted::ComposerRender]);
+    }
+}
+
+#[gpui::test]
 fn scrolling_a_chat_draws_the_chat_alone(cx: &mut TestAppContext) {
     let _clock = motion::hold_clock();
     let (_shell, cx) = open_threads(cx, [30]);

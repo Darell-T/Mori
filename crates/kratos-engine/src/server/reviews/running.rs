@@ -370,3 +370,69 @@ async fn send(
         Enqueued::Full { .. } => Err(ApiError::conflict("Too many messages wait in this chat")),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use kratos_protocol::{CreateThread, CreateWorkspace, MessageStatus, TurnId};
+    use kratos_store::{NewPlace, QueuePlace};
+    use serde_json::json;
+
+    use super::*;
+    use crate::hub::Hub;
+
+    #[tokio::test]
+    async fn a_review_reads_a_side_chats_question_without_its_hidden_context() {
+        let home = tempfile::tempdir().unwrap();
+        let mut opened = Store::open(home.path()).unwrap();
+        let workspace: CreateWorkspace =
+            serde_json::from_value(json!({ "name": "repo", "path": home.path() })).unwrap();
+        let workspace = opened.create_workspace(&workspace).unwrap();
+        let thread: CreateThread = serde_json::from_value(
+            json!({ "workspaceId": workspace.id, "title": "chat", "provider": "codex" }),
+        )
+        .unwrap();
+        let place = NewPlace::ProjectFolder {
+            folder: workspace.path,
+        };
+        let id = opened.create_thread(&thread, &place).unwrap().id;
+        let (store, jobs) = crate::store_thread::channel();
+        std::thread::spawn(move || jobs.run(opened));
+        let hub = Hub::new(store.clone());
+        let asked = |question: &str| -> Vec<MessageInput> {
+            serde_json::from_value(json!([
+                { "type": "text", "text": question },
+                { "type": "file", "path": "C:/notes/api.md" },
+            ]))
+            .unwrap()
+        };
+        for (hidden, question) in [
+            ("[Mori side chat forked from thread parent.]", "Why?"),
+            ("A packet.", "How?"),
+        ] {
+            let message = MessageId::new(question.to_owned());
+            let mut input = vec![MessageInput::Text {
+                text: RequiredText::new(hidden).unwrap(),
+            }];
+            input.extend(asked(question));
+            let origin = MessageOrigin::SideChat {
+                parent: ThreadId::new("parent".to_owned()),
+            };
+            hub.write(id.clone(), move |write| {
+                write.enqueue_message(&message, input, origin, QueuePlace::Back, 10)?;
+                write.set_message_status(&message, MessageStatus::Submitting)?;
+                let turn_id = TurnId::new("turn".to_owned());
+                write.set_message_status(&message, MessageStatus::Accepted { turn_id })
+            })
+            .await
+            .unwrap();
+        }
+
+        let request = store
+            .call(move |store| request_text(store, &id, Seq::BEFORE_FIRST))
+            .await
+            .unwrap();
+
+        let expected = [input_text(&asked("Why?")), input_text(&asked("How?"))].join("\n\n");
+        assert_eq!(request, expected);
+    }
+}

@@ -742,7 +742,7 @@ impl Shell {
                     current,
                     &scope,
                     &Self::jumps_in(id, cx),
-                    self.panes.layout.left_inset,
+                    self.panes.chat_insets(),
                     status,
                     (self.find_bar(id, cx), None),
                 )

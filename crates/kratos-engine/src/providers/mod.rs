@@ -97,6 +97,7 @@ pub(crate) fn sender_label(origin: &MessageOrigin) -> Option<String> {
     match origin {
         MessageOrigin::Thread { thread_id, limit } => Some(thread_label(thread_id, *limit)),
         MessageOrigin::Advisor { .. } => Some(ADVISOR_LABEL.to_owned()),
+        MessageOrigin::FromSideChat { .. } => Some(SIDE_CHAT_LABEL.to_owned()),
         _ => None,
     }
 }
@@ -104,6 +105,9 @@ pub(crate) fn sender_label(origin: &MessageOrigin) -> Option<String> {
 const ADVISOR_LABEL: &str = "[From your advisor, another agent that watches your work. The user \
 reads this too. Weigh it against what the user asked for, which always wins. Act on it if it is \
 right. If it is wrong, say why in one sentence and go on.]";
+
+const SIDE_CHAT_LABEL: &str = "[From the side chat. The user asked these questions about your work \
+in a chat that only reads, and brought the answers back to you. Take them into account.]";
 
 fn thread_label(thread_id: &ThreadId, limit: AccessLimit) -> String {
     let access = match (limit.plan_mode, limit.permission) {

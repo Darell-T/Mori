@@ -62,6 +62,11 @@ pub(super) enum DeferrableCommand {
         thread_id: ThreadId,
         reply: Reply<Vec<Skill>>,
     },
+    ForkForSideChat {
+        side_chat: ThreadId,
+        source: String,
+        reply: Reply<()>,
+    },
     Run {
         thread_id: ThreadId,
         command: Vec<String>,
@@ -77,6 +82,7 @@ impl DeferrableCommand {
             Self::RefreshUsage { reply } => drop(reply.send(Err(error))),
             Self::Models { reply } => drop(reply.send(Err(error))),
             Self::Skills { reply, .. } => drop(reply.send(Err(error))),
+            Self::ForkForSideChat { reply, .. } => drop(reply.send(Err(error))),
             Self::Run { reply, .. } => drop(reply.send(Err(error))),
         }
     }

@@ -11,6 +11,7 @@ use crate::{
     agent::{self, Act, InChat, Planned, Turn},
     assets::Icon,
     attached,
+    chat_scrollbar::chat_scrollbar,
     file_link::ProjectFileLinks,
     frost::{self, floating_shadow},
     helpers::{Helper, Talk, TalkKind},
@@ -91,7 +92,9 @@ impl<'a> Messages<'a> {
         }
         let prompt = match index.checked_sub(1).map(|before| &entries[before]) {
             Some(Entry::You { .. }) => agent::Prompt::YourMessage,
-            Some(Entry::Agent(_) | Entry::TookOver(_)) | None => agent::Prompt::NoMessage,
+            Some(Entry::Agent(_) | Entry::TookOver(_) | Entry::FromSideChat(_)) | None => {
+                agent::Prompt::NoMessage
+            }
         };
         let position = agent::Position {
             entry: index,
@@ -115,6 +118,9 @@ impl<'a> Messages<'a> {
                 bubble(text.clone(), files, index, self.scope).into_any_element()
             }
             (Entry::TookOver(takeover), None) => takeover_line(takeover).into_any_element(),
+            (Entry::FromSideChat(text), None) => {
+                from_side_chat(text.clone(), index, self.scope).into_any_element()
+            }
             (Entry::Agent(_), None) => div().into_any_element(),
         };
         let arrived = nearby.arrived(index);
@@ -148,7 +154,7 @@ pub(crate) fn thread(
     thread: &Thread,
     scope: &Scope,
     jumps: &Jumps,
-    left_of_chat: f32,
+    insets @ (left, right): (f32, f32),
     status: InChat,
     (find_bar, composer): (Option<AnyElement>, Option<AnyElement>),
 ) -> impl IntoElement {
@@ -188,7 +194,7 @@ pub(crate) fn thread(
         .map(|index| messages.drawn(index, planned.remove(&index)))
         .collect();
     let skipped = |height: f32| div().flex_none().h(px(height));
-    let list = div()
+    let list = between(div(), insets)
         .id("transcript")
         .track_scroll(&transcript.handle)
         .flex_1()
@@ -198,37 +204,45 @@ pub(crate) fn thread(
         .flex_col()
         .pt(px(ABOVE_FIRST))
         .pb(px(12.))
-        .px(px(BESIDE))
         .child(skipped(stretch.above))
         .children(drawn)
         .child(skipped(stretch.below))
         .children(tail);
-    let transcript_view = transcript
-        .over(nearby.settled(list))
+    let over_messages = div()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left(px(left))
+        .right(px(right))
         .child(nearby.measure(unmeasured, WIDTH))
         .child(thread.selection.mouse(transcript))
         .when(thread.is_revealing(), |view| view.child(next_words()))
         .when(!transcript.is_at_end(), |view| {
             let button = theme::on_card(|| jump_button(jumps.to_newest.clone()));
             view.child(transcript.holding(button))
-        })
-        .children(turn_marks(
-            entries,
-            thread,
-            (left_of_chat, WIDTH),
-            |entry| {
-                let to_turn = jumps.to_turn.clone();
-                Rc::new(move |window: &mut Window, cx: &mut App| to_turn(entry, window, cx))
-            },
-        ));
+        });
+    let transcript_view = transcript
+        .over(nearby.settled(list))
+        .child(over_messages)
+        .children(turn_marks(entries, thread, (left, WIDTH), |entry| {
+            let to_turn = jumps.to_turn.clone();
+            Rc::new(move |window: &mut Window, cx: &mut App| to_turn(entry, window, cx))
+        }))
+        .child(chat_scrollbar(transcript));
     div()
         .relative()
         .size_full()
         .flex()
         .flex_col()
-        .children(find_bar.map(above_chat))
+        .children(find_bar.map(|bar| between(above_chat(bar), insets)))
         .child(transcript_view)
-        .children(composer.map(|composer| transcript.holding(composer_place(composer))))
+        .children(
+            composer.map(|composer| transcript.holding(between(composer_place(composer), insets))),
+        )
+}
+
+fn between(place: Div, (left, right): (f32, f32)) -> Div {
+    place.pl(px(left + BESIDE)).pr(px(right + BESIDE))
 }
 
 fn below_the_messages(thread: &Thread, status: &InChat, scope: &Scope) -> Option<AnyElement> {
@@ -316,21 +330,15 @@ fn below_answer(lines: [Option<AnyElement>; 2]) -> Option<AnyElement> {
     (!lines.is_empty()).then(|| div().children(lines).into_any_element())
 }
 
-fn above_chat(find_bar: AnyElement) -> impl IntoElement {
-    div()
-        .flex_none()
-        .flex()
-        .justify_center()
-        .pt(px(10.))
-        .px(px(BESIDE))
-        .child(
-            div()
-                .w_full()
-                .max_w(px(WIDTH))
-                .flex()
-                .justify_end()
-                .child(find_bar),
-        )
+fn above_chat(find_bar: AnyElement) -> Div {
+    div().flex_none().flex().justify_center().pt(px(10.)).child(
+        div()
+            .w_full()
+            .max_w(px(WIDTH))
+            .flex()
+            .justify_end()
+            .child(find_bar),
+    )
 }
 
 pub(crate) fn passages(thread: &Thread, files: &ProjectFileLinks, folder: &Path) -> Vec<Passage> {
@@ -339,14 +347,16 @@ pub(crate) fn passages(thread: &Thread, files: &ProjectFileLinks, folder: &Path)
         .iter()
         .enumerate()
         .flat_map(|(index, entry)| match entry {
-            Entry::You { text, .. } => markdown::typed_words(text, (index, 0), files),
+            Entry::You { text, .. } | Entry::FromSideChat(text) => {
+                markdown::typed_words(text, (index, 0), files)
+            }
             Entry::Agent(turn) => turn.passages(index, files, folder),
             Entry::TookOver(_) => Vec::new(),
         })
         .collect()
 }
 
-pub(crate) fn composer_place(composer: AnyElement) -> impl IntoElement {
+pub(crate) fn composer_place(composer: AnyElement) -> Div {
     div()
         .flex()
         .justify_center()
@@ -463,6 +473,22 @@ pub(crate) fn heard(talk: &Talk, at: (usize, usize), scope: &Scope) -> impl Into
         .gap(px(6.))
         .child(from)
         .child(your_words(talk.text.clone(), &[], at, scope))
+}
+
+fn from_side_chat(text: SharedString, entry: usize, scope: &Scope) -> impl IntoElement {
+    div()
+        .debug_selector(|| "from-side-chat".to_owned())
+        .flex()
+        .flex_col()
+        .items_end()
+        .gap(px(6.))
+        .child(
+            div()
+                .text_size(px(scaled(13.)))
+                .text_color(theme::text_muted())
+                .child("From the side chat"),
+        )
+        .child(your_words(text, &[], (entry, 0), scope))
 }
 
 fn sender(name: SharedString) -> Div {

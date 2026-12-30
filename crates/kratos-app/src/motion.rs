@@ -546,6 +546,12 @@ impl Glide {
         self.handle.set_offset(point(px(0.), px(-y)));
     }
 
+    pub(crate) fn drag_to(&self, y: f32) {
+        let is_near_end = -y <= self.end() + 1.;
+        self.set_target_y(if is_near_end { f32::NEG_INFINITY } else { -y });
+        self.land();
+    }
+
     pub(crate) fn is_resting_at_end(&self) -> bool {
         self.is_at_end() && self.target_y.get().is_none()
     }

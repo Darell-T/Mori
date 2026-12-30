@@ -278,6 +278,7 @@ pub(crate) struct ThreadBackend {
     pub(crate) last_sent: LastSent,
     pub(crate) allowance: Allowance,
     pub(crate) compacting: CompactAsk,
+    pub(crate) bring_back: BringBack,
     pub(crate) own_limit: OwnLimit,
     notes: Vec<NoteOnItsWay>,
     heard: Vec<Talk>,
@@ -377,6 +378,13 @@ pub(crate) enum CompactAsk {
     OnItsWay,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum BringBack {
+    #[default]
+    NotAsked,
+    OnItsWay,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct NoteOnItsWay {
     message: MessageId,
@@ -428,20 +436,21 @@ pub(crate) enum Entry {
     },
     Agent(Turn),
     TookOver(Takeover),
+    FromSideChat(SharedString),
 }
 
 impl Entry {
     fn turn(&self) -> Option<&Turn> {
         match self {
             Self::Agent(turn) => Some(turn),
-            Self::You { .. } | Self::TookOver(_) => None,
+            Self::You { .. } | Self::TookOver(_) | Self::FromSideChat(_) => None,
         }
     }
 
     fn turn_mut(&mut self) -> Option<&mut Turn> {
         match self {
             Self::Agent(turn) => Some(turn),
-            Self::You { .. } | Self::TookOver(_) => None,
+            Self::You { .. } | Self::TookOver(_) | Self::FromSideChat(_) => None,
         }
     }
 }
@@ -1053,7 +1062,7 @@ impl Thread {
                 let parts = turn.live.parts.iter();
                 turn.live.end.is_none() && parts.clone().any(|part| matches!(part, Part::Said(_)))
             }
-            Entry::TookOver(_) => false,
+            Entry::TookOver(_) | Entry::FromSideChat(_) => false,
         });
         let is_waiting = review.is_being_fixed() && self.is_busy() && !you_spoke;
         is_waiting.then(|| Some((review.reviewer()?, review.round())))?
@@ -1166,6 +1175,9 @@ impl Thread {
                 self.settle_open_plan(PlanStage::Started(StartedBy::ThreadPermission))
             }
             (MessageOrigin::Handoff { .. }, _) => return input.len() <= 1,
+            (MessageOrigin::FromSideChat { .. }, _) => {
+                self.put_before_what_you_sent(Entry::FromSideChat(words_in(input).into()));
+            }
             _ => return false,
         }
         true
@@ -1435,7 +1447,7 @@ impl Thread {
     pub(crate) fn last_prompt(&self) -> Option<String> {
         self.entries.iter().rev().find_map(|entry| match entry {
             Entry::You { text, files } => Some(attached::prompt(text, files)),
-            Entry::Agent(_) | Entry::TookOver(_) => None,
+            Entry::Agent(_) | Entry::TookOver(_) | Entry::FromSideChat(_) => None,
         })
     }
 
@@ -1515,7 +1527,7 @@ impl Thread {
                     }
                 }
                 Entry::You { text, .. } => change_decision(&mut decisions, text),
-                Entry::TookOver(_) => {}
+                Entry::TookOver(_) | Entry::FromSideChat(_) => {}
             }
         }
         decisions.truncate(in_plan);
@@ -1616,7 +1628,7 @@ impl Thread {
                         _ => None,
                     }))
                 }
-                Entry::TookOver(_) => {}
+                Entry::TookOver(_) | Entry::FromSideChat(_) => {}
             }
         }
         sent.retain(|text| !text.is_empty());
@@ -1896,6 +1908,7 @@ mod tests {
                 Entry::You { text, .. } => format!("you: {text}"),
                 Entry::Agent(turn) => format!("agent: {}", turn.text()),
                 Entry::TookOver(takeover) => takeover.headline().to_string(),
+                Entry::FromSideChat(text) => format!("side chat: {text}"),
             })
             .collect()
     }
@@ -2103,6 +2116,62 @@ mod tests {
     }
 
     #[test]
+    fn only_the_hidden_context_of_a_side_chat_is_left_out_of_what_you_wrote() {
+        let text = |text: &str| MessageInput::Text {
+            text: RequiredText::new(text).expect("not blank"),
+        };
+        let file = MessageInput::File {
+            path: RequiredText::new("C:/notes/api.md").expect("not blank"),
+        };
+        let aside = MessageOrigin::SideChat {
+            parent: kratos_protocol::ThreadId::new("t".into()),
+        };
+        for hidden in ["[Mori side chat forked from thread t.]", "A packet."] {
+            let input = [text(hidden), text("Why?"), file.clone()];
+            assert_eq!(written_by_you(&input, &aside), &input[1..]);
+        }
+        let brought_back = MessageOrigin::FromSideChat {
+            side_chat: kratos_protocol::ThreadId::new("side".into()),
+        };
+        let input = [text("Question: Why?")];
+        assert_eq!(written_by_you(&input, &brought_back), &input);
+    }
+
+    #[test]
+    fn a_side_chat_brought_back_mid_turn_waits_as_a_card_before_its_own_turn() {
+        let mut thread = Thread::new(0, "Live".into(), Model::default());
+        let brought_back = event(ThreadEventBody::MessageQueued {
+            message_id: MessageId::new("brought".into()),
+            input: vec![MessageInput::Text {
+                text: RequiredText::new("Question: Why?").expect("not blank"),
+            }],
+            origin: MessageOrigin::FromSideChat {
+                side_chat: kratos_protocol::ThreadId::new("side".into()),
+            },
+        });
+        for followed in [
+            queued("fix it"),
+            started(),
+            brought_back,
+            said("fixed"),
+            completed(),
+            started(),
+            said("noted"),
+        ] {
+            thread.follow(followed);
+        }
+        assert_eq!(
+            transcript(&thread),
+            [
+                "you: fix it",
+                "agent: fixed",
+                "side chat: Question: Why?",
+                "agent: noted",
+            ]
+        );
+    }
+
+    #[test]
     fn a_failed_send_ends_the_waiting_turn_and_forgets_the_echo() {
         let mut thread = Thread::new(0, "Live".into(), Model::default());
         thread.entries.push(Entry::Agent(Turn::live()));
@@ -2124,7 +2193,7 @@ mod tests {
             .push(live::Part::Trouble(live::Trouble::new("Second", "")));
         let first_has_parts = match &thread.entries[0] {
             Entry::Agent(turn) => !turn.live.parts.is_empty(),
-            Entry::You { .. } | Entry::TookOver(_) => false,
+            _ => false,
         };
         assert!(!first_has_parts);
     }

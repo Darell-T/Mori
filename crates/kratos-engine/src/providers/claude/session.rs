@@ -6,6 +6,7 @@ use kratos_claude_client::{
     Claude, Launch, McpConfig, SessionId, SessionStart, SettingSource, connect,
 };
 use kratos_protocol::{Provider, ThreadId};
+use kratos_store::ProviderThread;
 use tokio::sync::{mpsc, oneshot};
 
 use super::actor::{Actor, Connected, Done, ProviderLifecycle, Reply, SessionEvent};
@@ -39,13 +40,36 @@ impl Actor {
             })?;
         let session = match session_id {
             Some(stored) => NativeSession::Recorded(stored),
-            None => NativeSession::Unrecorded(wire::new_session(thread_id, stored.ended_sessions)),
+            None => self.unrecorded_session(&stored).await?,
         };
         self.threads.insert(
             thread_id.clone(),
             ThreadState::new(stored.folder, stored.settings, session),
         );
         Ok(())
+    }
+
+    async fn unrecorded_session(
+        &self,
+        stored: &ProviderThread,
+    ) -> Result<NativeSession, ProviderError> {
+        let thread_id = stored.thread.id.clone();
+        let id = wire::new_session(&thread_id, stored.ended_sessions);
+        if stored.ended_sessions > 0 {
+            return Ok(NativeSession::Unrecorded(id));
+        }
+        let parent = self
+            .store
+            .call(move |store| match store.side_chat_of(&thread_id)? {
+                Some(parent) => store.provider_thread(&parent).map(Some),
+                None => Ok(None),
+            })
+            .await?;
+        let from = parent.and_then(|parent| saved_session(&self.settings.claude_home, &parent));
+        Ok(match from {
+            Some(from) => NativeSession::Forking { from, id },
+            None => NativeSession::Unrecorded(id),
+        })
     }
 
     pub(super) async fn open_session(
@@ -481,6 +505,12 @@ pub(super) fn fail_all(waiters: Vec<Waiter>, why: &str) {
     }
 }
 
+pub(super) fn saved_session(claude_home: &Path, thread: &ProviderThread) -> Option<SessionId> {
+    let id = thread.native_id.as_deref()?.parse().ok()?;
+    let start = SessionStart::for_session(claude_home, Path::new(&thread.folder), id);
+    matches!(start, Ok(SessionStart::Resume(_))).then_some(id)
+}
+
 const COMPACT_WINDOW_VAR: &str = "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
 
 fn compact_window(config: &SessionConfig) -> Option<(OsString, OsString)> {
@@ -502,6 +532,12 @@ fn launch(
             "Claude cannot resume this thread: its saved session {id} is gone from Claude's own history. Kratos does not start a new session in its place"
         ));
     }
+    let start = match (start, thread.session_record) {
+        (SessionStart::New(new_id), NativeSession::Forking { from, .. }) => {
+            SessionStart::Fork { from, new_id }
+        }
+        (start, _) => start,
+    };
     let mut launch = Launch::new(
         settings.program.clone(),
         PathBuf::from(&thread.folder),

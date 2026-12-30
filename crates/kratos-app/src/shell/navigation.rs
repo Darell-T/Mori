@@ -248,7 +248,6 @@ impl Shell {
     }
 
     pub(super) fn archive(&mut self, id: ThreadId, cx: &mut Context<Self>) {
-        self.engine.stop_following(id);
         let remote = self.thread(id).and_then(|thread| thread.remote().cloned());
         if let (Some(engine), Some(remote)) = (self.engine.connected().cloned(), remote) {
             self.looks.remove(remote.as_str());
@@ -260,6 +259,11 @@ impl Shell {
             })
             .detach();
         }
+        self.drop_thread(id);
+    }
+
+    pub(super) fn drop_thread(&mut self, id: ThreadId) {
+        self.engine.stop_following(id);
         self.threads.take(id);
         self.tabs.forget(id);
     }

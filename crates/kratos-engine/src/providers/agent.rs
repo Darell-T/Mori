@@ -6,7 +6,7 @@ use kratos_protocol::{
     HelperEnd, Message, MessageId, MessageInput, MessageOrigin, OfferedModel, Provider, QuestionId,
     QuestionOutcome, ThreadId, ThreadSettings, ThreadSkills,
 };
-use kratos_store::{EndHelperThread, Enqueued, StoreError};
+use kratos_store::{EndHelperThread, Enqueued, ProviderThread, StoreError};
 use tokio::sync::{Mutex, mpsc};
 
 use super::antigravity::{self, AntigravityProvider, AntigravitySettings};
@@ -301,6 +301,18 @@ impl Agent<'_> {
             }
             (Agent::Antigravity(agent), Some(thread_id)) => agent.get_ready(thread_id).await,
             (Agent::Claude(_) | Agent::Antigravity(_), None) => Ok(()),
+        }
+    }
+
+    pub(crate) async fn fork_for_side_chat(
+        &self,
+        parent: &ProviderThread,
+        side_chat: &ThreadId,
+    ) -> bool {
+        match self {
+            Agent::Codex(codex) => codex.fork_for_side_chat(parent, side_chat).await,
+            Agent::Claude(claude) => claude.can_fork(parent),
+            Agent::Antigravity(_) => false,
         }
     }
 

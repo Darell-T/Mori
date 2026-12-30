@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use kratos_codex_client::{
     Codex, ConnectError, Exit, Incoming, Launch, RequestError, connect, methods, types,
 };
-use kratos_protocol::{ContextLimit, MessageStatus, Provider, RequiredText, ThreadId, TurnId};
+use kratos_protocol::{ContextLimit, MessageStatus, Provider, ThreadId, ThreadSettings, TurnId};
 use serde_json::json;
 use tokio::sync::mpsc;
 
@@ -101,6 +101,36 @@ fn thread_config(
         json!({ "set": env_set }),
     );
     config
+}
+
+fn fork_params(
+    source: &str,
+    folder: &str,
+    settings: &ThreadSettings,
+    mcp: Option<&McpServer>,
+    thread_id: &ThreadId,
+) -> types::ThreadForkParams {
+    let profile = Profile::for_settings(settings);
+    let mut params: types::ThreadForkParams = wire::required(json!({
+        "threadId": source, "ephemeral": false, "excludeTurns": false,
+        "deferGoalContinuation": true,
+    }));
+    params.cwd = Some(folder.to_owned());
+    params.runtime_workspace_roots = Some(vec![types::AbsolutePathBuf(folder.to_owned())]);
+    params.approval_policy = Some(policy::APPROVAL_POLICY);
+    params.approvals_reviewer = Some(policy::APPROVALS_REVIEWER);
+    params.permissions = Some(profile.id().to_owned());
+    params.model = settings
+        .model
+        .as_ref()
+        .map(|model| model.as_str().to_owned());
+    params.config = Some(thread_config(
+        settings.context_limit_tokens,
+        mcp,
+        thread_id,
+        NpmCache::for_profile(profile),
+    ));
+    params
 }
 
 pub(super) fn launch(settings: &CodexSettings) -> Launch {
@@ -438,28 +468,20 @@ impl Actor {
         let context_limit = settings.context_limit_tokens;
         let access = settings.access();
         let profile = Profile::for_settings(&settings);
-        let mut params: types::ThreadForkParams = wire::required(json!({
-            "threadId": attached.native_id, "ephemeral": false, "excludeTurns": true,
-            "deferGoalContinuation": true,
-        }));
+        let mut params = fork_params(
+            &attached.native_id,
+            &thread.folder,
+            &settings,
+            self.settings.mcp.as_ref(),
+            thread_id,
+        );
+        params.exclude_turns = Some(true);
         params.developer_instructions = added_instructions(
             prompt_role,
             self.settings.codex_home_dir().as_deref(),
             std::path::Path::new(&thread.folder),
         )
         .map_err(ProviderError::Unavailable)?;
-        params.cwd = Some(thread.folder.clone());
-        params.runtime_workspace_roots = Some(vec![types::AbsolutePathBuf(thread.folder.clone())]);
-        params.approval_policy = Some(policy::APPROVAL_POLICY);
-        params.approvals_reviewer = Some(policy::APPROVALS_REVIEWER);
-        params.permissions = Some(profile.id().to_owned());
-        params.model = settings.model.map(RequiredText::into_string);
-        params.config = Some(thread_config(
-            context_limit,
-            self.settings.mcp.as_ref(),
-            thread_id,
-            NpmCache::for_profile(profile),
-        ));
         let native_id = attached.native_id.clone();
         thread.link = ThreadLink::attaching();
         let thread_id = thread_id.clone();
@@ -492,6 +514,67 @@ impl Actor {
             }
         });
         Ok(true)
+    }
+
+    pub(super) async fn fork_for_side_chat(
+        &mut self,
+        side_chat: ThreadId,
+        source: String,
+        reply: Reply<()>,
+    ) {
+        if reply.is_closed() {
+            return;
+        }
+        if let Err(error) = self.load(&side_chat).await {
+            let _ = reply.send(Err(error));
+            return;
+        }
+        let key = ServerKey::Thread(side_chat.clone());
+        let (codex, pending_request) = match self.connection(&key) {
+            Ok(Some(connected)) => connected,
+            Ok(None) => {
+                let command = DeferrableCommand::ForkForSideChat {
+                    side_chat,
+                    source,
+                    reply,
+                };
+                self.servers.defer(&key, command);
+                return;
+            }
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+        let thread = &self.threads[&side_chat];
+        let params = fork_params(
+            &source,
+            &thread.folder,
+            &thread.settings,
+            self.settings.mcp.as_ref(),
+            &side_chat,
+        );
+        let (hub, plan) = (self.hub.clone(), self.plan.clone());
+        tokio::spawn(async move {
+            let _guard = pending_request;
+            let forked = codex.request::<methods::ThreadFork>(&params).await;
+            if reply.is_closed() {
+                return;
+            }
+            let recorded = match forked {
+                Ok(forked) => hub
+                    .write(side_chat, move |write| {
+                        write.begin_provider_session(Provider::Codex, &forked.thread.id, plan)
+                    })
+                    .await
+                    .map(drop)
+                    .map_err(ProviderError::Store),
+                Err(error) => Err(ProviderError::Unavailable(format!(
+                    "Codex could not fork the chat: {error}"
+                ))),
+            };
+            let _ = reply.send(recorded);
+        });
     }
 
     pub(super) async fn reconcile_waiting(&mut self) {

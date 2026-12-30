@@ -33,7 +33,7 @@ use std::time::Duration;
 use kratos_protocol::{
     CliRelease, ContextReport, Message, MessageId, OfferedModel, SlashCommand, ThreadId,
 };
-use kratos_store::StoreError;
+use kratos_store::{ProviderThread, StoreError};
 use tokio::sync::mpsc;
 
 use crate::hub::Hub;
@@ -159,6 +159,10 @@ impl ClaudeProvider {
             Ok(provider.release.status().await)
         })?;
         task.await.map_err(|_| ProviderError::Stopped)?
+    }
+
+    pub(crate) fn can_fork(&self, parent: &ProviderThread) -> bool {
+        session::saved_session(&self.settings.claude_home, parent).is_some()
     }
 
     pub(crate) async fn slash_commands(
