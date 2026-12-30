@@ -1,0 +1,18 @@
+[profile.default]
+fail-fast = false
+slow-timeout = { period = "30s", terminate-after = 4 }
+
+[[profile.default.overrides]]
+filter = 'package(kratos-engine) & kind(test)'
+threads-required = 2
+
+[profile.ci]
+fail-fast = false
+retries = { backoff = "exponential", count = 2, delay = "2s", jitter = true }
+slow-timeout = { period = "45s", terminate-after = 4 }
+status-level = "fail"
+final-status-level = "flaky"
+
+[[profile.ci.overrides]]
+filter = 'package(kratos-engine) & kind(test)'
+threads-required = 2

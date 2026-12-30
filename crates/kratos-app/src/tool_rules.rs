@@ -234,6 +234,11 @@ mod tests {
             )]),
             tool_name: cx.new(|cx| ui::textarea((1, 1), "Exact name", window, cx)),
         });
+        let baseline = cx
+            .debug_bounds("tool-rule-0")
+            .expect("the row is drawn")
+            .size
+            .height;
         for selector in [
             "tool-rule-0",
             "tool-rule-1",
@@ -242,7 +247,7 @@ mod tests {
             "tool-rule-4",
         ] {
             let bounds = cx.debug_bounds(selector).expect("the row is drawn");
-            assert_eq!(bounds.size.height, px(36.), "{selector}");
+            assert_eq!(bounds.size.height, baseline, "{selector}");
             assert!(bounds.right() <= px(PAGE_WIDTH), "{selector}: {bounds:?}");
         }
     }

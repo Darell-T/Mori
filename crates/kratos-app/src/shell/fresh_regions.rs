@@ -169,6 +169,7 @@ fn the_sidebar_and_the_side_panel_open_and_close_at_once(cx: &mut TestAppContext
         &[Counted::SidebarRender, Counted::TitleBarRender],
     );
     settle(cx);
+    let _clock = motion::hold_clock();
     let opened = work_done_by(|| {
         shell.update(cx, |shell, cx| {
             shell.show_tab(PanelTab::Files);
@@ -288,6 +289,7 @@ fn a_smaller_window_moves_every_region(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn scrolling_a_chat_draws_the_chat_alone(cx: &mut TestAppContext) {
+    let _clock = motion::hold_clock();
     let (_shell, cx) = open_threads(cx, [30]);
     cx.update(|_, cx| cx.set_reduce_motion(true));
     let _kept = kept(cx);

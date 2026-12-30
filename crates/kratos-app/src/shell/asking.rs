@@ -1518,15 +1518,14 @@ mod tests {
     }
 
     fn comes_to_rest(cx: &mut VisualTestContext) -> bool {
-        let start = std::time::Instant::now();
-        while start.elapsed() < std::time::Duration::from_secs(3) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(600);
+        while std::time::Instant::now() < deadline {
             let is_moving = cx.update(|_, cx| crate::motion::is_beating(cx));
             if frames_asked_for(cx) == 0 && !is_moving {
                 return true;
             }
-            crate::motion::advance(crate::motion::EACH_BEAT);
+            std::thread::sleep(std::time::Duration::from_millis(16));
             cx.run_until_parked();
-            std::thread::sleep(std::time::Duration::from_millis(20));
         }
         false
     }

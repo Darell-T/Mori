@@ -9,10 +9,33 @@ use syn::{Attribute, Fields, ItemEnum, ItemStruct, Type};
 const SKIPPED_CRATES: [&str; 1] = ["crates/kratos-command-safety"];
 const SCANNED: [&str; 2] = ["crates", "tools"];
 
+fn root_from_args() -> Result<PathBuf, String> {
+    let mut args = std::env::args_os().skip(1);
+    let Some(flag) = args.next() else {
+        return Ok(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
+    };
+    if flag != "--root" {
+        return Err(format!("unknown argument {}", flag.to_string_lossy()));
+    }
+    let Some(path) = args.next() else {
+        return Err("--root requires a folder path".to_owned());
+    };
+    if args.next().is_some() {
+        return Err("expected at most --root <path>".to_owned());
+    }
+    Ok(PathBuf::from(path))
+}
+
 fn main() -> ExitCode {
-    let tool = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let root = tool.join("../..");
-    match check(&root, &tool.join("allowed.txt")) {
+    let root = match root_from_args() {
+        Ok(root) => root,
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let allowlist = root.join("tools/loose-state-check/allowed.txt");
+    match check(&root, &allowlist) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("{message}");

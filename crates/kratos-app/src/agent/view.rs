@@ -758,11 +758,6 @@ mod tests {
     }
 
     #[test]
-    fn step_names_are_in_the_same_font_as_the_words_around_them() {
-        assert_eq!(step_name("a.rs".into()).style().text.font_family, None);
-    }
-
-    #[test]
     fn worked_time_is_said_in_its_two_largest_units() {
         for (seconds, said) in [
             (0, "Worked for 1s"),

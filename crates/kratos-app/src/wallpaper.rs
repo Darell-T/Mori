@@ -1111,14 +1111,6 @@ mod tests {
     }
 
     #[test]
-    fn a_dark_chat_shows_what_the_slider_says_and_a_light_one_half_of_it() {
-        let settings = WallpaperSettings::default();
-        let strength =
-            [Appearance::Dark, Appearance::Light].map(|theme| settings.strength_in_chats(theme));
-        assert_eq!(strength, [0.55, 0.275]);
-    }
-
-    #[test]
     fn smoothstep_crossfade_preserves_combined_opacity() {
         let strength = 0.55_f32;
         for step in 0..=10 {

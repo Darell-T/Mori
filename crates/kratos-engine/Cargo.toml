@@ -41,6 +41,7 @@ windows-sys = { version = "0.61.2", features = [
 [dev-dependencies]
 fake-agents.workspace = true
 kratos-client.workspace = true
+proptest.workspace = true
 rusqlite.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread"] }

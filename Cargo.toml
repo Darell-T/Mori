@@ -61,6 +61,7 @@ httparse = "1.10.1"
 # Formats `2026-10-22T18:45:12.345Z`, the exact shape of JavaScript's Date.toISOString().
 humantime = "2.4.0"
 # SQLite compiled from source, because Windows has no system SQLite. Seqs are u64 in Rust and INTEGER in SQLite.
+proptest = "1.6.0"
 rusqlite = { version = "0.40.2", features = ["bundled", "fallible_uint"] }
 serde = { version = "1.0.229", features = ["derive"] }
 # Names the failing field in a 400, such as `text: must not be blank`.

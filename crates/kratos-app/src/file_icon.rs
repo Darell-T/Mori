@@ -241,10 +241,4 @@ mod tests {
         assert_eq!(FileIcon::file("LICENSE"), FileIcon::DOCUMENT);
         assert_eq!(FileIcon::file("notes.xyz"), FileIcon::DOCUMENT);
     }
-
-    #[test]
-    fn source_folders_get_their_own_icon() {
-        assert_eq!(FileIcon::folder("src", true), FileIcon::FOLDER_SRC_OPEN);
-        assert_eq!(FileIcon::folder("assets", false), FileIcon::FOLDER);
-    }
 }

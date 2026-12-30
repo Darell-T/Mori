@@ -767,4 +767,48 @@ mod tests {
             }
         }
     }
+
+    fn markdown_block() -> impl proptest::prelude::Strategy<Value = String> {
+        proptest::prop_oneof![
+            proptest::prelude::Just("# Heading\n\n".to_owned()),
+            proptest::prelude::Just("Plain **bold** and `code` text.\n\n".to_owned()),
+            proptest::prelude::Just("- first item\n- second item\n\n".to_owned()),
+            proptest::prelude::Just("```rust\nlet x = 1;\n```\n\n".to_owned()),
+            proptest::prelude::Just("> quoted line\n\n".to_owned()),
+            proptest::prelude::Just("| a | b |\n| --- | --- |\n| 1 | 2 |\n\n".to_owned()),
+            proptest::prelude::Just("See [link](https://example.com) here.\n\n".to_owned()),
+            proptest::prelude::Just("---\n\n".to_owned()),
+        ]
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn incremental_reply_matches_whole_parse_for_arbitrary_chunk_splits(
+            blocks in proptest::collection::vec(markdown_block(), 1..6),
+            cuts in proptest::collection::vec(1usize..19, 1..20),
+        ) {
+            let full: String = blocks.concat();
+            let kept = Kept::default();
+            let mut offset = 0usize;
+            for step in cuts {
+                let next = full[offset..]
+                    .char_indices()
+                    .nth(step)
+                    .map_or(full.len(), |(at, _)| offset + at);
+                let slice = &full[..next];
+                let grown = kept.reply(AT, slice);
+                let whole = Doc::new(slice, Written::ByAgent);
+                proptest::prop_assert_eq!(shape(&grown), shape(&whole));
+                offset = next;
+                if offset == full.len() {
+                    break;
+                }
+            }
+            let grown = kept.reply(AT, &full);
+            let whole = Doc::new(&full, Written::ByAgent);
+            proptest::prop_assert_eq!(shape(&grown), shape(&whole));
+        }
+    }
 }

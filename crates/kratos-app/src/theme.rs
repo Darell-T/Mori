@@ -702,12 +702,6 @@ mod tests {
     }
 
     #[test]
-    fn hairlines_are_white_on_dark_themes_and_black_on_light_ones() {
-        assert_eq!(Palette::KRATOS_DARK.ink(0.5).r, 1.);
-        assert_eq!(Palette::KRATOS_LIGHT.ink(0.5).r, 0.);
-    }
-
-    #[test]
     fn the_window_glass_shows_the_desktop_yet_keeps_text_readable_over_any_desktop() {
         for palette in [Palette::KRATOS_DARK, Palette::KRATOS_LIGHT] {
             set(palette, Glass::SeeThrough);

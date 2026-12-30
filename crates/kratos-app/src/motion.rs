@@ -777,6 +777,7 @@ mod tests {
 
     #[test]
     fn presence_settles_and_reverses_without_jumping() {
+        let _clock = hold_clock();
         let mut presence = Presence::new(true);
         assert_eq!(presence.elapsed_ratio(instant()), 1.);
         let now = instant();

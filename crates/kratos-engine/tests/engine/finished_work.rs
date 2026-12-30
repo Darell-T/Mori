@@ -616,23 +616,30 @@ fn a_same_size_edit_in_the_same_second_as_the_index_shows_in_diff_and_commit() {
     let client = engine.client();
     let thread = create(&client, &inner, "racy", PlaceRequest::default());
 
-    let subsec = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .subsec_millis();
-    std::thread::sleep(std::time::Duration::from_millis(
-        u64::from(1000 - subsec) + 20,
-    ));
-    std::fs::write(component.join("part.txt"), "first value\n").unwrap();
-    std::fs::write(repository.join("README.md"), "first outer\n").unwrap();
+    let part = component.join("part.txt");
+    let readme = repository.join("README.md");
+    std::fs::write(&part, "first value\n").unwrap();
+    std::fs::write(&readme, "first outer\n").unwrap();
     git(&repository, &["add", "component/part.txt", "README.md"]);
     git(
         &repository,
         &["commit", "--quiet", "--message", "before racy"],
     );
-    std::fs::write(component.join("part.txt"), "later value\n").unwrap();
-    std::fs::write(repository.join("README.md"), "later outer\n").unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(1200));
+    let stamp = std::fs::metadata(&part).unwrap().modified().unwrap();
+    std::fs::write(&part, "later value\n").unwrap();
+    std::fs::write(&readme, "later outer\n").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&part)
+        .unwrap()
+        .set_modified(stamp)
+        .unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&readme)
+        .unwrap()
+        .set_modified(stamp)
+        .unwrap();
 
     let shown = diff(&client, &thread);
     assert!(

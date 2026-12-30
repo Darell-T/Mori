@@ -270,6 +270,7 @@ fn a_burst_of_words_is_written_calmly_and_the_chat_glides_along(cx: &mut TestApp
 
 #[gpui::test]
 fn a_scroll_frame_reads_no_markdown_again(cx: &mut TestAppContext) {
+    let _clock = motion::hold_clock();
     let (_shell, cx) = open_threads(cx, [LONG_CHAT]);
     cx.simulate_event(ScrollWheelEvent {
         position: point(px(800.), px(300.)),
