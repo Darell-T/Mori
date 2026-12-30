@@ -42,12 +42,46 @@ pub struct ClaimHelperDeliveriesReply {
     pub outcomes: Vec<DeliveryOutcome>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "state",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum HelperRunState {
     #[default]
-    NotWorking,
-    Working,
+    None,
+    Working {
+        run_id: HelperRunId,
+        started_after: Seq,
+    },
+    Ended {
+        run_id: HelperRunId,
+        started_after: Seq,
+    },
+}
+
+impl HelperRunState {
+    pub fn is_working(&self) -> bool {
+        matches!(self, HelperRunState::Working { .. })
+    }
+
+    pub fn run_id(&self) -> Option<&HelperRunId> {
+        match self {
+            HelperRunState::None => None,
+            HelperRunState::Working { run_id, .. } | HelperRunState::Ended { run_id, .. } => {
+                Some(run_id)
+            }
+        }
+    }
+
+    pub fn started_after(&self) -> Option<Seq> {
+        match self {
+            HelperRunState::None => None,
+            HelperRunState::Working { started_after, .. }
+            | HelperRunState::Ended { started_after, .. } => Some(*started_after),
+        }
+    }
 }
 
 string_id! {

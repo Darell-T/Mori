@@ -1870,3 +1870,249 @@ fn a_builder_and_a_reviewer_from_different_companies_take_turns_for_two_rounds()
         "the reviewer looks from the chat's folder"
     );
 }
+
+#[test]
+fn a_wait_waits_for_a_queued_follow_up_turn_and_returns_its_final_reply() {
+    let chat = chat(yolo(), PlaceRequest::ProjectFolder);
+    let (mut mcp, helper) = delegate(&chat);
+    post(&chat.client, &helper, "and add one more check");
+    start_waiting(&mut mcp, &helper);
+
+    said(&chat, "First turn reply");
+    complete_first_turn(&chat);
+    chat.engine.fake_codex_held("turn/start", 2);
+    chat.engine
+        .fake_codex_request(codex_control::settle_start("turn-2", "inProgress", None));
+    chat.engine.fake_codex_request(codex_control::emit(
+        "item/completed",
+        json!({ "threadId": "thread-A", "turnId": "turn-2", "completedAtMs": 0,
+                "item": { "type": "agentMessage", "id": "r2", "text": "Final follow-up reply" } }),
+    ));
+    chat.engine
+        .fake_codex_request(codex_control::complete("thread-A", "turn-2", "completed"));
+
+    let outcome = waited(&mut mcp);
+    assert_eq!(outcome["state"], "turnEnded", "{outcome}");
+    assert_eq!(outcome["reply"], "Final follow-up reply");
+    assert_eq!(chat.wait_for_ends(1), [HelperEnd::Done]);
+    assert_no_active_reports(&chat);
+}
+
+#[test]
+fn of_two_waits_on_one_blocking_question_only_one_returns_it() {
+    let chat = chat(yolo(), PlaceRequest::ProjectFolder);
+    let (mut first, helper) = delegate(&chat);
+    let mut second = Mcp::start(&chat.engine, &chat.parent);
+    for mcp in [&mut first, &mut second] {
+        start_waiting(mcp, &helper);
+    }
+    chat.engine.fake_codex_request(codex_control::ask(
+        Some("question-77".into()),
+        "item/tool/requestUserInput",
+        json!({
+            "threadId": "thread-A",
+            "turnId": "turn-1",
+            "itemId": "q-item-1",
+            "isBlocking": true,
+            "questions": [{
+                "id": "db",
+                "header": "Database",
+                "question": "Which database?",
+                "options": [
+                    { "label": "SQLite", "description": "Local file" },
+                    { "label": "Postgres", "description": "Server" }
+                ]
+            }]
+        }),
+    ));
+
+    let mut outcomes = [waited(&mut first), waited(&mut second)];
+    outcomes.sort_by_key(|outcome| outcome["state"].to_string());
+
+    assert_eq!(outcomes[0]["state"], "alreadyDelivered", "{outcomes:?}");
+    assert_eq!(outcomes[1]["state"], "waitingForInput", "{outcomes:?}");
+    assert_eq!(outcomes[1]["questions"].as_array().unwrap().len(), 1);
+    assert_no_active_reports(&chat);
+}
+
+#[test]
+fn a_wait_joining_an_already_paused_helper_returns_its_progress() {
+    let chat = chat(yolo(), PlaceRequest::ProjectFolder);
+    let helper = start_on_codex(&chat);
+    ran_command(&chat, "cargo test");
+    wait_until_heard(&chat, &helper, "cargo test");
+    stop_at_the_usage_limit(&chat, Duration::from_secs(3600));
+    chat.wait_for_reports(1);
+    let mut mcp = Mcp::start(&chat.engine, &chat.parent);
+
+    let (outcome, refused) = mcp.tool(
+        "wait_for_turn",
+        json!({ "threadId": helper.id, "timeoutSeconds": 10 }),
+    );
+    assert!(!refused, "{outcome}");
+    assert_eq!(outcome["state"], "paused", "{outcome}");
+    assert_eq!(
+        outcome["reply"], "Latest step: Ran cargo test.",
+        "{outcome}"
+    );
+    assert_no_active_reports(&chat);
+}
+
+#[test]
+fn stopping_a_builder_never_lets_its_advisor_restart_it() {
+    let chat = chat(yolo(), PlaceRequest::ProjectFolder);
+    let model = json!({ "kind": "advisor", "model": { "use": "chosen", "provider": "claude" } });
+    assert_eq!(
+        chat.client
+            .put(routes::HELPER_MODELS, &model)
+            .unwrap()
+            .status,
+        200
+    );
+    let settings = kratos_protocol::AdvisorSettings {
+        is_on: true,
+        looks: kratos_protocol::AdvisorLooks::AfterEveryStep,
+        watches: kratos_protocol::AdvisorWatches::Builders,
+        review_interval: 1,
+        immune_turns: 0,
+        continue_severity: kratos_protocol::AdviceWeight::Concern,
+        max_notes_per_update: 3,
+        ..kratos_protocol::AdvisorSettings::default()
+    };
+    let enabled = chat
+        .client
+        .put(routes::ADVISOR_SETTINGS, &settings)
+        .unwrap();
+    assert_eq!(enabled.status, 200, "{}", enabled.body);
+    let helper = codex_helper(&chat, HelperKind::Builder);
+    ran_command(&chat, "cargo test");
+    wait_until_heard(&chat, &helper, "cargo test");
+    let log = chat.engine.fake_claude_log();
+    let claude_port = |line: &str| {
+        serde_json::from_str::<Value>(line)
+            .ok()
+            .and_then(|v| v["port"].as_u64())
+    };
+    let received_on = |port: u64| -> Vec<Value> {
+        let Ok(mut stream) = TcpStream::connect(("127.0.0.1", u16::try_from(port).unwrap())) else {
+            return Vec::new();
+        };
+        let _ = writeln!(
+            stream,
+            "{}",
+            json!({ "id": 1, "method": "test/received", "params": {} })
+        );
+        let mut answer = String::new();
+        let _ = BufReader::new(stream).read_line(&mut answer);
+        serde_json::from_str::<Value>(&answer)
+            .ok()
+            .and_then(|v| v["result"].as_array().cloned())
+            .unwrap_or_default()
+    };
+    let send_on = |port: u64, method: &str, params: Value| {
+        let Ok(mut stream) = TcpStream::connect(("127.0.0.1", u16::try_from(port).unwrap())) else {
+            return;
+        };
+        let _ = writeln!(
+            stream,
+            "{}",
+            json!({ "id": 1, "method": method, "params": params })
+        );
+        let mut answer = String::new();
+        let _ = BufReader::new(stream).read_line(&mut answer);
+    };
+    let deadline = Instant::now() + WAIT;
+    let (advisor_port, advisor_uuid) = loop {
+        let found = fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(claude_port)
+            .find_map(|port| {
+                received_on(port)
+                    .into_iter()
+                    .find(|frame| frame["type"] == "user")
+                    .map(|frame| (port, frame["uuid"].clone()))
+            });
+        if let Some(found) = found {
+            break found;
+        }
+        assert!(Instant::now() < deadline, "advisor never asked Claude");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    send_on(
+        advisor_port,
+        "test/emit",
+        json!({ "message": { "type": "user", "isReplay": true, "uuid": advisor_uuid } }),
+    );
+
+    std::thread::scope(|scope| {
+        let stopping = scope.spawn(|| {
+            chat.client
+                .post(&routes::thread_stop(&helper.id), &json!({}))
+                .unwrap()
+        });
+        super::handoff::wait_until("advisor interrupted by builder stop", || {
+            received_on(advisor_port)
+                .iter()
+                .any(|frame| frame["request"]["subtype"] == "interrupt")
+        });
+        send_on(
+            advisor_port,
+            "test/emit",
+            json!({
+                "message": {
+                    "type": "assistant",
+                    "message": {
+                        "id": "adv-msg",
+                        "content": [{ "type": "text", "text": "CONCERN | Keep going and fix it" }]
+                    }
+                }
+            }),
+        );
+        send_on(
+            advisor_port,
+            "test/emit",
+            json!({
+                "message": {
+                    "type": "result",
+                    "subtype": "success",
+                    "is_error": false,
+                    "result": "CONCERN | Keep going and fix it",
+                    "user_message_uuids": [advisor_uuid],
+                }
+            }),
+        );
+        chat.engine.fake_codex_held("turn/interrupt", 1);
+        chat.engine.fake_codex_request(codex_control::complete(
+            "thread-A",
+            "turn-1",
+            "interrupted",
+        ));
+        assert_eq!(stopping.join().unwrap().status, 200);
+    });
+    std::thread::sleep(Duration::from_millis(300));
+
+    let starts = chat
+        .events_of(&helper.id)
+        .into_iter()
+        .filter(|event| matches!(event, ThreadEventBody::TurnStarted { .. }))
+        .count();
+    assert_eq!(
+        starts, 1,
+        "stopped builder must not be restarted by advisor"
+    );
+    let advisor_messages = chat
+        .events_of(&helper.id)
+        .into_iter()
+        .filter(|event| {
+            matches!(
+                event,
+                ThreadEventBody::MessageQueued {
+                    origin: MessageOrigin::Advisor { .. },
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(advisor_messages, 0);
+}

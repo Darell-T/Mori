@@ -1,5 +1,6 @@
 use kratos_protocol::{
     AdviceWeight, Message, MessageId, MessageInput, MessageOrigin, RequiredText, ThreadId, TurnId,
+    TurnOutcome,
 };
 use kratos_store::Enqueued;
 use uuid::Uuid;
@@ -49,7 +50,24 @@ impl Saying<'_> {
         }
     }
 
-    pub(super) async fn to_working_agent(
+    pub(super) async fn deliver(
+        &self,
+        state: &ServerState,
+        turn_id: &TurnId,
+        continue_severity: AdviceWeight,
+    ) -> Result<bool, ApiError> {
+        if state.chat_stops.is_stopping(self.watched) {
+            return Ok(false);
+        }
+        let lifecycle = state.provider_thread(self.watched).await?.lifecycle;
+        if lifecycle.running_turn() == Some(turn_id) {
+            self.to_working_agent(state, continue_severity).await
+        } else {
+            self.after_turn(state, turn_id, continue_severity).await
+        }
+    }
+
+    async fn to_working_agent(
         &self,
         state: &ServerState,
         continue_severity: AdviceWeight,
@@ -70,7 +88,7 @@ impl Saying<'_> {
         Ok(!was_possible(taken_back)?)
     }
 
-    pub(super) async fn after_turn(
+    async fn after_turn(
         &self,
         state: &ServerState,
         ended: &TurnId,
@@ -96,7 +114,10 @@ async fn wants_one_more_turn(
     Ok(state
         .store
         .call(move |store| {
-            let is_newest = store.latest_completed_turn(&watched)?.as_ref() == Some(&ended);
+            let is_newest = matches!(
+                store.latest_turn_completion(&watched)?,
+                Some((turn_id, TurnOutcome::Completed)) if turn_id == ended
+            );
             let is_idle = store
                 .provider_thread(&watched)?
                 .lifecycle

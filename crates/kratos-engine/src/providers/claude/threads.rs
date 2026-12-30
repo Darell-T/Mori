@@ -277,7 +277,7 @@ impl SessionWork {
         self.turn = None;
         self.compacting = Compacting::default();
         self.in_flight.retain(|flight| {
-            flight.scope == MessageScope::Session && !reported.contains(&flight.message_id)
+            flight.origin != MessageOrigin::RunawayWarning && !reported.contains(&flight.message_id)
         });
         let waiters = self.finish_stop();
         if was_stopping && self.has_in_flight() {
@@ -545,16 +545,9 @@ impl TakenProcess {
     }
 }
 
-#[derive(PartialEq, Eq)]
-pub(super) enum MessageScope {
-    Session,
-    CurrentTurn,
-}
-
 pub(super) struct InFlight {
     pub message_id: MessageId,
     pub native: String,
-    pub scope: MessageScope,
     pub settings: ThreadSettings,
     pub origin: MessageOrigin,
 }
@@ -967,7 +960,6 @@ mod tests {
         work.send(InFlight {
             message_id: message_id.clone(),
             native: id.to_owned(),
-            scope: MessageScope::Session,
             settings: ThreadSettings::default(),
             origin: MessageOrigin::User,
         });

@@ -560,19 +560,13 @@ impl HelperThreads {
         let sent = agent
             .send(
                 parent.clone(),
-                message_id.clone(),
+                message_id,
                 vec![MessageInput::Text { text }],
                 MessageOrigin::HelperReport {
                     helper: helper.clone(),
                 },
             )
             .await;
-        let helper = helper.clone();
-        self.hub
-            .write(parent.clone(), move |write| {
-                write.cancel_helper_report_if_wait_claimed(&helper, &key, &message_id)
-            })
-            .await?;
         sent.map(drop)
     }
 }

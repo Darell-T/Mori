@@ -110,7 +110,6 @@ fn carries_on(origin: &MessageOrigin) -> bool {
         | MessageOrigin::HelperReport { .. }
         | MessageOrigin::FinishedPlan
         | MessageOrigin::SideChat { .. }
-        | MessageOrigin::FromSideChat { .. }
         | MessageOrigin::Review { .. }
         | MessageOrigin::Advisor { .. } => false,
     }

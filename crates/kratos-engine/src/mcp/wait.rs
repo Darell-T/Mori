@@ -3,17 +3,24 @@ use std::time::{Duration, Instant};
 
 use kratos_api_client::{ClientError, ThreadFollower};
 use kratos_protocol::{
-    Approval, ClaimHelperDelivery, HelperDeliveryClaim, HelperRunState, PauseReason, Question, Seq,
-    ThreadDetails, ThreadEvent, ThreadEventBody, ThreadId, TurnOutcome, routes,
+    Approval, ClaimHelperDelivery, DeliveryOutcome, HelperDeliveryClaim, HelperRunState,
+    PauseReason, Question, QuestionId, Seq, ThreadDetails, ThreadEvent, ThreadEventBody, ThreadId,
+    TurnOutcome, routes,
 };
 use serde::Serialize;
 
 use super::Call;
-use super::tools::{events_after, parse};
+use super::tools::{events_until, parse};
 use crate::helper_threads::LastHeard;
 
 const CANCEL_CHECK: Duration = Duration::from_secs(1);
-const RUN_END_CHECK: Duration = Duration::from_millis(200);
+const RUN_END_CHECK: Duration = Duration::from_millis(50);
+
+const ALREADY_WAITED: &str =
+    "Another wait_for_turn call already returned this result. Use read_thread to see it again.";
+const ALREADY_FOLLOWED: &str =
+    "This helper's report already went to you as a message. Use read_thread to see it again.";
+const STALE_RUN: &str = "This helper already started a newer run before this batch finished. Use read_thread or wait_for_turn again.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Waited {
@@ -26,11 +33,7 @@ impl Waited {
         self == Waited::OwnHelper
             && matches!(
                 outcome,
-                WaitOutcome::Paused { .. }
-                    | WaitOutcome::TurnEnded {
-                        outcome: TurnOutcome::Failed { .. },
-                        ..
-                    }
+                WaitOutcome::Paused { .. } | WaitOutcome::TurnEnded { .. }
             )
     }
 }
@@ -50,12 +53,17 @@ pub(super) enum WaitOutcome {
     },
     Paused {
         reason: PauseReason,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reply: Option<String>,
     },
     TurnEnded {
         outcome: TurnOutcome,
         reply: Option<String>,
     },
     AlreadyDelivered {
+        note: &'static str,
+    },
+    Stale {
         note: &'static str,
     },
     TimedOut {
@@ -96,7 +104,8 @@ impl WaitResult {
             WaitOutcome::Idle
             | WaitOutcome::TimedOut { .. }
             | WaitOutcome::Archived
-            | WaitOutcome::AlreadyDelivered { .. } => Vec::new(),
+            | WaitOutcome::AlreadyDelivered { .. }
+            | WaitOutcome::Stale { .. } => Vec::new(),
         };
         deliveries
             .into_iter()
@@ -107,10 +116,51 @@ impl WaitResult {
             .collect()
     }
 
-    pub(super) fn delivered_by(&mut self, note: &'static str) {
-        if matches!(self.outcome, WaitOutcome::TurnEnded { .. }) {
-            self.outcome = WaitOutcome::AlreadyDelivered { note };
+    pub(super) fn apply_delivery(
+        &mut self,
+        delivery: &ClaimHelperDelivery,
+        outcome: DeliveryOutcome,
+    ) {
+        if outcome == DeliveryOutcome::Claimed {
+            return;
         }
+        match delivery {
+            ClaimHelperDelivery::RunEnd { .. } => {
+                self.outcome = settled_elsewhere(outcome);
+            }
+            ClaimHelperDelivery::Question { question_id } => {
+                self.drop_delivered_question(question_id, outcome);
+            }
+        }
+    }
+
+    fn drop_delivered_question(&mut self, id: &QuestionId, outcome: DeliveryOutcome) {
+        let WaitOutcome::WaitingForInput {
+            approvals,
+            questions,
+        } = &mut self.outcome
+        else {
+            return;
+        };
+        questions.retain(|question| &question.id != id);
+        if approvals.is_empty() && questions.is_empty() {
+            self.outcome = settled_elsewhere(outcome);
+        }
+    }
+}
+
+fn settled_elsewhere(outcome: DeliveryOutcome) -> WaitOutcome {
+    match outcome {
+        DeliveryOutcome::AlreadyClaimedByWait => WaitOutcome::AlreadyDelivered {
+            note: ALREADY_WAITED,
+        },
+        DeliveryOutcome::AlreadyDeliveredByFollow => WaitOutcome::AlreadyDelivered {
+            note: ALREADY_FOLLOWED,
+        },
+        DeliveryOutcome::NoSuchRun => WaitOutcome::Stale { note: STALE_RUN },
+        DeliveryOutcome::Claimed => WaitOutcome::AlreadyDelivered {
+            note: ALREADY_WAITED,
+        },
     }
 }
 
@@ -157,17 +207,21 @@ fn wait(
     kind: Waited,
     deadline: Instant,
 ) -> Result<(WaitOutcome, Seq), String> {
-    let is_working = details.helper_run == HelperRunState::Working;
+    let is_working = details.helper_run.is_working();
     let mut watch = Watch {
         call,
         kind,
         thread_id: details.thread.id.clone(),
+        initial_seq: details.last_seq,
         last_seq: details.last_seq,
+        run: details.helper_run.clone(),
+        deadline,
         heard: LastHeard::default(),
         undecided: None,
     };
     if let Some(outcome) = settled(details) {
         if !is_working || !kind.may_still_continue(&outcome) {
+            let outcome = watch.with_paused_reply(outcome)?;
             return Ok((outcome, watch.last_seq));
         }
         watch.undecided = Some(outcome);
@@ -190,7 +244,10 @@ struct Watch<'a> {
     call: &'a Call<'a>,
     kind: Waited,
     thread_id: ThreadId,
+    initial_seq: Seq,
     last_seq: Seq,
+    run: HelperRunState,
+    deadline: Instant,
     heard: LastHeard,
     undecided: Option<WaitOutcome>,
 }
@@ -204,7 +261,11 @@ impl Watch<'_> {
         let check = if self.undecided.is_none() {
             CANCEL_CHECK
         } else if self.run_ended()? {
-            return Ok(self.undecided.take());
+            return self
+                .undecided
+                .take()
+                .map(|outcome| self.with_paused_reply(outcome))
+                .transpose();
         } else {
             RUN_END_CHECK
         };
@@ -215,9 +276,17 @@ impl Watch<'_> {
         }
     }
 
-    fn run_ended(&self) -> Result<bool, String> {
+    fn run_ended(&mut self) -> Result<bool, String> {
         let details: ThreadDetails = parse(self.call.get(&routes::thread(&self.thread_id))?)?;
-        Ok(details.helper_run == HelperRunState::NotWorking && details.last_seq <= self.last_seq)
+        if let Some(ours) = self.run.run_id()
+            && details.helper_run.run_id().is_some_and(|now| now != ours)
+        {
+            return Ok(true);
+        }
+        if self.run == HelperRunState::None {
+            self.run = details.helper_run.clone();
+        }
+        Ok(!details.helper_run.is_working() && details.last_seq <= self.last_seq)
     }
 
     fn take_in(&mut self, event: ThreadEvent) -> Result<Option<WaitOutcome>, String> {
@@ -236,15 +305,37 @@ impl Watch<'_> {
         Ok(Some(outcome))
     }
 
+    fn with_paused_reply(&self, outcome: WaitOutcome) -> Result<WaitOutcome, String> {
+        match outcome {
+            WaitOutcome::Paused {
+                reason,
+                reply: None,
+            } if self.kind == Waited::OwnHelper => Ok(WaitOutcome::Paused {
+                reason,
+                reply: self.reply()?,
+            }),
+            other => Ok(other),
+        }
+    }
+
     fn reply(&self) -> Result<Option<String>, String> {
         if let Some(words) = self.heard.words() {
             return Ok(Some(words.to_owned()));
         }
-        let (stored, _) = events_after(self.call, &self.thread_id, Seq::BEFORE_FIRST)?;
-        let settled = stored
-            .into_iter()
-            .take_while(|event| event.seq <= self.last_seq);
-        Ok(LastHeard::from_events(settled).latest().map(str::to_owned))
+        let Some(started_after) = self.run.started_after() else {
+            return Ok(self.heard.latest().map(str::to_owned));
+        };
+        if self.initial_seq <= started_after {
+            return Ok(self.heard.latest().map(str::to_owned));
+        }
+        let stored = events_until(
+            self.call,
+            &self.thread_id,
+            started_after,
+            self.last_seq,
+            self.deadline,
+        )?;
+        Ok(LastHeard::from_events(stored).latest().map(str::to_owned))
     }
 
     fn outcome_of(&self, event: &ThreadEventBody) -> Result<Option<WaitOutcome>, String> {
@@ -263,6 +354,10 @@ impl Watch<'_> {
             }),
             ThreadEventBody::ThreadPaused { reason } => Some(WaitOutcome::Paused {
                 reason: reason.clone(),
+                reply: (self.kind == Waited::OwnHelper)
+                    .then(|| self.reply())
+                    .transpose()?
+                    .flatten(),
             }),
             ThreadEventBody::ThreadArchived => Some(WaitOutcome::Archived),
             ThreadEventBody::UserMessage { .. }
@@ -304,7 +399,10 @@ fn settled(details: ThreadDetails) -> Option<WaitOutcome> {
         });
     }
     if let Some(reason) = details.paused {
-        return Some(WaitOutcome::Paused { reason });
+        return Some(WaitOutcome::Paused {
+            reason,
+            reply: None,
+        });
     }
     (details.running_turn.is_none() && details.queue.is_empty()).then_some(WaitOutcome::Idle)
 }
@@ -450,6 +548,95 @@ mod tests {
         assert_eq!(
             after_events(vec![json!({ "kind": "thread.archived" })]).await,
             json!({ "state": "archived" })
+        );
+    }
+
+    #[test]
+    fn apply_delivery_handles_paused_questions_and_stale_runs() {
+        let question = |id: &str, blocking: bool| -> Question {
+            serde_json::from_value(json!({
+                "id": id, "turnId": "turn", "items": [], "blocking": blocking
+            }))
+            .unwrap()
+        };
+        let approval = Approval {
+            id: kratos_protocol::ApprovalId::new("a1".to_owned()),
+            turn_id: kratos_protocol::TurnId::new("turn".to_owned()),
+            item_id: None,
+            request: kratos_protocol::ApprovalRequest::Command {
+                command: "cargo test".to_owned(),
+                cwd: None,
+                reason: None,
+                access: kratos_protocol::ExtraAccess::default(),
+            },
+            why: kratos_protocol::AskReason::AskEveryAction,
+        };
+        let make = |outcome| WaitResult {
+            thread_id: ThreadId::new("h".to_owned()),
+            outcome,
+            settled_seq: Seq::new(10),
+            kind: Waited::OwnHelper,
+        };
+
+        let mut paused = make(WaitOutcome::Paused {
+            reason: PauseReason::Interrupted,
+            reply: Some("halfway".to_owned()),
+        });
+        paused.apply_delivery(
+            &ClaimHelperDelivery::RunEnd {
+                settled_seq: Seq::new(10),
+            },
+            DeliveryOutcome::AlreadyClaimedByWait,
+        );
+        assert_eq!(json!(paused.outcome)["state"], "alreadyDelivered");
+
+        let mut stale = make(WaitOutcome::TurnEnded {
+            outcome: TurnOutcome::Completed,
+            reply: Some("old".to_owned()),
+        });
+        stale.apply_delivery(
+            &ClaimHelperDelivery::RunEnd {
+                settled_seq: Seq::new(10),
+            },
+            DeliveryOutcome::NoSuchRun,
+        );
+        assert_eq!(json!(stale.outcome)["state"], "stale");
+
+        let mut single_q = make(WaitOutcome::WaitingForInput {
+            approvals: Vec::new(),
+            questions: vec![question("q1", true)],
+        });
+        single_q.apply_delivery(
+            &ClaimHelperDelivery::Question {
+                question_id: QuestionId::new("q1".to_owned()),
+            },
+            DeliveryOutcome::AlreadyClaimedByWait,
+        );
+        assert_eq!(json!(single_q.outcome)["state"], "alreadyDelivered");
+
+        let mut mixed = make(WaitOutcome::WaitingForInput {
+            approvals: vec![approval.clone()],
+            questions: vec![question("q1", true), question("q2", true)],
+        });
+        mixed.apply_delivery(
+            &ClaimHelperDelivery::Question {
+                question_id: QuestionId::new("q1".to_owned()),
+            },
+            DeliveryOutcome::AlreadyClaimedByWait,
+        );
+        mixed.apply_delivery(
+            &ClaimHelperDelivery::Question {
+                question_id: QuestionId::new("q2".to_owned()),
+            },
+            DeliveryOutcome::Claimed,
+        );
+        assert_eq!(
+            json!(mixed.outcome),
+            json!({
+                "state": "waitingForInput",
+                "approvals": [approval],
+                "questions": [question("q2", true)]
+            })
         );
     }
 }

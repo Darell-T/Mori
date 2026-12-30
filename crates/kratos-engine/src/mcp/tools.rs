@@ -5,9 +5,9 @@ use std::time::{Duration, Instant};
 use kratos_api_client::{ApiReply, ClientError};
 use kratos_protocol::{
     AnswerQuestion, ApprovalDecision, ApprovalId, AskForReview, ClaimHelperDeliveries,
-    ClaimHelperDeliveriesReply, CreateThread, DecideApproval, DeliveryOutcome, Effort, ErrorBody,
-    HelperKind, MessageInput, Permission, Provider, QuestionId, RequiredText, SendMessage, Seq,
-    StartHelper, ThreadDetails, ThreadEvent, ThreadId, ThreadSettings, WorkspaceId, routes,
+    ClaimHelperDeliveriesReply, CreateThread, DecideApproval, Effort, ErrorBody, HelperKind,
+    MessageInput, Permission, Provider, QuestionId, RequiredText, SendMessage, Seq, StartHelper,
+    ThreadDetails, ThreadEvent, ThreadId, ThreadSettings, WorkspaceId, routes,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -318,18 +318,12 @@ fn claim_deliveries(call: &Call, results: &mut [WaitResult]) -> Result<(), Strin
     }
     let ClaimHelperDeliveriesReply { outcomes } = parse(call.post(
         routes::HELPER_CLAIM_DELIVERIES,
-        &ClaimHelperDeliveries { claims },
+        &ClaimHelperDeliveries {
+            claims: claims.clone(),
+        },
     )?)?;
-    for (wait, outcome) in waits.into_iter().zip(outcomes) {
-        match outcome {
-            DeliveryOutcome::Claimed | DeliveryOutcome::NoSuchRun => {}
-            DeliveryOutcome::AlreadyClaimedByWait => results[wait].delivered_by(
-                "Another wait_for_turn call already returned this result. Use read_thread to see it again.",
-            ),
-            DeliveryOutcome::AlreadyDeliveredByFollow => results[wait].delivered_by(
-                "This helper's report already went to you as a message. Use read_thread to see it again.",
-            ),
-        }
+    for ((wait, claim), outcome) in waits.into_iter().zip(claims).zip(outcomes) {
+        results[wait].apply_delivery(&claim.delivery, outcome);
     }
     Ok(())
 }
@@ -365,7 +359,34 @@ fn me(call: &Call) -> Result<ThreadDetails, String> {
     parse(call.get(&routes::thread(&call.caller.thread_id))?)
 }
 
-pub(super) fn events_after(
+pub(super) fn events_until(
+    call: &Call,
+    thread_id: &ThreadId,
+    after: Seq,
+    until: Seq,
+    deadline: Instant,
+) -> Result<Vec<ThreadEvent>, String> {
+    let mut events = Vec::new();
+    let mut last = after;
+    while last < until {
+        if call.cancelled.load(Ordering::Relaxed) {
+            return Err("Cancelled".to_owned());
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        let page: Vec<ThreadEvent> =
+            parse(call.get(&routes::thread_events_after(thread_id, last))?)?;
+        let Some(newest) = page.last() else {
+            break;
+        };
+        last = newest.seq;
+        events.extend(page.into_iter().take_while(|event| event.seq <= until));
+    }
+    Ok(events)
+}
+
+fn events_after(
     call: &Call,
     thread_id: &ThreadId,
     after: Seq,

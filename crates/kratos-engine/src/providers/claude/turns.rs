@@ -11,8 +11,7 @@ use super::actor::{Actor, Reply, TurnDone};
 use super::context::Compacting;
 use super::ends::{Stop, TurnEnd, end_turn};
 use super::threads::{
-    InFlight, JoinedTurn, MessageScope, ProcessProgress, SessionConfig, StopAtTurnEnd, StopId,
-    ThreadState,
+    InFlight, JoinedTurn, ProcessProgress, SessionConfig, StopAtTurnEnd, StopId, ThreadState,
 };
 use super::{ProviderError, wire};
 use crate::providers::instructions::PromptRole;
@@ -123,11 +122,6 @@ impl Actor {
         open.work.send(InFlight {
             message_id: message.id.clone(),
             native: native.clone(),
-            scope: if message.origin == MessageOrigin::RunawayWarning {
-                MessageScope::CurrentTurn
-            } else {
-                MessageScope::Session
-            },
             settings,
             origin: message.origin.clone(),
         });

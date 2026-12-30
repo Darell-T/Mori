@@ -270,3 +270,37 @@ fn a_fallback_provider_keeps_counting_the_requests_of_the_assignment() {
     let warned = events.iter().position(is_warning).unwrap();
     assert!(handed_off < warned, "Claude alone made only 199 requests");
 }
+
+#[test]
+fn a_cancelled_instruction_never_reaches_the_fallback_provider() {
+    let chat = chat_with(yolo(), PlaceRequest::ProjectFolder, |home| {
+        RunningEngine::start_with_claude_fallback(home, "0.5")
+    });
+    let helper = start_claude_builder(&chat, "claude-sonnet-4-6");
+    let queued = chat
+        .client
+        .post(
+            &format!("/api/threads/{}/messages", helper.thread.id),
+            &json!({ "text": "WITHDRAWN SECRET INSTRUCTION" }),
+        )
+        .unwrap();
+    assert_eq!(queued.status, 201, "{}", queued.body);
+    let message: kratos_protocol::Message = queued.parse().unwrap();
+    let cancelled = chat
+        .client
+        .delete(&routes::message(&helper.thread.id, &message.id))
+        .unwrap();
+    assert_eq!(cancelled.status, 200, "{}", cancelled.body);
+
+    reject_claude_at_limit(&chat);
+
+    assert_eq!(chat.wait_for_ends(1), [HelperEnd::Done]);
+    let prompts = acp_prompt_texts(&chat.engine);
+    assert!(!prompts.is_empty());
+    assert!(
+        prompts
+            .iter()
+            .all(|text| !text.contains("WITHDRAWN SECRET INSTRUCTION")),
+        "{prompts:?}"
+    );
+}

@@ -399,16 +399,9 @@ impl Watch {
             advice: &advice,
             weight,
         };
-        let lifecycle = self.state.provider_thread(&self.watched).await?.lifecycle;
-        let is_passed_on = if lifecycle.running_turn() == Some(turn_id) {
-            saying
-                .to_working_agent(&self.state, settings.continue_severity)
-                .await?
-        } else {
-            saying
-                .after_turn(&self.state, turn_id, settings.continue_severity)
-                .await?
-        };
+        let is_passed_on = saying
+            .deliver(&self.state, turn_id, settings.continue_severity)
+            .await?;
         if is_passed_on {
             self.said.remember(&advice);
             let advised = helper_threads(&self.state).last_seq(&self.watched).await?;

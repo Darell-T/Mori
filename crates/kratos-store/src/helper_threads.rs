@@ -123,15 +123,24 @@ impl Store {
     }
 
     pub(crate) fn helper_run_state(&self, helper: &ThreadId) -> Result<HelperRunState, StoreError> {
+        let Some((run_id, started_after)) = self.helper_run(helper)? else {
+            return Ok(HelperRunState::None);
+        };
         let is_working: bool = self.connection.query_row(
             "SELECT EXISTS (SELECT 1 FROM working_helper_threads WHERE thread_id = ?1)",
             [helper.as_str()],
             |row| row.get(0),
         )?;
         Ok(if is_working {
-            HelperRunState::Working
+            HelperRunState::Working {
+                run_id,
+                started_after,
+            }
         } else {
-            HelperRunState::NotWorking
+            HelperRunState::Ended {
+                run_id,
+                started_after,
+            }
         })
     }
 
@@ -221,27 +230,6 @@ impl ThreadWrite<'_> {
         })
     }
 
-    pub fn cancel_helper_report_if_wait_claimed(
-        &mut self,
-        helper: &ThreadId,
-        key: &str,
-        message_id: &MessageId,
-    ) -> Result<(), StoreError> {
-        let is_waiting = self.transaction.query_row(
-            "SELECT EXISTS (
-                SELECT 1 FROM helper_deliveries d JOIN thread_messages m ON m.id = d.report_message_id
-                WHERE d.thread_id = ?1 AND d.delivery_key = ?2 AND d.owner = 'wait'
-                  AND m.thread_id = ?3 AND m.id = ?4 AND m.status IN ('queued', 'draft')
-             )",
-            params![helper.as_str(), key, self.thread_id().as_str(), message_id.as_str()],
-            |row| row.get::<_, bool>(0),
-        )?;
-        if is_waiting {
-            self.set_message_status(message_id, MessageStatus::Cancelled)?;
-        }
-        Ok(())
-    }
-
     pub fn claim_helper_deliveries_for_wait(
         &mut self,
         claims: &[HelperDeliveryClaim],
@@ -272,10 +260,10 @@ impl ThreadWrite<'_> {
                  VALUES (?1, ?2, 'wait')
                  ON CONFLICT (thread_id, delivery_key) DO UPDATE SET owner = 'wait'
                  WHERE owner = 'unclaimed'
-                    OR (owner = 'follow' AND NOT EXISTS (
+                    OR (owner = 'follow' AND EXISTS (
                             SELECT 1 FROM thread_messages m
                             WHERE m.thread_id = ?3 AND m.id = report_message_id
-                              AND m.status NOT IN ('queued', 'draft', 'submitting')))
+                              AND m.status IN ('queued', 'draft')))
                  RETURNING report_message_id",
                 params![helper.as_str(), key, self.thread_id().as_str()],
                 |row| row.get(0),
@@ -285,7 +273,7 @@ impl ThreadWrite<'_> {
             return self.owner_that_kept(helper, &key);
         };
         if let Some(id) = report {
-            self.cancel_helper_report_if_wait_claimed(helper, &key, &MessageId::new(id))?;
+            self.set_message_status(&MessageId::new(id), MessageStatus::Cancelled)?;
         }
         Ok(DeliveryOutcome::Claimed)
     }

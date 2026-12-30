@@ -277,6 +277,31 @@ fn a_wait_never_takes_back_a_report_the_lead_already_accepted() {
 }
 
 #[test]
+fn a_wait_never_takes_back_a_report_the_lead_is_submitting() {
+    let home = TempDir::new().unwrap();
+    let (mut store, parent, helper) = working_helper(home.path());
+    follow_reports_the_first_run(&mut store, &parent, &helper);
+    let report = MessageId::new("report".into());
+    write(&mut store, &parent, |w| {
+        w.set_message_status(&report, MessageStatus::Submitting)
+    });
+
+    assert_eq!(
+        claim_for_wait(&mut store, &parent, &[run_end(&helper, 10)]),
+        [DeliveryOutcome::AlreadyDeliveredByFollow]
+    );
+    assert_eq!(report_status(&store, &parent), MessageStatus::Submitting);
+
+    let accepted = MessageStatus::Accepted {
+        turn_id: turn("lead-turn"),
+    };
+    write(&mut store, &parent, |w| {
+        w.set_message_status(&report, accepted.clone())
+    });
+    assert_eq!(report_status(&store, &parent), accepted);
+}
+
+#[test]
 fn a_batch_answers_each_claim_and_a_failing_one_claims_nothing() {
     let home = TempDir::new().unwrap();
     let (mut store, parent, helper) = working_helper(home.path());
@@ -355,7 +380,7 @@ fn a_wait_cancels_the_queued_report_and_a_stale_wait_cannot_take_the_next_run() 
 }
 
 #[test]
-fn a_question_claim_during_send_cancels_only_that_notice() {
+fn a_question_claim_cancels_only_a_queued_notice_and_leaves_unsubmitted_claims_to_follow() {
     let home = TempDir::new().unwrap();
     let (mut store, parent, helper) = working_helper(home.path());
     let notice = MessageId::new("notice".into());
@@ -370,7 +395,7 @@ fn a_question_claim_during_send_cancels_only_that_notice() {
     assert_eq!(duplicate, DeliveryClaim::Taken);
     assert_eq!(
         claim_for_wait(&mut store, &parent, &[asked(&helper, "q")]),
-        [DeliveryOutcome::Claimed]
+        [DeliveryOutcome::AlreadyDeliveredByFollow]
     );
     write(&mut store, &parent, |w| {
         let origin = MessageOrigin::HelperReport {
@@ -384,8 +409,15 @@ fn a_question_claim_during_send_cancels_only_that_notice() {
             MAX_PENDING,
         )
     });
+    assert_eq!(
+        claim_for_wait(&mut store, &parent, &[asked(&helper, "q")]),
+        [DeliveryOutcome::Claimed]
+    );
+    assert_eq!(
+        store.message(&parent, &notice).unwrap().unwrap().status,
+        MessageStatus::Cancelled
+    );
     write(&mut store, &parent, |w| {
-        w.cancel_helper_report_if_wait_claimed(&helper, key, &notice)?;
         let report = MessageId::new("report".into());
         assert_eq!(
             w.claim_helper_delivery_for_follow(&helper, "run:first", &report)?,
@@ -393,10 +425,6 @@ fn a_question_claim_during_send_cancels_only_that_notice() {
         );
         Ok(())
     });
-    assert_eq!(
-        store.message(&parent, &notice).unwrap().unwrap().status,
-        MessageStatus::Cancelled
-    );
 }
 
 #[test]
