@@ -178,7 +178,7 @@ fn talks(parts: &[Part]) -> Vec<String> {
                 TalkKind::Told => format!("Told {}: {}", talk.name, talk.text),
                 TalkKind::Replied => format!("{} replied: {}", talk.name, talk.text),
                 TalkKind::Wondered => format!("{} has a question: {}", talk.name, talk.text),
-                TalkKind::Finished => format!("{} finished", talk.name),
+                TalkKind::Finished => format!("{} finished: {}", talk.name, talk.text),
                 TalkKind::Failed => format!("{} failed: {}", talk.name, talk.text),
                 TalkKind::Advised(_) => format!("Advice: {}", talk.text),
                 TalkKind::Heard => format!("From {}: {}", talk.name, talk.text),
@@ -220,7 +220,7 @@ fn the_chat_says_what_was_asked_told_and_replied(cx: &mut TestAppContext) {
         in_chat(&shell, cx),
         [
             "Asked Widths: Find every width.",
-            "Widths replied: There are 6.",
+            "Widths finished: There are 6.",
             "Told Widths: Which are saved?",
             "Widths replied: Only one."
         ]
@@ -370,9 +370,6 @@ fn only_the_helper_that_failed_stays_until_you_write_again(cx: &mut TestAppConte
         cx,
     );
     assert!(has("helper-Tabs", cx) && !has("helper-Widths", cx));
-    let tile = cx.debug_bounds("helper-Tabs").expect("the tile");
-    let bar = cx.debug_bounds("reply-field").expect("the message box");
-    assert!(tile.size.width < bar.size.width / 2.5, "one third wide");
     hear(&shell, [turn_ends()], cx);
     assert!(has("helper-Tabs", cx));
     hear(&shell, [you_send("Try again")], cx);
@@ -417,18 +414,17 @@ fn a_helper_can_work_and_reply_after_the_turn_ended(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn ten_helpers_take_two_rows_and_the_rest_opens_the_list(cx: &mut TestAppContext) {
+fn ten_helpers_stay_in_one_row_and_the_counts_open_the_list(cx: &mut TestAppContext) {
     let (shell, cx) = working(cx);
-    let names = ["a", "b", "c", "d", "e", "f"];
+    let names = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"];
     hear(&shell, names.map(started), cx);
-    assert!(has("helper-f", cx) && !has("helpers-rest", cx), "six fit");
-    hear(&shell, ["g", "h", "i", "j"].map(started), cx);
     hear(&shell, [failed("j"), ended("a", HelperEnd::Done)], cx);
-    assert!(has("helper-j", cx), "the one that failed comes first");
-    assert!(!has("helper-a", cx), "the one that is done comes last");
-    let tiles = cx.debug_bounds("helper-tiles").expect("the tiles");
-    assert!(tiles.size.height < px(80.), "{tiles:?}");
-    click("helpers-rest", cx);
+    let first = cx.debug_bounds("helper-a").expect("the first helper");
+    let last = cx.debug_bounds("helper-j").expect("the last helper");
+    assert_eq!(first.top(), last.top(), "one row");
+    let deck = cx.debug_bounds("helper-deck").expect("the sheet");
+    assert!(last.left() > deck.right(), "it scrolls into view");
+    click("helper-counts", cx);
     assert!(has("helper-list", cx) && has("helper-row-a", cx));
     click("helper-row-a", cx);
     assert!(has("helper-talk", cx) && !has("helper-list", cx));

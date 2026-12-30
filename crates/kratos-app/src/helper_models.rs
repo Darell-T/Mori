@@ -3,7 +3,9 @@ use gpui::{
     AnyElement, App, Div, Entity, InteractiveElement as _, IntoElement as _, ParentElement as _,
     SharedString, StatefulInteractiveElement as _, Styled as _, div, px,
 };
-use kratos_protocol::{ChosenModel, HelperKind, HelperModel, HelperModels, RequiredText};
+use kratos_protocol::{
+    ChosenModel, CodeWriter, HelperKind, HelperModel, HelperModels, RequiredText,
+};
 
 use crate::{
     advisor_settings::{AdvisorChoices, advisor_row},
@@ -25,7 +27,7 @@ impl Kept<HelperModels> {
             }
             Self::CouldNotRead(problem) => Some(format!("Helpers didn't load: {problem}").into()),
             Self::NotSaved { problem, .. } => {
-                Some(format!("That model wasn't saved: {problem}").into())
+                Some(format!("That choice wasn't saved: {problem}").into())
             }
             Self::Read(_) => None,
         }
@@ -60,7 +62,7 @@ impl HelperSettings {
                 picker.chip = if chosen.is_some() {
                     Chip::Picked
                 } else {
-                    Chip::NothingPicked
+                    Chip::Says("Pick a model")
                 };
             });
         }
@@ -123,6 +125,7 @@ pub(crate) fn helpers_section(
         })
         .collect();
     if let Some(saved) = settings.models.saved() {
+        rows.push(code_writer_row(saved.code_writer, on_change));
         rows.extend(settings.pickers.iter().filter_map(|(kind, picker)| {
             let model = saved.of(*kind);
             let choices = choices(*kind, model, picker, on_change);
@@ -150,6 +153,28 @@ pub(crate) fn helpers_section(
     )
 }
 
+fn code_writer_row(saved: CodeWriter, on_change: &OnChange) -> AnyElement {
+    let choices = [
+        (
+            CodeWriter::LeadDecides,
+            "Lead decides",
+            "code-writer-lead-decides",
+        ),
+        (CodeWriter::Builders, "Builders", "code-writer-builders"),
+    ]
+    .map(|(writer, words, name)| {
+        option_button((name, 0), writer == saved, div().child(words))
+            .debug_selector(|| name.to_owned())
+            .on_click(on_pick(on_change, Change::CodeWriter(writer)))
+            .into_any_element()
+    });
+    row(
+        "Who writes the code?",
+        "Lead decides handles small or coupled work directly. Builders delegates coding edits over ~30 lines.",
+        segmented(choices),
+    )
+}
+
 fn choices(
     kind: HelperKind,
     model: &HelperModel,
@@ -170,7 +195,46 @@ fn choices(
         .debug_selector(move || format!("{}-own-model", kind.as_str()))
         .rounded(px(7.))
         .when(!is_same, |own| own.bg(theme::hover()))
+        .when(is_same, |own| own.text_color(theme::text_muted()))
         .child(picker.clone())
         .into_any_element();
     segmented([same, own])
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::RefCell, rc::Rc};
+
+    use gpui::{Context, IntoElement, Modifiers, Render, TestAppContext, Window};
+
+    use super::*;
+
+    struct Writer(CodeWriter, OnChange);
+
+    impl Render for Writer {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(code_writer_row(self.0, &self.1))
+        }
+    }
+
+    #[gpui::test]
+    fn each_side_of_who_writes_the_code_asks_for_itself(cx: &mut TestAppContext) {
+        let heard: Rc<RefCell<Vec<Change>>> = Rc::default();
+        let on_change: OnChange = {
+            let heard = heard.clone();
+            Rc::new(move |change, _, _| heard.borrow_mut().push(change))
+        };
+        let (_, cx) = cx.add_window_view(|_, _| Writer(CodeWriter::LeadDecides, on_change));
+        for name in ["code-writer-builders", "code-writer-lead-decides"] {
+            let button = cx.debug_bounds(name).expect("the button");
+            cx.simulate_click(button.center(), Modifiers::none());
+        }
+        assert_eq!(
+            *heard.borrow(),
+            [
+                Change::CodeWriter(CodeWriter::Builders),
+                Change::CodeWriter(CodeWriter::LeadDecides),
+            ]
+        );
+    }
 }

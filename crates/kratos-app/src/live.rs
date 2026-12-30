@@ -19,7 +19,7 @@ use crate::{
     answers::{AnswerSheet, AnsweredBy, Decision},
     compacted::{CompactEnd, ContextSize},
     diff::{Diff, Line},
-    helpers::{Talk, TalkKind},
+    helpers::{Receipt, Talk, TalkKind},
     motion,
     plan::{PlanStage, Proposal},
     provider::{Model, Provider},
@@ -509,6 +509,19 @@ impl Live {
                 talk.model = model;
             }
         }
+    }
+
+    pub(crate) fn helper_finished(&mut self, id: &HelperId, receipt: Receipt) -> bool {
+        let reply = self.parts.iter_mut().rev().find_map(|part| match part {
+            Part::Talk(talk) if talk.helper == *id && talk.kind == TalkKind::Replied => Some(talk),
+            _ => None,
+        });
+        let Some(reply) = reply else {
+            return false;
+        };
+        reply.kind = TalkKind::Finished;
+        reply.receipt = receipt;
+        true
     }
 
     pub(crate) fn talk(&mut self, talk: Talk) {
@@ -1232,13 +1245,6 @@ impl WorkClock {
         };
     }
 
-    pub(crate) fn start_or_go_on(&mut self, at: SystemTime) {
-        match self {
-            Self::Unknown => self.start(at),
-            Self::Running { .. } | Self::Paused { .. } | Self::Stopped { .. } => self.go_on(at),
-        }
-    }
-
     pub(crate) fn pause(&mut self, at: SystemTime) {
         if let Self::Running { since, before } = *self {
             *self = Self::Paused {
@@ -1296,7 +1302,7 @@ impl Part {
         }
     }
 
-    fn is_running(&self) -> bool {
+    pub(crate) fn is_running(&self) -> bool {
         matches!(
             self,
             Self::Command {

@@ -582,7 +582,6 @@ pub(crate) enum PromptSlot {
 pub(crate) enum HelperSlot {
     #[default]
     Empty,
-    AboveMessageBox(AnyElement),
     BehindMessageBox(AnyElement),
 }
 
@@ -631,9 +630,9 @@ pub(crate) fn reply_composer(
         .child(
             above
                 .children(attachments)
-                .children(behind)
                 .children(quota)
                 .child(context)
+                .children(behind)
                 .child(composer_glass(CORNER_RADIUS, card)),
         )
 }
@@ -789,17 +788,15 @@ fn above_the_box(above: AboveReply, microphone: &Microphone) -> (Div, Option<Any
         PromptSlot::Empty => None,
         PromptSlot::Request(request) => Some(above_box_inset().child(request)),
     };
-    let (above_box, behind_box) = match above.helpers {
-        HelperSlot::Empty => (None, None),
-        HelperSlot::AboveMessageBox(helpers) => (Some(helpers), None),
-        HelperSlot::BehindMessageBox(helpers) => (None, Some(helpers)),
+    let behind_box = match above.helpers {
+        HelperSlot::Empty => None,
+        HelperSlot::BehindMessageBox(helpers) => Some(helpers),
     };
     let shown = div()
         .flex()
         .flex_col()
         .gap(px(6.))
         .children(prompt)
-        .children(above_box)
         .children(above.banner.map(|banner| above_box_inset().child(banner)))
         .children(microphone.indicator());
     (shown, behind_box)

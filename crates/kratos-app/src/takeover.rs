@@ -8,7 +8,7 @@ use crate::{
     engine,
     frost::{capsule_glass, drop_shadow},
     notifications::pill_words,
-    provider::{Model, ModelIcon},
+    provider::{Model, ModelIcon, Provider, readable_name},
     theme,
 };
 
@@ -47,14 +47,70 @@ impl From<Model> for AgentName {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Takeover {
-    pub(crate) from: AgentName,
-    pub(crate) to: AgentName,
+pub(crate) enum Takeover {
+    AnotherModel {
+        from: AgentName,
+        to: AgentName,
+    },
+    SameModel {
+        model: AgentName,
+        from: Provider,
+        to: Provider,
+    },
 }
 
+type RunsOn<'a> = (EngineProvider, Option<&'a RequiredText>);
+
 impl Takeover {
+    pub(crate) fn between(before: RunsOn<'_>, after: RunsOn<'_>) -> Self {
+        Self::AnotherModel {
+            from: AgentName::of(before.0, before.1),
+            to: AgentName::of(after.0, after.1),
+        }
+    }
+
+    pub(crate) fn of_a_helper(before: RunsOn<'_>, after: RunsOn<'_>) -> Self {
+        let name = |(_, model): RunsOn<'_>| model.map(|model| readable_name(model.as_str()));
+        let (from, to) = (
+            engine::subscription_of(before.0),
+            engine::subscription_of(after.0),
+        );
+        match (name(before), after.1) {
+            (Some(name_before), Some(model)) if name(after).as_ref() == Some(&name_before) => {
+                Self::SameModel {
+                    model: AgentName {
+                        icon: to.model_known_as(model.as_str()).icon(),
+                        name: name_before.into(),
+                    },
+                    from,
+                    to,
+                }
+            }
+            _ => Self::between(before, after),
+        }
+    }
+
     pub(crate) fn headline(&self) -> SharedString {
-        format!("{} took over from {}", self.to.name, self.from.name).into()
+        match self {
+            Self::AnotherModel { from, to } => {
+                format!("{} took over from {}", to.name, from.name).into()
+            }
+            Self::SameModel { model, from, to } => format!(
+                "Continued with {} on {} after {} hit its limit",
+                model.name,
+                to.name(),
+                from.name()
+            )
+            .into(),
+        }
+    }
+
+    fn icon(&self) -> ModelIcon {
+        match self {
+            Self::AnotherModel { to: agent, .. } | Self::SameModel { model: agent, .. } => {
+                agent.icon
+            }
+        }
     }
 }
 
@@ -75,7 +131,7 @@ pub(crate) fn takeover_line(takeover: &Takeover) -> impl IntoElement + use<> {
                 .flex_none()
                 .items_center()
                 .gap(px(8.))
-                .child(takeover.to.icon.logo(13.))
+                .child(takeover.icon().logo(13.))
                 .child(takeover.headline()),
         )
         .child(rule())
@@ -156,13 +212,27 @@ mod tests {
 
     #[test]
     fn a_takeover_names_both_models_without_their_harnesses() {
-        let agent = |provider, model| AgentName::of(provider, RequiredText::new(model).as_ref());
-        let takeover = Takeover {
-            from: agent(EngineProvider::Antigravity, "claude-opus-5-5"),
-            to: agent(EngineProvider::Codex, "deepseek"),
-        };
+        let [opus, deepseek] = ["claude-opus-5-5", "deepseek"].map(RequiredText::new);
+        let takeover = Takeover::of_a_helper(
+            (EngineProvider::Antigravity, opus.as_ref()),
+            (EngineProvider::Codex, deepseek.as_ref()),
+        );
         assert_eq!(takeover.headline(), "DeepSeek took over from Opus 5.5");
-        assert_eq!(takeover.to.icon, ModelIcon::Maker(Maker::DeepSeek));
-        assert_eq!(takeover.from.icon, ModelIcon::Maker(Maker::Claude));
+        assert_eq!(takeover.icon(), ModelIcon::Maker(Maker::DeepSeek));
+    }
+
+    #[test]
+    fn the_same_model_elsewhere_says_which_limit_was_hit() {
+        let [thinking, opus] =
+            ["claude-opus-4-6-thinking", "claude-opus-4-6"].map(RequiredText::new);
+        let takeover = Takeover::of_a_helper(
+            (EngineProvider::Antigravity, thinking.as_ref()),
+            (EngineProvider::Claude, opus.as_ref()),
+        );
+        assert_eq!(
+            takeover.headline(),
+            "Continued with Opus 4.6 on Claude after Antigravity hit its limit"
+        );
+        assert_eq!(takeover.icon(), ModelIcon::Maker(Maker::Claude));
     }
 }

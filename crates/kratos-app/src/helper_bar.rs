@@ -3,13 +3,13 @@ use std::time::SystemTime;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Context, Div, EventEmitter, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    Rgba, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 
 use crate::{
     agent::Answer,
     approval_box::{Preview, Wish},
-    helper_tiles::{HelperAct, Pulse, Refresh, Tile, Waits},
+    helper_tiles::{HelperAct, Refresh, Tile, Waits, mark},
     helpers::Condition,
     side_panel::needs_you_dot,
     theme, ui,
@@ -22,7 +22,6 @@ const DOT_ROOM: f32 = 14.;
 
 pub(crate) struct HelperBar {
     tile: Option<Tile>,
-    color: Rgba,
     refresh: Refresh,
 }
 
@@ -93,14 +92,12 @@ impl HelperBar {
     pub(crate) fn new() -> Self {
         Self {
             tile: None,
-            color: theme::text(),
             refresh: Refresh::idle(),
         }
     }
 
-    pub(crate) fn show(&mut self, tile: Option<Tile>, color: Rgba) {
+    pub(crate) fn show(&mut self, tile: Option<Tile>) {
         self.tile = tile;
-        self.color = color;
     }
 
     fn allow(tile: &Tile, cx: &Context<Self>) -> Stateful<Div> {
@@ -117,10 +114,10 @@ impl HelperBar {
             }))
     }
 
-    fn row(tile: &Tile, pulse: Pulse, now: SystemTime, cx: &Context<Self>) -> Stateful<Div> {
+    fn row(tile: &Tile, now: SystemTime, cx: &Context<Self>) -> Stateful<Div> {
         let condition = tile.condition(now);
         let needs_you = condition.needs_you();
-        let mark = if needs_you {
+        let shown = if needs_you {
             div()
                 .debug_selector(|| "helper-bar-needs-you".to_owned())
                 .w(px(DOT_ROOM))
@@ -129,7 +126,7 @@ impl HelperBar {
                 .justify_center()
                 .child(needs_you_dot())
         } else {
-            pulse.mark(condition)
+            mark(condition)
         };
         let Says { words, code } = Says::of(tile, condition);
         let id = tile.id.clone();
@@ -155,7 +152,7 @@ impl HelperBar {
             .hover(|style| style.bg(theme::hover()))
             .tooltip(ui::hint(format!("Write to {}", tile.name)))
             .on_click(cx.listener(move |_, _, _, cx| cx.emit(HelperAct::Open(id.clone()))))
-            .child(mark)
+            .child(shown)
             .child(
                 div()
                     .flex_none()
@@ -204,12 +201,11 @@ impl Render for HelperBar {
             .map(|tile| tile.condition(now))
             .filter(|condition| !condition.needs_you())
             .collect();
-        let pulse = self.refresh.pulse(&conditions, self.color, cx);
-        div().w_full().flex_none().children(
-            self.tile
-                .as_ref()
-                .map(|tile| Self::row(tile, pulse, now, cx)),
-        )
+        self.refresh.keep_time(&conditions, cx);
+        div()
+            .w_full()
+            .flex_none()
+            .children(self.tile.as_ref().map(|tile| Self::row(tile, now, cx)))
     }
 }
 

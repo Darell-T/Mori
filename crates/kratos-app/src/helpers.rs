@@ -13,8 +13,8 @@ use kratos_protocol::{
 use crate::{
     agent::Turn,
     engine,
-    helper_tiles::{Tile, Waits},
-    live::{End, Part, WorkClock},
+    helper_tiles::{Telemetry, Tile, Waits},
+    live::{End, Lines, Part, StepState, WorkClock},
     provider::{Model, ModelIcon, Provider},
     trouble::Trouble,
 };
@@ -40,6 +40,12 @@ impl TalkKind {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Receipt {
+    pub(crate) edited: Lines,
+    pub(crate) took: Option<Duration>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Talk {
     pub(crate) helper: HelperId,
@@ -48,6 +54,7 @@ pub(crate) struct Talk {
     pub(crate) model: Option<Model>,
     pub(crate) kind: TalkKind,
     pub(crate) text: SharedString,
+    pub(crate) receipt: Receipt,
 }
 
 impl Talk {
@@ -62,6 +69,7 @@ impl Talk {
             model,
             kind: TalkKind::Heard,
             text,
+            receipt: Receipt::default(),
         }
     }
 
@@ -102,11 +110,18 @@ enum Launcher {
     Helper(HelperId),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HelperOrigin {
+    KratosThread,
+    NativeSubagent,
+}
+
 pub(crate) struct Helper {
     id: HelperId,
     name: SharedString,
     agent: Provider,
     launcher: Launcher,
+    origin: HelperOrigin,
     model: Option<RequiredText>,
     run: Run,
     clock: WorkClock,
@@ -121,6 +136,7 @@ pub(crate) enum News {
     NotAboutHelpers,
     Changed,
     Talked(Talk),
+    Finished(HelperId, Receipt),
 }
 
 #[derive(Default)]
@@ -131,7 +147,12 @@ pub(crate) struct Helpers {
 }
 
 impl Helper {
-    fn started(helper: StartedHelper, agent: Provider, at: SystemTime) -> Self {
+    fn started(
+        helper: StartedHelper,
+        agent: Provider,
+        origin: HelperOrigin,
+        at: SystemTime,
+    ) -> Self {
         Self {
             id: helper.id,
             name: helper.name.as_str().to_owned().into(),
@@ -139,6 +160,7 @@ impl Helper {
             launcher: helper
                 .launched_by
                 .map_or(Launcher::MainAgent, Launcher::Helper),
+            origin,
             model: None,
             run: Run::Working,
             clock: WorkClock::default(),
@@ -152,7 +174,7 @@ impl Helper {
 
     fn begin(&mut self, at: SystemTime) {
         self.run = Run::Working;
-        self.clock.start_or_go_on(at);
+        self.clock.start(at);
         self.newest_step.clear();
         self.place = Place::AboveMessageBox;
         self.turn.live.end = None;
@@ -193,6 +215,22 @@ impl Helper {
             model: self.model(),
             kind,
             text,
+            receipt: match kind {
+                TalkKind::Finished | TalkKind::Failed => self.receipt(),
+                TalkKind::Asked
+                | TalkKind::Told
+                | TalkKind::Replied
+                | TalkKind::Wondered
+                | TalkKind::Heard
+                | TalkKind::Advised(_) => Receipt::default(),
+            },
+        }
+    }
+
+    fn receipt(&self) -> Receipt {
+        Receipt {
+            edited: self.lines_changed().unwrap_or_default(),
+            took: self.clock.so_far(self.heard_at),
         }
     }
 
@@ -225,7 +263,12 @@ impl Helper {
                     id: format!("helper-reply-{count}"),
                     text: text.clone(),
                 });
-                self.talk(TalkKind::Replied, text.into())
+                let kind = if self.run == Run::Done {
+                    TalkKind::Finished
+                } else {
+                    TalkKind::Replied
+                };
+                self.talk(kind, text.into())
             }
         }
     }
@@ -243,19 +286,38 @@ impl Helper {
         self.agent.icon_running(self.model())
     }
 
+    fn parts_of_this_run(&self) -> &[Part] {
+        let parts = self.turn.live.parts.get(self.parts_before_this_run..);
+        parts.unwrap_or_default()
+    }
+
     fn answer(&self) -> Option<&str> {
-        let parts = self.turn.live.parts.iter();
-        parts
-            .skip(self.parts_before_this_run)
-            .rev()
-            .find_map(|part| match part {
-                Part::Reply { text, .. } => Some(text.as_str()),
-                _ => None,
-            })
+        let mut parts = self.parts_of_this_run().iter().rev();
+        parts.find_map(|part| match part {
+            Part::Reply { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+    }
+
+    fn lines_changed(&self) -> Option<Lines> {
+        let edits = self.parts_of_this_run().iter();
+        let lines = edits.filter_map(|part| match part {
+            Part::Changes {
+                edits,
+                state: StepState::Done,
+                ..
+            } => Some(edits.lines),
+            _ => None,
+        });
+        lines.reduce(Lines::and)
     }
 
     fn is_working(&self) -> bool {
         self.run == Run::Working
+    }
+
+    pub(crate) fn origin(&self) -> HelperOrigin {
+        self.origin
     }
 
     pub(crate) fn tile(&self, folder: &Path) -> Tile {
@@ -265,15 +327,17 @@ impl Helper {
             id: self.id.clone(),
             name: self.name.clone(),
             agent: self.agent,
+            origin: self.origin,
             model: self.model(),
             run: self.run.clone(),
             clock: self.clock,
             heard_at: self.heard_at,
             words,
             found: found.unwrap_or_default(),
-            edited: self.turn.lines_changed(),
+            edited: self.lines_changed(),
             waits: Waits::Nothing,
             advisor: None,
+            telemetry: Telemetry::default(),
         }
     }
 }
@@ -304,9 +368,7 @@ impl Helpers {
             } => self.with(helper_id, at, |helper| {
                 helper.step(item.clone(), reason.clone(), at);
             }),
-            ThreadEventBody::HelperEnded { helper_id, end } => {
-                self.with(helper_id, at, |helper| helper.end(end.clone(), at))
-            }
+            ThreadEventBody::HelperEnded { helper_id, end } => self.ended(helper_id, end, at),
             ThreadEventBody::HandedOff { from, to, .. } => {
                 self.handed_off(engine::subscription_of(*from), engine::subscription_of(*to));
                 News::NotAboutHelpers
@@ -332,9 +394,15 @@ impl Helpers {
         }
     }
 
-    pub(crate) fn runs_on(&mut self, id: &HelperId, agent: Provider) {
+    fn has_own_thread(&mut self, id: &HelperId, agent: Provider) -> Option<&mut Helper> {
         self.own_agents.insert(id.clone(), agent);
-        if let Some(helper) = self.get_mut(id) {
+        let helper = self.get_mut(id)?;
+        helper.origin = HelperOrigin::KratosThread;
+        Some(helper)
+    }
+
+    pub(crate) fn runs_on(&mut self, id: &HelperId, agent: Provider) {
+        if let Some(helper) = self.has_own_thread(id, agent) {
             helper.agent = agent;
         }
     }
@@ -344,8 +412,8 @@ impl Helpers {
     }
 
     pub(crate) fn moved_to(&mut self, id: &HelperId, agent: Provider, model: Option<RequiredText>) {
-        self.own_agents.insert(id.clone(), agent);
-        if let Some(helper) = self.get_mut(id).filter(|helper| helper.agent != agent) {
+        let helper = self.has_own_thread(id, agent);
+        if let Some(helper) = helper.filter(|helper| helper.agent != agent) {
             helper.agent = agent;
             helper.model = model;
         }
@@ -429,18 +497,37 @@ impl Helpers {
         News::Changed
     }
 
+    fn ended(&mut self, id: &HelperId, end: &HelperEnd, at: SystemTime) -> News {
+        let news = self.with(id, at, |helper| helper.end(end.clone(), at));
+        let finished = self
+            .get(id)
+            .filter(|helper| helper.run == Run::Done && helper.answer().is_some())
+            .map(|helper| (helper.launcher.clone(), helper.receipt()));
+        match finished {
+            None => news,
+            Some((Launcher::MainAgent, receipt)) => News::Finished(id.clone(), receipt),
+            Some((Launcher::Helper(launcher), receipt)) => {
+                if let Some(launcher) = self.get_mut(&launcher) {
+                    launcher.turn.live.helper_finished(id, receipt);
+                }
+                news
+            }
+        }
+    }
+
     fn started(&mut self, started: StartedHelper, in_charge: Provider, at: SystemTime) -> News {
         self.clear_finished();
         if self.get(&started.id).is_some() {
             return self.with(&started.id, at, |helper| helper.begin(at));
         }
-        let agent = self
-            .own_agents
-            .get(&started.id)
-            .copied()
-            .or(self.agent)
-            .unwrap_or(in_charge);
-        let mut helper = Helper::started(started, agent, at);
+        let (agent, origin) = match self.own_agent(&started.id) {
+            Some(agent) => (agent, HelperOrigin::KratosThread),
+            None => (
+                self.agent.unwrap_or(in_charge),
+                HelperOrigin::NativeSubagent,
+            ),
+        };
+        let mut helper = Helper::started(started, agent, origin, at);
         helper.begin(at);
         let asked = helper.talk(TalkKind::Asked, SharedString::default());
         let launcher = helper.launcher.clone();
@@ -545,18 +632,25 @@ pub(crate) fn first_line(text: &str) -> SharedString {
 
 #[cfg(test)]
 mod tests {
-    use kratos_protocol::{Provider as EngineProvider, Seq, ThreadId, Timestamp};
+    use kratos_protocol::{
+        CappedText, CommandPurpose, FileChange, FileChangeKind, ItemStatus,
+        Provider as EngineProvider, Seq, ThreadId, Timestamp,
+    };
 
     use super::*;
 
-    fn hear(helpers: &mut Helpers, event: ThreadEventBody) {
+    fn hear_at(helpers: &mut Helpers, at: SystemTime, event: ThreadEventBody) -> News {
         let event = ThreadEvent {
             thread_id: ThreadId::new("t".into()),
             seq: Seq::new(1),
-            at: Timestamp::now().expect("the clock reads"),
+            at: Timestamp::at(at).expect("a time"),
             event,
         };
-        helpers.follow(&event, Provider::OpenAi);
+        helpers.follow(&event, Provider::OpenAi)
+    }
+
+    fn hear(helpers: &mut Helpers, event: ThreadEventBody) {
+        hear_at(helpers, SystemTime::now(), event);
     }
 
     fn started(name: &str) -> ThreadEventBody {
@@ -595,6 +689,114 @@ mod tests {
         );
         let why = "The disk is full".into();
         assert_eq!(helpers.all(Path::new(""))[0].run, Run::Failed { why });
+    }
+
+    fn step(item: AgentItem) -> ThreadEventBody {
+        ThreadEventBody::HelperStep {
+            helper_id: HelperId::new("Widths".into()),
+            item,
+            reason: None,
+        }
+    }
+
+    fn reads(id: &str) -> AgentItem {
+        AgentItem::Command {
+            id: id.into(),
+            command: "cat panes.rs".into(),
+            purpose: CommandPurpose::Run,
+            cwd: None,
+            status: ItemStatus::Completed,
+            output: CappedText::new("ok", 4096),
+            exit_code: Some(0),
+            tests: None,
+        }
+    }
+
+    fn edits(id: &str) -> AgentItem {
+        AgentItem::FileChanges {
+            id: id.into(),
+            status: ItemStatus::Completed,
+            changes: vec![FileChange {
+                path: "panes.rs".into(),
+                kind: FileChangeKind::Update { move_path: None },
+                diff: CappedText::new("@@ -1,1 +1,2 @@\n-old\n+new\n+more\n", 4096),
+            }],
+        }
+    }
+
+    fn assignment(
+        helpers: &mut Helpers,
+        (starts, seconds): (SystemTime, u64),
+        steps: impl IntoIterator<Item = AgentItem>,
+    ) -> (Receipt, Tile) {
+        let ends = starts + Duration::from_secs(seconds);
+        let helper_id = HelperId::new("Widths".into());
+        hear_at(helpers, starts, started("Widths"));
+        for item in steps {
+            hear_at(helpers, starts, step(item));
+        }
+        let answer = ThreadEventBody::HelperMessaged {
+            helper_id: helper_id.clone(),
+            direction: HelperMessageDirection::FromHelper,
+            text: CappedText::new("Found 6.", 4096),
+        };
+        hear_at(helpers, ends, answer);
+        let end = HelperEnd::Done;
+        let ended = hear_at(
+            helpers,
+            ends,
+            ThreadEventBody::HelperEnded { helper_id, end },
+        );
+        let News::Finished(_, receipt) = ended else {
+            panic!("the helper finished with an answer");
+        };
+        (receipt, helpers.all(Path::new("")).remove(0))
+    }
+
+    #[test]
+    fn a_new_assignment_counts_only_its_own_work() {
+        let mut helpers = Helpers::default();
+        let start = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let edited = Lines::Counted {
+            added: 2,
+            removed: 1,
+        };
+
+        let first = [reads("r1"), edits("e1"), reads("r2")];
+        let (receipt, tile) = assignment(&mut helpers, (start, 90), first);
+        let took = Some(Duration::from_secs(90));
+        assert_eq!(receipt, Receipt { edited, took });
+        assert_eq!(tile.edited, Some(edited));
+
+        let later = start + Duration::from_secs(600);
+        let (receipt, tile) = assignment(&mut helpers, (later, 5), [reads("r3")]);
+        let took = Some(Duration::from_secs(5));
+        let edited = Lines::default();
+        assert_eq!(receipt, Receipt { edited, took });
+        assert_eq!(tile.edited, None);
+        assert_eq!(tile.time(later + Duration::from_secs(60)), "5s");
+    }
+
+    #[test]
+    fn only_a_working_helper_with_its_own_thread_can_be_stopped() {
+        let mut helpers = Helpers::default();
+        helpers.runs_on(&HelperId::new("Known".into()), Provider::Claude);
+        for name in ["Known", "Learned", "Native"] {
+            hear(&mut helpers, started(name));
+        }
+        let stoppable = |helpers: &Helpers| -> Vec<bool> {
+            let tiles = helpers.all(Path::new(""));
+            tiles.iter().map(Tile::can_stop).collect()
+        };
+        assert_eq!(stoppable(&helpers), [true, false, false]);
+        helpers.runs_on(&HelperId::new("Learned".into()), Provider::Claude);
+        assert_eq!(stoppable(&helpers), [true, true, false]);
+        let ended = ThreadEventBody::HelperEnded {
+            helper_id: HelperId::new("Known".into()),
+            end: HelperEnd::Stopped,
+        };
+        hear(&mut helpers, ended);
+        assert_eq!(stoppable(&helpers), [false, true, false]);
     }
 
     #[test]

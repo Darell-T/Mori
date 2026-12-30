@@ -329,7 +329,7 @@ const READABLE_BRANDS: [(&str, &str); 3] = [
     ("grok", "Grok"),
 ];
 
-fn readable_name(engine_name: &str) -> String {
+pub(crate) fn readable_name(engine_name: &str) -> String {
     claude_name(engine_name)
         .or_else(|| branded_name(engine_name))
         .unwrap_or_else(|| engine_name.to_owned())

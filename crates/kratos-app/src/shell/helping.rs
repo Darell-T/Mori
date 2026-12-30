@@ -12,9 +12,9 @@ use crate::{
     helper_bar::most_pressing,
     helper_panel::{Contents, helpers_chat, helpers_talk},
     helper_tiles::{HelperAct, Room, Tile, Waits},
-    helpers::Helper,
+    helpers::{Helper, HelperOrigin},
     side_panel::PanelTab,
-    theme::{self, Backing},
+    theme::Backing,
     threads::{Thread, ThreadId},
 };
 
@@ -67,9 +67,9 @@ impl Shell {
             self.with_reviewer_waiting(thread, self.with_what_they_wait_for(tiles))
         });
         let room = current.map_or(Room::Plenty, |thread| self.helper_room(thread, window));
-        let color = theme::working();
+        let frosted = self.backdrop.frosted();
         self.helper_tiles.update(cx, |shown, _| {
-            shown.show(tiles.unwrap_or_default(), room, (color, behind_chat));
+            shown.show(tiles.unwrap_or_default(), room, behind_chat, frosted);
         });
         let mut tabs = self
             .panes
@@ -81,11 +81,10 @@ impl Shell {
             let contents = tabs
                 .next()
                 .map_or(Contents::Nothing, |tab| self.helper_contents(tab));
-            panel.update(cx, |panel, _| panel.show(contents, color));
+            panel.update(cx, |panel, _| panel.show(contents));
         }
         let pressing = self.helper_for_bar();
-        self.helper_bar
-            .update(cx, |bar, _| bar.show(pressing, color));
+        self.helper_bar.update(cx, |bar, _| bar.show(pressing));
     }
 
     fn helper_for_bar(&self) -> Option<Tile> {
@@ -163,6 +162,8 @@ impl Shell {
                     waits => waits,
                 };
                 tile.advisor = self.advisor_display_for(chat);
+                tile.telemetry.context = chat.context;
+                tile.telemetry.effort = chat.known_effort();
             }
         }
         tiles
@@ -257,7 +258,29 @@ impl Shell {
                 }
             }
             HelperAct::OpenAll => self.show_helpers(PanelTab::Helpers, window, cx),
+            HelperAct::Stop(id) => self.stop_helper(id, cx),
         }
+    }
+
+    pub(super) fn stop_helper(&mut self, id: &HelperId, cx: &mut Context<Self>) {
+        if let Some(chat) = self.helper_chat(id).map(|chat| chat.id) {
+            self.stop_turn(chat, cx);
+            return;
+        }
+        let origin = self.with_helper(id).map(|(_, helper)| helper.origin());
+        if origin != Some(HelperOrigin::KratosThread) {
+            return;
+        }
+        let remote = kratos_protocol::ThreadId::new(id.as_str().to_owned());
+        self.spawn_engine(
+            cx,
+            move |engine| engine.stop(&remote),
+            |_, stopped, _| {
+                if let Err(error) = stopped {
+                    eprintln!("kratos: the helper was not stopped: {error}");
+                }
+            },
+        );
     }
 
     pub(super) fn follow_open_helper(&self) {

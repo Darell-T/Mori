@@ -1,6 +1,6 @@
 mod roll;
 
-use std::{cell::Cell, rc::Rc, time::Duration};
+use std::{cell::Cell, iter, rc::Rc, time::Duration};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -124,7 +124,7 @@ impl ChipPlace {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Chip {
     Picked,
-    NothingPicked,
+    Says(&'static str),
 }
 
 struct OpenMenu {
@@ -139,10 +139,10 @@ struct OpenMenu {
 }
 
 impl OpenMenu {
-    fn new(current: (Model, Effort)) -> Self {
+    fn new(current: (Model, Effort), first: Provider) -> Self {
         let effort = current.1.within(current.0);
         Self {
-            tab: ModelTab::Subscription(current.0.subscription),
+            tab: ModelTab::Subscription(first),
             switch: None,
             switches: 0,
             highlighted: 0,
@@ -163,6 +163,7 @@ pub(crate) struct ModelPicker {
     pub(crate) colors: Colors,
     pub(crate) place: ChipPlace,
     pub(crate) chip: Chip,
+    pub(crate) used_up: Vec<Provider>,
     _keys: gpui::Subscription,
 }
 
@@ -193,6 +194,7 @@ impl ModelPicker {
             colors: Colors::default(),
             place: ChipPlace::Thread,
             chip: Chip::Picked,
+            used_up: Vec::new(),
             _keys: keys,
         }
     }
@@ -206,7 +208,12 @@ impl ModelPicker {
     }
 
     pub(crate) fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.menu = Some(OpenMenu::new(self.current));
+        let current = self.current.0.subscription;
+        let first = iter::once(current)
+            .chain(Provider::ALL)
+            .find(|provider| !self.used_up.contains(provider) && engine::can_run(*provider))
+            .unwrap_or(current);
+        self.menu = Some(OpenMenu::new(self.current, first));
         self.search.update(cx, |state, cx| {
             state.clean(window, cx);
             crate::text_box::type_in(state, window, cx);
@@ -245,6 +252,16 @@ impl ModelPicker {
     }
 
     fn sections(&self, tab: ModelTab, cx: &App) -> Vec<Section> {
+        let mut sections = self.all_sections(tab, cx);
+        for section in &mut sections {
+            section
+                .models
+                .retain(|model| !self.used_up.contains(&model.subscription));
+        }
+        filled(sections)
+    }
+
+    fn all_sections(&self, tab: ModelTab, cx: &App) -> Vec<Section> {
         let query = self.query(cx);
         if !query.is_empty() {
             let searched = match tab {
@@ -495,9 +512,7 @@ impl Render for ModelPicker {
                                         .font_weight(look.weight)
                                         .child(model.label()),
                                 ),
-                            Chip::NothingPicked => {
-                                label.text_color(theme::text_muted()).child("Pick a model")
-                            }
+                            Chip::Says(words) => label.child(words),
                         })
                         .with_animation(picked, motion::appear(SWITCH), |label, shown| {
                             label.opacity(shown).ml(px((1. - shown) * -4.))

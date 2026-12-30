@@ -12,15 +12,16 @@ use gpui::SharedString;
 use kratos_api_client::{Client, ClientError, EventSocket, Followed, Incoming};
 use kratos_protocol::{
     AdvisorSettings, AnswerQuestion, ApprovalDecision, ApprovalId, ArchiveThread, ChatAdvisor,
-    ChatReviewChoice, ChatReviews, ClientMessage, ContextLimit, ContextReport, CreateThread,
-    CreateWorkspace, DEFAULT_PORT, DecideApproval, Effort as EngineEffort, GetReady, HOME_VAR,
-    HandOffThread, HelperModels, Message, MessageInput, Permission, Place, PlaceRequest,
+    ChatReviewChoice, ChatReviews, ClientMessage, ContextLimit, ContextReport, ContinuationId,
+    CreateThread, CreateWorkspace, DEFAULT_PORT, DecideApproval, Effort as EngineEffort, GetReady,
+    HOME_VAR, HandOffThread, HelperModels, Message, MessageInput, Permission, Place, PlaceRequest,
     ProjectTests, Provider as EngineProvider, QuestionId, RequiredText, ReviewDecision, ReviewId,
     ReviewOverview, ReviewSettings, RunTests, RunningTests, SavedToolRule, SendMessage, Seq,
-    ServerMessage, SetChatAdvisor, SetChatReviewChoice, SetHelperModel, SetProjectReviewFile,
-    SetProjectTests, SetToolRule, StartSideChat, ThreadChanges, ThreadDetails, ThreadEvent,
-    ThreadId, ThreadRelation, ThreadSettings, ThreadSkills, ThreadStatus, ThreadSummary, Timestamp,
-    UsageReport, Workspace, WorkspaceId, engine_home, routes,
+    ServerMessage, SetChatAdvisor, SetChatReviewChoice, SetCodeWriter, SetHelperModel,
+    SetProjectReviewFile, SetProjectTests, SetToolRule, StartSideChat, ThreadChanges,
+    ThreadDetails, ThreadEvent, ThreadId, ThreadRelation, ThreadSettings, ThreadSkills,
+    ThreadStatus, ThreadSummary, Timestamp, UsageReport, Workspace, WorkspaceId, engine_home,
+    routes,
 };
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -253,6 +254,13 @@ impl Engine {
         request: &SetHelperModel,
     ) -> Result<HelperModels, ClientError> {
         self.put_json(routes::HELPER_MODELS, request)
+    }
+
+    pub(crate) fn set_code_writer(
+        &self,
+        request: &SetCodeWriter,
+    ) -> Result<HelperModels, ClientError> {
+        self.put_json(routes::HELPER_CODE_WRITER, request)
     }
 
     pub(crate) fn reviews(&self) -> Result<ReviewOverview, ClientError> {
@@ -509,6 +517,10 @@ impl Engine {
     ) -> Result<(), ClientError> {
         self.put_json::<serde_json::Value>(&routes::thread_settings(thread), settings)
             .map(drop)
+    }
+
+    pub(crate) fn continue_at_reset(&self, id: &ContinuationId) -> Result<(), ClientError> {
+        self.post_empty(&routes::continuation_schedule(id))
     }
 
     pub(crate) fn stop(&self, thread: &ThreadId) -> Result<(), ClientError> {

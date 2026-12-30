@@ -1,16 +1,23 @@
 use std::time::SystemTime;
 
-use gpui::{AnyElement, Context};
-use kratos_protocol::Timestamp;
+use chrono::{DateTime, Local};
+use gpui::{
+    AnyElement, Context, InteractiveElement as _, IntoElement as _, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, div, px,
+};
+use kratos_protocol::{ContinuationId, Timestamp};
 
 use super::{Shell, live_link::why_not_sent};
 use crate::{
     agent::Turn,
+    alert::choice_card,
     engine,
     provider::Model,
     takeover::{NextAgent, next_agent_pill},
+    theme,
     threads::{Allowance, Entry, GoesOn, LastSent, Thread, ThreadId, ThreadKind},
-    usage::Outage,
+    ui,
+    usage::{Outage, reset_time},
 };
 
 impl Shell {
@@ -25,7 +32,7 @@ impl Shell {
         })
     }
 
-    fn continue_now(&mut self, id: ThreadId, cx: &mut Context<Self>) {
+    pub(super) fn continue_now(&mut self, id: ThreadId, cx: &mut Context<Self>) {
         if self.engine.connected().is_none() {
             return;
         }
@@ -58,6 +65,51 @@ impl Shell {
         cx.notify();
     }
 
+    pub(super) fn helper_out_of_usage(
+        &self,
+        thread: &Thread,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let helper = self.helper_id_of(thread.id)?;
+        let (outage, goes_on) = outage(thread)?;
+        let now = Local::now();
+        let provider = thread.in_charge().model.subscription;
+        let stop = ui::text_button("helper-usage-stop", "Stop")
+            .debug_selector(|| "helper-usage-stop".to_owned())
+            .tab_index(0)
+            .on_click(cx.listener(move |shell, _, _, cx| shell.stop_helper(&helper, cx)));
+        let pick = div()
+            .debug_selector(|| "helper-usage-pick".to_owned())
+            .rounded(px(8.))
+            .bg(theme::on_glass())
+            .text_size(px(12.5))
+            .text_color(theme::text())
+            .child(self.helper_handoff.clone());
+        let title = format!("{} hit its usage limit", provider.name());
+        let choices = [
+            Some(pick.into_any_element()),
+            wait_for_reset(&outage, goes_on, &now, cx),
+            Some(stop.into_any_element()),
+        ];
+        Some(choice_card(
+            provider.logo(14.),
+            (title.into(), outage.resets(&now).into()),
+            choices.into_iter().flatten(),
+        ))
+    }
+
+    fn continue_at_reset(&mut self, id: ContinuationId, cx: &mut Context<Self>) {
+        self.spawn_engine(
+            cx,
+            move |engine| engine.continue_at_reset(&id),
+            |_, scheduled, _| {
+                if let Err(error) = scheduled {
+                    eprintln!("kratos: the wait was not scheduled: {error}");
+                }
+            },
+        );
+    }
+
     pub(super) fn keep_agent(&mut self, id: ThreadId, sent_before: LastSent) {
         if let Some(thread) = self.thread_mut(id) {
             thread.backend.last_sent = sent_before;
@@ -73,7 +125,40 @@ pub(super) fn outage(thread: &Thread) -> Option<(Outage, GoesOn)> {
         return None;
     }
     let resets_at = resets_at.as_ref().map(Timestamp::instant);
-    Some((Outage::now(resets_at, SystemTime::now())?, *goes_on))
+    Some((Outage::now(resets_at, SystemTime::now())?, goes_on.clone()))
+}
+
+fn wait_for_reset(
+    outage: &Outage,
+    goes_on: GoesOn,
+    now: &DateTime<Local>,
+    cx: &Context<Shell>,
+) -> Option<AnyElement> {
+    match goes_on {
+        GoesOn::ByItself => {
+            let words = outage.resets_at.map_or_else(
+                || "Waiting until it resets".to_owned(),
+                |at| format!("Waiting until {}", reset_time(&at.into(), now)),
+            );
+            let waits = div()
+                .debug_selector(|| "helper-usage-wait".to_owned())
+                .px(px(6.))
+                .text_size(px(12.5))
+                .text_color(theme::text_muted())
+                .child(words);
+            Some(waits.into_any_element())
+        }
+        GoesOn::WhenYouAsk(id) => Some(
+            ui::quiet_button("helper-usage-wait", "Wait until reset")
+                .debug_selector(|| "helper-usage-wait".to_owned())
+                .tab_index(0)
+                .on_click(
+                    cx.listener(move |shell, _, _, cx| shell.continue_at_reset(id.clone(), cx)),
+                )
+                .into_any_element(),
+        ),
+        GoesOn::WhenYouSend => None,
+    }
 }
 
 fn continue_pill(thread: &Thread, cx: &Context<Shell>) -> AnyElement {
@@ -122,7 +207,7 @@ mod tests {
     use super::*;
     use crate::{
         engine::fake::FakeEngine,
-        live::sample_event,
+        live::{Part, sample_event},
         provider::Provider,
         shell::long_thread::{open_threads, settle},
     };
@@ -390,7 +475,12 @@ mod tests {
         click("takeover-button", cx);
         shell.update(cx, |shell, cx| {
             let turn = shell.thread_mut(0).and_then(Thread::last_turn);
-            turn.expect("the new turn").stop();
+            let turn = turn.expect("the new turn");
+            turn.live.parts.push(Part::Reply {
+                id: "reply".into(),
+                text: "Half of an ans".into(),
+            });
+            turn.stop();
             cx.notify();
         });
         settle(cx);

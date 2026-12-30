@@ -188,11 +188,7 @@ impl Shell {
 
     fn screen_over_picture(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
         let backing = self.backdrop.behind_chat();
-        let frosted = match &self.backdrop {
-            Backdrop::Chat(picture) => Some(picture.frosted()),
-            Backdrop::Home(picture) => Some(picture.frosted()),
-            Backdrop::Glass => None,
-        };
+        let frosted = self.backdrop.frosted();
         let screen = || theme::drawn_over(backing, || self.screen(window, cx));
         div()
             .relative()
@@ -203,11 +199,7 @@ impl Shell {
 
     fn composer_over_picture(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
         let backing = self.backdrop.behind_chat();
-        let frosted = match &self.backdrop {
-            Backdrop::Chat(picture) => Some(picture.frosted()),
-            Backdrop::Home(picture) => Some(picture.frosted()),
-            Backdrop::Glass => None,
-        };
+        let frosted = self.backdrop.frosted();
         let glide_y = self.composer_glide.offset_y();
         let composer = || theme::drawn_over(backing, || self.chat_composer(window, cx));
         div()
@@ -408,13 +400,16 @@ impl Shell {
         window: &Window,
     ) -> AnyElement {
         let motion = match coverage {
-            Coverage::InView => Motion::at(entering),
-            Coverage::Covered => Motion::Moving,
+            Coverage::InView if self.panes.layout.chat_motion == Motion::AtRest => {
+                Motion::at(entering)
+            }
+            Coverage::InView | Coverage::Covered => Motion::Moving,
         };
         let shown = match self.place() {
             Place::Thread(_) => ChatOverComposer {
                 chat: (coverage == Coverage::InView).then(|| regions.of(Region::Screen).clone()),
                 composer: regions.of(Region::Composer).clone(),
+                composer_insets: self.panes.chat_insets(),
                 motion,
             }
             .into_any_element(),

@@ -510,19 +510,8 @@ impl Turn {
             now: said(step.tool.running()),
             before: said(step.tool.verb(end)),
             target: reason.clone().unwrap_or_else(|| target.clone()),
+            icon: Some(step.tool.icon()),
         }
-    }
-
-    pub(crate) fn lines_changed(&self) -> Option<Lines> {
-        let edits = self.live.parts.iter().filter_map(|part| match part {
-            Part::Changes {
-                edits,
-                state: StepState::Done,
-                ..
-            } => Some(edits.lines),
-            _ => None,
-        });
-        edits.reduce(Lines::and)
     }
 
     pub(crate) fn live_step(&self, folder: &Path) -> Option<LiveStep> {
@@ -608,6 +597,7 @@ pub(crate) struct StepWords {
     pub(crate) now: SharedString,
     pub(crate) before: SharedString,
     pub(crate) target: SharedString,
+    pub(crate) icon: Option<Icon>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -57,6 +57,49 @@ pub(crate) fn alert_row(
     .into_any_element()
 }
 
+pub(crate) fn choice_card(
+    mark: impl IntoElement,
+    (title, detail): (SharedString, SharedString),
+    choices: impl IntoIterator<Item = AnyElement>,
+) -> AnyElement {
+    let heading = div()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .child(div().flex_none().child(mark))
+        .child(medium(title));
+    let card = div()
+        .debug_selector(|| "choice-card".to_owned())
+        .occlude()
+        .w_full()
+        .px(px(12.))
+        .py(px(10.))
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .text_size(px(13.))
+        .child(heading)
+        .when(!detail.is_empty(), |card| {
+            card.child(div().text_color(theme::text_muted()).child(detail))
+        })
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.))
+                .children(choices),
+        );
+    capsule_glass(
+        RADIUS,
+        card.rounded(px(RADIUS))
+            .border_1()
+            .border_color(theme::glass_rim())
+            .shadow(vec![drop_shadow(6., 18., 0.3)]),
+    )
+    .into_any_element()
+}
+
 fn said(title: SharedString, reason: SharedString, in_full: SharedString) -> impl IntoElement {
     let has_more = !in_full.is_empty();
     let words = div()

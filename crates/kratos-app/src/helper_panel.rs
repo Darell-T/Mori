@@ -10,7 +10,7 @@ use gpui::{
 use crate::{
     agent::helpers_side,
     assets::Icon,
-    helper_tiles::{HelperAct, LOOKS_AGAIN, Pulse, Refresh, Tile},
+    helper_tiles::{HelperAct, LOOKS_AGAIN, Refresh, Tile, mark},
     helpers::{Condition, Helper, Run},
     markdown::Scope,
     motion::Glide,
@@ -32,7 +32,6 @@ pub(crate) enum Contents {
 
 pub(crate) struct HelperPanel {
     contents: Contents,
-    color: Rgba,
     refresh: Refresh,
 }
 
@@ -42,14 +41,12 @@ impl HelperPanel {
     pub(crate) fn new() -> Self {
         Self {
             contents: Contents::Nothing,
-            color: theme::text(),
             refresh: Refresh::idle(),
         }
     }
 
-    pub(crate) fn show(&mut self, contents: Contents, color: Rgba) {
+    pub(crate) fn show(&mut self, contents: Contents) {
         self.contents = contents;
-        self.color = color;
     }
 
     fn top(content: impl IntoElement) -> Div {
@@ -89,10 +86,11 @@ impl HelperPanel {
                     .text_color(theme::text_muted())
                     .child(tile.time(now)),
             );
-        Self::top(words)
+        let stop = || stop_button(tile, "helper-panel-stop".to_owned(), cx);
+        Self::top(words).children(tile.can_stop().then(stop))
     }
 
-    fn all(tiles: &[Tile], pulse: Pulse, now: SystemTime, cx: &Context<Self>) -> Div {
+    fn all(tiles: &[Tile], now: SystemTime, cx: &Context<Self>) -> Div {
         let title = div()
             .flex_1()
             .pl(px(8.))
@@ -104,7 +102,7 @@ impl HelperPanel {
                 .filter(|tile| heading_for(&tile.run) == heading)
                 .map(|tile| {
                     let id = tile.id.clone();
-                    row(tile, pulse, now).on_click(
+                    row(tile, now, cx).on_click(
                         cx.listener(move |_, _, _, cx| cx.emit(HelperAct::Open(id.clone()))),
                     )
                 })
@@ -143,6 +141,18 @@ impl HelperPanel {
     }
 }
 
+fn stop_button(tile: &Tile, name: String, cx: &Context<HelperPanel>) -> Stateful<Div> {
+    let id = tile.id.clone();
+    ui::text_button("stop-helper", "Stop")
+        .debug_selector(move || name)
+        .h(px(BUTTON))
+        .tab_index(0)
+        .on_click(cx.listener(move |_, _, _, cx| {
+            cx.stop_propagation();
+            cx.emit(HelperAct::Stop(id.clone()));
+        }))
+}
+
 const FAILED: &str = "Failed";
 const WORKING: &str = "Working";
 const DONE: &str = "Done";
@@ -169,10 +179,10 @@ impl Render for HelperPanel {
                 other => vec![other],
             },
         };
-        let pulse = self.refresh.pulse(&conditions, self.color, cx);
+        self.refresh.keep_time(&conditions, cx);
         match &self.contents {
             Contents::Nothing => div(),
-            Contents::All(tiles) => Self::all(tiles, pulse, now, cx),
+            Contents::All(tiles) => Self::all(tiles, now, cx),
             Contents::One(tile) => Self::one(tile, now, cx),
         }
     }
@@ -208,7 +218,7 @@ fn second_line(tile: &Tile, condition: Condition) -> (SharedString, Rgba) {
     (words, theme::text_muted())
 }
 
-fn row(tile: &Tile, pulse: Pulse, now: SystemTime) -> Stateful<Div> {
+fn row(tile: &Tile, now: SystemTime, cx: &Context<HelperPanel>) -> Stateful<Div> {
     let condition = tile.condition(now);
     let (words, color) = second_line(tile, condition);
     let id = tile.id.as_str().to_owned();
@@ -244,7 +254,11 @@ fn row(tile: &Tile, pulse: Pulse, now: SystemTime) -> Stateful<Div> {
                 .text_color(theme::text_muted())
                 .child(tile.time(now)),
         )
-        .child(pulse.mark(condition))
+        .children(tile.can_stop().then(|| {
+            let name = format!("helper-row-stop-{}", tile.id.as_str());
+            stop_button(tile, name, cx)
+        }))
+        .child(mark(condition))
 }
 
 fn model_line(model: Option<Model>) -> Option<Div> {
