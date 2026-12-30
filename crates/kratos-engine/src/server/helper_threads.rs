@@ -8,8 +8,8 @@ use axum::response::Response;
 use kratos_protocol::{
     ChosenModel, ClaimHelperDelivery, ClaimHelperDeliveryReply, CreateThread, HelperKind,
     HelperModel, HelperOf, MessageId, MessageInput, MessageOrigin, Permission, PlaceRequest,
-    Provider, ProviderModels, ProviderOffer, RequiredText, Seq, SetHelperModel, StartHelper,
-    ThreadId, ThreadSettings,
+    Provider, ProviderModels, ProviderOffer, RequiredText, Seq, SetCodeWriter, SetHelperModel,
+    StartHelper, ThreadId, ThreadSettings,
 };
 use kratos_store::{NewPlace, NewThread, ProviderThread};
 use uuid::Uuid;
@@ -23,15 +23,21 @@ use crate::helper_threads::{HelperThreads, WorkGiver};
 
 const MODELS_WAIT: Duration = Duration::from_secs(20);
 
-const READER_RULES: &str = "[You are a reader helper. You look and report, and you change nothing. \
-Do not present a plan and do not start other helpers. Your last message goes back to the thread \
-that started you, so put your findings in it, with file paths and line numbers.]";
+const READER_RULES: &str = "[You are a Mori reader. Investigate only the assigned question. Change nothing, present no plan and start no helpers. Give the parent concrete findings in your final reply with repo-relative path/to/file:line references where applicable.]";
 
-const BUILDER_RULES: &str = "[You are a builder helper. You work in your own copy of the project, on \
-your own branch, so nobody else edits your files. Do not start other helpers. Commit your work on \
-the branch you are on when it is done, and do not push. If you cannot commit, leave the files as \
-they are and say so. Your last message goes back to the thread that started you, so say in it what \
-you changed, how you checked it, and what is left.]";
+const BUILDER_RULES: &str = "[You are a Mori builder in an isolated worktree. Your starting commit may include the user's unfinished work. Never amend it or reset past it. Edit only your assigned scope and start no helpers. After your last edit run targeted checks directly, without piping tests through head or tail. Run the full suite only if asked. Unless forbidden, make a new commit of your changes on this branch only. Never push. If you cannot commit, leave changes in place and say so. Report changes, exact checks, results and remaining work to the parent in your final reply.]";
+
+pub(super) async fn set_code_writer(
+    State(state): State<ServerState>,
+    body: Body,
+) -> Result<Response, ApiError> {
+    let request: SetCodeWriter = read_json(body).await?;
+    let models = state
+        .store
+        .call(move |store| store.set_code_writer(request.code_writer))
+        .await?;
+    Ok(json_reply(StatusCode::OK, &models))
+}
 
 pub(super) async fn models_for_helpers(
     State(state): State<ServerState>,
@@ -361,5 +367,20 @@ pub(super) fn helper_threads(state: &ServerState) -> HelperThreads {
         store: state.store.clone(),
         providers: state.providers.clone(),
         worktrees: state.worktrees.clone(),
+    }
+}
+
+#[test]
+fn helper_openings_preserve_the_entire_task_after_the_note() {
+    let task = "[check this]\n\nfirst\n[second]\n\nlast";
+    for kind in HelperKind::STARTED_BY_AGENTS {
+        let request: StartHelper = serde_json::from_value(serde_json::json!({
+            "kind": kind, "name": "test", "task": task,
+        }))
+        .expect("valid helper");
+        assert_eq!(
+            kratos_protocol::after_note(opening(&request).as_str()),
+            task
+        );
     }
 }

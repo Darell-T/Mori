@@ -7,6 +7,7 @@ mod connection;
 mod helpers;
 mod hooks;
 mod incoming;
+mod instructions;
 pub mod policy;
 mod profiles;
 mod queue;

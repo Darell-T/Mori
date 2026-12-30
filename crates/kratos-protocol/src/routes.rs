@@ -6,6 +6,7 @@ pub const HEALTH: &str = "/api/health";
 pub const EVENTS: &str = "/api/events";
 pub const USAGE: &str = "/api/usage";
 pub const TOOL_RULES: &str = "/api/tool-rules";
+pub const HELPER_CODE_WRITER: &str = "/api/helper-models/code-writer";
 pub const HELPER_MODELS: &str = "/api/helper-models";
 pub const HELPERS: &str = "/api/helpers";
 pub const HELPER_CLAIM_DELIVERY: &str = "/api/helpers/{id}/claim";

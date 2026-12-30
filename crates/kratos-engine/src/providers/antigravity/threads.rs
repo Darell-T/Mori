@@ -10,6 +10,7 @@ use tokio::sync::oneshot;
 use super::quiet::Quiet;
 use super::steps::Steps;
 use crate::providers::changes::ChangesRecorder;
+use crate::providers::instructions::SentLeadPrompt;
 use crate::providers::requests::WaitingMap;
 use crate::providers::stops::StopRequest;
 
@@ -248,6 +249,7 @@ impl Session {
 pub(super) struct ThreadState {
     pub folder: String,
     pub settings: ThreadSettings,
+    pub sent_lead_prompt: SentLeadPrompt,
     pub recorded_session: Option<SessionId>,
     pub size_before_compacting: CompactedSize,
     pub session: Session,
@@ -265,6 +267,7 @@ impl ThreadState {
             folder,
             settings,
             recorded_session,
+            sent_lead_prompt: SentLeadPrompt::NotSent,
             size_before_compacting,
             session: Session::Closed,
             slash_commands: Vec::new(),

@@ -5,14 +5,14 @@ use std::thread;
 use std::time::Duration;
 
 use kratos_protocol::{
-    ChosenModel, CreateThread, CreateWorkspace, Effort, HelperKind, HelperModel, HelperModels,
-    Provider, RequiredText, Seq, SetHelperModel, SetToolRule, Thread, ThreadEvent, ThreadEventBody,
-    ThreadId, ToolRule, WorkspaceId,
+    ChosenModel, CodeWriter, CreateThread, CreateWorkspace, Effort, HelperKind, HelperModel,
+    HelperModels, HelperOf, Provider, RequiredText, Seq, SetHelperModel, SetToolRule, Thread,
+    ThreadEvent, ThreadEventBody, ThreadId, ToolRule, WorkspaceId,
 };
 use kratos_store::{
-    BackupId, Checkout, DirectoryError, NewPlace, OpenError, Removal, RemovalEnd, RestoreError,
-    SCHEMA_VERSION, Store, StoreError, WorktreeBase, WorktreeClaim, WorktreeReservation,
-    WorktreeState, restore,
+    BackupId, Checkout, DirectoryError, NewPlace, NewThread, OpenError, Removal, RemovalEnd,
+    RestoreError, SCHEMA_VERSION, Store, StoreError, WorktreeBase, WorktreeClaim,
+    WorktreeReservation, WorktreeState, restore,
 };
 use rusqlite::Connection;
 use rusqlite::types::Value;
@@ -44,6 +44,7 @@ const STEPS: [&str; SCHEMA_VERSION as usize] = [
     include_str!("../migrations/0022_chat_changes.sql"),
     include_str!("../migrations/0023_helper_runs.sql"),
     include_str!("../migrations/0024_worktree_seeded_base.sql"),
+    include_str!("../migrations/0025_code_writer.sql"),
 ];
 
 fn home() -> TempDir {
@@ -1222,6 +1223,53 @@ fn a_tool_rule_is_replaced_and_removed_whatever_the_case_of_its_name() {
     let reopened = Store::open(home.path()).unwrap();
     assert_eq!(reopened.tool_rules().unwrap().len(), 1);
     assert!(set(&reopened, "BASH", None).is_empty());
+}
+
+#[test]
+fn code_writer_persists_and_only_applies_to_leads() {
+    let home = home();
+    let store = Store::open(home.path()).unwrap();
+    assert_eq!(store.code_writer().unwrap(), CodeWriter::LeadDecides);
+    let saved = store.set_code_writer(CodeWriter::Builders).unwrap();
+    assert_eq!(saved.code_writer, CodeWriter::Builders);
+    drop(store);
+
+    let mut store = Store::open(home.path()).unwrap();
+    assert_eq!(store.code_writer().unwrap(), CodeWriter::Builders);
+    assert_eq!(store.helper_models().unwrap(), saved);
+    let parent = seed_thread(&mut store, "lead");
+    assert_eq!(
+        store.lead_code_writer(&parent.id).unwrap(),
+        Some(CodeWriter::Builders)
+    );
+    let request = thread_request(&parent.workspace_id, "child", "codex");
+    let place = NewPlace::ProjectFolder {
+        folder: "/tmp/repo".into(),
+    };
+    for kind in HelperKind::ALL {
+        let role = HelperOf {
+            parent: parent.id.clone(),
+            kind,
+        };
+        let helper = store
+            .insert_thread(&NewThread::HelperOf(&role), &request, &place)
+            .unwrap();
+        assert_eq!(
+            store.lead_code_writer(&helper.id).unwrap(),
+            None,
+            "{kind:?}"
+        );
+    }
+    let side = store
+        .insert_thread(&NewThread::SideChatOf(&parent.id), &request, &place)
+        .unwrap();
+    assert_eq!(store.lead_code_writer(&side.id).unwrap(), None);
+    store.promote_side_chat(&side.id).unwrap();
+    store.set_code_writer(CodeWriter::LeadDecides).unwrap();
+    assert_eq!(
+        store.lead_code_writer(&side.id).unwrap(),
+        Some(CodeWriter::LeadDecides)
+    );
 }
 
 #[test]

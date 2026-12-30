@@ -86,7 +86,7 @@ impl Actor {
             self.pause_unavailable_if_waiting(thread_id, reason).await;
             return;
         }
-        let native_id = match self.attached(thread_id, next.origin.limit()).await {
+        let native_id = match self.attach_for_turn(thread_id, next.origin.limit()).await {
             Ok(Some(native_id)) => native_id,
             Ok(None) => return,
             Err(error) => {
@@ -95,9 +95,6 @@ impl Actor {
                 return;
             }
         };
-        if self.fork_for_access(thread_id, next.origin.limit()) {
-            return;
-        }
         self.start_turn(thread_id, native_id, next).await;
     }
 

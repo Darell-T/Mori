@@ -64,8 +64,8 @@ pub use context::{
 pub use context_limit::ContextLimit;
 pub use events::{PauseReason, Seq, ThreadEvent, ThreadEventBody, TurnOrigin};
 pub use helper_threads::{
-    ChosenModel, HelperKind, HelperModel, HelperModels, HelperOf, OfferedModel, ProviderModels,
-    ProviderOffer, SetHelperModel, StartHelper,
+    ChosenModel, CodeWriter, HelperKind, HelperModel, HelperModels, HelperOf, OfferedModel,
+    ProviderModels, ProviderOffer, SetCodeWriter, SetHelperModel, StartHelper, after_note,
 };
 pub use helpers::{
     ClaimHelperDelivery, ClaimHelperDeliveryReply, Helper, HelperEnd, HelperId,

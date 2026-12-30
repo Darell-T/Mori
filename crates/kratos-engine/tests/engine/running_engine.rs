@@ -98,6 +98,8 @@ impl RunningEngine {
         let mut command = command(home, "0");
         command
             .env_remove("FAKE_CLAUDE_SILENT")
+            .env("HOME", home)
+            .env("USERPROFILE", home)
             .env("FAKE_CLAUDE_INTERRUPTS", "endTurn");
         Self::from_child(home, command.spawn().unwrap())
     }
@@ -491,6 +493,7 @@ fn command(home: &Path, port: &str) -> Command {
     command
         .env("KRATOS_HOME", home)
         .env("KRATOS_PORT", port)
+        .env("CODEX_HOME", home.join("codex-home"))
         .env("CODEX_EXE", fake_agents::executable("fake-codex"))
         .env("FAKE_CODEX_CONTROL_FILE", home.join(FAKE_CODEX_CONTROL))
         .env("CLAUDE_EXE", fake_agents::executable("fake-claude"))

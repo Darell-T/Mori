@@ -1,6 +1,7 @@
 use kratos_protocol::{
-    ClaimHelperDelivery, Helper, HelperEnd, HelperId, HelperKind, HelperModels, HelperOf,
-    HelperRunId, MessageId, MessageStatus, Seq, SetHelperModel, ThreadEventBody, ThreadId,
+    ClaimHelperDelivery, CodeWriter, Helper, HelperEnd, HelperId, HelperKind, HelperModels,
+    HelperOf, HelperRunId, MessageId, MessageStatus, Seq, SetHelperModel, ThreadEventBody,
+    ThreadId,
 };
 use rusqlite::{OptionalExtension as _, Transaction, params};
 
@@ -33,6 +34,35 @@ pub enum HelperThreadEnded {
 }
 
 impl Store {
+    pub fn code_writer(&self) -> Result<CodeWriter, StoreError> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT writer FROM code_writer WHERE only_row = 1",
+                [],
+                |row| enum_column(row, 0, CodeWriter::ALL, CodeWriter::as_str, "code writer"),
+            )
+            .optional()?
+            .unwrap_or_default())
+    }
+
+    pub fn set_code_writer(&self, code_writer: CodeWriter) -> Result<HelperModels, StoreError> {
+        self.connection.execute(
+            "INSERT INTO code_writer (only_row, writer) VALUES (1, ?1)
+             ON CONFLICT (only_row) DO UPDATE SET writer = excluded.writer",
+            [code_writer.as_str()],
+        )?;
+        self.helper_models()
+    }
+
+    pub fn lead_code_writer(&self, thread_id: &ThreadId) -> Result<Option<CodeWriter>, StoreError> {
+        if self.helper_of(thread_id)?.is_none() && self.side_chat_of(thread_id)?.is_none() {
+            Ok(Some(self.code_writer()?))
+        } else {
+            Ok(None)
+        }
+    }
+
     pub fn helper_models(&self) -> Result<HelperModels, StoreError> {
         let mut statement = self
             .connection
@@ -46,6 +76,7 @@ impl Store {
             let (kind, model) = choice?;
             *models.of_mut(kind) = model;
         }
+        models.code_writer = self.code_writer()?;
         Ok(models)
     }
 

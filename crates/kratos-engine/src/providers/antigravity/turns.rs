@@ -14,6 +14,7 @@ use super::threads::{EndedPrompt, Session, SessionConfig, Steer, Turn, TurnPurpo
 use super::{NAME, PROVIDER};
 use crate::providers::ProviderError;
 use crate::providers::commands::Reply;
+use crate::providers::instructions::{PromptRole, SentLeadPrompt};
 use crate::providers::plans::build_finished_plan;
 use crate::providers::queue::{
     QueueHost, begin_submission, check_steerable, lowered_settings, mark_refused, mark_uncertain,
@@ -113,6 +114,15 @@ impl Actor {
     }
 
     async fn start_turn(&mut self, thread_id: &ThreadId, message: Message) {
+        let purpose = self.threads[thread_id].purpose_of(&message.origin);
+        let role = match PromptRole::resolve(&self.store, thread_id).await {
+            Ok(role) => role,
+            Err(error) => {
+                self.pause_unavailable_if_waiting(thread_id, error.to_string())
+                    .await;
+                return;
+            }
+        };
         let lowered = lowered_settings(&self.threads[thread_id].settings, &message.origin);
         let begun = begin_submission(self, thread_id, message.id.clone(), lowered.clone()).await;
         let Some(thread) = self.threads.get_mut(thread_id).filter(|_| begun.is_ok()) else {
@@ -125,7 +135,9 @@ impl Actor {
         let Session::Open(open) = &mut thread.session else {
             return;
         };
-        let prompt_id = match open.agent.prompt(&open.session_id, &prompt_of(&message)) {
+        let mut blocks = prompt_of(&message);
+        let sent = prepend_instructions(&mut blocks, purpose, role, thread.sent_lead_prompt);
+        let prompt_id = match open.agent.prompt(&open.session_id, &blocks) {
             Ok(prompt_id) => prompt_id,
             Err(error) => {
                 let error = format!("{NAME} was not sent the message: {error}");
@@ -138,7 +150,7 @@ impl Actor {
             }
         };
         let turn_id = TurnId::new(uuid::Uuid::new_v4().to_string());
-        let purpose = thread.purpose_of(&message.origin);
+        thread.sent_lead_prompt = sent;
         let turn = Turn::new(turn_id, prompt_id, purpose, settings);
         self.record_start(thread_id, message.id, turn).await;
     }
@@ -487,6 +499,29 @@ impl Actor {
             self.closing.spawn(async move { agent.terminate().await });
         }
     }
+}
+
+fn prepend_instructions(
+    blocks: &mut Vec<PromptBlock>,
+    purpose: TurnPurpose,
+    role: PromptRole,
+    previous: SentLeadPrompt,
+) -> SentLeadPrompt {
+    let PromptRole::Lead(writer) = role else {
+        return SentLeadPrompt::NotSent;
+    };
+    if purpose != TurnPurpose::Messages || previous == SentLeadPrompt::Sent(writer) {
+        return previous;
+    }
+    let text = match previous {
+        SentLeadPrompt::NotSent => format!(
+            "[Mori instructions]\n{}",
+            role.antigravity_instructions().expect("lead")
+        ),
+        SentLeadPrompt::Sent(_) => format!("[Mori setting changed] {}", writer.lead_line()),
+    };
+    blocks.insert(0, PromptBlock::Text { text });
+    SentLeadPrompt::Sent(writer)
 }
 
 fn prompt_of(message: &Message) -> Vec<PromptBlock> {

@@ -14,6 +14,7 @@ use super::threads::{
     InFlight, JoinedTurn, ProcessProgress, SessionConfig, StopAtTurnEnd, StopId, ThreadState,
 };
 use super::{ProviderError, wire};
+use crate::providers::instructions::PromptRole;
 use crate::providers::plans::build_finished_plan;
 use crate::providers::queue::{
     QueueHost, begin_submission, check_steerable, lowered_settings, mark_refused,
@@ -60,7 +61,15 @@ impl Actor {
             self.pause_unavailable_if_waiting(thread_id, reason).await;
             return;
         }
-        let wanted = SessionConfig::of(&thread.settings.limited_by(next.origin.limit()));
+        let role = match PromptRole::resolve(&self.store, thread_id).await {
+            Ok(role) => role,
+            Err(error) => {
+                self.pause_unavailable_if_waiting(thread_id, error.to_string())
+                    .await;
+                return;
+            }
+        };
+        let wanted = SessionConfig::of(&thread.settings.limited_by(next.origin.limit()), role);
         if let Some(open) = thread.open() {
             if let Some(reason) = open.message_wait_reason(&wanted) {
                 self.hub.publish(

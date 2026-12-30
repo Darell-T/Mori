@@ -14,6 +14,7 @@ use super::profiles::Profile;
 use super::recovery::{EndingTurn, RecordedTurnEnd, SettlingTurn};
 use super::started_commands::StartedCommands;
 use crate::providers::changes::ChangesRecorder;
+use crate::providers::instructions::PromptRole;
 use crate::providers::running_hooks::RunningHooks;
 use crate::providers::stops::{StopRequest, answer_stops};
 
@@ -133,6 +134,7 @@ pub(super) struct AttachedThread {
     pub context_limit: Option<ContextLimit>,
     pub access: AccessLimit,
     pub opened_with: Profile,
+    pub prompt_role: PromptRole,
     pub turn: TurnState,
     pub context: ContextWatch,
     pub steering: HashSet<MessageId>,
@@ -147,6 +149,7 @@ impl AttachedThread {
         context_limit: Option<ContextLimit>,
         access: AccessLimit,
         opened_with: Profile,
+        prompt_role: PromptRole,
         context: ContextWatch,
     ) -> AttachedThread {
         AttachedThread {
@@ -155,6 +158,7 @@ impl AttachedThread {
             context_limit,
             access,
             opened_with,
+            prompt_role,
             turn: TurnState::Idle,
             context,
             steering: HashSet::new(),

@@ -43,7 +43,7 @@ fn events(client: &Client, thread: &Thread) -> Vec<ThreadEventBody> {
         .collect()
 }
 
-fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+pub(super) fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + WAIT;
     while !done() {
         assert!(Instant::now() < deadline, "never {what}");
@@ -51,7 +51,7 @@ fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
-fn turns_completed(client: &Client, thread: &Thread) -> usize {
+pub(super) fn turns_completed(client: &Client, thread: &Thread) -> usize {
     events(client, thread)
         .iter()
         .filter(|event| matches!(event, ThreadEventBody::TurnCompleted { .. }))
@@ -211,7 +211,7 @@ fn a_message_sent_with_a_handoff_reaches_the_new_agent_behind_the_summary() {
     );
 }
 
-fn claude_sessions(engine: &RunningEngine) -> Vec<Vec<String>> {
+pub(super) fn claude_sessions(engine: &RunningEngine) -> Vec<Vec<String>> {
     std::fs::read_to_string(engine.fake_claude_log())
         .unwrap_or_default()
         .lines()
@@ -220,7 +220,7 @@ fn claude_sessions(engine: &RunningEngine) -> Vec<Vec<String>> {
         .collect()
 }
 
-fn value_after<'a>(arguments: &'a [String], flag: &str) -> Option<&'a str> {
+pub(super) fn value_after<'a>(arguments: &'a [String], flag: &str) -> Option<&'a str> {
     arguments
         .iter()
         .find_map(|argument| argument.strip_prefix(flag)?.strip_prefix('='))

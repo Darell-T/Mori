@@ -18,6 +18,7 @@ use super::{CodexSettings, ProviderError};
 use crate::hub::Hub;
 pub(super) use crate::providers::commands::Reply;
 use crate::providers::commands::{CommonCommand, QueueCommand, ThreadCommand};
+use crate::providers::instructions::PromptRole;
 use crate::store_thread::StoreThread;
 use crate::usage::UsageTracker;
 
@@ -134,6 +135,7 @@ pub(super) enum Done {
         context_limit: Option<ContextLimit>,
         access: kratos_protocol::AccessLimit,
         profile: Profile,
+        prompt_role: PromptRole,
         result: Result<Opened, RequestError>,
     },
     Turn(TurnDone),
@@ -298,10 +300,18 @@ impl Actor {
                 context_limit,
                 access,
                 profile,
+                prompt_role,
                 result,
             } => {
-                self.on_attached(thread_id, context_limit, access, profile, result)
-                    .await
+                self.on_attached(
+                    thread_id,
+                    context_limit,
+                    access,
+                    profile,
+                    prompt_role,
+                    result,
+                )
+                .await
             }
             Done::Turn(turn) => self.on_turn_done(turn).await,
             Done::HistoryForDiscard {

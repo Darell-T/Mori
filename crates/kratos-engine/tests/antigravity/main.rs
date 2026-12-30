@@ -16,9 +16,9 @@ use kratos_engine::providers::ProviderError;
 use kratos_engine::providers::antigravity::{self, AntigravityProvider, AntigravitySettings};
 use kratos_engine::usage::UsageTracker;
 use kratos_protocol::{
-    AgentItem, Approval, ApprovalDecision, ApprovalRequest, CompactStart, CompactedSize,
-    LiveUpdate, Message, MessageOrigin, MessageStatus, PauseReason, Permission, Provider, Seq,
-    SetToolRule, ThreadEventBody, ThreadSettings, ToolRule, TurnOutcome,
+    AgentItem, Approval, ApprovalDecision, ApprovalRequest, CodeWriter, CompactStart,
+    CompactedSize, LiveUpdate, Message, MessageOrigin, MessageStatus, PauseReason, Permission,
+    Provider, Seq, SetToolRule, ThreadEventBody, ThreadSettings, ToolRule, TurnOutcome,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -174,6 +174,23 @@ impl Chat {
             .collect()
     }
 
+    fn prompt(&self, index: usize) -> Vec<String> {
+        self.requests("session/prompt")[index]["params"]["prompt"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|part| part["text"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    async fn use_builders(&self) {
+        self.env
+            .store
+            .call(|store| store.set_code_writer(CodeWriter::Builders))
+            .await
+            .unwrap();
+    }
+
     fn chosen(&self, option: &str) -> Vec<String> {
         self.requests("session/set_config_option")
             .iter()
@@ -230,6 +247,148 @@ async fn a_turn_saves_the_reply_the_edit_and_how_full_the_context_is() {
 }
 
 #[tokio::test]
+async fn lead_prompt_is_sent_once_and_writer_changes_skip_steers_and_compaction() {
+    let mut chat = open(ThreadSettings::default()).await;
+    chat.send("m1", "1").await;
+    chat.turn_end().await;
+    let first = chat.prompt(0);
+    assert_eq!(first.len(), 2);
+    assert!(first[0].starts_with("[Mori instructions]\nYou lead"));
+    assert!(first[0].contains(CodeWriter::LeadDecides.lead_line()));
+    assert_eq!(first[1], "1");
+    assert_eq!(chat.message("m1").await.input, text_input("1"));
+
+    chat.send("m2", "wait").await;
+    chat.turn_started().await;
+    chat.use_builders().await;
+    chat.send("m3", "2").await;
+    chat.steer("m3").await.unwrap();
+    chat.turn_end().await;
+    assert_eq!(chat.prompt(1), ["wait"]);
+    assert_eq!(chat.prompt(2), ["2"]);
+    chat.provider
+        .compact(chat.env.thread_id.clone())
+        .await
+        .unwrap();
+    chat.turn_end().await;
+    assert_eq!(chat.prompt(3), ["/compact"]);
+
+    chat.send("m4", "3").await;
+    chat.turn_end().await;
+    assert_eq!(
+        chat.prompt(4),
+        [
+            format!(
+                "[Mori setting changed] {}",
+                CodeWriter::Builders.lead_line()
+            ),
+            "3".into()
+        ]
+    );
+    chat.send("m5", "4").await;
+    chat.turn_end().await;
+    assert_eq!(chat.prompt(5), ["4"]);
+}
+
+async fn fail_send_then_retry(chat: &mut Chat, pid: u32) {
+    let gate = chat.env.root.path().join("open");
+    let exit_during_submission = chat.env.store.call(move |_| {
+        std::fs::write(gate, "").unwrap();
+        let deadline = std::time::Instant::now() + WAIT;
+        while fake_agents::process_is_running(pid) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "fake agent did not exit"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+    tokio::join!(biased; chat.send("m2", "2"), exit_during_submission);
+    poll_until(async || {
+        let status = chat.message("m2").await.status;
+        match &status {
+            MessageStatus::Failed { error } if error.contains("was not sent") => Ok(()),
+            _ => Err(format!("expected a send failure, got {status:?}")),
+        }
+    })
+    .await;
+    chat.provider
+        .retry(chat.env.thread_id.clone(), message_id("m2"))
+        .await
+        .unwrap();
+    assert_eq!(chat.turn_end().await.0, TurnOutcome::Completed);
+    assert_eq!(chat.requests("session/resume").len(), 1);
+}
+
+#[tokio::test]
+async fn a_failed_first_lead_send_after_promotion_retries_the_full_prompt() {
+    let mut env = TestEnv::open(
+        tempfile::tempdir().unwrap(),
+        None,
+        "antigravity",
+        ThreadSettings::default(),
+    );
+    let parent = env.thread_id.clone();
+    env.thread_id =
+        env.store
+            .call(move |store| {
+                let lead = store.provider_thread(&parent).unwrap();
+                let request = serde_json::from_value(json!({
+            "workspaceId":lead.thread.workspace_id, "title":"aside", "provider":"antigravity"
+        })).unwrap();
+                let place = kratos_store::NewPlace::ProjectFolder {
+                    folder: lead.folder,
+                };
+                store
+                    .insert_thread(
+                        &kratos_store::NewThread::SideChatOf(&parent),
+                        &request,
+                        &place,
+                    )
+                    .unwrap()
+                    .id
+            })
+            .await;
+    let mut chat = start(env).await;
+    chat.send("m1", "exit on signal").await;
+    let pid = chat.next_reply().await.parse().unwrap();
+    chat.turn_end().await;
+    assert_eq!(chat.prompt(0), ["exit on signal"]);
+    let id = chat.env.thread_id.clone();
+    chat.env
+        .store
+        .call(move |store| store.promote_side_chat(&id))
+        .await
+        .unwrap();
+    fail_send_then_retry(&mut chat, pid).await;
+    let retry = chat.prompt(1);
+    assert!(retry[0].starts_with("[Mori instructions]\nYou lead"));
+    assert!(retry[0].contains(CodeWriter::LeadDecides.lead_line()));
+    assert_eq!(retry[1], "2");
+}
+
+#[tokio::test]
+async fn a_failed_send_leaves_the_writer_change_pending_for_retry() {
+    let mut chat = open(ThreadSettings::default()).await;
+    chat.send("m1", "exit on signal").await;
+    let pid = chat.next_reply().await.parse().unwrap();
+    chat.turn_end().await;
+    chat.use_builders().await;
+
+    fail_send_then_retry(&mut chat, pid).await;
+    assert_eq!(
+        chat.prompt(1),
+        [
+            format!(
+                "[Mori setting changed] {}",
+                CodeWriter::Builders.lead_line()
+            ),
+            "2".into()
+        ]
+    );
+}
+
+#[tokio::test]
 async fn a_restart_reopens_the_same_conversation() {
     let mut chat = open(ThreadSettings::default()).await;
     chat.send("m1", "1").await;
@@ -244,6 +403,11 @@ async fn a_restart_reopens_the_same_conversation() {
     let resumed = chat.requests("session/resume");
     assert_eq!(resumed.len(), 1);
     assert_eq!(resumed[0]["params"]["sessionId"], "session-1");
+    assert!(chat.prompt(1)[0].starts_with("[Mori instructions]\n"));
+    assert_eq!(chat.prompt(1), chat.prompt(0));
+    chat.send("m3", "2").await;
+    chat.turn_end().await;
+    assert_eq!(chat.prompt(2), ["2"]);
 }
 
 #[tokio::test]

@@ -13,6 +13,7 @@ use super::context::Compacting;
 use super::requests::WaitingRequests;
 use super::todos::TodoList;
 use crate::providers::changes::ChangesRecorder;
+use crate::providers::instructions::PromptRole;
 use crate::providers::restarts::backoff_wait;
 use crate::providers::running_hooks::RunningHooks;
 pub(super) use crate::providers::stops::StopId;
@@ -21,6 +22,7 @@ const LONGEST_RESTART_WAIT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct SessionConfig {
+    pub prompt_role: PromptRole,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub mode: PermissionMode,
@@ -29,8 +31,9 @@ pub(super) struct SessionConfig {
 }
 
 impl SessionConfig {
-    pub(super) fn of(settings: &ThreadSettings) -> SessionConfig {
+    pub(super) fn of(settings: &ThreadSettings, prompt_role: PromptRole) -> SessionConfig {
         SessionConfig {
+            prompt_role,
             model: settings
                 .model
                 .as_ref()

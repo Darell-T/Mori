@@ -383,7 +383,10 @@ async fn an_old_attach_reply_does_not_detach_a_replacement_process() {
         .unwrap();
     harness.close().await;
     assert_eq!(loaded, Some(native_id.clone()));
-    assert_eq!(attached, Some(native_id));
+    assert_eq!(
+        attached,
+        Some((native_id, PromptRole::Lead(Default::default())))
+    );
 }
 
 #[tokio::test]

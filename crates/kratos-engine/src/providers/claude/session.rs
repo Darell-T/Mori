@@ -16,6 +16,7 @@ use super::threads::{
 use super::{ClaudeSettings, ProviderError, hooks, permissions, wire};
 
 use crate::providers::commands::forward_frames;
+use crate::providers::instructions::PromptRole;
 use crate::providers::load_stored_thread;
 use crate::providers::queue::QueueHost;
 use crate::providers::stops::answer_stops;
@@ -150,6 +151,20 @@ impl Actor {
             waiter.reject(error);
             return;
         }
+        let role = match PromptRole::resolve(&self.store, thread_id).await {
+            Ok(role) => role,
+            Err(error) => return waiter.reject(error.into()),
+        };
+        self.serve_or_open(thread_id, role, waiter).await;
+    }
+
+    async fn serve_or_open(&mut self, thread_id: &ThreadId, role: PromptRole, waiter: Waiter) {
+        let thread = &self.threads[thread_id];
+        let config = SessionConfig::of(&thread.settings, role);
+        if thread.idle_since().is_some() && thread.open().is_some_and(|open| open.config != config)
+        {
+            self.retire_session(thread_id).await;
+        }
         let thread = self
             .threads
             .get_mut(thread_id)
@@ -161,7 +176,6 @@ impl Actor {
             }
             Session::Opening(opening) => opening.waiters.push(waiter),
             Session::Closed => {
-                let config = SessionConfig::of(&thread.settings);
                 let _ = self.open_session(thread_id, config, vec![waiter]).await;
             }
         }
@@ -502,7 +516,7 @@ fn launch(
         launch.env_set.push(mcp.claude_env(thread_id));
         launch.mcp_config = McpConfig::Add(mcp.claude_config(thread_id));
     }
-    launch.added_instructions = Some(crate::providers::plans::INTRODUCE_PLANS.to_owned());
+    launch.added_instructions = config.prompt_role.claude_instructions();
     launch.disallowed_tools = DISALLOWED_TOOLS.map(str::to_owned).to_vec();
     launch.env_set.extend(compact_window(config));
     launch.control_timeout = settings.control_timeout;
@@ -546,7 +560,7 @@ mod tests {
                 context_limit_tokens,
                 ..ThreadSettings::default()
             };
-            let config = SessionConfig::of(&thread_settings);
+            let config = SessionConfig::of(&thread_settings, PromptRole::Lead(Default::default()));
             let mut state = ThreadState::new(
                 root.path().to_string_lossy().into_owned(),
                 thread_settings,
@@ -578,7 +592,7 @@ mod tests {
             token: token.clone(),
         });
         let thread_settings = ThreadSettings::default();
-        let config = SessionConfig::of(&thread_settings);
+        let config = SessionConfig::of(&thread_settings, PromptRole::Lead(Default::default()));
         let thread_id = ThreadId::new("t-1".to_owned());
         let key = token.agent_key(&thread_id);
 

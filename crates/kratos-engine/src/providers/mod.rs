@@ -7,6 +7,7 @@ mod commands;
 mod danger;
 pub(crate) mod helper_news;
 mod hunks;
+pub(crate) mod instructions;
 mod paths;
 mod plans;
 pub(crate) mod queue;

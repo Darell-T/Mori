@@ -164,7 +164,7 @@ fn prompt(text: &str, running_prompt: &mut Value) {
         "read my files" => send(&json!({
             "jsonrpc": "2.0", "id": "file-1", "method": "fs/read_text_file", "params": {},
         })),
-        "exit" => std::process::exit(3),
+        "exit on signal" | "exit" => exit_agent(text, running_prompt),
         many => {
             for _ in 0..many.parse().unwrap_or(1) {
                 say("word ");
@@ -172,6 +172,16 @@ fn prompt(text: &str, running_prompt: &mut Value) {
             end_turn(running_prompt, "end_turn");
         }
     }
+}
+
+fn exit_agent(text: &str, running_prompt: &mut Value) -> ! {
+    if text == "exit on signal" {
+        say(&std::process::id().to_string());
+        end_turn(running_prompt, "end_turn");
+        let log = std::env::var_os("FAKE_ACP_LOG").expect("test log");
+        fake_agents::wait_until_open(std::path::Path::new(&log).parent().expect("log folder"));
+    }
+    std::process::exit(3)
 }
 
 fn hang(text: &str) {
