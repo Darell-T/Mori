@@ -5,9 +5,10 @@ use std::thread;
 use std::time::Duration;
 
 use kratos_protocol::{
-    ChosenModel, CodeWriter, CreateThread, CreateWorkspace, Effort, HelperKind, HelperModel,
-    HelperModels, HelperOf, Provider, RequiredText, Seq, SetHelperModel, SetToolRule, Thread,
-    ThreadEvent, ThreadEventBody, ThreadId, ToolRule, WorkspaceId,
+    AdvisorHelpers, AdvisorSettings, AdvisorWatches, ChosenModel, CodeWriter, CreateThread,
+    CreateWorkspace, Effort, HelperKind, HelperModel, HelperModels, HelperOf, Provider,
+    RequiredText, Seq, SetHelperModel, SetToolRule, Thread, ThreadEvent, ThreadEventBody, ThreadId,
+    ToolRule, WorkspaceId,
 };
 use kratos_store::{
     BackupId, Checkout, DirectoryError, NewPlace, NewThread, OpenError, Removal, RemovalEnd,
@@ -1270,6 +1271,72 @@ fn code_writer_persists_and_only_applies_to_leads() {
         store.lead_code_writer(&side.id).unwrap(),
         Some(CodeWriter::LeadDecides)
     );
+}
+
+#[test]
+fn the_advisor_watches_only_the_threads_the_user_chose() {
+    let home = home();
+    let mut store = Store::open(home.path()).unwrap();
+    let chat = seed_thread(&mut store, "lead");
+    let request = thread_request(&chat.workspace_id, "child", "codex");
+    let place = NewPlace::ProjectFolder {
+        folder: "/tmp/repo".into(),
+    };
+    let helpers = HelperKind::ALL.map(|kind| {
+        let role = HelperOf {
+            parent: chat.id.clone(),
+            kind,
+        };
+        store
+            .insert_thread(&NewThread::HelperOf(&role), &request, &place)
+            .unwrap()
+            .id
+    });
+    let watched = |store: &Store| {
+        let is_on = |id: &ThreadId| store.has_advisor_on(id).unwrap();
+        (is_on(&chat.id), helpers.each_ref().map(is_on))
+    };
+    for (watches, also_watches, expected) in [
+        (
+            AdvisorWatches::Chat,
+            AdvisorHelpers::None,
+            (true, [false, false, false, false]),
+        ),
+        (
+            AdvisorWatches::Chat,
+            AdvisorHelpers::Readers,
+            (true, [true, false, false, false]),
+        ),
+        (
+            AdvisorWatches::Builders,
+            AdvisorHelpers::Reviewers,
+            (false, [false, true, true, false]),
+        ),
+        (
+            AdvisorWatches::ChatAndBuilders,
+            AdvisorHelpers::ReadersAndReviewers,
+            (true, [true, true, true, false]),
+        ),
+    ] {
+        let settings = AdvisorSettings {
+            is_on: true,
+            watches,
+            also_watches,
+            ..AdvisorSettings::default()
+        };
+        store.set_advisor_settings(&settings).unwrap();
+        assert_eq!(watched(&store), expected, "{settings:?}");
+    }
+
+    store.set_chat_advisor(&chat.id, false).unwrap();
+    assert_eq!(watched(&store), (false, [false; 4]));
+    let off_elsewhere = AdvisorSettings {
+        also_watches: AdvisorHelpers::ReadersAndReviewers,
+        ..AdvisorSettings::default()
+    };
+    store.set_advisor_settings(&off_elsewhere).unwrap();
+    store.set_chat_advisor(&chat.id, true).unwrap();
+    assert_eq!(watched(&store), (true, [true, false, true, false]));
 }
 
 #[test]

@@ -1,9 +1,10 @@
 use std::collections::HashMap;
+use std::path::Path;
 use std::time::SystemTime;
 
 use kratos_protocol::{
-    AdvisorLooks, AdvisorStatus, ChosenModel, HelperKind, MessageStatus, Seq, ThreadEventBody,
-    ThreadId, Timestamp, TurnId, TurnOutcome,
+    AdvisorLooks, AdvisorSettings, AdvisorStatus, ChosenModel, HelperKind, MessageStatus, Seq,
+    ThreadEventBody, ThreadId, Timestamp, TurnId, TurnOutcome,
 };
 use kratos_store::{Store, StoreError};
 use tokio::sync::mpsc;
@@ -13,17 +14,25 @@ use super::super::helper_threads::helper_threads;
 use super::super::{ApiError, ServerState};
 use super::advice::{AlreadySaid, heaviest, read_advice};
 use super::asking::{Moment, first_question, message_the_agent_got, news_in, question};
+use super::rules::load_babysitter_rules;
 use super::sending::Saying;
 use super::thread::{self, AdvisorThread, Reply};
 use super::{leave, show, watching_status};
-
-const STEPS_TO_ACT_ON_ADVICE: u64 = 3;
 
 enum Happened {
     Step(TurnId),
     TurnEnded(TurnId),
     TurnStopped,
     Archived,
+}
+
+impl Happened {
+    fn steps_since_look(&self, before: u8) -> u8 {
+        match self {
+            Happened::Step(_) => before.saturating_add(1),
+            Happened::TurnEnded(_) | Happened::TurnStopped | Happened::Archived => 0,
+        }
+    }
 }
 
 #[must_use = "watching stops when this is dropped"]
@@ -118,12 +127,28 @@ fn waits_for_helpers(store: &Store, watched: &ThreadId) -> Result<bool, StoreErr
     Ok(false)
 }
 
+#[test]
+fn every_step_since_the_last_look_counts() {
+    let turn = || TurnId::new("turn-1".to_owned());
+    let count = |happened: &[Happened]| {
+        happened
+            .iter()
+            .fold(0, |before, happened| happened.steps_since_look(before))
+    };
+    let two_steps = [Happened::Step(turn()), Happened::Step(turn())];
+    assert_eq!(count(&two_steps), 2);
+    let next_turn = |end| [Happened::Step(turn()), end, Happened::Step(turn())];
+    assert_eq!(count(&next_turn(Happened::TurnEnded(turn()))), 1);
+    assert_eq!(count(&next_turn(Happened::TurnStopped)), 1);
+}
+
 struct Watch {
     state: ServerState,
     watched: ThreadId,
     advisor: Option<AdvisorThread>,
     said: AlreadySaid,
     rest: Rest,
+    steps_since_look: u8,
 }
 
 impl Watch {
@@ -134,12 +159,15 @@ impl Watch {
             advisor: None,
             said: AlreadySaid::default(),
             rest: Rest::None,
+            steps_since_look: 0,
         }
     }
 
     async fn run(mut self, mut happenings: mpsc::UnboundedReceiver<Happened>) {
         while let Some(mut latest) = happenings.recv().await {
+            self.steps_since_look = latest.steps_since_look(self.steps_since_look);
             while let Ok(newer) = happenings.try_recv() {
+                self.steps_since_look = newer.steps_since_look(self.steps_since_look);
                 latest = newer;
             }
             if let Err(error) = self.take(latest).await {
@@ -179,14 +207,16 @@ impl Watch {
     }
 
     async fn look_if_wanted(&mut self, turn_id: &TurnId, moment: &Moment) -> Result<(), ApiError> {
-        let Some(looks) = self.looks_when_on().await? else {
+        let Some(settings) = self.settings_when_on().await? else {
             return self.stop_watching().await;
         };
-        if !self.is_time_to_look(looks, moment, turn_id).await? {
+        if !self.is_time_to_look(settings, moment, turn_id).await? {
             return Ok(());
         }
-        self.look(turn_id, moment).await?;
-        if looks == AdvisorLooks::WhenTaskEnds
+        self.steps_since_look = 0;
+        self.look(turn_id, moment, settings.max_notes_per_update)
+            .await?;
+        if settings.looks == AdvisorLooks::WhenTaskEnds
             && matches!(self.rest, Rest::None | Rest::SinceAdvice(_))
         {
             show(&self.state, &self.watched, AdvisorStatus::Away).await?;
@@ -196,47 +226,59 @@ impl Watch {
 
     async fn stop_watching(&mut self) -> Result<(), ApiError> {
         self.rest = Rest::None;
+        self.steps_since_look = 0;
         match self.advisor.take() {
             Some(_) => leave(&self.state, &self.watched).await,
             None => Ok(()),
         }
     }
 
-    async fn looks_when_on(&self) -> Result<Option<AdvisorLooks>, ApiError> {
+    async fn settings_when_on(&self) -> Result<Option<AdvisorSettings>, ApiError> {
         let watched = self.watched.clone();
         Ok(self
             .state
             .store
             .call(move |store| {
                 let is_on = store.has_advisor_on(&watched)?;
-                let looks = store.advisor_settings()?.looks;
-                Ok::<_, StoreError>(is_on.then_some(looks))
+                let settings = store.advisor_settings()?;
+                Ok::<_, StoreError>(is_on.then_some(settings))
             })
             .await?)
     }
 
     async fn is_time_to_look(
         &mut self,
-        looks: AdvisorLooks,
+        settings: AdvisorSettings,
         moment: &Moment,
         turn_id: &TurnId,
     ) -> Result<bool, ApiError> {
         let is_turn_over = !matches!(moment, Moment::StillWorking);
-        if !is_turn_over && looks == AdvisorLooks::WhenTaskEnds {
+        let is_due = is_turn_over
+            || settings.looks == AdvisorLooks::AfterEveryStep
+                && self.steps_since_look >= settings.review_interval;
+        if !is_due {
             return Ok(false);
         }
         let is_rested = is_turn_over && matches!(self.rest, Rest::SinceAdvice(_))
-            || self.has_rested_during(turn_id).await?;
+            || self
+                .has_rested_during(turn_id, settings.immune_turns)
+                .await?;
         if is_rested {
             self.rest = Rest::None;
         }
         Ok(is_rested)
     }
 
-    async fn has_rested_during(&self, turn_id: &TurnId) -> Result<bool, ApiError> {
+    async fn has_rested_during(
+        &self,
+        turn_id: &TurnId,
+        immune_turns: u8,
+    ) -> Result<bool, ApiError> {
         Ok(match &self.rest {
             Rest::None => true,
-            Rest::SinceAdvice(advised) => self.had_time_to_act_since(*advised).await?,
+            Rest::SinceAdvice(advised) => {
+                self.had_time_to_act_since(*advised, immune_turns).await?
+            }
             Rest::AfterFailure { model, ends } => {
                 let is_over = match ends {
                     FailureEnds::WithTurn(failed) => failed != turn_id,
@@ -247,17 +289,29 @@ impl Watch {
         })
     }
 
-    async fn had_time_to_act_since(&self, advised: Seq) -> Result<bool, ApiError> {
+    async fn had_time_to_act_since(
+        &self,
+        advised: Seq,
+        immune_turns: u8,
+    ) -> Result<bool, ApiError> {
+        if immune_turns == 0 {
+            return Ok(true);
+        }
         let watched = self.watched.clone();
         let steps = self
             .state
             .store
             .call(move |store| store.steps_since(&watched, advised))
             .await?;
-        Ok(steps >= STEPS_TO_ACT_ON_ADVICE)
+        Ok(steps >= u64::from(immune_turns))
     }
 
-    async fn look(&mut self, turn_id: &TurnId, moment: &Moment) -> Result<(), ApiError> {
+    async fn look(
+        &mut self,
+        turn_id: &TurnId,
+        moment: &Moment,
+        max_notes: u8,
+    ) -> Result<(), ApiError> {
         self.let_go_of_unfit_advisor().await?;
         let news = self.news(turn_id).await?;
         if news.lines.is_empty() {
@@ -265,7 +319,7 @@ impl Watch {
         }
         let watching = watching_status(&self.state, &self.watched).await?;
         show(&self.state, &self.watched, watching).await?;
-        let (advisor, question) = match self.advisor_and_question(&news, moment).await {
+        let (advisor, question) = match self.advisor_and_question(&news, moment, max_notes).await {
             Ok(asking) => asking,
             Err(error) => {
                 let why = error.message().to_owned();
@@ -308,6 +362,7 @@ impl Watch {
         &mut self,
         news: &News,
         moment: &Moment,
+        max_notes: u8,
     ) -> Result<(ThreadId, String), ApiError> {
         let text = news.lines.join("\n");
         if let Some(advisor) = &mut self.advisor {
@@ -317,7 +372,10 @@ impl Watch {
         let started = thread::start(&self.state, &self.watched, news.until).await?;
         let id = started.id.clone();
         self.advisor = Some(started);
-        Ok((id, first_question(&text, moment)))
+        let folder = self.state.provider_thread(&self.watched).await?.folder;
+        let custom_rules = load_babysitter_rules(&self.state.home, Path::new(&folder)).await;
+        let question = first_question(&text, moment, max_notes, custom_rules.as_deref());
+        Ok((id, question))
     }
 
     async fn speak(
@@ -326,13 +384,15 @@ impl Watch {
         advisor: &ThreadId,
         answer: &str,
     ) -> Result<(), ApiError> {
-        let advice = self.said.only_new(read_advice(answer));
+        let Some(settings) = self.settings_when_on().await? else {
+            return Ok(());
+        };
+        let advice = self
+            .said
+            .only_new(read_advice(answer, settings.max_notes_per_update));
         let Some(weight) = heaviest(&advice) else {
             return Ok(());
         };
-        if self.looks_when_on().await?.is_none() {
-            return Ok(());
-        }
         let saying = Saying {
             watched: &self.watched,
             advisor,
@@ -341,9 +401,13 @@ impl Watch {
         };
         let lifecycle = self.state.provider_thread(&self.watched).await?.lifecycle;
         let is_passed_on = if lifecycle.running_turn() == Some(turn_id) {
-            saying.to_working_agent(&self.state).await?
+            saying
+                .to_working_agent(&self.state, settings.continue_severity)
+                .await?
         } else {
-            saying.after_turn(&self.state, turn_id).await?
+            saying
+                .after_turn(&self.state, turn_id, settings.continue_severity)
+                .await?
         };
         if is_passed_on {
             self.said.remember(&advice);

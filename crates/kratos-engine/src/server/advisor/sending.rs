@@ -49,7 +49,11 @@ impl Saying<'_> {
         }
     }
 
-    pub(super) async fn to_working_agent(&self, state: &ServerState) -> Result<bool, ApiError> {
+    pub(super) async fn to_working_agent(
+        &self,
+        state: &ServerState,
+        continue_severity: AdviceWeight,
+    ) -> Result<bool, ApiError> {
         let agent = state.agent(self.watched).await?;
         let origin = self.origin(self.weight);
         if self.weight == AdviceWeight::Stop {
@@ -59,7 +63,7 @@ impl Saying<'_> {
         }
         let message_id = send_and_follow(state, self.watched, self.advice, origin).await?;
         let steered = agent.steer(self.watched.clone(), message_id.clone()).await;
-        if was_possible(steered)? || self.weight > AdviceWeight::Note {
+        if was_possible(steered)? || self.weight >= continue_severity {
             return Ok(true);
         }
         let taken_back = agent.remove(self.watched.clone(), message_id).await;
@@ -70,11 +74,12 @@ impl Saying<'_> {
         &self,
         state: &ServerState,
         ended: &TurnId,
+        continue_severity: AdviceWeight,
     ) -> Result<bool, ApiError> {
-        if self.weight > AdviceWeight::Note
+        if self.weight >= continue_severity
             && wants_one_more_turn(state, self.watched, ended).await?
         {
-            let origin = self.origin(AdviceWeight::Concern);
+            let origin = self.origin(self.weight);
             send_and_follow(state, self.watched, self.advice, origin).await?;
             return Ok(true);
         }

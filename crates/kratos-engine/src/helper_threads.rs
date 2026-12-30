@@ -556,6 +556,9 @@ fn work_since(
     let Some(role) = store.helper_of(&helper)? else {
         return Ok(None);
     };
+    if role.kind == HelperKind::Advisor {
+        return Ok(None);
+    }
     if store.provider_thread(&role.parent)?.lifecycle.is_archived() {
         return Ok(None);
     }

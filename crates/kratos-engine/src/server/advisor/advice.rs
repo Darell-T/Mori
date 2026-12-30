@@ -2,15 +2,18 @@ use std::collections::HashSet;
 
 use kratos_protocol::AdviceWeight;
 
-pub(super) const HOW_TO_ANSWER: &str = "Answer with one line for each thing you have to say, and \
+pub(super) fn how_to_answer(max_notes: u8) -> String {
+    let lines = if max_notes == 1 { "line" } else { "lines" };
+    format!(
+        "Answer with one line for each thing you have to say, and \
 nothing else. Use one of these, exactly like this:\n\
 NOTE | something small worth doing better\n\
 CONCERN | the work goes the wrong way or misses something that matters\n\
 STOP | going on does harm, or clearly goes against what the user said\n\
-At most four lines. If the work is on track, answer with this line alone:\n\
-ON TRACK";
-
-const MOST_NOTES: usize = 4;
+At most {max_notes} {lines}. If the work is on track, answer with this line alone:\n\
+ON TRACK"
+    )
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Advice {
@@ -18,11 +21,11 @@ pub(super) struct Advice {
     pub(super) text: String,
 }
 
-pub(super) fn read_advice(answer: &str) -> Vec<Advice> {
+pub(super) fn read_advice(answer: &str, max_notes: u8) -> Vec<Advice> {
     answer
         .lines()
         .filter_map(advice_in)
-        .take(MOST_NOTES)
+        .take(usize::from(max_notes.clamp(1, 5)))
         .collect()
 }
 
@@ -74,7 +77,7 @@ mod tests {
     fn only_marked_lines_are_advice() {
         let answer = "Let me look.\nNOTE | Reuse `width`\n- CONCERN | The user asked for two\n\
             **STOP | This deletes their data**\nON TRACK\nMAYBE | no";
-        let read: Vec<(AdviceWeight, String)> = read_advice(answer)
+        let read: Vec<(AdviceWeight, String)> = read_advice(answer, 4)
             .into_iter()
             .map(|advice| (advice.weight, advice.text))
             .collect();
@@ -86,16 +89,29 @@ mod tests {
                 (AdviceWeight::Stop, "This deletes their data".to_owned()),
             ]
         );
-        assert!(read_advice("ON TRACK").is_empty());
+        assert!(read_advice("ON TRACK", 4).is_empty());
+    }
+
+    #[test]
+    fn it_says_no_more_than_the_user_allows() {
+        let answer = "NOTE | one\nNOTE | two\nSTOP | three\nNOTE | four\nNOTE | five\nNOTE | six";
+        for (max_notes, read) in [(1, 1), (2, 2), (5, 5)] {
+            assert_eq!(read_advice(answer, max_notes).len(), read);
+        }
+        assert!(how_to_answer(1).contains("At most 1 line."));
+        assert!(how_to_answer(2).contains("At most 2 lines."));
     }
 
     #[test]
     fn the_same_advice_is_said_once() {
         let mut said = AlreadySaid::default();
-        let first = said.only_new(read_advice("NOTE | Reuse it\nNOTE | reuse it"));
+        let first = said.only_new(read_advice("NOTE | Reuse it\nNOTE | reuse it", 4));
         assert_eq!(first.len(), 1);
-        assert_eq!(said.only_new(read_advice("NOTE | Reuse it")).len(), 1);
+        assert_eq!(said.only_new(read_advice("NOTE | Reuse it", 4)).len(), 1);
         said.remember(&first);
-        assert!(said.only_new(read_advice("CONCERN | reuse it")).is_empty());
+        assert!(
+            said.only_new(read_advice("CONCERN | reuse it", 4))
+                .is_empty()
+        );
     }
 }

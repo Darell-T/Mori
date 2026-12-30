@@ -195,6 +195,7 @@ fn run_server(
         .await?;
         let test_runs = TestRuns::new(hub.clone(), store.clone(), worktrees.clone());
         let state = ServerState {
+            home: home.into(),
             test_runs,
             hub,
             store,

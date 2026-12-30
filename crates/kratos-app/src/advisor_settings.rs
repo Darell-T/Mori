@@ -208,6 +208,7 @@ mod tests {
             is_on: true,
             looks: AdvisorLooks::WhenTaskEnds,
             watches: AdvisorWatches::Builders,
+            ..AdvisorSettings::default()
         };
         let mut advisor = AdvisorChoices::default();
         let off = AdvisorChange::Looks(Looks::Never);

@@ -1,6 +1,6 @@
 use kratos_protocol::{AgentItem, CappedText, Message, MessageOrigin, ThreadEventBody};
 
-use super::advice::HOW_TO_ANSWER;
+use super::advice::how_to_answer;
 use crate::mcp::transcript_line;
 
 const SHOWN_OUTPUT: usize = 2 * 1024;
@@ -29,8 +29,20 @@ pub(super) enum Moment {
     EndedItsTurn,
 }
 
-pub(super) fn first_question(news: &str, moment: &Moment) -> String {
-    format!("{RULES}\n\n{HOW_TO_ANSWER}\n\n{}", question(news, moment))
+pub(super) fn first_question(
+    news: &str,
+    moment: &Moment,
+    max_notes: u8,
+    custom_rules: Option<&str>,
+) -> String {
+    let custom = custom_rules
+        .map(|custom| format!("\n\n[Additional rules from BABYSITTER.md]\n{custom}"))
+        .unwrap_or_default();
+    format!(
+        "{RULES}{custom}\n\n{}\n\n{}",
+        how_to_answer(max_notes),
+        question(news, moment)
+    )
 }
 
 pub(super) fn question(news: &str, moment: &Moment) -> String {

@@ -1,5 +1,6 @@
 mod advice;
 mod asking;
+mod rules;
 mod sending;
 mod thread;
 mod watching;
@@ -29,6 +30,7 @@ pub(super) async fn set_settings(
     body: Body,
 ) -> Result<Response, ApiError> {
     let settings: AdvisorSettings = read_json(body).await?;
+    settings.validate().map_err(ApiError::bad_request)?;
     state
         .store
         .call(move |store| store.set_advisor_settings(&settings))
@@ -75,7 +77,7 @@ async fn leave_threads_no_longer_watched(state: &ServerState) -> Result<(), ApiE
         .store
         .call(|store| {
             let mut left = Vec::new();
-            for watched in store.watched_chats_and_builders()? {
+            for watched in store.threads_with_an_advisor()? {
                 if !store.has_advisor_on(&watched)? {
                     left.push(watched);
                 }

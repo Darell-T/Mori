@@ -20,6 +20,7 @@ mod workspaces;
 
 use std::future::{Future, IntoFuture};
 use std::io;
+use std::path::Path as FilePath;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -68,6 +69,7 @@ const HTTP_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 pub struct ServerState {
+    pub home: Arc<FilePath>,
     pub store: StoreThread,
     pub hub: Hub,
     pub providers: Providers,

@@ -226,11 +226,15 @@ fn hang(text: &str) {
 }
 
 fn scripted_advice(prompt: &str) -> String {
-    prompt
+    let advice: Vec<&str> = prompt
         .lines()
-        .find_map(|line| line.strip_prefix("ADVISOR SAYS: "))
-        .unwrap_or("ON TRACK")
-        .to_owned()
+        .filter_map(|line| line.strip_prefix("ADVISOR SAYS: "))
+        .collect();
+    if advice.is_empty() {
+        "ON TRACK".to_owned()
+    } else {
+        advice.join("\n")
+    }
 }
 
 fn scripted_review(prompt: &str) -> String {

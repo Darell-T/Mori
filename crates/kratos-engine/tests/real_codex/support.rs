@@ -129,6 +129,7 @@ impl Harness {
             kratos_engine::worktrees::Worktrees::open(&home, "gh".into()).unwrap(),
         );
         let state = ServerState {
+            home: home.as_path().into(),
             test_runs: kratos_engine::test_runs::TestRuns::new(
                 hub.clone(),
                 store.clone(),
