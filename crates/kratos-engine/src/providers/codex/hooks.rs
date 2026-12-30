@@ -9,6 +9,10 @@ use crate::providers::stops::HOOK_STOP_GRACE;
 
 fn holds_the_turn_open(run: &types::HookRunSummary) -> bool {
     run.execution_mode == types::HookExecutionMode::Sync
+        && matches!(
+            run.event_name,
+            types::HookEventName::Stop | types::HookEventName::SubagentStop
+        )
 }
 
 fn label(run: &types::HookRunSummary) -> String {
@@ -58,7 +62,7 @@ impl Actor {
         };
         let hook_id = HookId::new(completed.run.id);
         let finished = self
-            .work_of_hook(&thread_id, completed.turn_id)
+            .turn_work_mut(&thread_id)
             .and_then(|work| work.hooks.finished(&hook_id));
         if finished.is_some()
             && let Some(turn_id) = self.running_turn_id(&thread_id)

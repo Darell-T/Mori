@@ -71,6 +71,85 @@ async fn hooks_show_by_name_until_each_ends_with_or_without_a_turn_id() {
 }
 
 #[tokio::test]
+async fn only_sync_stop_hooks_show_and_completion_matches_by_hook_id() {
+    let mut harness = Harness::start(Options::default()).await;
+    harness.running_turn("a", "turn-1").await;
+    for event in [
+        "sessionStart",
+        "userPromptSubmit",
+        "subagentStart",
+        "preToolUse",
+    ] {
+        let run = json!({ "eventName": event, "statusMessage": "Loading ponytail mode" });
+        harness
+            .emit("hook/started", hook(event, json!("turn-1"), run))
+            .await;
+    }
+    for event in ["stop", "subagentStop"] {
+        let run = json!({ "eventName": event, "statusMessage": event });
+        harness
+            .emit("hook/started", hook(event, json!("turn-1"), run))
+            .await;
+    }
+    shows(&harness, &["stop", "subagentStop"]).await;
+
+    let done = json!({ "status": "completed" });
+    harness
+        .emit("hook/completed", hook("stop", json!("turn-0"), done))
+        .await;
+    shows(&harness, &["subagentStop"]).await;
+    let done = json!({ "eventName": "subagentStop", "status": "completed" });
+    harness
+        .emit("hook/completed", hook("subagentStop", Value::Null, done))
+        .await;
+    shows(&harness, &[]).await;
+}
+
+#[tokio::test]
+async fn new_output_or_a_step_clears_a_stop_hook() {
+    let mut harness = Harness::start(Options::default()).await;
+    harness.running_turn("a", "turn-1").await;
+    let started = |item: Value| {
+        json!({
+            "threadId": THREAD, "turnId": "turn-1", "startedAtMs": 0, "item": item
+        })
+    };
+    for (method, params) in [
+        (
+            "item/agentMessage/delta",
+            json!({ "threadId": THREAD, "turnId": "turn-1",
+            "itemId": "reply", "delta": "Hello" }),
+        ),
+        (
+            "item/started",
+            started(json!({ "type": "reasoning", "id": "think" })),
+        ),
+        (
+            "item/reasoning/summaryTextDelta",
+            json!({ "threadId": THREAD, "turnId": "turn-1",
+            "itemId": "think", "summaryIndex": 0, "delta": "Thinking" }),
+        ),
+        (
+            "item/started",
+            started(json!({ "type": "commandExecution", "id": "cmd",
+            "command": "cargo test", "commandActions": [], "cwd": "/work", "status": "inProgress" })),
+        ),
+        (
+            "item/started",
+            started(json!({ "type": "agentMessage", "id": "answer", "text": "" })),
+        ),
+    ] {
+        let run = json!({ "statusMessage": "Checking types" });
+        harness
+            .emit("hook/started", hook("types", json!("turn-1"), run))
+            .await;
+        shows(&harness, &["Checking types"]).await;
+        harness.emit(method, params).await;
+        shows(&harness, &[]).await;
+    }
+}
+
+#[tokio::test]
 async fn a_hook_that_starts_before_codex_names_the_turn_shows_once_it_does() {
     let mut harness = Harness::start(Options::default()).await;
     harness.send("a", "first").await;
