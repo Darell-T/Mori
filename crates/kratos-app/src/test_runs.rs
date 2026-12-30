@@ -23,23 +23,49 @@ pub(crate) struct KratosRun {
     output: String,
     counter: ProgressCounter,
     why_not_stopped: Option<SharedString>,
+    shows: RunShows,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum StartedBy {
-    Kratos,
-    Agent { step: String },
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum RunShows {
+    #[default]
+    OneLine,
+    Output,
+    EveryFailedTest,
+}
+
+impl RunShows {
+    fn opened_or_closed(self) -> Self {
+        match self {
+            Self::OneLine => Self::Output,
+            Self::Output | Self::EveryFailedTest => Self::OneLine,
+        }
+    }
+
+    fn more_or_fewer_tests(self) -> Self {
+        match self {
+            Self::EveryFailedTest => Self::Output,
+            Self::OneLine | Self::Output => Self::EveryFailedTest,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TestsAct {
+    OpenOrClose,
+    MoreOrFewerTests,
+    Stop,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RunningTest {
-    pub(crate) started_by: StartedBy,
     pub(crate) command: SharedString,
     pub(crate) since: SystemTime,
     pub(crate) counts: Counts,
     pub(crate) failed_tests: Vec<String>,
     pub(crate) output: SharedString,
     pub(crate) why_not_stopped: Option<SharedString>,
+    pub(crate) shows: RunShows,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -53,13 +79,6 @@ impl Counts {
         Self {
             passed: counter.passed(),
             failed: counter.failed(),
-        }
-    }
-
-    pub(crate) fn and(self, more: Self) -> Self {
-        Self {
-            passed: self.passed + more.passed,
-            failed: self.failed + more.failed,
         }
     }
 
@@ -142,7 +161,20 @@ impl TestsNow {
             output: run.output,
             counter,
             why_not_stopped: None,
+            shows: RunShows::default(),
         });
+    }
+
+    pub(crate) fn open_or_close(&mut self) {
+        if let Self::Running(run) = self {
+            run.shows = run.shows.opened_or_closed();
+        }
+    }
+
+    pub(crate) fn more_or_fewer_tests(&mut self) {
+        if let Self::Running(run) = self {
+            run.shows = run.shows.more_or_fewer_tests();
+        }
     }
 
     pub(crate) fn stop_asked(&mut self) -> Option<TestRunId> {
@@ -199,13 +231,13 @@ impl TestsNow {
             return None;
         };
         Some(RunningTest {
-            started_by: StartedBy::Kratos,
             command: run.command.clone(),
             since: run.since,
             counts: Counts::of(&run.counter),
             failed_tests: run.counter.failed_tests().to_vec(),
             output: run.output.clone().into(),
             why_not_stopped: run.why_not_stopped.clone(),
+            shows: run.shows,
         })
     }
 }

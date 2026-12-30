@@ -2,7 +2,6 @@
 # Format: path::Type: why the fields are independent
 
 crates/kratos-app/src/agent.rs::Turn: work you stopped may still have test results, and finished work may have none
-crates/kratos-app/src/composer.rs::AboveReply: running tests and an alert come and go on their own
 crates/kratos-app/src/diff/view.rs::Review: the picked lines and whether a change can be undone do not depend on each other
 crates/kratos-app/src/editors.rs::Places: independent PATH and LOCALAPPDATA environment variable lookups
 crates/kratos-app/src/helper_tiles.rs::Tile: the lines a helper changed and whether an advisor watches it do not depend on each other

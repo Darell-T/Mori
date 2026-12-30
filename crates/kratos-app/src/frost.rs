@@ -54,7 +54,7 @@ pub(crate) fn bubble(corner_radius: f32, content: Div) -> Frosted {
     }
 }
 
-pub(crate) fn composer_glass(corner_radius: f32, content: Div) -> Frosted {
+pub(crate) fn composer_glass(corner_radius: f32, content: impl Styled + IntoElement) -> Frosted {
     match PICTURE.with_borrow(Clone::clone) {
         Some(picture) => Frosted {
             behind: Behind::Picture(picture),
@@ -64,6 +64,14 @@ pub(crate) fn composer_glass(corner_radius: f32, content: Div) -> Frosted {
                 .into_any_element(),
         },
         None => thick_glass(corner_radius, content.bg(theme::composer_surface())),
+    }
+}
+
+pub(crate) fn capsule_glass(corner_radius: f32, content: impl Styled + IntoElement) -> Frosted {
+    if theme::uses_backdrop_blur() {
+        composer_glass(corner_radius, content)
+    } else {
+        frosted(corner_radius, content.bg(theme::floating()))
     }
 }
 

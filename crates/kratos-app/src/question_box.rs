@@ -13,7 +13,7 @@ use crate::{
     answers::{AnswerSheet, Choice, option_label},
     assets::Icon,
     composer,
-    frost::{floating_shadow, frosted},
+    frost::{capsule_glass, floating_shadow},
     markdown::without_backticks,
     motion, theme,
     ui::{self, icon_button},
@@ -91,7 +91,6 @@ pub(crate) fn question_box(
         .rounded(px(CORNER_RADIUS))
         .border_1()
         .border_color(composer::border_color(false))
-        .bg(theme::composer_surface())
         .shadow(vec![floating_shadow()])
         .child(top_row(sheet, act))
         .child(motion::scrolls_inside(body))
@@ -104,7 +103,7 @@ pub(crate) fn question_box(
         div()
             .relative()
             .w_full()
-            .child(frosted(CORNER_RADIUS, card)),
+            .child(capsule_glass(CORNER_RADIUS, card)),
         box_id,
         0,
     )

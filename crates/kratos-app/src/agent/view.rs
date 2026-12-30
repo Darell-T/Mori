@@ -1,14 +1,14 @@
 use std::time::Duration;
 
-use super::*;
+use super::{steps::Stage, *};
 use crate::{
+    advisor::AdvisorLabel,
     compacted::{LineAt, compacted_line},
     file_icon::FileIcon,
     helper_line::talk_line,
-    lift::lift_across,
-    loading_animation::shimmer_from,
     markdown::without_backticks,
     nearby::{Row, RowId, RowStretch},
+    test_runs::TestsAct,
     trouble::trouble_pill,
     viewer::Pictures,
 };
@@ -37,6 +37,7 @@ pub(crate) enum Act {
     Retry,
     Edit,
     Proof(ProofAct),
+    Tests(TestsAct),
     Review(ReviewAct),
 }
 
@@ -50,6 +51,13 @@ pub(crate) struct Position {
     pub(crate) entry: usize,
     pub(crate) is_last: bool,
     pub(crate) prompt: Prompt,
+    pub(crate) status: InChat,
+}
+
+#[derive(Clone)]
+pub(crate) enum InChat {
+    Shown(Option<gpui::Entity<AdvisorLabel>>),
+    Hidden,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,17 +142,20 @@ pub(crate) fn planned<'a>(
         entry,
         is_last,
         prompt,
+        status: in_chat,
     }: Position,
     checks: Option<AnyElement>,
     scope: &'a Scope<'a>,
 ) -> Planned<'a> {
     let (mut shown, status) = turn.progress(scope.thread.folder);
     turn.hold_back_new_words(&mut shown);
-    let mut placed = steps::rows(turn, shown, entry, scope);
-    placed.work_on_now(turn, entry, scope);
-    placed.thinking(turn, entry, scope);
-    let still_stopping = is_last && turn.is_stopping();
-    if status == Status::Stopped && !still_stopping {
+    let now = turn.live_step(scope.thread.folder).filter(|_| is_last);
+    let stage = Stage::of(now.as_ref());
+    let (mut placed, work) = steps::rows(turn, shown, (entry, stage), scope);
+    if let (Some(step), InChat::Shown(advisor)) = (now, in_chat) {
+        placed.now(work, step, advisor, (turn, entry, scope));
+    }
+    if status == Status::Stopped && stage == Stage::Over {
         placed.row(RowId::Stopped, ROW_HEIGHT, || stopped().into_any_element());
     }
     if let Some(checks) = checks {
@@ -178,11 +189,7 @@ impl Prompt {
 
 pub(crate) fn helpers_side(turn: &Turn, entry: usize, scope: &Scope) -> Vec<AnyElement> {
     let (shown, status) = turn.progress(scope.thread.folder);
-    let shown = shown
-        .into_iter()
-        .filter(|shown| !matches!(shown, Shown::Thinking { .. }))
-        .collect();
-    let mut placed = steps::rows(turn, shown, entry, scope);
+    let (mut placed, _) = steps::rows(turn, shown, (entry, Stage::Over), scope);
     placed.work_on_now(turn, entry, scope);
     if status == Status::Stopped {
         placed.row(RowId::Stopped, ROW_HEIGHT, || stopped().into_any_element());
@@ -206,8 +213,6 @@ pub(super) fn part(
     #[cfg(test)]
     crate::perf::count(crate::perf::Counted::TurnPart);
     match shown {
-        Shown::Thinking { done: false, .. } => thinking(turn, entry, scope),
-        Shown::Thinking { seconds, .. } => thought(seconds, turn, entry),
         Shown::Answered { summary, answer } => answered(summary, answer),
         Shown::Decided {
             step,
@@ -367,57 +372,12 @@ fn step_name(target: SharedString) -> Div {
         .child(target)
 }
 
-const LEAVES: f32 = 0.16;
-const SETTLES: Duration = Duration::from_millis(240);
-
-fn thinking_row(muted: Rgba) -> Div {
-    status_row(Icon::THOUGHT.render(ICON_SIDE, muted)).text_color(muted)
-}
-
-fn thinking(turn: &Turn, entry: usize, scope: &Scope) -> AnyElement {
-    let note = turn.live.thinking.clone();
-    let colors = (theme::text_muted(), scope.thread.color);
-    let draw = move |_: &mut Window, cx: &mut App| {
-        let row = thinking_row(colors.0)
-            .id(("thinking", entry))
-            .debug_selector(|| "thinking".to_owned());
-        let row = if cx.reduce_motion() {
-            row.child(div().min_w_0().truncate().child(note.words.clone()))
-        } else {
-            row.opacity(note.appeared())
-                .child(shimmer_from(note.words.clone(), colors))
-        };
-        row.into_any_element()
-    };
-    lift_across(px(ROW_HEIGHT), draw).into_any_element()
-}
-
-pub(super) fn leaving_thinking(live: &Live) -> Option<Div> {
-    let left = 1. - live.since_first_word()? / LEAVES;
-    (left > 0.).then(|| {
-        thinking_row(theme::text_muted())
-            .opacity(left * live.thinking.appeared())
-            .child(live.thinking.words.clone())
-    })
-}
-
-fn thought(seconds: u32, turn: &Turn, entry: usize) -> AnyElement {
-    let took = steps::in_two_units(u64::from(seconds));
-    let words = div().child(format!("Thought for {took}"));
-    let words = if turn.live.end.is_some() {
-        words.into_any_element()
-    } else {
-        words
-            .with_animation(
-                ("thought", entry),
-                motion::appear(SETTLES),
-                |words, shown| words.opacity(shown),
-            )
-            .into_any_element()
-    };
-    thinking_row(theme::text_muted())
+pub(super) fn thought(took: Duration) -> AnyElement {
+    let took = steps::in_two_units(took.as_secs().max(1));
+    status_row(Icon::THOUGHT.render(ICON_SIDE, theme::text_muted()))
+        .text_color(theme::text_muted())
         .debug_selector(|| "thought".to_owned())
-        .child(words)
+        .child(format!("Thought for {took}"))
         .into_any_element()
 }
 
@@ -588,13 +548,15 @@ fn decided(
 #[cfg(test)]
 mod tests {
     use crate::file_link::ProjectFileLinks;
-    use gpui::{Context, Render, TestAppContext};
+    use gpui::{Context, Render, TestAppContext, VisualTestContext};
 
     use super::*;
 
     fn narrow(command: &str) -> Turn {
         let mut turn = Turn::live();
         turn.live.parts = vec![ran("c1", command)];
+        turn.live.end = Some(End::Done);
+        turn.fold_or_unfold();
         turn
     }
 
@@ -604,6 +566,7 @@ mod tests {
             command: command.into(),
             purpose: CommandPurpose::Run,
             output: String::new(),
+            exit_code: Some(0),
             state: StepState::Done,
         }
     }
@@ -630,6 +593,7 @@ mod tests {
                 entry: 0,
                 is_last: true,
                 prompt: Prompt::YourMessage,
+                status: InChat::Shown(None),
             };
             let turn = planned(&self.0, place, None, &scope);
             let drawn = turn.draw(RowStretch::whole(), |_, row| row);
@@ -637,50 +601,88 @@ mod tests {
         }
     }
 
-    fn command(done: bool) -> Part {
+    fn command(state: StepState, exit_code: Option<i32>) -> Part {
         Part::Command {
             id: "c1".into(),
             command: "cargo test".into(),
             purpose: CommandPurpose::Run,
-            output: String::new(),
-            state: if done {
-                StepState::Done
-            } else {
-                StepState::Running
-            },
+            output: "test a ... ok".into(),
+            exit_code,
+            state,
         }
     }
 
-    #[gpui::test]
-    fn the_step_going_on_is_one_line_that_opens_and_closes(cx: &mut TestAppContext) {
-        let (view, cx) = cx.add_window_view(|_, _| {
-            let mut turn = Turn::live();
-            turn.live.parts.push(command(false));
-            TurnView(turn, 600.)
-        });
-        assert!(cx.debug_bounds("target-0-0").is_none(), "it is said once");
-        let closed = cx.debug_bounds("work-on-now").expect("the command shows");
-        assert!(closed.size.height <= px(ROW_HEIGHT), "one quiet line");
-        for is_open in [true, false] {
-            view.update(cx, |view, cx| {
-                view.0.toggle(0);
-                cx.notify();
-            });
-            cx.run_until_parked();
-            assert_eq!(cx.debug_bounds("close-work").is_some(), is_open);
-            assert_eq!(cx.debug_bounds("open-work").is_some(), !is_open);
-            assert_eq!(cx.debug_bounds("box-foot").is_some(), is_open);
-        }
+    fn click(name: &'static str, view: &gpui::Entity<TurnView>, cx: &mut VisualTestContext) {
+        let act = match name {
+            "live-line" | "steps" => Turn::fold_or_unfold,
+            _ => |turn: &mut Turn| turn.toggle(0),
+        };
+        assert!(cx.debug_bounds(name).is_some(), "{name} is drawn");
         view.update(cx, |view, cx| {
-            view.0.live.parts = vec![command(true)];
+            act(&mut view.0);
             cx.notify();
         });
         cx.run_until_parked();
-        assert!(cx.debug_bounds("work-on-now").is_none());
+    }
+
+    fn all(names: &[&'static str], cx: &mut VisualTestContext) -> Vec<bool> {
+        let has = |name: &&'static str| cx.debug_bounds(name).is_some();
+        names.iter().map(has).collect()
+    }
+
+    #[gpui::test]
+    fn the_step_going_on_is_one_line_that_opens_to_its_output(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut turn = Turn::live();
+            turn.live.parts.push(command(StepState::Running, None));
+            TurnView(turn, 600.)
+        });
+        assert!(cx.debug_bounds("target-0-0").is_none(), "it is said once");
+        let closed = cx.debug_bounds("live-line").expect("the command shows");
+        assert!(closed.size.height <= px(ROW_HEIGHT), "one quiet line");
+        click("live-line", &view, cx);
+        let row = cx.debug_bounds("call-0-0").expect("a row of its own");
+        assert!(row.size.height <= px(ROW_HEIGHT), "still one line");
+        for is_open in [true, false] {
+            click("call-0-0", &view, cx);
+            assert_eq!(cx.debug_bounds("output-0-0-0").is_some(), is_open);
+        }
+        view.update(cx, |view, cx| {
+            view.0.live.parts = vec![command(StepState::Done, Some(0))];
+            cx.notify();
+        });
+        cx.run_until_parked();
         assert!(
             cx.debug_bounds("target-0-0").is_some(),
             "the finished command is still on screen"
         );
+    }
+
+    #[gpui::test]
+    fn a_command_row_says_its_exit_code_and_a_click_shows_only_its_output(cx: &mut TestAppContext) {
+        for (state, code) in [
+            (StepState::Done, Some(0)),
+            (StepState::Failed, Some(101)),
+            (StepState::Done, None),
+        ] {
+            let (view, cx) = cx.add_window_view(|_, _| {
+                let mut turn = Turn::live();
+                turn.live.parts = vec![command(state, code)];
+                turn.live.end = Some(End::Done);
+                turn.fold_or_unfold();
+                TurnView(turn, 600.)
+            });
+            let names = ["exit-0-0", "output-0-0-0"];
+            assert_eq!(all(&names, cx), [true, false]);
+            let row = cx.debug_bounds("call-0-0").expect("the command");
+            click("call-0-0", &view, cx);
+            assert_eq!(all(&names, cx), [true, true]);
+            assert_eq!(cx.debug_bounds("call-0-0"), Some(row), "no box around it");
+            let output = cx.debug_bounds("output-0-0-0").expect("its output");
+            assert!(output.top() >= row.bottom() && output.left() > row.left());
+            click("call-0-0", &view, cx);
+            assert_eq!(all(&names, cx), [true, false]);
+        }
     }
 
     #[gpui::test]
@@ -704,45 +706,31 @@ mod tests {
     }
 
     #[gpui::test]
-    fn older_steps_fold_while_the_agent_works_and_all_of_them_once_it_is_done(
-        cx: &mut TestAppContext,
-    ) {
+    fn every_step_is_folded_until_you_open_them_and_then_they_stay_open(cx: &mut TestAppContext) {
         let (view, cx) = cx.add_window_view(|_, _| {
             let mut turn = Turn::live();
-            for step in 0..7 {
-                let id = format!("c{step}");
-                turn.live.parts.push(ran(&id, "cargo test"));
-                let facts = StepFacts {
-                    reason: format!("Reason {step}").into(),
-                    ..StepFacts::default()
-                };
-                turn.live.steps.insert(id, facts);
-            }
+            turn.live.parts = (0..7).map(|step| ran(&format!("c{step}"), "ls")).collect();
             TurnView(turn, 600.)
         });
-        let shown = |cx: &mut gpui::VisualTestContext| {
-            cx.run_until_parked();
-            ["call-0-0", "call-0-2", "call-0-3", "call-0-6"]
-                .map(|step| cx.debug_bounds(step).is_some())
-        };
-        assert_eq!(shown(cx), [false, false, true, true]);
-        let change = |cx: &mut gpui::VisualTestContext, change: fn(&mut Turn)| {
-            view.update(cx, |view, cx| {
-                change(&mut view.0);
-                cx.notify();
-            });
-        };
-        change(cx, |turn| turn.live.end = Some(End::Done));
-        assert_eq!(shown(cx), [false; 4]);
-        change(cx, Turn::fold_or_unfold);
-        assert_eq!(shown(cx), [true; 4]);
+        let steps = ["call-0-0", "call-0-2", "call-0-3", "call-0-6"];
+        assert_eq!(all(&steps, cx), [false; 4]);
+        click("live-line", &view, cx);
+        assert_eq!(all(&steps, cx), [true; 4]);
+        view.update(cx, |view, cx| {
+            view.0.live.end = Some(End::Done);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(all(&steps, cx), [true; 4], "what you opened stays open");
+        click("steps", &view, cx);
+        assert_eq!(all(&steps, cx), [false; 4]);
     }
 
     #[gpui::test]
     fn a_step_opens_to_its_whole_command(cx: &mut TestAppContext) {
         let (view, cx) = cx.add_window_view(|_, _| {
             let mut turn = Turn::live();
-            turn.live.parts = vec![command(true)];
+            turn.live.parts = vec![command(StepState::Done, Some(0))];
             turn.live.end = Some(End::Done);
             turn.fold_or_unfold();
             TurnView(turn, 600.)

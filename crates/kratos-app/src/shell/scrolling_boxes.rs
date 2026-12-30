@@ -36,6 +36,7 @@ fn ran(output: &str) -> Turn {
         command: "cargo build".into(),
         purpose: CommandPurpose::Run,
         output: output.to_owned(),
+        exit_code: Some(0),
         state: StepState::Done,
     }];
     turn.live.end = Some(End::Done);

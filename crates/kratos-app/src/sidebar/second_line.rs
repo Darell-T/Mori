@@ -59,7 +59,8 @@ fn words(id: ThreadId, says: RowActivity) -> Option<AnyElement> {
     }
 }
 
-fn doing(id: ThreadId, Work { color, doing }: Work) -> AnyElement {
+fn doing(id: ThreadId, Work { doing }: Work) -> AnyElement {
+    let color = crate::theme::text();
     div()
         .debug_selector(move || format!("doing-{id}"))
         .child(lift_across(px(LINE), move |_, _| {

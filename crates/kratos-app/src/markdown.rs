@@ -3,10 +3,10 @@ use std::{iter::Peekable, ops::Range, rc::Rc};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, Bounds, ClickEvent, CursorStyle, Div, Entity, FontStyle, FontWeight,
-    HitboxBehavior, Hsla, InteractiveElement, InteractiveText, IntoElement, MouseMoveEvent,
+    HitboxBehavior, InteractiveElement, InteractiveText, IntoElement, MouseMoveEvent,
     ParentElement, Pixels, Point, SharedString, Stateful, StatefulInteractiveElement,
-    StrikethroughStyle, Styled, StyledText, TextLayout, TextRun, UnderlineStyle, canvas, div, font,
-    point, px, size,
+    StrikethroughStyle, Styled, StyledText, TextLayout, TextRun, canvas, div, font, point, px,
+    size,
 };
 use pulldown_cmark::{
     CodeBlockKind, Event, HeadingLevel, OffsetIter, Options, Parser, Tag, TagEnd,
@@ -32,10 +32,12 @@ mod kept;
 mod links;
 mod passages;
 mod pictures;
+mod pills;
 mod typed;
 use fading::{Fade, Fades, Place, faded, lines_of, shown_at};
 use kept::Words;
 pub(crate) use kept::{Doc, Kept};
+use links::ICON_SPACE;
 pub(crate) use passages::{Passage, replied, typed_words};
 use pictures::Picture;
 
@@ -43,7 +45,7 @@ pub(crate) const TEXT_SIZE: f32 = 14.5;
 const LINE_HEIGHT: f32 = 23.;
 const TABLE_COLUMN: f32 = 120.;
 const ICON_TO_TEXT: f32 = 0.9;
-const ICON_GAP_TO_TEXT: f32 = 0.25;
+const ICON_LEAN: f32 = 0.2;
 const DRAG_DISTANCE: f64 = 4.;
 
 pub(crate) struct Scope<'a> {
@@ -153,7 +155,7 @@ enum Mark {
     Code,
     Link(String),
     File(FileLink),
-    FileIconSpace,
+    Room,
 }
 
 impl Mark {
@@ -812,6 +814,13 @@ fn paragraph(
         .text_size(px(text_size))
         .line_height(px(line_height))
         .text_color(theme::text())
+        .children(pills::behind_code(
+            words.text.clone(),
+            &words.marks,
+            &fades,
+            styled.layout().clone(),
+            (text_size, scope.code),
+        ))
         .children(scope.selection.map(|selection| {
             selection.behind(text_id, words.text.clone(), styled.layout().clone())
         }));
@@ -992,20 +1001,17 @@ fn file_icons(
             Target::Web(_) => None,
         })
         .collect();
-    let side = text_size * ICON_TO_TEXT;
-    let gap = text_size * ICON_GAP_TO_TEXT;
     canvas(
         move |_, window, cx| {
             icons
                 .into_iter()
                 .filter_map(|(link_start, icon, shown)| {
-                    let beside = layout.position_for_index(link_start)?;
-                    let corner = beside + point(px(-side - gap), px((line_height - side) / 2.));
+                    let spot = icon_spot(&layout, link_start, (text_size, line_height))?;
                     let mut icon = div()
                         .opacity(shown)
-                        .child(icon.render(side))
+                        .child(icon.render(spot.size.width.into()))
                         .into_any_element();
-                    icon.prepaint_as_root(corner, size(px(side), px(side)).into(), window, cx);
+                    icon.prepaint_as_root(spot.origin, spot.size.into(), window, cx);
                     Some(icon)
                 })
                 .collect::<Vec<_>>()
@@ -1018,6 +1024,27 @@ fn file_icons(
     )
     .absolute()
     .size_full()
+}
+
+fn icon_spot(
+    layout: &TextLayout,
+    link_start: usize,
+    (text_size, line_height): (f32, f32),
+) -> Option<Bounds<Pixels>> {
+    let name = layout.position_for_index(link_start)?;
+    let space = layout.position_for_index(link_start.checked_sub(ICON_SPACE.len())?)?;
+    let left = if space.y == name.y {
+        space.x
+    } else {
+        layout.bounds().left()
+    };
+    let room = name.x - left;
+    let side = px(text_size * ICON_TO_TEXT).min(room);
+    let corner = point(
+        left + (room - side) * ICON_LEAN,
+        name.y + (px(line_height) - side) / 2.,
+    );
+    Some(Bounds::new(corner, size(side, side)))
 }
 
 fn runs(
@@ -1058,29 +1085,22 @@ fn apply(run: &mut TextRun, mark: &Mark, code: InlineCode) {
         }
         Mark::Code => {
             run.font = font(theme::MONO_FONT);
-            run.background_color = Some(theme::ink(0.07).into());
             if code == InlineCode::Tinted {
-                run.color = theme::blend(theme::text(), theme::accent(), 0.25).into();
+                run.color = theme::code_tint().text.into();
             }
         }
-        Mark::FileIconSpace => run.font = font(theme::MONO_FONT),
+        Mark::Room => run.font = font(theme::UI_FONT),
         Mark::File(_) => {
-            let blue = theme::dark_or_light(0x6BA6FF, 0x2563EB);
-            run.font = font(theme::MONO_FONT);
+            let blue = theme::dark_or_light(0x6CB6FF, 0x2563EB);
+            run.font = font(theme::UI_FONT);
             run.color = blue.into();
             run.background_color = None;
-            run.underline = Some(UnderlineStyle {
-                thickness: px(1.),
-                color: Some(Hsla::from(blue)),
-                wavy: false,
-            });
+            run.underline = None;
         }
         Mark::Link(_) => {
-            run.underline = Some(UnderlineStyle {
-                thickness: px(1.),
-                color: Some(Hsla::from(theme::text_muted())),
-                wavy: false,
-            });
+            let blue = theme::dark_or_light(0x6CB6FF, 0x2563EB);
+            run.color = blue.into();
+            run.underline = None;
         }
     }
 }
@@ -1379,6 +1399,106 @@ mod tests {
         assert_eq!(scroll.max_offset().x, px(0.));
     }
 
+    #[test]
+    fn a_file_icon_stays_inside_its_gap_in_the_real_font() {
+        use gpui::{AppContext as _, Context, HeadlessAppContext, Render, Window};
+
+        const LINE: &str = "I read the policy code in panes.rs and panes.rs too";
+
+        struct Reply {
+            shown: Inline,
+            text_size: f32,
+            layout: TextLayout,
+        }
+
+        impl Render for Reply {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let base = font(theme::UI_FONT);
+                let runs = runs(
+                    self.shown.text.len(),
+                    &self.shown.marks,
+                    (&base, FontWeight::NORMAL),
+                    InlineCode::Tinted,
+                );
+                let words = StyledText::new(self.shown.text.clone()).with_runs(runs);
+                self.layout = words.layout().clone();
+                div()
+                    .size_full()
+                    .text_size(px(self.text_size))
+                    .line_height(px(self.text_size * LINE_HEIGHT / TEXT_SIZE))
+                    .child(words)
+            }
+        }
+
+        let folder = tempfile::tempdir().expect("a folder");
+        std::fs::write(folder.path().join("panes.rs"), "").expect("a file");
+        let files = ProjectFileLinks::new(folder.path().to_path_buf());
+        let Block::Paragraph(inline) = &parse(LINE)[0] else {
+            panic!("a paragraph");
+        };
+        links::with_file_links(inline, &files);
+        if let Some(look_up) = files.to_look_up() {
+            files.learn(look_up.run());
+        }
+        let shown = links::with_file_links(inline, &files);
+        let starts: Vec<usize> = shown
+            .marks
+            .iter()
+            .filter(|(_, mark)| matches!(mark, Mark::File(_)))
+            .map(|(range, _)| range.start)
+            .collect();
+        assert_eq!(starts.len(), 2);
+
+        let text_system = gpui_platform::current_platform(true).text_system();
+        let mut cx = HeadlessAppContext::new(text_system);
+        cx.update(|cx| crate::assets::load_fonts(cx));
+        let (mut beside_a_word, mut at_a_line_start) = (0, 0);
+        for text_size in [11., TEXT_SIZE, 18., 24.] {
+            for width in (8..60).map(|ems| text_size * ems as f32 / 2.) {
+                let reply = Reply {
+                    shown: shown.clone(),
+                    text_size,
+                    layout: TextLayout::default(),
+                };
+                let window = cx
+                    .open_window(size(px(width), px(900.)), |_, cx| cx.new(|_| reply))
+                    .expect("a window");
+                cx.run_until_parked();
+                let layout = cx
+                    .read_window(&window, |reply, cx| reply.read(cx).layout.clone())
+                    .expect("a reply");
+                let line_height = text_size * LINE_HEIGHT / TEXT_SIZE;
+                for &start in &starts {
+                    let icon = icon_spot(&layout, start, (text_size, line_height)).expect("a spot");
+                    let name = layout.position_for_index(start).expect("a name");
+                    let word_end = start - ICON_SPACE.len() - 1;
+                    let word = layout.position_for_index(word_end).expect("a word");
+                    assert!(icon.left() >= layout.bounds().left(), "cut off at {width}");
+                    assert!(
+                        name.x - icon.right() >= px(text_size * 0.12),
+                        "touches the name at {text_size} in {width}"
+                    );
+                    assert!(
+                        icon.size.width >= px(text_size * ICON_TO_TEXT - 0.01),
+                        "squeezed at {text_size} in {width}"
+                    );
+                    let middle = name.y + px(line_height / 2.);
+                    assert!((icon.center().y - middle).abs() < px(0.01));
+                    if word.y == name.y {
+                        beside_a_word += 1;
+                        assert!(
+                            icon.left() - word.x >= px(text_size * 0.25),
+                            "touches the word at {text_size} in {width}"
+                        );
+                    } else {
+                        at_a_line_start += 1;
+                    }
+                }
+            }
+        }
+        assert!(beside_a_word > 0 && at_a_line_start > 0);
+    }
+
     fn text(inline: &str) -> Inline {
         Inline {
             text: inline.to_owned(),
@@ -1429,7 +1549,7 @@ mod tests {
             let runs = runs(inline.text.len(), &inline.marks, base, code);
             runs[1].color
         };
-        let text: Hsla = theme::text().into();
+        let text: gpui::Hsla = theme::text().into();
         assert_eq!(code_color(InlineCode::Plain), text);
         assert_ne!(code_color(InlineCode::Tinted), text);
     }

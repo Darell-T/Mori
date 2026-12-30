@@ -17,7 +17,7 @@ use crate::{
     approval_box::Wish,
     assets::Icon,
     diff,
-    frost::frosted,
+    frost::capsule_glass,
     helpers::{Condition, Run},
     lift::lift,
     live::{Lines, WorkClock},
@@ -322,7 +322,12 @@ impl HelperTiles {
                     .child(answer("Allow", Answer::Allow)),
             )
             .on_click(cx.listener(move |_, _, _, cx| cx.emit(HelperAct::Open(id.clone()))));
-        Some(div().w_full().pb(px(GAP)).child(frosted(RADIUS, card)))
+        Some(
+            div()
+                .w_full()
+                .pb(px(GAP))
+                .child(capsule_glass(RADIUS, card)),
+        )
     }
 
     fn big(&self, pulse: Pulse, now: SystemTime, cx: &Context<Self>) -> Div {
@@ -335,7 +340,7 @@ impl HelperTiles {
         };
         grid(columns).children(others.into_iter().map(|tile| {
             let id = tile.id.clone();
-            frosted(
+            capsule_glass(
                 RADIUS,
                 big_tile(tile, pulse, now)
                     .on_click(cx.listener(move |_, _, _, cx| cx.emit(HelperAct::Open(id.clone())))),
@@ -358,7 +363,7 @@ impl HelperTiles {
             .collect();
         let tiles = order.into_iter().map(|tile| {
             let id = tile.id.clone();
-            frosted(
+            capsule_glass(
                 RADIUS,
                 small_tile(tile, self.room, pulse, now)
                     .on_click(cx.listener(move |_, _, _, cx| cx.emit(HelperAct::Open(id.clone())))),
@@ -367,7 +372,8 @@ impl HelperTiles {
         grid(COLUMNS)
             .children(tiles)
             .when(!rest.is_empty(), |tiles| {
-                tiles.child(
+                tiles.child(capsule_glass(
+                    RADIUS,
                     div()
                         .id("helpers-rest")
                         .debug_selector(|| "helpers-rest".to_owned())
@@ -385,7 +391,7 @@ impl HelperTiles {
                         .hover(|style| style.bg(theme::hover()).text_color(theme::text()))
                         .on_click(cx.listener(|_, _, _, cx| cx.emit(HelperAct::OpenAll)))
                         .child(div().min_w_0().truncate().child(rest_words(&rest))),
-                )
+                ))
             })
     }
 
@@ -427,31 +433,33 @@ impl HelperTiles {
             1 => Some("1 needs approval".to_owned()),
             many => Some(format!("{many} need approval")),
         };
-        div().px(px(12.)).mb(px(-TUCKED_UNDER - GAP)).child(frosted(
-            TUCKED_RADIUS,
-            div()
-                .id("helpers-tucked")
-                .debug_selector(|| "helpers-tucked".to_owned())
-                .tab_index(0)
-                .w_full()
-                .px(px(13.))
-                .pt(px(8.))
-                .pb(px(TUCKED_UNDER + 8.))
-                .flex()
-                .gap(px(18.))
-                .rounded_t(px(TUCKED_RADIUS))
-                .border_1()
-                .border_color(theme::ink(0.1))
-                .bg(theme::floating())
-                .text_size(px(TEXT))
-                .line_height(px(LINE))
-                .text_color(theme::text_soft())
-                .cursor_pointer()
-                .hover(|style| style.text_color(theme::text()))
-                .on_click(cx.listener(|_, _, _, cx| cx.emit(HelperAct::OpenAll)))
-                .children(groups)
-                .children(asks.map(|asks| div().text_color(theme::text()).child(asks))),
-        ))
+        div()
+            .px(px(12.))
+            .mb(px(-TUCKED_UNDER - GAP))
+            .child(capsule_glass(
+                TUCKED_RADIUS,
+                div()
+                    .id("helpers-tucked")
+                    .debug_selector(|| "helpers-tucked".to_owned())
+                    .tab_index(0)
+                    .w_full()
+                    .px(px(13.))
+                    .pt(px(8.))
+                    .pb(px(TUCKED_UNDER + 8.))
+                    .flex()
+                    .gap(px(18.))
+                    .rounded_t(px(TUCKED_RADIUS))
+                    .border_1()
+                    .border_color(theme::ink(0.1))
+                    .text_size(px(TEXT))
+                    .line_height(px(LINE))
+                    .text_color(theme::text_soft())
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(theme::text()))
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(HelperAct::OpenAll)))
+                    .children(groups)
+                    .children(asks.map(|asks| div().text_color(theme::text()).child(asks))),
+            ))
     }
 }
 
@@ -507,7 +515,6 @@ fn tile_box(tile: &Tile) -> Stateful<Div> {
         .rounded(px(RADIUS))
         .border_1()
         .border_color(theme::ink(0.1))
-        .bg(theme::floating())
         .text_size(px(TEXT))
         .line_height(px(LINE))
         .cursor_pointer()

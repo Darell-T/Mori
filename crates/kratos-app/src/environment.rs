@@ -461,7 +461,7 @@ impl Render for Environment {
         };
         let folder = self.selector(
             MenuSection::Folder,
-            Icon::FOLDER,
+            Icon::COMPOSER_FOLDER,
             folder_tint,
             folder_label,
             cx,

@@ -2,7 +2,7 @@ use gpui::{App, Entity, SharedString};
 use gpui_base::input::TextareaState;
 use kratos_protocol::ContextLimit;
 
-use crate::{provider::Model, threads::QueuedMessage};
+use crate::{home_tips::TipTurn, provider::Model, threads::QueuedMessage};
 
 #[derive(Debug, Default)]
 enum Sending {
@@ -18,6 +18,7 @@ enum Sending {
 pub(super) struct NewThread {
     pub(super) message: Entity<TextareaState>,
     pub(super) files: Vec<SharedString>,
+    pub(super) tip: TipTurn,
     sending: Sending,
     pub(super) limit: Option<(Model, ContextLimit)>,
 }
@@ -27,6 +28,7 @@ impl NewThread {
         Self {
             message,
             files: Vec::new(),
+            tip: TipTurn::by_the_clock(),
             sending: Sending::default(),
             limit: None,
         }

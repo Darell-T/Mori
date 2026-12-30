@@ -149,9 +149,8 @@ mod tests {
         Section::Project(name.into())
     }
 
-    fn working(color: u32) -> RowActivity {
+    fn working() -> RowActivity {
         RowActivity::Working(Work {
-            color: gpui::rgb(color),
             doing: "Thinking".into(),
         })
     }
@@ -227,7 +226,7 @@ mod tests {
             sample_row(0, "app", RowActivity::Finished),
             sample_row(1, "app", RowActivity::Resting),
             sample_row(2, "app", RowActivity::Resting),
-            sample_row(3, "app", working(0)),
+            sample_row(3, "app", working()),
             open,
             sample_row(5, "app", RowActivity::Resting),
         ];

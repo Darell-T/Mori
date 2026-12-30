@@ -185,12 +185,10 @@ impl ContextMeter {
     fn size(&self) -> Option<ContextSize> {
         match &self.shown {
             Some(chat) => chat.size.size(),
-            None if self.model.max > 0 && self.model.provider != Provider::Antigravity => {
-                Some(ContextSize {
-                    tokens: 0,
-                    window: self.model.max,
-                })
-            }
+            None if self.model.max > 0 => Some(ContextSize {
+                tokens: 0,
+                window: self.model.max,
+            }),
             None => None,
         }
     }
@@ -596,7 +594,7 @@ fn hairline_fill_color(fraction: f32) -> Rgba {
     } else if fraction >= 0.75 {
         theme::orange()
     } else {
-        theme::dark_or_light(0x48C78E, 0x1E9E68)
+        theme::working()
     }
 }
 
@@ -836,14 +834,13 @@ mod tests {
     use super::*;
 
     #[gpui::test]
-    fn home_waits_for_release_and_excludes_unknown_windows_and_antigravity(
-        cx: &mut TestAppContext,
-    ) {
+    fn home_waits_for_release_and_excludes_unknown_windows(cx: &mut TestAppContext) {
         let meter = cx.new(|cx| ContextMeter::new(cx));
         meter.update(cx, |meter, cx| {
             assert!(meter.fill().is_none());
-            meter.set_model(200_000, Provider::Antigravity, None, cx);
-            assert!(meter.fill().is_none());
+            meter.set_model(1_000_000, Provider::Antigravity, None, cx);
+            assert_eq!(meter.fill().unwrap().size.window, 1_000_000);
+            assert_eq!(meter.capacity_label().as_deref(), Some("1M"));
             meter.set_model(200_000, Provider::Claude, None, cx);
             assert_eq!(meter.fill().unwrap().size.tokens, 0);
             meter.hold(meter.mark(200_000).unwrap().at(120_000), cx);

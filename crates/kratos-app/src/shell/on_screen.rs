@@ -28,8 +28,10 @@ impl Shell {
         self.close_find();
         self.panes.following = super::panes::Following::Waiting;
         self.settle_side_chat(window, cx);
-        if let Place::Thread(id) = place {
-            self.notices.forget(id);
+        match place {
+            Place::Thread(id) => self.notices.forget(id),
+            Place::Home => self.new_thread.tip.turn(),
+            Place::Settings | Place::PullRequests | Place::PullRequest(_) => {}
         }
         if let Some(thread) = self.current_mut() {
             thread.arrive();

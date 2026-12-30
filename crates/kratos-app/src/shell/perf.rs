@@ -56,6 +56,7 @@ fn long_turn(id: ThreadId) -> Thread {
                     command: format!("cargo test -p kratos-app case_{number}"),
                     purpose: kratos_protocol::CommandPurpose::Run,
                     output: "test result: ok. 212 passed; 0 failed\n".repeat(20),
+                    exit_code: Some(0),
                     state: StepState::Done,
                 },
                 Part::Reply {

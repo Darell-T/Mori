@@ -57,6 +57,7 @@ pub(super) fn thread_with(id: ThreadId, messages: usize) -> Thread {
                 command: "cargo test -p kratos-app".into(),
                 purpose: kratos_protocol::CommandPurpose::Run,
                 output: "212 passed".into(),
+                exit_code: Some(0),
                 state: crate::live::StepState::Done,
             },
             Part::Reply {
@@ -142,6 +143,15 @@ pub(super) fn settle(cx: &mut VisualTestContext) {
 }
 
 fn shown(messages: usize, cx: &mut VisualTestContext) -> Vec<(usize, Pixels)> {
+    (0..messages)
+        .filter_map(|entry| {
+            let bounds = cx.debug_bounds(format!("entry-{entry}").leak())?;
+            (bounds.bottom() > px(0.)).then_some((entry, bounds.top()))
+        })
+        .collect()
+}
+
+fn drawn_entries(messages: usize, cx: &mut VisualTestContext) -> Vec<(usize, Pixels)> {
     (0..messages)
         .filter_map(|entry| {
             let bounds = cx.debug_bounds(format!("entry-{entry}").leak())?;
@@ -484,12 +494,12 @@ fn a_dot_jumps_to_its_turn(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_very_long_chat_draws_only_what_is_near_the_screen(cx: &mut TestAppContext) {
     let (_shell, cx) = open_threads(cx, [300]);
-    let drawn = shown(300, cx);
+    let drawn = drawn_entries(300, cx);
     assert_eq!(drawn.last().map(|(entry, _)| *entry), Some(299));
     assert!(drawn.len() < 40, "{} messages are drawn", drawn.len());
     scroll(4000., cx);
     assert!(cx.debug_bounds("entry-299").is_none());
-    let drawn = shown(300, cx);
+    let drawn = drawn_entries(300, cx);
     assert!(drawn.first().is_some_and(|(_, top)| *top < px(0.)));
     assert!(drawn.last().is_some_and(|(_, top)| *top > px(900.)));
 }
@@ -779,8 +789,8 @@ fn resting_on_a_file_link_peeks_into_the_file(cx: &mut TestAppContext) {
         cx.run_until_parked();
     };
     let words = cx.debug_bounds("links").expect("the link");
-    let link = point(words.left() + px(30.), words.top() + px(8.));
-    let away = point(words.left() + px(30.), words.bottom() + px(200.));
+    let link = point(words.left() + px(60.), words.top() + px(8.));
+    let away = point(words.left() + px(60.), words.bottom() + px(200.));
 
     point_at(link, cx);
     wait(200, cx);

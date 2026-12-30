@@ -146,10 +146,6 @@ impl Provider {
             None => assets::antigravity_logo(size).into_any_element(),
         }
     }
-
-    fn color(self) -> u32 {
-        self.native_maker().map_or(0x6C9BF2, Maker::color)
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -235,17 +231,6 @@ impl Maker {
             Self::Unknown => theme::text_muted(),
         }
     }
-
-    fn color(self) -> u32 {
-        match self {
-            Self::Claude => 0xD97757,
-            Self::OpenAi => 0x19C37D,
-            Self::Gemini => 0x6C9BF2,
-            Self::DeepSeek => 0x6D8BFF,
-            Self::Grok => 0xA99CF2,
-            Self::Unknown => 0x9AA0AA,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -259,13 +244,6 @@ impl ModelIcon {
         match self {
             Self::Maker(maker) => maker.logo(size),
             Self::Harness(harness) => harness.logo(size),
-        }
-    }
-
-    fn color(self) -> u32 {
-        match self {
-            Self::Maker(maker) => maker.color(),
-            Self::Harness(harness) => harness.color(),
         }
     }
 }
@@ -327,10 +305,6 @@ impl Model {
 
     pub(crate) fn logo(&self, size: f32) -> AnyElement {
         self.icon().logo(size)
-    }
-
-    pub(crate) fn color(&self) -> u32 {
-        self.icon().color()
     }
 }
 

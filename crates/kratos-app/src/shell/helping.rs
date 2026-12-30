@@ -67,7 +67,7 @@ impl Shell {
             self.with_reviewer_waiting(thread, self.with_what_they_wait_for(tiles))
         });
         let room = current.map_or(Room::Plenty, |thread| self.helper_room(thread, window));
-        let color = current.map_or_else(theme::text, Self::agent_color);
+        let color = theme::working();
         self.helper_tiles.update(cx, |shown, _| {
             shown.show(tiles.unwrap_or_default(), room, (color, behind_chat));
         });
@@ -102,10 +102,6 @@ impl Shell {
             .into_iter()
             .flatten()
             .any(|thread| !thread.helpers.is_empty())
-    }
-
-    pub(super) fn agent_color(thread: &Thread) -> gpui::Rgba {
-        gpui::rgb(thread.in_charge().model.color())
     }
 
     fn with_helper(&self, id: &HelperId) -> Option<(&Thread, &Helper)> {

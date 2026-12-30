@@ -5,8 +5,8 @@ use std::{
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, Rgba,
-    SharedString, StatefulInteractiveElement, Styled, div, px,
+    AnyElement, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, div, px,
 };
 use kratos_protocol::{
     Approval, ApprovalRequest, AskReason, ExtraAccess, FileChange, NetworkAccess, PathAccess,
@@ -21,7 +21,7 @@ use crate::{
     code::CodeStyle,
     composer,
     diff::{self, Diff},
-    frost::{floating_shadow, frosted},
+    frost::{capsule_glass, floating_shadow},
     motion,
     provider::Provider,
     theme,
@@ -44,7 +44,6 @@ pub(crate) struct ThreadRules<'a> {
     pub(crate) folder: &'a Path,
     pub(crate) access: Access,
     pub(crate) agent: Provider,
-    pub(crate) color: Rgba,
 }
 
 impl ThreadRules<'static> {
@@ -53,7 +52,6 @@ impl ThreadRules<'static> {
             folder: Path::new(""),
             access: Access::default(),
             agent: Provider::default(),
-            color: theme::text(),
         }
     }
 }
@@ -286,7 +284,6 @@ pub(crate) fn approval_box(
         .overflow_hidden()
         .border_1()
         .border_color(composer::border_color(false))
-        .bg(theme::composer_surface())
         .shadow(vec![floating_shadow()])
         .when(waiting.fold == Fold::Open, |card| {
             card.child(body(&approval.request, entry, thread.folder, style))
@@ -302,7 +299,7 @@ pub(crate) fn approval_box(
         div()
             .relative()
             .w_full()
-            .child(frosted(CORNER_RADIUS, card)),
+            .child(capsule_glass(CORNER_RADIUS, card)),
         SharedString::from(format!("approval-{}", approval.id.as_str())),
         0,
     )

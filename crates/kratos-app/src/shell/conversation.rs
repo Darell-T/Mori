@@ -2,8 +2,8 @@ use std::{rc::Rc, time::Duration};
 
 use gpui::{
     AnyElement, App, AppContext, ClipboardItem, Context, Div, ElementId, Entity, Focusable,
-    InteractiveElement, IntoElement, ParentElement, Rgba, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, Window, div, px, rgb,
+    InteractiveElement, IntoElement, ParentElement, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, Window, div, px,
 };
 use gpui_base::input::{InputEvent, TextareaState};
 
@@ -195,6 +195,7 @@ impl Shell {
             Act::TakeBack(question) => self.take_back_answer(id, &question, cx),
             Act::Answer(Answer::Deny) => self.deny_with_note(id, entry_index, window, cx),
             Act::Proof(act) => self.act_on_proof(id, entry_index, act, window, cx),
+            Act::Tests(act) => self.act_on_tests(id, act, cx),
             Act::OpenPlan | Act::Review(_) | Act::Toggle(_) | Act::Fold | Act::Answer(_) => {
                 self.act_on_turn(id, entry_index, action, cx)
             }
@@ -283,13 +284,32 @@ impl Shell {
         match (action, turn) {
             (Act::OpenPlan, _) => self.show_tab(PanelTab::Plan),
             (Act::Review(act), _) => self.act_on_review(id, entry_index, act, cx),
-            (Act::Toggle(step), Some(Entry::Agent(turn))) => turn.toggle(step),
-            (Act::Fold, Some(Entry::Agent(turn))) => turn.fold_or_unfold(),
+            (Act::Toggle(step), Some(Entry::Agent(turn))) => {
+                turn.toggle(step);
+                self.keep_the_work_in_view(id, entry_index);
+            }
+            (Act::Fold, Some(Entry::Agent(turn))) => {
+                turn.fold_or_unfold();
+                self.keep_the_work_in_view(id, entry_index);
+            }
             (Act::Answer(answer), Some(Entry::Agent(turn))) => {
                 let request = turn.live_request();
                 self.answer_live(request, answer, cx);
             }
             _ => {}
+        }
+    }
+
+    fn keep_the_work_in_view(&self, id: ThreadId, entry_index: usize) {
+        let Some(thread) = self.thread(id) else {
+            return;
+        };
+        let works = matches!(
+            thread.entries.get(entry_index),
+            Some(Entry::Agent(turn)) if turn.is_working()
+        );
+        if works && thread.transcript.is_at_end() {
+            thread.transcript.scroll_to_bottom();
         }
     }
 
@@ -362,11 +382,6 @@ impl Shell {
         }
     }
 
-    fn picked_color(&self) -> Rgba {
-        let defaults = self.current().map_or(self.defaults, |chat| chat.defaults);
-        rgb(defaults.model.color())
-    }
-
     pub(super) fn composer_controls(
         &self,
         window: &Window,
@@ -408,7 +423,6 @@ impl Shell {
             microphone: self.microphone(input, cx),
             button,
             send: Self::action(cx, Self::send),
-            agent: self.picked_color(),
             stop: Self::action(cx, |shell, _, cx| {
                 if let Some(id) = shell.current().map(|thread| thread.id) {
                     shell.stop_turn(id, cx);
@@ -517,60 +531,73 @@ pub(super) fn note_line(
     label: &'static str,
     on_press: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    banner_row()
-        .child(div().flex_1().min_w_0().truncate().child(text))
-        .child(
-            banner_button(id, label)
-                .debug_selector(move || id.to_owned())
-                .on_click(move |_, window, cx| on_press(window, cx)),
-        )
+    crate::frost::capsule_glass(
+        10.,
+        banner_row()
+            .child(div().flex_1().min_w_0().truncate().child(text))
+            .child(
+                banner_button(id, label)
+                    .debug_selector(move || id.to_owned())
+                    .on_click(move |_, window, cx| on_press(window, cx)),
+            ),
+    )
 }
 
 fn edit_banner(id: ThreadId, cx: &Context<Shell>) -> AnyElement {
-    banner_row()
-        .child(Icon::PEN.render(13., theme::text_muted()))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .child("Sends as a new message. The earlier one stays."),
-        )
-        .child(
-            banner_button("cancel-edit", "Cancel")
-                .debug_selector(|| "cancel-edit".to_owned())
-                .on_click(cx.listener(move |shell, _, window, cx| {
-                    shell.end_edit(id, window, cx);
-                    cx.notify();
-                })),
-        )
-        .into_any_element()
-}
-
-fn queued_banner(id: ThreadId, queued: &[QueuedMessage], cx: &Context<Shell>) -> AnyElement {
-    let rows = queued.iter().enumerate().map(|(index, (text, _))| {
+    crate::frost::capsule_glass(
+        10.,
         banner_row()
-            .child(Icon::CORNER.render(13., theme::text_muted()))
+            .child(Icon::PEN.render(13., theme::text_muted()))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_color(theme::text_soft())
-                    .child(text.clone()),
+                    .child("Sends as a new message. The earlier one stays."),
             )
             .child(
-                banner_button(("send-now", index), "Send now")
-                    .debug_selector(|| "send-now".to_owned())
-                    .on_click(
-                        cx.listener(move |shell, _, _, cx| shell.send_queued_now(id, index, cx)),
-                    ),
-            )
-            .child(
-                banner_button(("unqueue", index), "")
-                    .child(Icon::X.render(11., theme::text_muted()))
-                    .on_click(cx.listener(move |shell, _, _, cx| shell.drop_queued(id, index, cx))),
-            )
+                banner_button("cancel-edit", "Cancel")
+                    .debug_selector(|| "cancel-edit".to_owned())
+                    .on_click(cx.listener(move |shell, _, window, cx| {
+                        shell.end_edit(id, window, cx);
+                        cx.notify();
+                    })),
+            ),
+    )
+    .into_any_element()
+}
+
+fn queued_banner(id: ThreadId, queued: &[QueuedMessage], cx: &Context<Shell>) -> AnyElement {
+    let rows = queued.iter().enumerate().map(|(index, (text, _))| {
+        crate::frost::capsule_glass(
+            10.,
+            banner_row()
+                .child(Icon::CORNER.render(13., theme::text_muted()))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(theme::text_soft())
+                        .child(text.clone()),
+                )
+                .child(
+                    banner_button(("send-now", index), "Send now")
+                        .debug_selector(|| "send-now".to_owned())
+                        .on_click(
+                            cx.listener(move |shell, _, _, cx| {
+                                shell.send_queued_now(id, index, cx)
+                            }),
+                        ),
+                )
+                .child(
+                    banner_button(("unqueue", index), "")
+                        .child(Icon::X.render(11., theme::text_muted()))
+                        .on_click(
+                            cx.listener(move |shell, _, _, cx| shell.drop_queued(id, index, cx)),
+                        ),
+                ),
+        )
     });
     div()
         .flex()
@@ -652,7 +679,6 @@ fn banner_row() -> Div {
         .rounded(px(10.))
         .border_1()
         .border_color(theme::glass_rim())
-        .bg(theme::surface(0.85))
         .text_size(px(12.5))
         .text_color(theme::text_muted())
 }

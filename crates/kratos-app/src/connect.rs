@@ -286,6 +286,10 @@ impl ConnectAgents {
         self.cards.is_focused(window)
     }
 
+    pub(crate) fn is_showing(&self) -> bool {
+        !self.needed().is_empty()
+    }
+
     fn press(&mut self, cx: &mut Context<Self>) {
         match self.needed() {
             [] => {}

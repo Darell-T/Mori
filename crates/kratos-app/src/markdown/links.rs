@@ -3,7 +3,8 @@ use std::ops::Range;
 use super::{Inline, Mark};
 use crate::file_link::ProjectFileLinks;
 
-const ICON_SPACE: &str = "\u{a0}\u{a0}";
+pub(super) const ICON_SPACE: &str = "\u{a0}\u{a0}\u{a0}\u{a0}";
+pub(super) const CODE_SPACE: &str = "\u{202f}\u{202f}";
 
 pub(super) fn with_file_links(inline: &Inline, files: &ProjectFileLinks) -> Inline {
     let mut linked = inline.clone();
@@ -35,7 +36,7 @@ pub(super) fn with_file_links(inline: &Inline, files: &ProjectFileLinks) -> Inli
         }
     }
     linked.marks.extend(plain_files(inline, files));
-    make_room_for_icons(&mut linked);
+    make_room(&mut linked);
     linked
 }
 
@@ -72,27 +73,35 @@ fn is_web_address(address: &str) -> bool {
         .any(|scheme| address.starts_with(scheme))
 }
 
-fn make_room_for_icons(inline: &mut Inline) {
-    let mut starts: Vec<usize> = inline
-        .marks
-        .iter()
-        .filter(|(_, mark)| matches!(mark, Mark::File(_)))
-        .map(|(range, _)| range.start)
-        .collect();
-    starts.sort_unstable();
-    for start in starts.into_iter().rev() {
-        inline.text.insert_str(start, ICON_SPACE);
-        for (range, _) in &mut inline.marks {
-            if range.start >= start {
-                range.start += ICON_SPACE.len();
+pub(super) fn is_inside_a_file_link(range: &Range<usize>, marks: &[(Range<usize>, Mark)]) -> bool {
+    marks.iter().any(|(link, mark)| {
+        matches!(mark, Mark::File(_)) && link.start <= range.start && range.end <= link.end
+    })
+}
+
+fn make_room(inline: &mut Inline) {
+    let mut rooms: Vec<(usize, &str)> = Vec::new();
+    for (range, mark) in &inline.marks {
+        match mark {
+            Mark::File(_) => rooms.push((range.start, ICON_SPACE)),
+            Mark::Code if !range.is_empty() && !is_inside_a_file_link(range, &inline.marks) => {
+                rooms.extend([(range.start, CODE_SPACE), (range.end, CODE_SPACE)]);
             }
-            if range.end > start {
-                range.end += ICON_SPACE.len();
+            _ => {}
+        }
+    }
+    rooms.sort_unstable_by_key(|(at, _)| *at);
+    for (at, space) in rooms.into_iter().rev() {
+        inline.text.insert_str(at, space);
+        for (range, _) in &mut inline.marks {
+            if range.start >= at {
+                range.start += space.len();
+            }
+            if range.end > at {
+                range.end += space.len();
             }
         }
-        inline
-            .marks
-            .push((start..start + ICON_SPACE.len(), Mark::FileIconSpace));
+        inline.marks.push((at..at + space.len(), Mark::Room));
     }
 }
 
@@ -124,7 +133,7 @@ mod tests {
         inline
             .marks
             .iter()
-            .filter(|(_, mark)| *mark != Mark::FileIconSpace)
+            .filter(|(_, mark)| *mark != Mark::Room)
             .map(|(range, mark)| (&inline.text[range.clone()], mark))
             .collect()
     }
@@ -141,7 +150,7 @@ mod tests {
         let inline = linked("See `panes.rs:12` and [the panes](panes.rs#L3) now.");
         assert_eq!(
             inline.text,
-            "See \u{a0}\u{a0}panes.rs:12 and \u{a0}\u{a0}the panes now."
+            format!("See {ICON_SPACE}panes.rs:12 and {ICON_SPACE}the panes now.")
         );
         assert_eq!(
             marked(&inline),
@@ -177,6 +186,27 @@ mod tests {
                 ("use panes.rs", &Mark::Code),
                 ("panes.rs:12", &file(Some(12))),
                 ("panes.rs", &file(None))
+            ]
+        );
+    }
+
+    #[test]
+    fn code_gets_room_on_both_sides_unless_it_names_a_file() {
+        let inline = linked("Run `cargo test`: then **`git`** and [`it`](panes.rs).");
+        assert_eq!(
+            inline.text,
+            format!(
+                "Run {CODE_SPACE}cargo test{CODE_SPACE}: then {CODE_SPACE}git{CODE_SPACE} and {ICON_SPACE}it."
+            )
+        );
+        assert_eq!(
+            marked(&inline),
+            [
+                ("cargo test", &Mark::Code),
+                ("git", &Mark::Code),
+                ("git", &Mark::Strong),
+                ("it", &Mark::Code),
+                ("it", &file(None))
             ]
         );
     }

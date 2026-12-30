@@ -208,6 +208,10 @@ fn binding_context(binding: &str) -> Option<&'static str> {
     None
 }
 
+pub(crate) fn fixed_label(binding: &str) -> String {
+    format_key(&parsed(binding))
+}
+
 fn format_key(key: &Keystroke) -> String {
     let m = key.modifiers;
     let mac = cfg!(target_os = "macos");

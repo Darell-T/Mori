@@ -67,6 +67,51 @@ impl Beat {
 
 impl Global for Beat {}
 
+const SECOND: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum NextSecond {
+    #[default]
+    NotAsked,
+    Coming,
+}
+
+#[derive(Default)]
+struct Seconds {
+    waiting: Vec<EntityId>,
+    next: NextSecond,
+}
+
+impl Global for Seconds {}
+
+pub(crate) fn each_second(window: &Window, cx: &mut App) {
+    let view = window.current_view();
+    let seconds = cx.default_global::<Seconds>();
+    if !seconds.waiting.contains(&view) {
+        seconds.waiting.push(view);
+    }
+    if seconds.next == NextSecond::Coming {
+        return;
+    }
+    seconds.next = NextSecond::Coming;
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(SECOND).await;
+        cx.update(|cx| {
+            cx.default_global::<Seconds>().next = NextSecond::NotAsked;
+            if !is_out_of_sight(cx) {
+                draw_what_ticks(cx);
+            }
+        });
+    })
+    .detach();
+}
+
+fn draw_what_ticks(cx: &mut App) {
+    for view in take(&mut cx.default_global::<Seconds>().waiting) {
+        cx.notify(view);
+    }
+}
+
 fn draw_what_waits(cx: &mut App) {
     for view in take(&mut cx.default_global::<Beat>().waiting) {
         cx.notify(view);
@@ -99,6 +144,7 @@ pub(crate) fn follow_visibility(visibility: WindowVisibility, cx: &mut App) {
     };
     if visibility == WindowVisibility::Visible {
         draw_what_waits(cx);
+        draw_what_ticks(cx);
     }
 }
 
@@ -472,11 +518,6 @@ impl Glide {
 
     pub(crate) fn is_at_end(&self) -> bool {
         self.resting.get() == Resting::AtEnd
-    }
-
-    pub(crate) fn is_near_end(&self, distance: f32) -> bool {
-        let is_on_its_way = self.is_at_end() && (self.is_moving() || self.is_behind_end());
-        is_on_its_way || f32::from(self.handle.offset().y) - self.end() <= distance
     }
 
     pub(crate) fn glide_to_end(&self) {

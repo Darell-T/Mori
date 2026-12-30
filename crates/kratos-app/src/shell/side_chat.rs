@@ -14,7 +14,6 @@ use super::{
 };
 use crate::{
     composer::{AboveReply, Attaching, ComposerControls, ReviewSlot, side_reply_composer},
-    lift::{Tall, lift_view},
     live::{Part, Trouble},
     side_panel::PanelTab,
     theme,
@@ -340,7 +339,6 @@ impl Shell {
                     shell.stop_turn(id, cx);
                 }
             }),
-            agent: chat.map_or_else(theme::text, Self::agent_color),
             attaching: Attaching::Nothing,
             picker: self.picker.clone(),
             access: self.access_picker.clone(),
@@ -395,12 +393,7 @@ impl Shell {
                 .into_any_element();
         }
         let above = chat.map_or_else(AboveReply::default, |chat| {
-            self.above_reply(
-                chat,
-                (&self.side_live_line, &self.side_test_row),
-                window,
-                cx,
-            )
+            self.above_reply(chat, window, cx)
         });
         side_reply_composer(&self.side_reply, self.side_chat_controls(window, cx), above)
             .into_any_element()
@@ -417,14 +410,13 @@ impl Shell {
             shell.act_in_thread(id, (entry, act), window, cx);
         });
         let scope = self.scope_of(side_chat, &on_action);
-        let live = (!self.asks_at_composer(side_chat) && self.side_live_line.read(cx).is_shown(cx))
-            .then(|| lift_view(&self.side_live_line, Tall::AsDrawn).into_any_element());
+        let status = self.status_in_chat(side_chat, &self.side_advisor, cx);
         thread_view::thread(
             side_chat,
             &scope,
             &Self::jumps_in(id, cx),
             0.,
-            live,
+            status,
             (None, Some(composer)),
         )
         .into_any_element()
@@ -701,7 +693,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn its_open_checklist_closes_when_the_side_chat_leaves_the_screen(cx: &mut TestAppContext) {
+    fn its_plan_opens_inside_the_side_chat_and_stays_there(cx: &mut TestAppContext) {
         let (shell, _engine, cx) = with_engine(cx);
         let id = ask_aside(&shell, cx);
         let todos = LiveUpdate::Todos {
@@ -723,23 +715,29 @@ mod tests {
             |shell| shell.panes.dock.close_panel(),
             |shell| shell.show_tab(PanelTab::Changes),
         ];
+        assert!(cx.debug_bounds("live-count").is_some());
+        assert!(cx.debug_bounds("plan-current").is_none(), "one line");
+        click("live-line", cx);
+        let step = cx.debug_bounds("plan-current").expect("the step");
+        let line = cx.debug_bounds("live-line").expect("the line");
+        assert!(line.bottom() <= step.top(), "{line:?} {step:?}");
         for leave in leave {
-            click("live-todo-count", cx);
-            assert!(cx.debug_bounds("checklist").is_some());
             shell.update(cx, |shell, cx| {
                 leave(shell);
                 cx.notify();
             });
             settle(cx);
-            assert!(cx.debug_bounds("checklist").is_none());
+            assert!(cx.debug_bounds("plan-current").is_none());
+            assert!(cx.debug_bounds("live-line").is_none());
             shell.update(cx, |shell, cx| {
                 shell.show_tab(PanelTab::SideChat);
                 cx.notify();
             });
             settle(cx);
-            assert!(cx.debug_bounds("live-todo-count").is_some());
-            assert!(cx.debug_bounds("checklist").is_none(), "it stays closed");
+            assert!(cx.debug_bounds("plan-current").is_some(), "it stays open");
         }
+        click("live-line", cx);
+        assert!(cx.debug_bounds("plan-current").is_none());
     }
 
     #[gpui::test]

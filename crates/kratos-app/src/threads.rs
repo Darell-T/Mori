@@ -34,7 +34,7 @@ use crate::{
     saved::SessionCard,
     selection::TextSelection,
     takeover::{AgentName, Takeover},
-    test_runs::{RunningTest, TestsNow},
+    test_runs::TestsNow,
 };
 
 const TEST_NEWS: &str = "[Kratos ran `";
@@ -702,10 +702,6 @@ impl Thread {
         }
     }
 
-    pub(crate) fn thinks_in_chat(&self) -> bool {
-        self.turns().next_back().is_some_and(Turn::is_thinking)
-    }
-
     fn newest_live(&self) -> Option<&Live> {
         self.turns().next_back().map(|turn| &*turn.live)
     }
@@ -1038,19 +1034,6 @@ impl Thread {
             .rev()
             .filter_map(|(at, entry)| Some((at, entry.turn_mut()?)))
             .find(|(_, turn)| turn.live.turn.as_ref() == Some(id))
-    }
-
-    pub(crate) fn running_tests(&self) -> Vec<RunningTest> {
-        let agents = self.turns().next_back().filter(|turn| turn.is_working());
-        self.tests
-            .running()
-            .into_iter()
-            .chain(
-                agents
-                    .into_iter()
-                    .flat_map(|turn| turn.live.running_tests()),
-            )
-            .collect()
     }
 
     fn follow_helper(&mut self, event: &ThreadEvent) -> bool {
