@@ -67,8 +67,9 @@ impl Shell {
             self.with_reviewer_waiting(thread, self.with_what_they_wait_for(tiles))
         });
         let room = current.map_or(Room::Plenty, |thread| self.helper_room(thread, window));
+        let frosted = self.backdrop.frosted();
         self.helper_tiles.update(cx, |shown, _| {
-            shown.show(tiles.unwrap_or_default(), room, behind_chat);
+            shown.show(tiles.unwrap_or_default(), room, behind_chat, frosted);
         });
         let mut tabs = self
             .panes

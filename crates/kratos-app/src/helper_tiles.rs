@@ -17,7 +17,7 @@ use crate::{
     approval_box::Wish,
     assets::Icon,
     effort::Effort,
-    frost::capsule_glass,
+    frost::{self, FrostedPicture, capsule_glass},
     helpers::{Condition, HelperOrigin, Run},
     lift::lift,
     live::{Lines, WorkClock},
@@ -71,7 +71,6 @@ pub(crate) struct Tile {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Telemetry {
-    pub(crate) steps: usize,
     pub(crate) effort: Option<Effort>,
     pub(crate) context: ContextLevel,
 }
@@ -138,14 +137,6 @@ impl Tile {
 
     fn is_building(&self) -> bool {
         self.edited.is_some()
-    }
-
-    fn progress(&self, now: SystemTime) -> SharedString {
-        let time = self.time(now);
-        match self.telemetry.steps {
-            0 => time,
-            steps => format!("{time}/{steps}").into(),
-        }
     }
 
     fn runs_on(&self) -> SharedString {
@@ -265,6 +256,7 @@ pub(crate) struct HelperTiles {
     tiles: Vec<Tile>,
     room: Room,
     backing: Backing,
+    frosted: Option<FrostedPicture>,
     refresh: Refresh,
 }
 
@@ -276,14 +268,22 @@ impl HelperTiles {
             tiles: Vec::new(),
             room: Room::Plenty,
             backing: Backing::Glass,
+            frosted: None,
             refresh: Refresh::idle(),
         }
     }
 
-    pub(crate) fn show(&mut self, tiles: Vec<Tile>, room: Room, backing: Backing) {
+    pub(crate) fn show(
+        &mut self,
+        tiles: Vec<Tile>,
+        room: Room,
+        backing: Backing,
+        frosted: Option<FrostedPicture>,
+    ) {
         self.tiles = tiles;
         self.room = room;
         self.backing = backing;
+        self.frosted = frosted;
     }
 
     pub(crate) fn is_shown(&self) -> bool {
@@ -577,19 +577,23 @@ impl Render for HelperTiles {
         }
         if self.room == Room::BehindMessageBox {
             self.refresh = Refresh::idle();
-            return theme::drawn_over(self.backing, || theme::on_card(|| self.tucked(cx)));
+            return frost::over_picture(self.frosted.clone(), || {
+                theme::drawn_over(self.backing, || theme::on_card(|| self.tucked(cx)))
+            });
         }
         let conditions: Vec<Condition> =
             self.tiles.iter().map(|tile| tile.condition(now)).collect();
         self.refresh.keep_time(&conditions, cx);
-        theme::drawn_over(self.backing, || {
-            theme::on_card(|| {
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .children(self.ask_card(now, cx))
-                    .children(self.deck(now, cx))
+        frost::over_picture(self.frosted.clone(), || {
+            theme::drawn_over(self.backing, || {
+                theme::on_card(|| {
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .children(self.ask_card(now, cx))
+                        .children(self.deck(now, cx))
+                })
             })
         })
         .debug_selector(|| "helper-tiles".to_owned())
@@ -718,7 +722,7 @@ fn progress(tile: &Tile, group: &SharedString, now: SystemTime, cx: &Context<Hel
     let words = div()
         .text_size(px(DETAIL))
         .text_color(theme::text_muted())
-        .child(tile.progress(now));
+        .child(tile.time(now));
     div()
         .relative()
         .h(px(PILL))
@@ -876,20 +880,19 @@ mod tests {
         let now = SystemTime::now();
         let mut tile = tile("a", Run::Working);
         tile.clock.start(now - Duration::from_secs(2 * 60 + 14));
-        assert_eq!(tile.progress(now), "2m 14s");
+        assert_eq!(tile.time(now), "2m 14s");
         assert_eq!(
             (tile.runs_on(), tile.context_used()),
             ("Claude".into(), None)
         );
         tile.telemetry = Telemetry {
-            steps: 12,
             effort: Some(Effort::High),
             context: ContextLevel::Used(ContextSize {
                 tokens: 10_000,
                 window: 200_000,
             }),
         };
-        assert_eq!(tile.progress(now), "2m 14s/12");
+        assert_eq!(tile.time(now), "2m 14s");
         assert_eq!(tile.runs_on(), "Claude · high");
         assert_eq!(tile.context_used(), Some("5%".into()));
     }
@@ -907,7 +910,7 @@ mod tests {
                     .iter()
                     .map(|name| tile(name, Run::Working))
                     .collect();
-                view.show(tiles, Room::Plenty, Backing::Glass);
+                view.show(tiles, Room::Plenty, Backing::Glass, None);
                 cx.notify();
             });
             cx.run_until_parked();

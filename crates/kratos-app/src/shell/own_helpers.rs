@@ -901,7 +901,6 @@ fn a_finished_helper_leaves_a_receipt_in_one_line(cx: &mut TestAppContext) {
         reason: None,
     };
     hear(&shell, CHAT, [edits], cx);
-    assert_eq!(tile(&shell, cx).telemetry.steps, 1);
     hear(
         &shell,
         CHAT,
