@@ -745,11 +745,11 @@ fn thread_menu(thread: &ThreadRow, on_action: &OnSidebarAction) -> impl IntoElem
 }
 
 fn machine_footer(engine: &EngineLink, on_action: OnSidebarAction) -> impl IntoElement {
-    let (status, color, problem) = match engine {
-        EngineLink::Looking => ("finding the engine…", theme::text_muted(), None),
-        EngineLink::Restarting => ("restarting…", theme::text_muted(), None),
-        EngineLink::On => ("engine on", theme::text_muted(), None),
-        EngineLink::Off(problem) => ("engine off", theme::coral(), Some(problem.clone())),
+    let status = match engine {
+        EngineLink::On => None,
+        EngineLink::Looking => Some(("Connecting…", theme::text_muted(), None)),
+        EngineLink::Restarting => Some(("Restarting…", theme::text_muted(), None)),
+        EngineLink::Off(problem) => Some(("Disconnected", theme::coral(), Some(problem.clone()))),
     };
     div()
         .flex()
@@ -757,40 +757,19 @@ fn machine_footer(engine: &EngineLink, on_action: OnSidebarAction) -> impl IntoE
         .gap(px(9.))
         .px(px(6.))
         .pt(px(6.))
-        .child(
-            div()
-                .size(px(24.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded_full()
-                .border_1()
-                .border_color(theme::badge_border())
-                .bg(theme::badge())
-                .text_color(theme::text())
-                .text_size(px(11.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child("K"),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .items_baseline()
-                .gap(px(5.))
-                .text_size(px(13.))
-                .child(div().font_weight(FontWeight::MEDIUM).child("Local"))
-                .child(div().text_color(theme::text_faint()).child("·"))
-                .child(
+        .child(div().flex_1().min_w_0().text_size(px(12.5)).when_some(
+            status,
+            |row, (label, color, problem)| {
+                row.child(
                     div()
                         .id("engine-status")
                         .truncate()
                         .text_color(color)
                         .when_some(problem, |status, problem| status.tooltip(hint(problem)))
-                        .child(status),
-                ),
-        )
+                        .child(label),
+                )
+            },
+        ))
         .child(
             icon_button("settings", 28., 7.)
                 .on_click(move |_, window, cx| {

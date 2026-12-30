@@ -155,7 +155,12 @@ impl Engine {
 
     fn local() -> Option<Self> {
         let home = engine_home(env::var_os(HOME_VAR), env::home_dir().as_deref())?;
-        let client = Client::new(&format!("http://127.0.0.1:{DEFAULT_PORT}"))
+        let port = env::var("KRATOS_PORT")
+            .ok()
+            .and_then(|value| value.parse::<u16>().ok())
+            .filter(|&port| port != 0)
+            .unwrap_or(DEFAULT_PORT);
+        let client = Client::new(&format!("http://127.0.0.1:{port}"))
             .ok()?
             .with_token_from(&home);
         let engine = Self {
