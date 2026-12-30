@@ -900,6 +900,7 @@ mod tests {
     #[test]
     fn app_server_launch_does_not_override_npm_config_cache() {
         let settings = CodexSettings {
+            runaway: Default::default(),
             program: "codex".into(),
             extra_args: Vec::new(),
             env_set: Vec::new(),
@@ -945,6 +946,7 @@ mod tests {
     #[test]
     fn codex_home_dir_prefers_env_set_over_field_and_ignores_ambient_env() {
         let mut settings = CodexSettings {
+            runaway: Default::default(),
             program: "codex".into(),
             extra_args: Vec::new(),
             env_set: Vec::new(),

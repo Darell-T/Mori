@@ -18,6 +18,7 @@ mod queue;
 mod ready;
 mod recovery;
 mod reply_questions;
+mod runaway;
 #[cfg(windows)]
 mod sandbox;
 mod settings;

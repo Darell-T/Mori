@@ -94,6 +94,7 @@ impl Harness {
         let hub = Hub::new(store.clone());
         let usage = UsageTracker::default();
         let codex_settings = CodexSettings {
+            runaway: Default::default(),
             program,
             extra_args,
             env_set: vec![("CODEX_HOME".into(), codex_home.as_os_str().into())],

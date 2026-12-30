@@ -2,8 +2,8 @@ use std::time::Instant;
 
 use kratos_acp_client::{Agent, Incoming, PermissionAsk, PromptId, SessionId};
 use kratos_protocol::{
-    CompactedSize, ContextUsage, Effort, MessageId, MessageOrigin, Permission, SavedToolRule,
-    SlashCommand, ThreadSettings, ToolRule, TurnId,
+    CompactedSize, ContextUsage, Effort, MessageId, MessageOrigin, MessageStatus, Permission,
+    SavedToolRule, SlashCommand, ThreadSettings, ToolRule, TurnId,
 };
 use tokio::sync::oneshot;
 
@@ -12,6 +12,7 @@ use super::steps::Steps;
 use crate::providers::changes::ChangesRecorder;
 use crate::providers::instructions::SentLeadPrompt;
 use crate::providers::requests::WaitingMap;
+use crate::providers::runaway::{RunawayGuard, RunawayLimits};
 use crate::providers::stops::StopRequest;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,17 +90,26 @@ pub(super) enum TurnPurpose {
 
 pub(super) struct Steer {
     pub prompt_id: PromptId,
+    pub rejected: MessageStatus,
     pub message_id: MessageId,
 }
 
 pub(super) enum EndedPrompt {
     LastOfTurn,
     HandedOverTo(MessageId),
-    Steer(MessageId),
+    Steer(Steer),
     NotOfThisTurn,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ResponseCycle {
+    Idle,
+    Responding,
+}
+
 pub(super) struct Turn {
+    pub runaway: RunawayGuard,
+    pub cycle: ResponseCycle,
     pub id: TurnId,
     pub working_on: PromptId,
     pub unconfirmed_steer: Option<Steer>,
@@ -121,8 +131,11 @@ impl Turn {
         working_on: PromptId,
         purpose: TurnPurpose,
         settings: ThreadSettings,
+        limits: RunawayLimits,
     ) -> Self {
         Self {
+            runaway: RunawayGuard::new(limits),
+            cycle: ResponseCycle::Idle,
             id,
             working_on,
             unconfirmed_steer: None,
@@ -154,7 +167,7 @@ impl Turn {
     pub(super) fn prompt_ended(&mut self, ended: PromptId) -> EndedPrompt {
         let steer = self.unconfirmed_steer.take();
         match steer {
-            Some(steer) if steer.prompt_id == ended => EndedPrompt::Steer(steer.message_id),
+            Some(steer) if steer.prompt_id == ended => EndedPrompt::Steer(steer),
             Some(steer) if self.working_on == ended => {
                 self.working_on = steer.prompt_id;
                 EndedPrompt::HandedOverTo(steer.message_id)

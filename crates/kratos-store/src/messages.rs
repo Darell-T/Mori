@@ -114,7 +114,7 @@ impl ThreadWrite<'_> {
                 message_id: id.clone(),
             }
         })?;
-        if !may_move(&current.status, &status) {
+        if !may_move(&current, &status) {
             return Err(StoreError::MessageTransition {
                 message_id: id.clone(),
                 from: current.status,
@@ -266,9 +266,12 @@ fn message_from_row(row: &Row<'_>) -> rusqlite::Result<Message> {
     })
 }
 
-fn may_move(from: &MessageStatus, to: &MessageStatus) -> bool {
+fn may_move(message: &Message, to: &MessageStatus) -> bool {
     use MessageStatus::{Accepted, Cancelled, Draft, Failed, Queued, Submitting, Unknown};
-    match from {
+    match &message.status {
+        Submitting if message.origin == MessageOrigin::RunawayWarning => {
+            matches!(to, Accepted { .. } | Cancelled)
+        }
         Queued => matches!(to, Submitting | Draft | Cancelled),
         Draft => matches!(to, Queued | Cancelled),
         Submitting => matches!(

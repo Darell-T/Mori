@@ -6,6 +6,7 @@ mod helper_threads;
 pub mod hub;
 pub mod mcp;
 pub mod providers;
+mod same_model;
 pub mod scheduler;
 pub mod server;
 mod shell;

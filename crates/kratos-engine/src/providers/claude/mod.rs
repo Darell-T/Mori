@@ -39,6 +39,7 @@ use tokio::sync::mpsc;
 use crate::hub::Hub;
 use crate::providers::ProviderError;
 use crate::providers::commands::{CommandClient, forward_common_methods};
+use crate::providers::runaway::RunawayLimits;
 use crate::store_thread::StoreThread;
 use crate::usage::{LimitStop, UsageTracker};
 use threads::Waiter;
@@ -48,6 +49,7 @@ pub use wire::native_id;
 #[derive(Clone, Debug)]
 pub struct ClaudeSettings {
     pub protected: crate::providers::ProtectedFolders,
+    pub runaway: RunawayLimits,
     pub program: PathBuf,
     pub release_feed: String,
     pub claude_home: PathBuf,

@@ -23,8 +23,9 @@ use crate::hub::Hub;
 use crate::mcp::McpServer;
 use crate::providers::ProviderError;
 use crate::providers::commands::{CommandClient, forward_common_methods};
+use crate::providers::runaway::RunawayLimits;
 use crate::store_thread::StoreThread;
-use crate::usage::UsageTracker;
+use crate::usage::{LimitStop, UsageTracker};
 
 const NAME: &str = "Antigravity";
 const PROVIDER: Provider = Provider::Antigravity;
@@ -32,6 +33,7 @@ const QUEUED_COMMANDS: usize = 64;
 
 #[derive(Clone, Debug)]
 pub struct AntigravitySettings {
+    pub runaway: RunawayLimits,
     pub program: PathBuf,
     pub args: Vec<OsString>,
     pub usage_args: Vec<OsString>,
@@ -55,9 +57,10 @@ pub async fn start(
     hub: Hub,
     store: StoreThread,
     usage: UsageTracker,
+    limit_stops: mpsc::UnboundedSender<LimitStop>,
 ) -> Result<AntigravityProvider, StoreError> {
     let (commands, inbox) = mpsc::channel(QUEUED_COMMANDS);
-    let actor = actor::Actor::recover(settings.clone(), hub, store).await?;
+    let actor = actor::Actor::recover(settings.clone(), hub, store, limit_stops).await?;
     tokio::spawn(actor.run(inbox));
     Ok(AntigravityProvider {
         commands: CommandClient::new(commands),

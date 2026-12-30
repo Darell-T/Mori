@@ -1,10 +1,18 @@
 use std::collections::BTreeSet;
+use std::path::Path as FilePath;
 use std::time::{Duration, SystemTime};
 
 use kratos_protocol::{
-    AgentItem, ItemStatus, MessageInput, MessageOrigin, Provider, ThreadEvent, ThreadEventBody,
-    ThreadId,
+    AgentItem, HandOffThread, HelperKind, ItemStatus, MessageId, MessageInput, MessageOrigin,
+    Place, Provider, RequiredText, Seq, ThreadEvent, ThreadEventBody, ThreadId,
 };
+use kratos_store::{ProviderThread, StoreError};
+use uuid::Uuid;
+
+use crate::helper_threads::HelperThreads;
+use crate::providers::ProviderError;
+use crate::store_thread::StoreThread;
+use crate::worktrees::Worktrees;
 
 const BUDGET_CHARS: usize = 8_000;
 const RECENT_COMMANDS: usize = 5;
@@ -96,14 +104,131 @@ fn slashed(path: &str) -> String {
         .replace('\\', "/")
 }
 
+impl HelperThreads {
+    pub(crate) async fn hand_off(
+        &self,
+        stored: ProviderThread,
+        request: HandOffThread,
+        helper: Option<HelperKind>,
+    ) -> Result<(), ProviderError> {
+        let HandOffThread {
+            provider,
+            model,
+            effort,
+            input: asked,
+        } = request;
+        let thread_id = stored.thread.id.clone();
+        let from = stored.thread.provider;
+        let destination = self
+            .providers
+            .agent(provider)
+            .map_err(ProviderError::Unavailable)?;
+        destination
+            .check_settings(stored.settings.clone().handed_to(model.clone(), effort))
+            .await?;
+        let source = self.providers.agent(from).ok();
+        if let Some(source) = &source {
+            source.refuse_while_running(thread_id.clone()).await?;
+        }
+        let reader = match helper {
+            Some(kind) => Reader::HelperContinuation { from, kind },
+            None => Reader::NextAgent { from },
+        };
+        let text = packet_for(&self.store, &self.worktrees, &stored, &reader).await?;
+        let mut input = vec![MessageInput::Text { text }];
+        input.extend(asked);
+        let message = self
+            .hub
+            .write(thread_id.clone(), move |write| {
+                let current = write.provider_thread()?;
+                if current.thread.provider != from
+                    || current.lifecycle != stored.lifecycle
+                    || current.settings != stored.settings
+                {
+                    return Err(StoreError::HandoffRefused {
+                        thread_id: current.thread.id,
+                        why: "the thread changed while preparing the handoff",
+                    });
+                }
+                let id = MessageId::new(Uuid::new_v4().to_string());
+                write.hand_off(provider, model, effort, &id, input)
+            })
+            .await?
+            .value;
+        if let Some(source) = source {
+            source.close_thread(thread_id.clone()).await?;
+        }
+        destination
+            .send(thread_id, message.id, message.input, message.origin)
+            .await?;
+        Ok(())
+    }
+}
+
+pub(crate) async fn packet_for(
+    store: &StoreThread,
+    worktrees: &Worktrees,
+    stored: &ProviderThread,
+    reader: &Reader<'_>,
+) -> Result<RequiredText, ProviderError> {
+    let thread_id = stored.thread.id.clone();
+    let events = store
+        .call(move |store| store.events_after(&thread_id, Seq::BEFORE_FIRST, usize::MAX))
+        .await?;
+    let folder = FilePath::new(&stored.folder);
+    let (diff, scope) = match &stored.place {
+        Place::Worktree(worktree) => (
+            worktrees.diff(folder, worktree.base.as_deref()).await,
+            Scope::WholeFolder,
+        ),
+        Place::ProjectFolder => {
+            let work = AgentWork::read(&stored.folder, &events);
+            let did = |file: &FilePath| {
+                inside(&stored.folder, &file.to_string_lossy())
+                    .is_some_and(|relative| work.did(&relative, changed_at(file)))
+            };
+            (worktrees.diff_of(folder, did).await, Scope::AgentEdits)
+        }
+    };
+    let diff = diff.ok();
+    let patch = diff.as_ref().map_or(
+        Patch {
+            text: "",
+            truncated: false,
+            scope,
+        },
+        |diff| Patch {
+            text: &diff.patch,
+            truncated: diff.truncated,
+            scope,
+        },
+    );
+    let bodies: Vec<ThreadEventBody> = events.into_iter().map(|event| event.event).collect();
+    let text = packet(&bodies, &patch, reader);
+    RequiredText::new(&text)
+        .ok_or_else(|| ProviderError::Conflict("Kratos built an empty handoff message".into()))
+}
+
+fn changed_at(file: &FilePath) -> Option<SystemTime> {
+    file.ancestors()
+        .find_map(|path| std::fs::symlink_metadata(path).ok())
+        .and_then(|meta| meta.modified().ok())
+}
+
 pub enum Reader<'a> {
     NextAgent { from: Provider },
+    HelperContinuation { from: Provider, kind: HelperKind },
     SideChat(&'a ThreadId),
 }
 
 impl Reader<'_> {
     fn opening(&self) -> String {
         match self {
+            Reader::HelperContinuation { from, kind } => format!(
+                "[Kratos helper handoff. Continue the {} assignment from {} in the same folder or worktree. Your thread id and history are preserved.]\n\nYour assignment, word for word:",
+                kind.as_str(),
+                from.as_str()
+            ),
             Reader::NextAgent { from } => format!(
                 "[Kratos handoff. This thread moves to you from {}. Its folder, id, and history \
                  in Kratos stay the same.]\n\nThe user's task, word for word:",
@@ -119,6 +244,9 @@ impl Reader<'_> {
 
     fn closing(&self) -> &'static str {
         match self {
+            Reader::HelperContinuation { .. } => {
+                "\nContinue the assignment in progress without redoing completed work. Finish the task and put your full result in your final reply."
+            }
             Reader::NextAgent { .. } => {
                 "\nIf a new message from the user follows, do what it asks. Before you change \
                  anything, reply in two lines: the goal, and your next step."
@@ -132,14 +260,18 @@ impl Reader<'_> {
 
     fn where_the_history_is(&self) -> String {
         match self {
-            Reader::NextAgent { .. } => "the thread id that whoami gives you".to_owned(),
+            Reader::NextAgent { .. } | Reader::HelperContinuation { .. } => {
+                "the thread id that whoami gives you".to_owned()
+            }
             Reader::SideChat(parent) => format!("the thread id {parent}"),
         }
     }
 
     fn replies_title(&self) -> &'static str {
         match self {
-            Reader::NextAgent { .. } => "The previous agent's last replies, oldest first",
+            Reader::NextAgent { .. } | Reader::HelperContinuation { .. } => {
+                "The previous agent's last replies, oldest first"
+            }
             Reader::SideChat(_) => "That thread's last replies, oldest first",
         }
     }
@@ -309,6 +441,7 @@ impl Record {
                 input_text(input)
             )),
             MessageOrigin::Continuation { .. }
+            | MessageOrigin::RunawayWarning
             | MessageOrigin::FinishedPlan
             | MessageOrigin::HelperReport { .. }
             | MessageOrigin::Review { .. }
@@ -666,6 +799,34 @@ mod tests {
             truncated: false,
             scope: Scope::WholeFolder,
         }
+    }
+
+    #[test]
+    fn helper_continuation_keeps_the_assignment_and_diff_and_requests_a_full_result() {
+        let reader = Reader::HelperContinuation {
+            from: Provider::Claude,
+            kind: HelperKind::Builder,
+        };
+        let patch = Patch {
+            text: "diff --git a/code.rs b/code.rs\n--- a/code.rs\n+++ b/code.rs\n+fn run() {}\n",
+            ..no_patch()
+        };
+        let text = packet(
+            &[from_user("Build the CLI"), reply("Added run")],
+            &patch,
+            &reader,
+        );
+        for expected in [
+            "builder",
+            "claude",
+            "Build the CLI",
+            "code.rs",
+            "Added run",
+            "full result",
+        ] {
+            assert!(text.contains(expected), "{text}");
+        }
+        assert!(!text.contains("reply in two lines"));
     }
 
     #[test]

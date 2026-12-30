@@ -35,6 +35,7 @@ use crate::hub::Hub;
 use crate::mcp::McpServer;
 use crate::providers::ProviderError;
 use crate::providers::commands::{CommandClient, forward_common_methods};
+use crate::providers::runaway::RunawayLimits;
 use crate::store_thread::StoreThread;
 use crate::usage::{LimitStop, UsageTracker};
 
@@ -42,6 +43,7 @@ pub use crate::providers::ProtectedFolders;
 
 #[derive(Clone, Debug)]
 pub struct CodexSettings {
+    pub runaway: RunawayLimits,
     pub program: PathBuf,
     pub extra_args: Vec<std::ffi::OsString>,
     pub env_set: Vec<(std::ffi::OsString, std::ffi::OsString)>,

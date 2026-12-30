@@ -33,6 +33,7 @@ use super::common::{
 pub(crate) use super::common::{WAIT, message_id, text_input};
 
 pub(crate) struct Options {
+    pub runaway: kratos_engine::providers::runaway::RunawayLimits,
     pub stop_timeout: Duration,
     pub settings: ThreadSettings,
     pub fake_args: Vec<OsString>,
@@ -43,6 +44,7 @@ pub(crate) struct Options {
 impl Default for Options {
     fn default() -> Options {
         Options {
+            runaway: Default::default(),
             stop_timeout: Duration::from_secs(5),
             settings: ThreadSettings::default(),
             fake_args: Vec::new(),
@@ -134,6 +136,7 @@ impl Harness {
         let mut extra_args = vec!["--control-file".into(), control_file.clone().into()];
         extra_args.extend(options.fake_args);
         let settings = CodexSettings {
+            runaway: options.runaway,
             program: fake_agents::executable("fake-codex"),
             extra_args,
             env_set: Vec::new(),

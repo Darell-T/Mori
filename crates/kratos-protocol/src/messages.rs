@@ -52,6 +52,7 @@ pub enum MessageOrigin {
         from: Provider,
     },
     FinishedPlan,
+    RunawayWarning,
     Compact,
     SideChat {
         parent: ThreadId,
@@ -75,6 +76,7 @@ impl MessageOrigin {
             | MessageOrigin::Continuation { .. }
             | MessageOrigin::Handoff { .. }
             | MessageOrigin::FinishedPlan
+            | MessageOrigin::RunawayWarning
             | MessageOrigin::Compact
             | MessageOrigin::SideChat { .. }
             | MessageOrigin::HelperReport { .. }

@@ -182,7 +182,7 @@ impl Actor {
     }
 
     async fn on_exit(&mut self, thread_id: &ThreadId, reason: String) {
-        self.end_turn(thread_id, TurnOutcome::Failed { error: reason })
+        self.end_turn(thread_id, TurnOutcome::Failed { error: reason }, false)
             .await;
         if let Some(thread) = self.threads.get_mut(thread_id) {
             thread.session = Session::Closed;

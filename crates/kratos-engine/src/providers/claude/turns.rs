@@ -11,7 +11,8 @@ use super::actor::{Actor, Reply, TurnDone};
 use super::context::Compacting;
 use super::ends::{Stop, TurnEnd, end_turn};
 use super::threads::{
-    InFlight, JoinedTurn, ProcessProgress, SessionConfig, StopAtTurnEnd, StopId, ThreadState,
+    InFlight, JoinedTurn, MessageScope, ProcessProgress, SessionConfig, StopAtTurnEnd, StopId,
+    ThreadState,
 };
 use super::{ProviderError, wire};
 use crate::providers::instructions::PromptRole;
@@ -122,6 +123,11 @@ impl Actor {
         open.work.send(InFlight {
             message_id: message.id.clone(),
             native: native.clone(),
+            scope: if message.origin == MessageOrigin::RunawayWarning {
+                MessageScope::CurrentTurn
+            } else {
+                MessageScope::Session
+            },
             settings,
         });
         let (thread_id, message_id) = (thread_id.clone(), message.id.clone());
@@ -169,7 +175,15 @@ impl Actor {
                 let error = format!("Claude was not sent the message: {error}");
                 let _ = self
                     .write(&thread_id, move |write| {
-                        mark_refused(write, message_id, error)
+                        if write.pending_messages()?.iter().any(|message| {
+                            message.id == message_id
+                                && message.origin != MessageOrigin::RunawayWarning
+                        }) {
+                            mark_refused(write, message_id, error)
+                        } else {
+                            crate::providers::runaway::cancel_pending_runaway_warnings(write)
+                                .map(drop)
+                        }
                     })
                     .await;
                 answer_stops(nothing_to_stop);
@@ -322,7 +336,8 @@ impl Actor {
                 .and_then(ThreadState::open_mut)
         {
             open.report = None;
-            open.work.start_background_turn(turn_id, settings);
+            open.work
+                .start_background_turn(turn_id, settings, self.settings.runaway);
         }
     }
 
@@ -377,7 +392,8 @@ impl Actor {
                 StopAtTurnEnd::InterruptAgain(waiters) => self.interrupt(thread_id, waiters),
             },
             (None, JoinedTurn::New { id, settings }) => {
-                open.work.note_turn_started(id, settings);
+                open.work
+                    .note_turn_started(id, settings, self.settings.runaway);
             }
             (None, JoinedTurn::Running(_)) => {}
         }

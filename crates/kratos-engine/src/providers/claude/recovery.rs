@@ -23,6 +23,7 @@ use crate::providers::queue::{
 use crate::providers::recovery::{
     ThreadRecovery, UnfinishedEntry, settle_closed, unfinished_threads,
 };
+use crate::providers::runaway::{self, StopCause};
 use crate::providers::stops::answer_stops;
 use crate::store_thread::StoreThread;
 use crate::usage::{LimitStop, UsageTracker};
@@ -214,10 +215,10 @@ impl Actor {
                 changes,
                 stopped,
             } => {
-                let end = if stopped {
-                    TurnEnd::interrupted()
-                } else {
-                    TurnEnd::failed(reason)
+                let end = match stopped {
+                    StopCause::Runaway => TurnEnd::failed(runaway::STOPPED_NOTE.to_owned()),
+                    StopCause::Requested => TurnEnd::interrupted(),
+                    StopCause::None => TurnEnd::failed(reason),
                 };
                 end_turn(write, id, end, changes)
             }
@@ -295,6 +296,7 @@ fn settle_recovery(
     work: UnfinishedEntry,
     delivered: DeliveredMessages,
 ) -> Result<(), StoreError> {
+    runaway::cancel_pending_runaway_warnings(write)?;
     settle_closed(write, &work.requests, "Kratos restarted")?;
     let settling = Settling {
         sent: work.sending,
@@ -406,6 +408,7 @@ mod tests {
 
         let (limit_stops, _stops) = mpsc::unbounded_channel();
         let settings = ClaudeSettings {
+            runaway: Default::default(),
             protected: crate::providers::ProtectedFolders::new(
                 root.path().join("kratos"),
                 None,

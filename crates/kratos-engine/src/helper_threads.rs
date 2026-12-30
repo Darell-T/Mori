@@ -4,10 +4,10 @@ use std::sync::Arc;
 
 use futures_util::StreamExt;
 use kratos_protocol::{
-    AgentItem, CappedText, CommandPurpose, Helper, HelperEnd, HelperId, HelperKind,
+    AgentItem, CappedText, CommandPurpose, HandOffThread, Helper, HelperEnd, HelperId, HelperKind,
     HelperMessageDirection, HelperOf, HelperRunId, ItemStatus, MessageId, MessageInput,
-    MessageOrigin, MessageStatus, PauseReason, Place, Question, RequiredText, Seq, ThreadEventBody,
-    ThreadId, TurnOutcome,
+    MessageOrigin, MessageStatus, PauseReason, Place, Provider, Question, RequiredText, Seq,
+    ThreadEventBody, ThreadId, TurnOutcome,
 };
 use kratos_store::{
     DeliveryClaim, EndHelperThread, HelperThreadEnded, HelperThreadStarted, ProviderThread, Store,
@@ -17,7 +17,10 @@ use uuid::Uuid;
 
 use crate::hub::{FollowError, Hub};
 use crate::providers::helper_news::message;
-use crate::providers::{ProviderError, Providers};
+use crate::providers::{Agent, ProviderError, Providers};
+use crate::same_model::{
+    canonical_model, fallback_providers, matching_offered_model, provider_has_quota_for,
+};
 use crate::store_thread::StoreThread;
 use crate::worktrees::Worktrees;
 
@@ -26,6 +29,7 @@ pub(crate) struct HelperThreads {
     pub(crate) hub: Hub,
     pub(crate) store: StoreThread,
     pub(crate) providers: Providers,
+    pub(crate) usage: crate::usage::UsageTracker,
     pub(crate) worktrees: Arc<Worktrees>,
 }
 
@@ -35,6 +39,7 @@ struct GivenWork {
     name: RequiredText,
     role: HelperOf,
     place: Place,
+    provider: Provider,
     model: Option<RequiredText>,
     giver: WorkGiver,
     given_after: Seq,
@@ -225,19 +230,132 @@ impl HelperThreads {
             .await?;
         let mut last_words = None;
         let mut last_step = None;
+        let mut tried_providers = vec![work.provider];
         while let Some(page) = pages.next().await {
-            for event in page? {
-                let progress = progress_of(event.event);
-                if self
-                    .take(&work, progress, &mut last_words, &mut last_step)
-                    .await?
-                    .is_break()
-                {
-                    return Ok(());
-                }
+            let ending = self
+                .apply_page(&work, page?, &mut last_words, &mut last_step)
+                .await?;
+            let Some((when, end)) = ending else { continue };
+            let Some((when, end)) = self
+                .resolve_end(&work, &mut tried_providers, when, end)
+                .await?
+            else {
+                continue;
+            };
+            if self
+                .finish(
+                    &work,
+                    when,
+                    end,
+                    last_words.as_deref(),
+                    last_step.as_deref(),
+                )
+                .await?
+                .is_break()
+            {
+                break;
             }
         }
         Ok(())
+    }
+
+    async fn apply_page(
+        &self,
+        work: &GivenWork,
+        page: Vec<kratos_protocol::ThreadEvent>,
+        last_words: &mut Option<String>,
+        last_step: &mut Option<String>,
+    ) -> Result<Option<(EndHelperThread, HelperEnd)>, StoreError> {
+        let mut ending = None;
+        for event in page {
+            match progress_of(event.event) {
+                HelperProgress::End(when, end) => ending = Some((when, end)),
+                HelperProgress::Began => {
+                    ending = None;
+                    *last_words = None;
+                    *last_step = None;
+                }
+                other => self.take(work, other, last_words, last_step).await?,
+            }
+        }
+        Ok(ending)
+    }
+
+    async fn resolve_end(
+        &self,
+        work: &GivenWork,
+        tried: &mut Vec<Provider>,
+        when: EndHelperThread,
+        end: HelperEnd,
+    ) -> Result<Option<(EndHelperThread, HelperEnd)>, StoreError> {
+        let id = work.helper.clone();
+        let stored = self
+            .store
+            .call(move |store| store.provider_thread(&id))
+            .await?;
+        let Some(reason @ PauseReason::UsageLimit { .. }) =
+            stored.lifecycle.pause_reason().cloned()
+        else {
+            return Ok(Some((when, end)));
+        };
+        if HelperKind::STARTED_BY_AGENTS.contains(&work.role.kind)
+            && self.try_fallback(work, stored, tried).await?
+        {
+            return Ok(None);
+        }
+        Ok(Some((EndHelperThread::RightAway, paused(reason))))
+    }
+
+    async fn try_fallback(
+        &self,
+        work: &GivenWork,
+        stored: ProviderThread,
+        tried: &mut Vec<Provider>,
+    ) -> Result<bool, StoreError> {
+        let Some(request) = self.fallback(&stored, tried).await else {
+            return Ok(false);
+        };
+        tried.push(request.provider);
+        let model = request
+            .model
+            .clone()
+            .filter(|id| Some(id) != stored.settings.model.as_ref());
+        match self.hand_off(stored, request, Some(work.role.kind)).await {
+            Ok(()) => {
+                if let Some(model) = model {
+                    self.hub
+                        .append(
+                            work.role.parent.clone(),
+                            ThreadEventBody::HelperModelKnown {
+                                helper_id: helper_id(&work.helper),
+                                model,
+                            },
+                        )
+                        .await?;
+                }
+                Ok(true)
+            }
+            Err(error) => {
+                eprintln!("Could not hand off helper {}: {error}", work.helper);
+                Ok(false)
+            }
+        }
+    }
+
+    async fn fallback(&self, stored: &ProviderThread, tried: &[Provider]) -> Option<HandOffThread> {
+        let from = stored.thread.provider;
+        let model = canonical_model(from, stored.settings.model.as_ref()?.as_str())?;
+        let &provider = fallback_providers(from)
+            .iter()
+            .find(|provider| !tried.contains(provider))?;
+        let agent = self.providers.agent(provider).ok()?;
+        refresh_fallback_usage(&agent, &stored.thread.id).await?;
+        let offered = agent.models().await.ok()?;
+        let target = matching_offered_model(provider, model, &offered)?;
+        let account = self.usage.account(provider)?;
+        provider_has_quota_for(provider, &target.id, &account)
+            .then(|| fallback_request(provider, target, stored.settings.effort))
+            .flatten()
     }
 
     async fn take(
@@ -246,13 +364,9 @@ impl HelperThreads {
         progress: HelperProgress,
         last_words: &mut Option<String>,
         last_step: &mut Option<String>,
-    ) -> Result<ControlFlow<()>, StoreError> {
+    ) -> Result<(), StoreError> {
         match progress {
-            HelperProgress::Unchanged => {}
-            HelperProgress::Began => {
-                *last_words = None;
-                *last_step = None;
-            }
+            HelperProgress::Unchanged | HelperProgress::End(..) | HelperProgress::Began => {}
             HelperProgress::Said(text) => {
                 *last_words = Some(text);
             }
@@ -277,13 +391,8 @@ impl HelperThreads {
                 )
                 .await;
             }
-            HelperProgress::End(when, end) => {
-                return self
-                    .finish(work, when, end, last_words.as_deref(), last_step.as_deref())
-                    .await;
-            }
         }
-        Ok(ControlFlow::Continue(()))
+        Ok(())
     }
 
     async fn finish(
@@ -459,6 +568,7 @@ fn work_since(
         name,
         role,
         place: thread.place,
+        provider: thread.thread.provider,
         model: thread.settings.model,
         giver,
         given_after,
@@ -500,11 +610,15 @@ fn first_sign_of_work(
 
 fn asked_by_parent(work: &GivenWork) -> Option<ThreadEventBody> {
     match &work.giver {
-        WorkGiver::Agent { thread_id, asked } if *thread_id == work.role.parent => Some(message(
-            helper_id(&work.helper),
-            HelperMessageDirection::ToHelper,
-            asked,
-        )),
+        WorkGiver::Agent { thread_id, asked }
+            if *thread_id == work.role.parent && !asked.is_empty() =>
+        {
+            Some(message(
+                helper_id(&work.helper),
+                HelperMessageDirection::ToHelper,
+                asked,
+            ))
+        }
         WorkGiver::Agent { .. } | WorkGiver::User => None,
     }
 }
@@ -688,4 +802,24 @@ fn asked(work: &GivenWork, question: &Question) -> String {
 
 fn named(work: &GivenWork) -> String {
     format!("\"{}\" (thread {})", work.name.as_str(), work.helper)
+}
+
+async fn refresh_fallback_usage(agent: &Agent<'_>, thread_id: &ThreadId) -> Option<()> {
+    match agent {
+        Agent::Claude(claude) => claude.refresh_account_usage().await.ok(),
+        _ => agent.refresh_usage(thread_id).await.ok(),
+    }
+}
+
+fn fallback_request(
+    provider: Provider,
+    target: &kratos_protocol::OfferedModel,
+    effort: Option<kratos_protocol::Effort>,
+) -> Option<HandOffThread> {
+    Some(HandOffThread {
+        provider,
+        model: Some(RequiredText::new(&target.id)?),
+        effort: effort.filter(|effort| target.efforts.contains(effort)),
+        input: Vec::new(),
+    })
 }

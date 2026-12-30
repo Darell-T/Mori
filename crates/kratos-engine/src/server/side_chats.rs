@@ -10,11 +10,10 @@ use kratos_protocol::{
 use kratos_store::{NewThread, Promoted, ProviderThread};
 use uuid::Uuid;
 
-use super::handoff::packet_for;
 use super::json::read_json;
 use super::threads::details;
 use super::{ApiError, ServerState, ThreadPath, path};
-use crate::handoff::Reader;
+use crate::handoff::{Reader, packet_for};
 
 pub(super) async fn start(
     State(state): State<ServerState>,
@@ -33,7 +32,13 @@ pub(super) async fn start(
     };
     let agent = state.agent_of(parent.thread.provider)?;
     agent.check_settings(settings.clone()).await?;
-    let packet = packet_for(&state, &parent, &Reader::SideChat(&parent_id)).await?;
+    let packet = packet_for(
+        &state.store,
+        &state.worktrees,
+        &parent,
+        &Reader::SideChat(&parent_id),
+    )
+    .await?;
     let request = CreateThread {
         workspace_id: parent.thread.workspace_id.clone(),
         title,

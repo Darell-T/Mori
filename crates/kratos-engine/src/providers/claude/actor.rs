@@ -450,6 +450,7 @@ mod tests {
             ),
         ];
         ClaudeSettings {
+            runaway: Default::default(),
             protected: ProtectedFolders::new(
                 root.join("kratos"),
                 Some(root.join("home/.codex")),
@@ -716,7 +717,7 @@ mod tests {
             .and_then(ThreadState::open_mut)
         {
             open.work
-                .start_background_turn(turn_id, ThreadSettings::default());
+                .start_background_turn(turn_id, ThreadSettings::default(), Default::default());
         }
         if let Some(turn) = env
             .actor

@@ -1,4 +1,5 @@
 mod code_writer;
+mod fallback;
 
 use std::collections::HashSet;
 use std::fs;

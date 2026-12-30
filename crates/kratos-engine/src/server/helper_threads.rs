@@ -366,6 +366,7 @@ pub(super) fn helper_threads(state: &ServerState) -> HelperThreads {
         hub: state.hub.clone(),
         store: state.store.clone(),
         providers: state.providers.clone(),
+        usage: state.usage.clone(),
         worktrees: state.worktrees.clone(),
     }
 }

@@ -15,6 +15,7 @@ use crate::providers::queue;
 use crate::providers::recovery::{
     Closed, TurnPause, settle_closed, unfinished_threads, write_completed_turn,
 };
+use crate::providers::runaway::{self, StopCause};
 use crate::store_thread::StoreThread;
 use crate::usage::{LimitStop, UsageTracker};
 
@@ -33,7 +34,7 @@ const FRAMES: usize = 256;
 #[derive(Clone)]
 pub(super) struct EndingTurn {
     pub id: TurnId,
-    pub stopped: bool,
+    pub stopped: StopCause,
     pub changes: TurnChanges,
     pub context: Option<ContextUsage>,
 }
@@ -107,6 +108,7 @@ pub(super) fn settle(
         EndReason::Restarted => (RESTARTED, UNCONFIRMED),
         EndReason::Exited(error) => ("Codex exited", error.as_str()),
     };
+    let cancelled = runaway::cancel_pending_runaway_warnings(write)?;
     settle_closed(write, &work.requests, request_reason)?;
     if let Some(turn) = work.running_turn {
         match turn {
@@ -114,9 +116,12 @@ pub(super) fn settle(
             SettlingTurn::Finished(recorded) => settle_recorded_turn(write, *recorded)?,
         }
     }
-    work.sending.into_iter().try_for_each(|message_id| {
-        queue::mark_uncertain(write, message_id, uncertain_reason.to_owned())
-    })
+    work.sending
+        .into_iter()
+        .filter(|id| !cancelled.contains(id))
+        .try_for_each(|message_id| {
+            queue::mark_uncertain(write, message_id, uncertain_reason.to_owned())
+        })
 }
 
 fn settle_in_progress(
@@ -125,7 +130,13 @@ fn settle_in_progress(
     reason: &EndReason,
 ) -> Result<(), StoreError> {
     let (outcome, pause) = match reason {
-        _ if turn.stopped => (TurnOutcome::Interrupted, None),
+        _ if turn.stopped == StopCause::Runaway => (
+            TurnOutcome::Failed {
+                error: runaway::STOPPED_NOTE.to_owned(),
+            },
+            None,
+        ),
+        _ if turn.stopped == StopCause::Requested => (TurnOutcome::Interrupted, None),
         EndReason::Restarted => (TurnOutcome::Interrupted, Some(PauseReason::Interrupted)),
         EndReason::Exited(error) => (
             TurnOutcome::Failed {
@@ -168,7 +179,7 @@ fn unfinished_codex_work(store: &mut Store) -> Result<BTreeMap<ThreadId, Unfinis
                 let changes = recorded_changes(store, &thread_id, &turn_id)?;
                 Some(SettlingTurn::InProgress(EndingTurn {
                     id: turn_id,
-                    stopped: false,
+                    stopped: StopCause::None,
                     changes,
                     context: None,
                 }))

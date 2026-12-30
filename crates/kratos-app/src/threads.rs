@@ -1081,12 +1081,14 @@ impl Thread {
     ) -> bool {
         if !matches!(
             origin,
-            MessageOrigin::Review { .. } | MessageOrigin::Advisor { .. }
+            MessageOrigin::Review { .. }
+                | MessageOrigin::RunawayWarning
+                | MessageOrigin::Advisor { .. }
         ) {
             self.follow_helper(event);
         }
         match (origin, &self.kind) {
-            (MessageOrigin::Review { .. }, _) => {}
+            (MessageOrigin::Review { .. } | MessageOrigin::RunawayWarning, _) => {}
             (MessageOrigin::Advisor { advisor, weight }, _) => {
                 let helper = HelperId::new(advisor.as_str().to_owned());
                 let agent = self

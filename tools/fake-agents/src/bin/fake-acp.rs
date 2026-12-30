@@ -15,6 +15,9 @@ fn main() {
     if std::env::args().any(|argument| argument == "models") {
         println!("claude-sonnet-5-5-low\tClaude Sonnet 5.5 (Low)");
         println!("claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)");
+        if std::env::var_os("FAKE_ACP_CLAUDE_REMAINING").is_some() {
+            println!("claude-sonnet-4-6-thinking-high\tClaude Sonnet 4.6 (High)");
+        }
         return;
     }
     let mut running_prompt = Value::Null;
@@ -50,7 +53,14 @@ fn answer(message: &Value, running_prompt: &mut Value) {
 }
 
 fn take_prompt(message: &Value, running_prompt: &mut Value) {
-    let is_refused_mid_task = last_text(&message["params"]["prompt"]) == "steer refused";
+    let text = last_text(&message["params"]["prompt"]);
+    if text.starts_with("You have made 200 model requests")
+        && std::env::args().any(|arg| arg == "--refuse-warning")
+    {
+        refuse(&message["id"]);
+        return end_turn(running_prompt, "end_turn");
+    }
+    let is_refused_mid_task = text == "steer refused";
     if is_refused_mid_task && !running_prompt.is_null() {
         return refuse(&message["id"]);
     }
@@ -63,7 +73,24 @@ fn take_prompt(message: &Value, running_prompt: &mut Value) {
 
 fn answer_prompt(parts: &Value, running_prompt: &mut Value) {
     let text = last_text(parts);
-    if text.starts_with("[You are the reviewer.") {
+    if text == "runaway" {
+        step(
+            &json!({"sessionUpdate":"agent_thought_chunk", "content":{"type":"text","text":"thinking"}}),
+        );
+        say("First");
+        say(" reply");
+        tool("one");
+        step(&json!({"sessionUpdate":"usage_update", "used":1200, "size":10000}));
+    } else if text.starts_with("You have made 200 model requests") {
+        tool("two");
+        say("Third");
+        tool("three");
+        say("Fourth");
+    } else if text == "rate limited" {
+        send(
+            &json!({"jsonrpc":"2.0", "id":running_prompt.take(), "error":{"code":-32000, "message":"RESOURCE_EXHAUSTED"}}),
+        );
+    } else if text.starts_with("[You are the reviewer.") {
         say(&scripted_review(text));
         end_turn(running_prompt, "end_turn");
     } else if ["[You are the advisor.", "[The agent "]
@@ -90,12 +117,19 @@ fn last_text(prompt: &Value) -> &str {
 }
 
 fn usage() -> Value {
-    json!({ "status": "SUCCESS", "command": { "name": "usage", "data": { "groups": [{
+    let mut groups = vec![json!({
         "name": "Gemini Models",
         "buckets": [{
             "window": "5h", "remaining_fraction": 0.75, "reset_time": "2035-01-15T14:00:00Z",
         }],
-    }]}}})
+    })];
+    if let Ok(remaining) = std::env::var("FAKE_ACP_CLAUDE_REMAINING") {
+        groups.push(json!({
+            "name":"Claude Models",
+            "buckets":[{"window":"5h", "remaining_fraction":remaining.parse::<f64>().expect("fraction")}]
+        }));
+    }
+    json!({ "status":"SUCCESS", "command": { "name":"usage", "data": { "groups":groups } } })
 }
 
 fn log(line: &str) {
@@ -232,6 +266,12 @@ fn ask_to_build(prompt: &str) {
             ],
         },
     }));
+}
+
+fn tool(id: &str) {
+    step(
+        &json!({"sessionUpdate":"tool_call", "toolCallId":id, "kind":"read", "title":"Read a.rs", "status":"completed"}),
+    );
 }
 
 fn say(text: &str) {

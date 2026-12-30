@@ -15,6 +15,7 @@ use super::todos::TodoList;
 use crate::providers::changes::ChangesRecorder;
 use crate::providers::instructions::PromptRole;
 use crate::providers::restarts::backoff_wait;
+use crate::providers::runaway::{RunawayAction, RunawayGuard, RunawayLimits, StopCause};
 use crate::providers::running_hooks::RunningHooks;
 pub(super) use crate::providers::stops::StopId;
 
@@ -145,7 +146,7 @@ pub(super) enum EndedTurn {
     Running {
         id: TurnId,
         changes: kratos_protocol::TurnChanges,
-        stopped: bool,
+        stopped: StopCause,
     },
 }
 
@@ -219,14 +220,25 @@ impl SessionWork {
             .is_some_and(|turn| turn.kind == TurnKind::BackgroundReport)
     }
 
-    pub(super) fn start_background_turn(&mut self, turn_id: TurnId, settings: ThreadSettings) {
-        self.turn
-            .get_or_insert_with(|| RunningTurn::new(turn_id, TurnKind::BackgroundReport, settings));
+    pub(super) fn start_background_turn(
+        &mut self,
+        turn_id: TurnId,
+        settings: ThreadSettings,
+        limits: RunawayLimits,
+    ) {
+        self.turn.get_or_insert_with(|| {
+            RunningTurn::new(turn_id, TurnKind::BackgroundReport, settings, limits)
+        });
     }
 
-    pub(super) fn note_turn_started(&mut self, turn_id: TurnId, settings: ThreadSettings) {
+    pub(super) fn note_turn_started(
+        &mut self,
+        turn_id: TurnId,
+        settings: ThreadSettings,
+        limits: RunawayLimits,
+    ) {
         self.turn
-            .get_or_insert_with(|| RunningTurn::new(turn_id, TurnKind::Messages, settings));
+            .get_or_insert_with(|| RunningTurn::new(turn_id, TurnKind::Messages, settings, limits));
     }
 
     fn settings(&self) -> Option<&ThreadSettings> {
@@ -262,8 +274,9 @@ impl SessionWork {
         let was_stopping = self.is_stopping();
         self.turn = None;
         self.compacting = Compacting::default();
-        self.in_flight
-            .retain(|flight| !reported.contains(&flight.message_id));
+        self.in_flight.retain(|flight| {
+            flight.scope == MessageScope::Session && !reported.contains(&flight.message_id)
+        });
         let waiters = self.finish_stop();
         if was_stopping && self.has_in_flight() {
             StopAtTurnEnd::InterruptAgain(waiters)
@@ -360,7 +373,7 @@ impl SessionWork {
             Some(turn) => EndedTurn::Running {
                 id: turn.id,
                 changes: turn.changes.finish(),
-                stopped,
+                stopped: turn.runaway.stop_cause(stopped),
             },
             None => EndedTurn::None,
         };
@@ -529,9 +542,16 @@ impl TakenProcess {
     }
 }
 
+#[derive(PartialEq, Eq)]
+pub(super) enum MessageScope {
+    Session,
+    CurrentTurn,
+}
+
 pub(super) struct InFlight {
     pub message_id: MessageId,
     pub native: String,
+    pub scope: MessageScope,
     pub settings: ThreadSettings,
 }
 
@@ -619,19 +639,58 @@ pub(super) struct RunningTurn {
     settings: ThreadSettings,
     requests: WaitingRequests,
     pub rejection: Rejection,
+    pub runaway: RunawayGuard,
+    last_counted_message: CountedMessage,
     pub answering_model: Option<String>,
     pub changes: ChangesRecorder,
     pub hooks: RunningHooks,
 }
 
+enum CountedMessage {
+    None,
+    StreamWithoutId,
+    Id(String),
+}
+
 impl RunningTurn {
-    fn new(id: TurnId, kind: TurnKind, settings: ThreadSettings) -> RunningTurn {
+    pub(super) fn stream_started(&mut self, id: Option<&str>) -> RunawayAction {
+        self.last_counted_message = id.map_or(CountedMessage::StreamWithoutId, |id| {
+            CountedMessage::Id(id.to_owned())
+        });
+        self.runaway.record_request()
+    }
+
+    pub(super) fn assistant_received(&mut self, id: Option<&str>) -> RunawayAction {
+        match &self.last_counted_message {
+            CountedMessage::Id(last) if Some(last.as_str()) == id => {
+                return RunawayAction::Continue;
+            }
+            CountedMessage::StreamWithoutId => {
+                self.last_counted_message =
+                    id.map_or(CountedMessage::None, |id| CountedMessage::Id(id.to_owned()));
+                return RunawayAction::Continue;
+            }
+            _ => {}
+        }
+        self.last_counted_message =
+            id.map_or(CountedMessage::None, |id| CountedMessage::Id(id.to_owned()));
+        self.runaway.record_request()
+    }
+
+    fn new(
+        id: TurnId,
+        kind: TurnKind,
+        settings: ThreadSettings,
+        limits: RunawayLimits,
+    ) -> RunningTurn {
         RunningTurn {
             id,
             kind,
             settings,
             requests: WaitingRequests::default(),
             rejection: Rejection::None,
+            runaway: RunawayGuard::new(limits),
+            last_counted_message: CountedMessage::None,
             answering_model: None,
             changes: ChangesRecorder::default(),
             hooks: RunningHooks::default(),
@@ -903,6 +962,7 @@ mod tests {
         work.send(InFlight {
             message_id: message_id.clone(),
             native: id.to_owned(),
+            scope: MessageScope::Session,
             settings: ThreadSettings::default(),
         });
         message_id
@@ -937,7 +997,11 @@ mod tests {
     fn a_failed_send_keeps_the_stop_while_a_turn_still_runs_and_the_turn_end_ends_it() {
         let mut work = SessionWork::default();
         let first = sent(&mut work, "a");
-        work.note_turn_started(TurnId::new("turn".to_owned()), ThreadSettings::default());
+        work.note_turn_started(
+            TurnId::new("turn".to_owned()),
+            ThreadSettings::default(),
+            RunawayLimits::default(),
+        );
         let steered = sent(&mut work, "b");
         let (reply, _answer) = stop_waiter();
         assert!(work.begin_interrupt(stop_id(), vec![reply]).is_ok());
@@ -1000,7 +1064,11 @@ mod tests {
         let mut work = SessionWork::default();
         assert!(work.requests_mut().is_none(), "no turn runs");
         let message = sent(&mut work, "a");
-        work.note_turn_started(TurnId::new("turn".to_owned()), ThreadSettings::default());
+        work.note_turn_started(
+            TurnId::new("turn".to_owned()),
+            ThreadSettings::default(),
+            RunawayLimits::default(),
+        );
         assert!(work.requests_mut().is_some());
 
         let _ = work.end_turn(&[message]);

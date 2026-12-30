@@ -130,7 +130,7 @@ fn spent_windows(account: &AccountUsage) -> Vec<(String, UsageWindow)> {
         .collect()
 }
 
-fn spent_window(bucket: &UsageBucket) -> Option<UsageWindow> {
+pub(crate) fn spent_window(bucket: &UsageBucket) -> Option<UsageWindow> {
     let full = |window: &&UsageWindow| window.used_percent >= 100;
     let windows = [bucket.secondary.as_ref(), bucket.primary.as_ref()];
     let full_window = windows.into_iter().flatten().find(full);
@@ -522,6 +522,7 @@ impl Scheduler {
             hub: self.hub.clone(),
             store: self.store.clone(),
             providers: self.providers.clone(),
+            usage: self.usage.clone(),
             worktrees: self.worktrees.clone(),
         };
         let before = helpers.last_seq(thread_id).await?;
@@ -820,6 +821,29 @@ mod tests {
         assert_eq!(
             assessed.resets_at.as_ref().map(Timestamp::as_str),
             Some(later)
+        );
+    }
+
+    #[test]
+    fn antigravity_waits_for_the_spent_model_group_even_with_an_allowed_account() {
+        let mut usage = account(
+            Allowance::Allowed,
+            vec![
+                bucket("Claude Models", Some(window(300, 100, SOON)), None),
+                bucket("Gemini Models", Some(window(300, 50, SOON)), None),
+            ],
+        );
+        usage.provider = Provider::Antigravity;
+        let assessment = assess_usage(Provider::Antigravity, Some(&usage));
+        assert_eq!(assessment.waits_on.limit_ids, ["Claude Models"]);
+        assert_eq!(
+            may_continue(&assessment.waits_on, Some(&usage)),
+            Readiness::StillSpent
+        );
+        usage.buckets[0].primary = Some(window(300, 20, LATER));
+        assert_eq!(
+            may_continue(&assessment.waits_on, Some(&usage)),
+            Readiness::Ready
         );
     }
 

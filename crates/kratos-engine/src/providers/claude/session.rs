@@ -534,6 +534,7 @@ mod tests {
 
     fn test_settings(kratos_home: PathBuf, claude_home: PathBuf) -> ClaudeSettings {
         ClaudeSettings {
+            runaway: Default::default(),
             protected: ProtectedFolders::new(kratos_home, None, None),
             program: PathBuf::from("claude"),
             release_feed: String::new(),

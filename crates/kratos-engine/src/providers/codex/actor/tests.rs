@@ -55,6 +55,7 @@ impl Harness {
         let store_runner = std::thread::spawn(move || jobs.run(store));
         let hub = Hub::new(store_thread.clone());
         let settings = CodexSettings {
+            runaway: Default::default(),
             program: fake_agents::executable("fake-codex"),
             extra_args: Vec::new(),
             env_set: Vec::new(),

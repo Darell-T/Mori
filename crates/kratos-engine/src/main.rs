@@ -232,6 +232,7 @@ fn claude_settings(
     let program = locate_claude(claude_exe.as_deref(), Some(&search_path()))?;
     let claude_home = user_home.ok_or(ClaudeMissing::NoHomeFolder)?.to_path_buf();
     Ok(ClaudeSettings {
+        runaway: Default::default(),
         protected,
         program,
         release_feed: CLAUDE_RELEASES.to_owned(),
@@ -263,6 +264,7 @@ fn antigravity_settings(port: u16, token: ClientToken) -> Result<AntigravitySett
     let engine = std::env::current_exe()
         .map_err(|error| format!("Kratos could not locate its own executable: {error}"))?;
     Ok(AntigravitySettings {
+        runaway: Default::default(),
         program,
         args: vec!["acp".into()],
         usage_args: vec!["usage".into(), "--json".into()],
@@ -291,6 +293,7 @@ fn codex_settings(
     let server_folder = home.join("codex-server");
     std::fs::create_dir_all(&server_folder).map_err(CodexMissing::ServerFolder)?;
     Ok(CodexSettings {
+        runaway: Default::default(),
         program,
         extra_args: Vec::<OsString>::new(),
         env_set: Vec::new(),

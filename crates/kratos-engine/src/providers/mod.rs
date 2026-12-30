@@ -15,6 +15,7 @@ mod recovery;
 mod reply_questions;
 mod requests;
 mod restarts;
+pub mod runaway;
 mod running_hooks;
 mod stops;
 mod tool_rules;

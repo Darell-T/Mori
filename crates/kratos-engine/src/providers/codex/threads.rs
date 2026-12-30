@@ -15,6 +15,7 @@ use super::recovery::{EndingTurn, RecordedTurnEnd, SettlingTurn};
 use super::started_commands::StartedCommands;
 use crate::providers::changes::ChangesRecorder;
 use crate::providers::instructions::PromptRole;
+use crate::providers::runaway::{RunawayGuard, RunawayLimits};
 use crate::providers::running_hooks::RunningHooks;
 use crate::providers::stops::{StopRequest, answer_stops};
 
@@ -282,8 +283,8 @@ impl CommandOutput {
     }
 }
 
-#[derive(Default)]
 pub(super) struct TurnWork {
+    pub runaway: RunawayGuard,
     pub purpose: TurnPurpose,
     pub stop: StopRequest,
     pub changes: ChangesRecorder,
@@ -304,7 +305,7 @@ impl TurnWork {
     pub(super) fn into_ending(mut self, turn_id: TurnId) -> (EndingTurn, WaitingRequests) {
         answer_stops(self.stop.take_waiters());
         let ending = EndingTurn {
-            stopped: self.stop.is_requested(),
+            stopped: self.runaway.stop_cause(self.stop.is_requested()),
             id: turn_id,
             changes: self.changes.finish(),
             context: self.context,
@@ -330,13 +331,26 @@ pub(super) enum TurnState {
 }
 
 impl TurnState {
-    pub(super) fn starting(message_id: MessageId, purpose: TurnPurpose) -> TurnState {
+    pub(super) fn starting(
+        message_id: MessageId,
+        purpose: TurnPurpose,
+        limits: RunawayLimits,
+    ) -> TurnState {
         TurnState::Starting {
             message_id,
             completed_before_answer: HashMap::new(),
             work: TurnWork {
                 purpose,
-                ..TurnWork::default()
+                runaway: RunawayGuard::new(limits),
+                stop: StopRequest::default(),
+                changes: ChangesRecorder::default(),
+                context: None,
+                last_reply: None,
+                thinking: ThinkingSummary::default(),
+                output: CommandOutput::default(),
+                commands: StartedCommands::default(),
+                requests: WaitingRequests::default(),
+                hooks: RunningHooks::default(),
             },
         }
     }

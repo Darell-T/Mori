@@ -28,6 +28,7 @@ struct Chat {
     provider: AntigravityProvider,
     usage: UsageTracker,
     events: EventFeed,
+    stops: tokio::sync::mpsc::UnboundedReceiver<kratos_engine::usage::LimitStop>,
 }
 
 fn permission(permission: Permission) -> ThreadSettings {
@@ -51,9 +52,20 @@ async fn start_opening_slowly(env: TestEnv, delay: Duration) -> Chat {
 }
 
 async fn start_with(env: TestEnv, delay: Duration, stop_timeout: Duration) -> Chat {
+    start_configured(env, delay, stop_timeout, Default::default(), Vec::new()).await
+}
+
+async fn start_configured(
+    env: TestEnv,
+    delay: Duration,
+    stop_timeout: Duration,
+    runaway: kratos_engine::providers::runaway::RunawayLimits,
+    args: Vec<std::ffi::OsString>,
+) -> Chat {
     let settings = AntigravitySettings {
+        runaway,
         program: fake_agents::executable("fake-acp"),
-        args: Vec::new(),
+        args,
         usage_args: vec!["usage".into()],
         models_args: vec!["models".into()],
         env_set: vec![
@@ -69,9 +81,16 @@ async fn start_with(env: TestEnv, delay: Duration, stop_timeout: Duration) -> Ch
         mcp: None,
     };
     let usage = UsageTracker::default();
-    let provider = antigravity::start(settings, env.hub.clone(), env.store.clone(), usage.clone())
-        .await
-        .unwrap();
+    let (sender, stops) = tokio::sync::mpsc::unbounded_channel();
+    let provider = antigravity::start(
+        settings,
+        env.hub.clone(),
+        env.store.clone(),
+        usage.clone(),
+        sender,
+    )
+    .await
+    .unwrap();
     let pages = env
         .hub
         .follow(env.thread_id.clone(), Seq::BEFORE_FIRST)
@@ -82,6 +101,7 @@ async fn start_with(env: TestEnv, delay: Duration, stop_timeout: Duration) -> Ch
         provider,
         usage,
         events: EventFeed::new(pages),
+        stops,
     }
 }
 
@@ -1037,5 +1057,89 @@ async fn compacting_after_a_stopped_turn_without_usage_still_reports_size_before
         CompactedSize::Before {
             before_tokens: 1200
         }
+    );
+}
+
+async fn runaway_chat(args: Vec<std::ffi::OsString>) -> Chat {
+    let env = TestEnv::open(
+        tempfile::tempdir().unwrap(),
+        None,
+        "antigravity",
+        ThreadSettings::default(),
+    );
+    start_configured(
+        env,
+        Duration::ZERO,
+        Duration::from_secs(5),
+        common::TEST_LIMITS,
+        args,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn runaway_counts_response_cycles_including_usage_only_and_preserves_replies() {
+    let mut chat = runaway_chat(vec![]).await;
+    chat.send("m1", "runaway").await;
+    assert_eq!(chat.next_reply().await, "First reply");
+    let id = common::warning_id(chat.events.wait_for(common::is_warning).await);
+    assert_eq!(chat.next_reply().await, "Third");
+    assert_eq!(chat.next_reply().await, "Fourth");
+    assert_eq!(
+        chat.turn_end().await,
+        (common::runaway_stop(), vec![], Some(1200))
+    );
+    assert_eq!(chat.prompt(1), [common::WARNING]);
+    assert!(matches!(
+        chat.message(id.as_str()).await.status,
+        MessageStatus::Accepted { .. }
+    ));
+    assert_eq!(chat.requests("session/cancel").len(), 1);
+    assert_eq!(chat.requests("session/prompt").len(), 2);
+}
+
+#[tokio::test]
+async fn a_rejected_runaway_warning_cannot_become_a_new_prompt() {
+    let mut chat = runaway_chat(vec!["--refuse-warning".into()]).await;
+    chat.send("m1", "runaway").await;
+    let warning = common::warning_id(chat.events.wait_for(common::is_warning).await);
+    chat.events
+        .wait_for(|event| {
+            matches!(event, ThreadEventBody::MessageStatusChanged {
+        message_id, status: MessageStatus::Cancelled } if *message_id == warning)
+        })
+        .await;
+    assert_eq!(chat.turn_end().await.0, TurnOutcome::Completed);
+    chat.send("m2", "next task").await;
+    assert_eq!(chat.turn_end().await.0, TurnOutcome::Completed);
+    assert_eq!(
+        chat.message(warning.as_str()).await.status,
+        MessageStatus::Cancelled
+    );
+    assert_eq!(chat.prompt(2), ["next task"]);
+    assert_eq!(chat.requests("session/prompt").len(), 3);
+}
+
+#[tokio::test]
+async fn quota_exhaustion_pauses_the_turn_and_notifies_the_scheduler() {
+    let mut chat = open(ThreadSettings::default()).await;
+    chat.send("m1", "rate limited").await;
+    assert!(matches!(
+        chat.turn_end().await.0,
+        TurnOutcome::Failed { .. }
+    ));
+    let stop = tokio::time::timeout(WAIT, chat.stops.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stop.thread_id, chat.env.thread_id);
+    assert_eq!(stop.provider, Provider::Antigravity);
+    let thread = thread_details(&chat.env.store, &chat.env.thread_id).await;
+    assert_eq!(
+        thread.paused,
+        Some(PauseReason::UsageLimit {
+            turn_id: stop.turn_id,
+            resets_at: None
+        })
     );
 }
