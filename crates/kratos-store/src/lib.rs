@@ -34,7 +34,7 @@ pub use backups::{
 pub use chat_changes::{ChatBaseline, ChatFile, TouchedFiles};
 pub use continuations::{ContinuationNotSendable, ContinueCheckbox};
 pub use data_directory::DirectoryError;
-pub use helper_threads::{EndHelperThread, HelperThreadEnded, HelperThreadStarted};
+pub use helper_threads::{DeliveryClaim, EndHelperThread, HelperThreadEnded, HelperThreadStarted};
 pub use messages::{Enqueued, QueuePlace};
 pub use migrations::SCHEMA_VERSION;
 pub use requests::{Settle, StoredRequest};
@@ -42,8 +42,8 @@ pub use reviews::TaskToReview;
 pub use side_chats::Promoted;
 pub use threads::{ActiveThreadState, NewThread, ProviderThread, ThreadLifecycle};
 pub use worktrees::{
-    Checkout, KratosWorktree, NewPlace, Removal, RemovalEnd, WorktreeClaim, WorktreeReservation,
-    WorktreeState,
+    Checkout, KratosWorktree, NewPlace, Removal, RemovalEnd, WorktreeBase, WorktreeClaim,
+    WorktreeReservation, WorktreeState,
 };
 pub use write::ThreadWrite;
 

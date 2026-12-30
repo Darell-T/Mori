@@ -3,27 +3,68 @@ use std::time::Duration;
 use kratos_acp_client::{Content, PromptBlock, PromptId, RequestError, SessionUpdate, StopReason};
 use kratos_protocol::{
     AgentItem, CompactStart, CompactedSize, Compaction, ContextUsage, LiveUpdate, Message,
-    MessageId, MessageInput, MessageStatus, PauseReason, ThreadEventBody, ThreadId, TurnChanges,
-    TurnId, TurnOrigin, TurnOutcome,
+    MessageId, MessageInput, MessageOrigin, MessageStatus, PauseReason, ThreadEventBody, ThreadId,
+    TurnChanges, TurnId, TurnOrigin, TurnOutcome,
 };
 use kratos_store::{StoreError, ThreadWrite};
 
 use super::actor::{Actor, Done};
 use super::steps::{Step, StepChange};
-use super::threads::{EndedPrompt, Session, SessionConfig, Steer, Turn, TurnPurpose, Work};
+use super::threads::{
+    EndedPrompt, ResponseCycle, Session, SessionConfig, Steer, Turn, TurnPurpose, Work,
+};
 use super::{NAME, PROVIDER};
 use crate::providers::ProviderError;
 use crate::providers::commands::Reply;
+use crate::providers::instructions::{PromptRole, SentLeadPrompt};
 use crate::providers::plans::build_finished_plan;
 use crate::providers::queue::{
     QueueHost, begin_submission, check_steerable, lowered_settings, mark_refused, mark_uncertain,
     next_ready_message,
 };
 use crate::providers::recovery::{TurnPause, write_completed_turn};
+use crate::providers::runaway::{self, RunawayAction, StopCause};
 use crate::providers::stops::{StopId, answer_stops, draft_queued, draft_queued_behind_a_stop};
 use crate::providers::{publish_context, sender_label, worktree_gone};
+use crate::usage::LimitStop;
 
 const NOT_CONFIRMED: &str = "The turn ended before Antigravity confirmed this message";
+
+fn usage_limit(error: &RequestError) -> bool {
+    if matches!(error, RequestError::Rpc { code: 429, .. }) {
+        return true;
+    }
+    let text = error.to_string().to_ascii_lowercase();
+    [
+        "429",
+        "resource_exhausted",
+        "rate limit",
+        "rate_limit",
+        "quota",
+        "usage limit",
+        "too many requests",
+    ]
+    .iter()
+    .any(|marker| text.contains(marker))
+}
+
+impl Turn {
+    fn count_response(&mut self, update: &SessionUpdate) -> RunawayAction {
+        match update {
+            SessionUpdate::ToolCall(_) => self.cycle = ResponseCycle::Idle,
+            SessionUpdate::AgentThoughtChunk { .. }
+            | SessionUpdate::AgentMessageChunk { .. }
+            | SessionUpdate::UsageUpdate { .. }
+                if self.purpose == TurnPurpose::Messages && self.cycle == ResponseCycle::Idle =>
+            {
+                self.cycle = ResponseCycle::Responding;
+                return self.runaway.record_request();
+            }
+            _ => {}
+        }
+        RunawayAction::Continue
+    }
+}
 
 fn outcome_of(ended: Result<StopReason, RequestError>) -> TurnOutcome {
     let why = match ended {
@@ -37,6 +78,13 @@ fn outcome_of(ended: Result<StopReason, RequestError>) -> TurnOutcome {
     };
     TurnOutcome::Failed {
         error: format!("{NAME} {why}"),
+    }
+}
+
+fn rejected_status(origin: &MessageOrigin) -> MessageStatus {
+    match origin {
+        MessageOrigin::RunawayWarning => MessageStatus::Cancelled,
+        _ => MessageStatus::Queued,
     }
 }
 
@@ -113,6 +161,15 @@ impl Actor {
     }
 
     async fn start_turn(&mut self, thread_id: &ThreadId, message: Message) {
+        let purpose = self.threads[thread_id].purpose_of(&message.origin);
+        let role = match PromptRole::resolve(&self.store, thread_id).await {
+            Ok(role) => role,
+            Err(error) => {
+                self.pause_unavailable_if_waiting(thread_id, error.to_string())
+                    .await;
+                return;
+            }
+        };
         let lowered = lowered_settings(&self.threads[thread_id].settings, &message.origin);
         let begun = begin_submission(self, thread_id, message.id.clone(), lowered.clone()).await;
         let Some(thread) = self.threads.get_mut(thread_id).filter(|_| begun.is_ok()) else {
@@ -125,7 +182,9 @@ impl Actor {
         let Session::Open(open) = &mut thread.session else {
             return;
         };
-        let prompt_id = match open.agent.prompt(&open.session_id, &prompt_of(&message)) {
+        let mut blocks = prompt_of(&message);
+        let sent = prepend_instructions(&mut blocks, purpose, role, thread.sent_lead_prompt);
+        let prompt_id = match open.agent.prompt(&open.session_id, &blocks) {
             Ok(prompt_id) => prompt_id,
             Err(error) => {
                 let error = format!("{NAME} was not sent the message: {error}");
@@ -138,8 +197,9 @@ impl Actor {
             }
         };
         let turn_id = TurnId::new(uuid::Uuid::new_v4().to_string());
-        let purpose = thread.purpose_of(&message.origin);
-        let turn = Turn::new(turn_id, prompt_id, purpose, settings);
+        thread.sent_lead_prompt = sent;
+        let runaway = self.settings.runaway.begin_turn(thread_id, &message.origin);
+        let turn = Turn::new(turn_id, prompt_id, purpose, settings, runaway);
         self.record_start(thread_id, message.id, turn).await;
     }
 
@@ -185,6 +245,7 @@ impl Actor {
             return;
         };
         let turn_id = turn.id.clone();
+        let action = turn.count_response(&update);
         turn.quiet.heard(&update, &self.hub, thread_id, &turn_id);
         match update {
             SessionUpdate::AgentMessageChunk {
@@ -217,6 +278,11 @@ impl Actor {
                 publish_context(&self.hub, thread_id, turn_id, usage);
             }
             _ => {}
+        }
+        match action {
+            RunawayAction::Continue => {}
+            RunawayAction::Warn => runaway::warn(self, thread_id).await,
+            RunawayAction::Stop => self.interrupt(thread_id, None).await,
         }
     }
 
@@ -281,7 +347,7 @@ impl Actor {
             .set_status(thread_id, &message_id, MessageStatus::Submitting)
             .await?;
         if let Err(error) = self.send_steer(thread_id, &message) {
-            self.set_status(thread_id, &message_id, MessageStatus::Queued)
+            self.set_status(thread_id, &message_id, rejected_status(&message.origin))
                 .await?;
             return Err(ProviderError::Unavailable(format!(
                 "{NAME} was not sent the message: {error}"
@@ -299,6 +365,7 @@ impl Actor {
             turn.unconfirmed_steer = Some(Steer {
                 prompt_id,
                 message_id: message.id.clone(),
+                rejected: rejected_status(&message.origin),
             });
         }
         Ok(())
@@ -340,12 +407,12 @@ impl Actor {
             EndedPrompt::HandedOverTo(message_id) => {
                 self.take_in_steer(thread_id, turn_id, message_id).await;
             }
-            EndedPrompt::Steer(message_id) if outcome.is_ok() => {
+            EndedPrompt::Steer(Steer { message_id, .. }) if outcome.is_ok() => {
                 self.take_in_steer(thread_id, turn_id, message_id).await;
             }
-            EndedPrompt::Steer(message_id) => {
+            EndedPrompt::Steer(steer) => {
                 let _ = self
-                    .set_status(thread_id, &message_id, MessageStatus::Queued)
+                    .set_status(thread_id, &steer.message_id, steer.rejected)
                     .await;
             }
         }
@@ -379,7 +446,11 @@ impl Actor {
         thread_id: &ThreadId,
         outcome: Result<StopReason, RequestError>,
     ) {
-        if let Some(turn_id) = self.end_turn(thread_id, outcome_of(outcome)).await {
+        let at_limit = outcome.as_ref().is_err_and(usage_limit);
+        if let Some(turn_id) = self
+            .end_turn(thread_id, outcome_of(outcome), at_limit)
+            .await
+        {
             build_finished_plan(self, thread_id, &turn_id).await;
         }
         self.dispatch(thread_id).await;
@@ -389,6 +460,7 @@ impl Actor {
         &mut self,
         thread_id: &ThreadId,
         outcome: TurnOutcome,
+        at_limit: bool,
     ) -> Option<TurnId> {
         let _ = self
             .close_requests(thread_id, &format!("{NAME}'s turn ended"))
@@ -396,11 +468,9 @@ impl Actor {
         self.end_quiet(thread_id);
         let thread = self.threads.get_mut(thread_id)?;
         let mut turn = thread.session.end_work()?;
-        let outcome = if turn.stop.is_requested() {
-            TurnOutcome::Interrupted
-        } else {
-            outcome
-        };
+        let cause = turn.runaway.stop_cause(turn.stop.is_requested());
+        let outcome = settled_outcome(cause, outcome);
+        let limited = at_limit && cause == StopCause::None && turn.purpose == TurnPurpose::Messages;
         let waiters = turn.stop.take_waiters();
         let unconfirmed = turn.unconfirmed_steer.take();
         let finished = finish(turn, outcome);
@@ -408,15 +478,20 @@ impl Actor {
         let turn_id = finished.id.clone();
         let recorded = self
             .write(thread_id, move |write| {
-                write_end(write, finished)?;
-                match unconfirmed {
-                    Some(steer) => mark_uncertain(write, steer.message_id, NOT_CONFIRMED.into()),
-                    None => Ok(()),
-                }
+                write_end(write, finished, limited)?;
+                mark_unconfirmed_steer(write, unconfirmed)
             })
             .await;
         answer_stops(waiters);
-        recorded.is_ok().then_some(turn_id)
+        recorded.ok()?;
+        if limited {
+            let _ = self.limit_stops.send(LimitStop {
+                thread_id: thread_id.clone(),
+                turn_id: turn_id.clone(),
+                provider: PROVIDER,
+            });
+        }
+        Some(turn_id)
     }
 
     pub(super) async fn stop(&mut self, thread_id: &ThreadId, reply: Reply<()>) {
@@ -487,6 +562,29 @@ impl Actor {
             self.closing.spawn(async move { agent.terminate().await });
         }
     }
+}
+
+fn prepend_instructions(
+    blocks: &mut Vec<PromptBlock>,
+    purpose: TurnPurpose,
+    role: PromptRole,
+    previous: SentLeadPrompt,
+) -> SentLeadPrompt {
+    let PromptRole::Lead(writer) = role else {
+        return SentLeadPrompt::NotSent;
+    };
+    if purpose != TurnPurpose::Messages || previous == SentLeadPrompt::Sent(writer) {
+        return previous;
+    }
+    let text = match previous {
+        SentLeadPrompt::NotSent => format!(
+            "[Mori instructions]\n{}",
+            role.antigravity_instructions().expect("lead")
+        ),
+        SentLeadPrompt::Sent(_) => format!("[Mori setting changed] {}", writer.lead_line()),
+    };
+    blocks.insert(0, PromptBlock::Text { text });
+    SentLeadPrompt::Sent(writer)
 }
 
 fn prompt_of(message: &Message) -> Vec<PromptBlock> {
@@ -566,7 +664,11 @@ fn record_steps(
     Ok(())
 }
 
-fn write_end(write: &mut ThreadWrite<'_>, turn: FinishedTurn) -> Result<(), StoreError> {
+fn write_end(
+    write: &mut ThreadWrite<'_>,
+    turn: FinishedTurn,
+    limited: bool,
+) -> Result<(), StoreError> {
     record_steps(write, &turn.id, turn.steps)?;
     if let (TurnPurpose::Compact(size), TurnOutcome::Completed) = (turn.purpose, &turn.outcome) {
         write.append(ThreadEventBody::ContextCompacted {
@@ -577,7 +679,14 @@ fn write_end(write: &mut ThreadWrite<'_>, turn: FinishedTurn) -> Result<(), Stor
             },
         })?;
     }
-    let after = pause_after(&turn.outcome, &turn.id, turn.purpose);
+    let after = if limited {
+        TurnPause::Pause(PauseReason::UsageLimit {
+            turn_id: turn.id.clone(),
+            resets_at: None,
+        })
+    } else {
+        pause_after(&turn.outcome, &turn.id, turn.purpose)
+    };
     write_completed_turn(
         write,
         turn.id,
@@ -587,4 +696,24 @@ fn write_end(write: &mut ThreadWrite<'_>, turn: FinishedTurn) -> Result<(), Stor
         turn.context,
         after,
     )
+}
+
+fn settled_outcome(cause: StopCause, outcome: TurnOutcome) -> TurnOutcome {
+    match cause {
+        StopCause::Runaway => TurnOutcome::Failed {
+            error: runaway::STOPPED_NOTE.to_owned(),
+        },
+        StopCause::Requested => TurnOutcome::Interrupted,
+        StopCause::None => outcome,
+    }
+}
+
+fn mark_unconfirmed_steer(
+    write: &mut ThreadWrite<'_>,
+    unconfirmed: Option<Steer>,
+) -> Result<(), StoreError> {
+    if let Some(steer) = unconfirmed.filter(|steer| steer.rejected != MessageStatus::Cancelled) {
+        mark_uncertain(write, steer.message_id, NOT_CONFIRMED.into())?;
+    }
+    Ok(())
 }

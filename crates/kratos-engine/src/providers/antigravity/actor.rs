@@ -20,6 +20,7 @@ use crate::providers::queue::{mark_uncertain, pause_if_waiting};
 use crate::providers::recovery::{UnfinishedEntry, settle_closed, unfinished_threads};
 use crate::providers::stops::{StopId, fail_stops};
 use crate::store_thread::StoreThread;
+use crate::usage::LimitStop;
 
 const QUEUED_EVENTS: usize = 256;
 const IDLE_CHECK_EVERY: Duration = Duration::from_secs(60);
@@ -89,6 +90,7 @@ enum Lifecycle {
 
 pub(super) struct Actor {
     pub settings: AntigravitySettings,
+    pub limit_stops: mpsc::UnboundedSender<LimitStop>,
     pub hub: Hub,
     pub store: StoreThread,
     pub threads: HashMap<ThreadId, ThreadState>,
@@ -106,6 +108,7 @@ impl Actor {
         settings: AntigravitySettings,
         hub: Hub,
         store: StoreThread,
+        limit_stops: mpsc::UnboundedSender<LimitStop>,
     ) -> Result<Self, StoreError> {
         let unfinished = store
             .call(|store| unfinished_threads(store, PROVIDER))
@@ -120,6 +123,7 @@ impl Actor {
         let (done, completions) = mpsc::unbounded_channel();
         Ok(Self {
             settings,
+            limit_stops,
             hub,
             store,
             threads: HashMap::new(),
@@ -278,11 +282,16 @@ impl Actor {
 }
 
 fn settle_recovery(write: &mut ThreadWrite<'_>, work: UnfinishedEntry) -> Result<(), StoreError> {
+    let cancelled = crate::providers::runaway::cancel_pending_runaway_warnings(write)?;
     settle_closed(write, &work.requests, "Kratos restarted")?;
     if let Some(turn_id) = work.running_turn {
         interrupt_unfinished(write, turn_id)?;
     }
-    for message_id in work.sending {
+    for message_id in work
+        .sending
+        .into_iter()
+        .filter(|id| !cancelled.contains(id))
+    {
         mark_uncertain(write, message_id, RESTARTED.to_owned())?;
     }
     Ok(())

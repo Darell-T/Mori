@@ -396,3 +396,37 @@ pub(crate) async fn wait_store_stopped(
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
+
+pub(crate) const TEST_LIMITS: kratos_engine::providers::runaway::RunawayLimits =
+    kratos_engine::providers::runaway::RunawayLimits {
+        warn_at: 2,
+        stop_at: 4,
+    };
+pub(crate) const WARNING: &str = "You have made 200 model requests on this assignment. Wrap up now, summarize what you found or changed, and stop.";
+
+pub(crate) fn runaway_stop() -> kratos_protocol::TurnOutcome {
+    kratos_protocol::TurnOutcome::Failed {
+        error: "Stopped after reaching the 300-request runaway safety limit.".into(),
+    }
+}
+
+pub(crate) fn is_warning(event: &ThreadEventBody) -> bool {
+    matches!(
+        event,
+        ThreadEventBody::MessageQueued {
+            origin: kratos_protocol::MessageOrigin::RunawayWarning,
+            ..
+        }
+    )
+}
+
+pub(crate) fn warning_id(event: ThreadEventBody) -> MessageId {
+    let ThreadEventBody::MessageQueued {
+        message_id, input, ..
+    } = event
+    else {
+        panic!("expected the warning")
+    };
+    assert_eq!(input, text_input(WARNING));
+    message_id
+}

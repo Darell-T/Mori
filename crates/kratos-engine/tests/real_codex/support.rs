@@ -94,6 +94,7 @@ impl Harness {
         let hub = Hub::new(store.clone());
         let usage = UsageTracker::default();
         let codex_settings = CodexSettings {
+            runaway: Default::default(),
             program,
             extra_args,
             env_set: vec![("CODEX_HOME".into(), codex_home.as_os_str().into())],
@@ -128,6 +129,7 @@ impl Harness {
             kratos_engine::worktrees::Worktrees::open(&home, "gh".into()).unwrap(),
         );
         let state = ServerState {
+            home: home.as_path().into(),
             test_runs: kratos_engine::test_runs::TestRuns::new(
                 hub.clone(),
                 store.clone(),
@@ -142,6 +144,7 @@ impl Harness {
             worktrees,
             chat_stops: kratos_engine::server::ChatStops::default(),
             running_turns: kratos_engine::chat_changes::RunningTurns::default(),
+            runaway: Default::default(),
         };
         let (shutdown, stopped) = oneshot::channel();
         let serving = tokio::spawn(server::serve(listener, state, async {

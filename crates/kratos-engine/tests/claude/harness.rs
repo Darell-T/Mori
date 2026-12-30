@@ -64,6 +64,7 @@ pub(crate) enum TestMcp {
 }
 
 pub(crate) struct Options {
+    pub runaway: kratos_engine::providers::runaway::RunawayLimits,
     pub stop_timeout: Duration,
     pub idle_close: Duration,
     pub control_timeout: Duration,
@@ -83,6 +84,7 @@ pub(crate) struct Options {
 impl Default for Options {
     fn default() -> Options {
         Options {
+            runaway: Default::default(),
             stop_timeout: Duration::from_secs(5),
             idle_close: Duration::from_secs(30 * 60),
             control_timeout: Duration::from_secs(10),
@@ -195,6 +197,7 @@ impl Harness {
             ),
         ];
         let settings = ClaudeSettings {
+            runaway: options.runaway.into(),
             protected: ProtectedFolders::new(
                 env.root.path().join("kratos"),
                 Some(env.root.path().join("home/.codex")),

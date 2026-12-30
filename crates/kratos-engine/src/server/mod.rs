@@ -20,6 +20,7 @@ mod workspaces;
 
 use std::future::{Future, IntoFuture};
 use std::io;
+use std::path::Path as FilePath;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -33,13 +34,14 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use kratos_protocol::routes::{
     ADVISOR_SETTINGS, AGENTS_GET_READY, APPROVAL, CLAUDE_CLI, CLAUDE_CLI_UPDATE,
-    CONTINUATION_SCHEDULE, EVENTS, HEALTH, HELPER_MODELS, HELPERS, MESSAGE, MESSAGE_DISCARD,
-    MESSAGE_RETRY, MESSAGE_STEER, MODELS, PROJECT_TESTS, QUESTION, REVIEW, REVIEW_SETTINGS,
-    REVIEWS, THREAD, THREAD_ADVISOR, THREAD_ARCHIVE, THREAD_CHANGES, THREAD_COMMIT, THREAD_COMPACT,
-    THREAD_CONTEXT, THREAD_DIFF, THREAD_EVENTS, THREAD_HANDOFF, THREAD_MESSAGES, THREAD_PROMOTE,
-    THREAD_PULL_REQUEST, THREAD_RESTORE, THREAD_RESUME, THREAD_REVIEWS, THREAD_SETTINGS,
-    THREAD_SIDE_CHATS, THREAD_SKILLS, THREAD_STOP, THREAD_TESTS, THREADS, TOOL_RULES, USAGE,
-    WORKSPACE_REVIEW_FILE, WORKSPACE_TESTS, WORKSPACE_WORKTREES, WORKSPACES,
+    CONTINUATION_SCHEDULE, EVENTS, HEALTH, HELPER_CLAIM_DELIVERIES, HELPER_CODE_WRITER,
+    HELPER_MODELS, HELPERS, MESSAGE, MESSAGE_DISCARD, MESSAGE_RETRY, MESSAGE_STEER, MODELS,
+    PROJECT_TESTS, QUESTION, REVIEW, REVIEW_SETTINGS, REVIEWS, THREAD, THREAD_ADVISOR,
+    THREAD_ARCHIVE, THREAD_CHANGES, THREAD_COMMIT, THREAD_COMPACT, THREAD_CONTEXT, THREAD_DIFF,
+    THREAD_EVENTS, THREAD_HANDOFF, THREAD_MESSAGES, THREAD_PROMOTE, THREAD_PULL_REQUEST,
+    THREAD_RESTORE, THREAD_RESUME, THREAD_REVIEWS, THREAD_SETTINGS, THREAD_SIDE_CHATS,
+    THREAD_SKILLS, THREAD_STOP, THREAD_TESTS, THREADS, TOOL_RULES, USAGE, WORKSPACE_REVIEW_FILE,
+    WORKSPACE_TESTS, WORKSPACE_WORKTREES, WORKSPACES,
 };
 use kratos_protocol::{ErrorBody, Health, MessageId, Provider, ThreadId};
 use kratos_store::{ProviderThread, Refusal, StoreError};
@@ -50,6 +52,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::chat_changes::RunningTurns;
 use crate::hub::Hub;
 use crate::providers::codex::CodexProvider;
+use crate::providers::runaway::RunawayTracker;
 use crate::providers::{Agent, ProviderError, Providers};
 use crate::scheduler::{SchedulerError, SchedulerHandle};
 use crate::store_thread::StoreThread;
@@ -67,6 +70,7 @@ const HTTP_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 pub struct ServerState {
+    pub home: Arc<FilePath>,
     pub store: StoreThread,
     pub hub: Hub,
     pub providers: Providers,
@@ -77,6 +81,7 @@ pub struct ServerState {
     pub chat_stops: ChatStops,
     pub test_runs: TestRuns,
     pub running_turns: RunningTurns,
+    pub runaway: RunawayTracker,
 }
 
 impl ServerState {
@@ -229,6 +234,10 @@ fn agent_routes() -> Router<ServerState> {
         .route(APPROVAL, post(agents::decide))
         .route(QUESTION, post(agents::answer))
         .route(HELPERS, post(helper_threads::start))
+        .route(
+            HELPER_CLAIM_DELIVERIES,
+            post(helper_threads::claim_deliveries),
+        )
         .route(REVIEWS, post(reviews::ask))
         .route(MODELS, get(helper_threads::offered_models))
         .route(EVENTS, get(socket::events))
@@ -320,6 +329,7 @@ fn user_routes() -> Router<ServerState> {
             HELPER_MODELS,
             get(helper_threads::models_for_helpers).put(helper_threads::set_model),
         )
+        .route(HELPER_CODE_WRITER, put(helper_threads::set_code_writer))
         .route(CLAUDE_CLI, get(agents::claude_cli))
         .route(CLAUDE_CLI_UPDATE, post(agents::update_claude_cli))
 }
@@ -434,6 +444,7 @@ impl From<PlaceError> for ApiError {
             | PlaceError::BeingEdited
             | PlaceError::PartialCommitDuring(_)
             | PlaceError::UnresolvedConflicts
+            | PlaceError::SeededSnapshotInHistory
             | PlaceError::IndexInUse(_)) => ApiError::new(StatusCode::CONFLICT, conflict),
             refused => ApiError::bad_request(refused.to_string()),
         }

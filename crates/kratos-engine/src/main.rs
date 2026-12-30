@@ -28,6 +28,7 @@ use kratos_engine::mcp::{self, McpServer};
 use kratos_engine::providers::antigravity::AntigravitySettings;
 use kratos_engine::providers::claude::ClaudeSettings;
 use kratos_engine::providers::codex::{CodexSettings, ProtectedFolders};
+use kratos_engine::providers::runaway::RunawayTracker;
 use kratos_engine::providers::{AgentSearch, FindSettings, Providers};
 use kratos_engine::scheduler;
 use kratos_engine::server::{self, ClientToken, ServerState};
@@ -148,25 +149,35 @@ fn run_server(
         let port = listener.local_addr()?.port();
         let (limit_stops, stops) = mpsc::unbounded_channel();
         let protected = protected_folders(home, user_home);
+        let runaway = RunawayTracker::default();
         let search = AgentSearch {
             codex: {
                 let (home, user_home) = (home.to_path_buf(), user_home.map(Path::to_path_buf));
                 let (token, protected) = (token.clone(), protected.clone());
+                let runaway = runaway.clone();
                 Box::new(move || {
                     let (token, protected) = (token.clone(), protected.clone());
-                    codex_settings(&home, port, token, user_home.as_deref(), protected)
+                    let runaway = runaway.clone();
+                    codex_settings(&home, port, token, user_home.as_deref(), protected, runaway)
                         .map_err(|error| error.to_string())
                 })
             },
             claude: {
                 let (user_home, token) = (user_home.map(Path::to_path_buf), token.clone());
+                let runaway = runaway.clone();
                 Box::new(move || {
                     let (token, protected) = (token.clone(), protected.clone());
-                    claude_settings(port, token, user_home.as_deref(), protected)
-                        .map_err(|error| error.to_string())
+                    claude_settings(
+                        port,
+                        token,
+                        user_home.as_deref(),
+                        protected,
+                        runaway.clone(),
+                    )
+                    .map_err(|error| error.to_string())
                 })
             },
-            antigravity: find_antigravity(port, token.clone()),
+            antigravity: find_antigravity(port, token.clone(), runaway.clone()),
             hub: hub.clone(),
             store: store.clone(),
             usage: usage.clone(),
@@ -195,6 +206,7 @@ fn run_server(
         .await?;
         let test_runs = TestRuns::new(hub.clone(), store.clone(), worktrees.clone());
         let state = ServerState {
+            home: home.into(),
             test_runs,
             hub,
             store,
@@ -205,6 +217,7 @@ fn run_server(
             worktrees,
             chat_stops: server::ChatStops::default(),
             running_turns: RunningTurns::default(),
+            runaway,
         };
         let (sweep_worktrees, sweep_store) = (state.worktrees.clone(), state.store.clone());
         tokio::spawn(async move { sweep_worktrees.sweep(&sweep_store, unfinished).await });
@@ -227,11 +240,13 @@ fn claude_settings(
     token: ClientToken,
     user_home: Option<&Path>,
     protected: ProtectedFolders,
+    runaway: RunawayTracker,
 ) -> Result<ClaudeSettings, ClaudeMissing> {
     let claude_exe = std::env::var_os("CLAUDE_EXE");
     let program = locate_claude(claude_exe.as_deref(), Some(&search_path()))?;
     let claude_home = user_home.ok_or(ClaudeMissing::NoHomeFolder)?.to_path_buf();
     Ok(ClaudeSettings {
+        runaway,
         protected,
         program,
         release_feed: CLAUDE_RELEASES.to_owned(),
@@ -252,17 +267,26 @@ fn claude_settings(
     })
 }
 
-fn find_antigravity(port: u16, token: ClientToken) -> FindSettings<AntigravitySettings> {
-    Box::new(move || antigravity_settings(port, token.clone()))
+fn find_antigravity(
+    port: u16,
+    token: ClientToken,
+    runaway: RunawayTracker,
+) -> FindSettings<AntigravitySettings> {
+    Box::new(move || antigravity_settings(port, token.clone(), runaway.clone()))
 }
 
-fn antigravity_settings(port: u16, token: ClientToken) -> Result<AntigravitySettings, String> {
+fn antigravity_settings(
+    port: u16,
+    token: ClientToken,
+    runaway: RunawayTracker,
+) -> Result<AntigravitySettings, String> {
     let agy_exe = std::env::var_os("AGY_EXE");
     let program =
         locate_agy(agy_exe.as_deref(), Some(&search_path())).map_err(|error| error.to_string())?;
     let engine = std::env::current_exe()
         .map_err(|error| format!("Kratos could not locate its own executable: {error}"))?;
     Ok(AntigravitySettings {
+        runaway,
         program,
         args: vec!["acp".into()],
         usage_args: vec!["usage".into(), "--json".into()],
@@ -285,12 +309,14 @@ fn codex_settings(
     token: ClientToken,
     user_home: Option<&Path>,
     protected: ProtectedFolders,
+    runaway: RunawayTracker,
 ) -> Result<CodexSettings, CodexMissing> {
     let codex_exe = std::env::var_os("CODEX_EXE");
     let program = locate_codex(codex_exe.as_deref(), Some(&search_path()))?;
     let server_folder = home.join("codex-server");
     std::fs::create_dir_all(&server_folder).map_err(CodexMissing::ServerFolder)?;
     Ok(CodexSettings {
+        runaway,
         program,
         extra_args: Vec::<OsString>::new(),
         env_set: Vec::new(),

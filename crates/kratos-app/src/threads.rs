@@ -9,7 +9,7 @@ use kratos_protocol::{
     AgentItem, Approval, ChatReviewChoice, ContextLimit, ContinuationState, HelperId, LiveUpdate,
     MessageId, MessageInput, MessageOrigin, MessageStatus, PauseReason, Provider as EngineProvider,
     QuestionId, Review, ReviewId, Seq, ThreadEvent, ThreadEventBody, ThreadRelation,
-    ThreadSettings, Timestamp, TurnId, TurnOrigin, WorkProof,
+    ThreadSettings, Timestamp, TurnId, TurnOrigin, WorkProof, after_note,
 };
 
 use crate::{
@@ -1081,12 +1081,14 @@ impl Thread {
     ) -> bool {
         if !matches!(
             origin,
-            MessageOrigin::Review { .. } | MessageOrigin::Advisor { .. }
+            MessageOrigin::Review { .. }
+                | MessageOrigin::RunawayWarning
+                | MessageOrigin::Advisor { .. }
         ) {
             self.follow_helper(event);
         }
         match (origin, &self.kind) {
-            (MessageOrigin::Review { .. }, _) => {}
+            (MessageOrigin::Review { .. } | MessageOrigin::RunawayWarning, _) => {}
             (MessageOrigin::Advisor { advisor, weight }, _) => {
                 let helper = HelperId::new(advisor.as_str().to_owned());
                 let agent = self
@@ -1658,13 +1660,6 @@ fn words_in(input: &[MessageInput]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
-}
-
-fn after_note(text: &str) -> &str {
-    match text.split_once("]\n\n") {
-        Some((note, words)) if note.starts_with('[') => words,
-        _ => text,
-    }
 }
 
 fn written_by_you<'a>(input: &'a [MessageInput], origin: &MessageOrigin) -> &'a [MessageInput] {

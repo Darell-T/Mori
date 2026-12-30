@@ -12,6 +12,7 @@ use tokio::sync::mpsc;
 use super::actor::{Actor, DeferrableCommand, Done, Frame, Opened, Reply, ServerDone};
 use super::approvals::WaitingRequests;
 use super::compact::ContextWatch;
+use super::instructions::added_instructions;
 use super::profiles::{NpmCache, Profile, launch_arguments};
 use super::recovery::{self, EndReason, Unfinished};
 use super::servers::{CloseReason, RunningServer, ServerKey, ServerState, Slot};
@@ -19,6 +20,7 @@ use super::threads::{AttachedThread, ThreadLink, ThreadState};
 use super::{CodexSettings, ProviderError, policy, wire};
 use crate::mcp::{self, McpServer};
 use crate::providers::commands::forward_frames;
+use crate::providers::instructions::PromptRole;
 use crate::providers::load_stored_thread;
 use crate::providers::paths::temp_folder;
 use crate::providers::queue::{self, QueueHost};
@@ -99,21 +101,6 @@ fn thread_config(
         json!({ "set": env_set }),
     );
     config
-}
-
-fn added_instructions(
-    codex_home: Option<&std::path::Path>,
-    folder: &std::path::Path,
-) -> Option<String> {
-    let project = folder.join(".codex");
-    let has_own = codex_home
-        .into_iter()
-        .chain([project.as_path()])
-        .any(|home| {
-            std::fs::read_to_string(home.join("config.toml"))
-                .is_ok_and(|text| text.contains("developer_instructions"))
-        });
-    (!has_own).then(|| crate::providers::plans::INTRODUCE_PLANS_TO_CODEX.to_owned())
 }
 
 pub(super) fn launch(settings: &CodexSettings) -> Launch {
@@ -228,15 +215,16 @@ impl Actor {
         &mut self,
         thread_id: &ThreadId,
         limit: Option<kratos_protocol::AccessLimit>,
-    ) -> Result<Option<String>, ProviderError> {
+    ) -> Result<Option<(String, PromptRole)>, ProviderError> {
         self.load(thread_id).await?;
+        let prompt_role = PromptRole::resolve(&self.store, thread_id).await?;
         let key = ServerKey::Thread(thread_id.clone());
         let thread = self.threads.get(thread_id).expect("loaded above");
         let effective = thread.settings.limited_by(limit);
         let profile = Profile::for_settings(&effective);
         let (codex, reload, access) =
-            match self.begin_attach(&key, thread_id, &effective, profile)? {
-                AttachTarget::Ready(native_id) => return Ok(Some(native_id)),
+            match self.begin_attach(&key, thread_id, &effective, profile, prompt_role)? {
+                AttachTarget::Ready(native_id) => return Ok(Some((native_id, prompt_role))),
                 AttachTarget::Wait => return Ok(None),
                 AttachTarget::Open {
                     codex,
@@ -253,7 +241,6 @@ impl Actor {
             .await?
             .native_id;
         let thread = self.threads.get_mut(thread_id).expect("loaded above");
-        thread.link = ThreadLink::attaching();
         let context_limit = effective.context_limit_tokens;
         let codex_home = self.settings.codex_home_dir();
         let config = thread_config(
@@ -263,7 +250,13 @@ impl Actor {
             NpmCache::for_profile(profile),
         );
         let folder = thread.folder.clone();
-        let instructions = added_instructions(codex_home.as_deref(), std::path::Path::new(&folder));
+        let instructions = added_instructions(
+            prompt_role,
+            codex_home.as_deref(),
+            std::path::Path::new(&folder),
+        )
+        .map_err(ProviderError::Unavailable)?;
+        thread.link = ThreadLink::attaching();
         let model = effective
             .model
             .as_ref()
@@ -294,6 +287,7 @@ impl Actor {
                 context_limit,
                 access,
                 profile,
+                prompt_role,
                 result,
             }
         });
@@ -306,6 +300,7 @@ impl Actor {
         thread_id: &ThreadId,
         effective: &kratos_protocol::ThreadSettings,
         profile: Profile,
+        prompt_role: PromptRole,
     ) -> Result<AttachTarget, ProviderError> {
         if self.servers.get(key).is_some_and(|slot| {
             matches!(
@@ -318,7 +313,7 @@ impl Actor {
             return Ok(AttachTarget::Wait);
         }
         let thread = self.threads.get(thread_id).expect("loaded above");
-        let (reload, access) = match attach_action(thread, effective, profile) {
+        let (reload, access) = match attach_action(thread, effective, profile, prompt_role) {
             AttachAction::Ready(native_id) => return Ok(AttachTarget::Ready(native_id)),
             AttachAction::Wait => return Ok(AttachTarget::Wait),
             AttachAction::Open { reload, access } => (reload, access),
@@ -339,6 +334,7 @@ impl Actor {
         context_limit: Option<ContextLimit>,
         access: kratos_protocol::AccessLimit,
         profile: Profile,
+        prompt_role: PromptRole,
         result: Result<Opened, RequestError>,
     ) {
         let lookup = thread_id.clone();
@@ -364,6 +360,7 @@ impl Actor {
             context_limit,
             access,
             profile,
+            prompt_role,
             ContextWatch::last_known(last_tokens),
         )));
         let recorded = if opened.is_new {
@@ -405,23 +402,38 @@ impl Actor {
         self.pause_unavailable_if_waiting(thread_id, message).await;
     }
 
-    pub(super) fn fork_for_access(
+    pub(super) async fn attach_for_turn(
         &mut self,
         thread_id: &ThreadId,
         limit: Option<kratos_protocol::AccessLimit>,
-    ) -> bool {
+    ) -> Result<Option<String>, ProviderError> {
+        let Some((native_id, role)) = self.attached(thread_id, limit).await? else {
+            return Ok(None);
+        };
+        if self.fork_for_access(thread_id, limit, role)? {
+            return Ok(None);
+        }
+        Ok(Some(native_id))
+    }
+
+    fn fork_for_access(
+        &mut self,
+        thread_id: &ThreadId,
+        limit: Option<kratos_protocol::AccessLimit>,
+        prompt_role: PromptRole,
+    ) -> Result<bool, ProviderError> {
         let key = ServerKey::Thread(thread_id.clone());
         let (Some(codex), Some(thread)) =
             (self.servers.codex(&key), self.threads.get_mut(thread_id))
         else {
-            return false;
+            return Ok(false);
         };
         let settings = thread.settings.limited_by(limit);
         let Some(attached) = thread.attached() else {
-            return false;
+            return Ok(false);
         };
         if !needs_access_fork(thread, &settings, attached.access) {
-            return false;
+            return Ok(false);
         }
         let context_limit = settings.context_limit_tokens;
         let access = settings.access();
@@ -430,6 +442,12 @@ impl Actor {
             "threadId": attached.native_id, "ephemeral": false, "excludeTurns": true,
             "deferGoalContinuation": true,
         }));
+        params.developer_instructions = added_instructions(
+            prompt_role,
+            self.settings.codex_home_dir().as_deref(),
+            std::path::Path::new(&thread.folder),
+        )
+        .map_err(ProviderError::Unavailable)?;
         params.cwd = Some(thread.folder.clone());
         params.runtime_workspace_roots = Some(vec![types::AbsolutePathBuf(thread.folder.clone())]);
         params.approval_policy = Some(policy::APPROVAL_POLICY);
@@ -469,10 +487,11 @@ impl Actor {
                 context_limit,
                 access,
                 profile,
+                prompt_role,
                 result,
             }
         });
-        true
+        Ok(true)
     }
 
     pub(super) async fn reconcile_waiting(&mut self) {
@@ -776,10 +795,12 @@ fn attach_action(
     thread: &ThreadState,
     effective: &kratos_protocol::ThreadSettings,
     profile: Profile,
+    prompt_role: PromptRole,
 ) -> AttachAction {
     match &thread.link {
         ThreadLink::Attached(attached) => {
-            let matches = attached.context_limit == effective.context_limit_tokens
+            let matches = attached.prompt_role == prompt_role
+                && attached.context_limit == effective.context_limit_tokens
                 && attached.opened_with.can_switch_to(profile);
             if attached.is_busy()
                 || needs_access_fork(thread, effective, attached.access)
@@ -879,6 +900,7 @@ mod tests {
     #[test]
     fn app_server_launch_does_not_override_npm_config_cache() {
         let settings = CodexSettings {
+            runaway: Default::default(),
             program: "codex".into(),
             extra_args: Vec::new(),
             env_set: Vec::new(),
@@ -907,27 +929,6 @@ mod tests {
     }
 
     #[test]
-    fn codex_is_asked_to_introduce_plans_unless_the_user_has_their_own_instructions() {
-        let home = tempfile::tempdir().unwrap();
-        let folder = tempfile::tempdir().unwrap();
-        let added = || added_instructions(Some(home.path()), folder.path());
-        let wording = added().expect("a new user has none");
-        assert!(
-            wording.contains("before the opening <proposed_plan> tag"),
-            "{wording}"
-        );
-
-        let project = folder.path().join(".codex");
-        std::fs::create_dir(&project).unwrap();
-        for owner in [home.path(), project.as_path()] {
-            let config = owner.join("config.toml");
-            std::fs::write(&config, "developer_instructions = \"Be brief.\"").unwrap();
-            assert_eq!(added(), None, "{config:?}");
-            std::fs::remove_file(config).unwrap();
-        }
-    }
-
-    #[test]
     fn an_exit_soon_after_its_start_counts_as_a_failed_start() {
         let mut restarts = Restarts::default();
         restarts.exited(Instant::now());
@@ -945,6 +946,7 @@ mod tests {
     #[test]
     fn codex_home_dir_prefers_env_set_over_field_and_ignores_ambient_env() {
         let mut settings = CodexSettings {
+            runaway: Default::default(),
             program: "codex".into(),
             extra_args: Vec::new(),
             env_set: Vec::new(),

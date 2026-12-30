@@ -69,7 +69,10 @@ pub(crate) async fn next_ready_message(
         })
         .await;
     match next {
-        Ok((None, place, Some(next))) if next.status == MessageStatus::Queued => {
+        Ok((None, place, Some(next)))
+            if next.status == MessageStatus::Queued
+                && next.origin != MessageOrigin::RunawayWarning =>
+        {
             Some((next, place))
         }
         _ => None,
@@ -155,7 +158,9 @@ pub(crate) async fn send<H: QueueHost>(
     host.prepare_thread(thread_id).await?;
     let written_by_user = matches!(origin, MessageOrigin::User | MessageOrigin::SideChat { .. });
     let max_pending = match origin {
-        MessageOrigin::HelperReport { .. } | MessageOrigin::Advisor { .. } => usize::MAX,
+        MessageOrigin::HelperReport { .. }
+        | MessageOrigin::Advisor { .. }
+        | MessageOrigin::RunawayWarning => usize::MAX,
         _ => MAX_PENDING_MESSAGES,
     };
     host.write(thread_id, move |write| {

@@ -1,5 +1,6 @@
 use kratos_protocol::{
     AdviceWeight, Message, MessageId, MessageInput, MessageOrigin, RequiredText, ThreadId, TurnId,
+    TurnOutcome,
 };
 use kratos_store::Enqueued;
 use uuid::Uuid;
@@ -49,7 +50,28 @@ impl Saying<'_> {
         }
     }
 
-    pub(super) async fn to_working_agent(&self, state: &ServerState) -> Result<bool, ApiError> {
+    pub(super) async fn deliver(
+        &self,
+        state: &ServerState,
+        turn_id: &TurnId,
+        continue_severity: AdviceWeight,
+    ) -> Result<bool, ApiError> {
+        if state.chat_stops.is_stopping(self.watched) {
+            return Ok(false);
+        }
+        let lifecycle = state.provider_thread(self.watched).await?.lifecycle;
+        if lifecycle.running_turn() == Some(turn_id) {
+            self.to_working_agent(state, continue_severity).await
+        } else {
+            self.after_turn(state, turn_id, continue_severity).await
+        }
+    }
+
+    async fn to_working_agent(
+        &self,
+        state: &ServerState,
+        continue_severity: AdviceWeight,
+    ) -> Result<bool, ApiError> {
         let agent = state.agent(self.watched).await?;
         let origin = self.origin(self.weight);
         if self.weight == AdviceWeight::Stop {
@@ -59,22 +81,23 @@ impl Saying<'_> {
         }
         let message_id = send_and_follow(state, self.watched, self.advice, origin).await?;
         let steered = agent.steer(self.watched.clone(), message_id.clone()).await;
-        if was_possible(steered)? || self.weight > AdviceWeight::Note {
+        if was_possible(steered)? || self.weight >= continue_severity {
             return Ok(true);
         }
         let taken_back = agent.remove(self.watched.clone(), message_id).await;
         Ok(!was_possible(taken_back)?)
     }
 
-    pub(super) async fn after_turn(
+    async fn after_turn(
         &self,
         state: &ServerState,
         ended: &TurnId,
+        continue_severity: AdviceWeight,
     ) -> Result<bool, ApiError> {
-        if self.weight > AdviceWeight::Note
+        if self.weight >= continue_severity
             && wants_one_more_turn(state, self.watched, ended).await?
         {
-            let origin = self.origin(AdviceWeight::Concern);
+            let origin = self.origin(self.weight);
             send_and_follow(state, self.watched, self.advice, origin).await?;
             return Ok(true);
         }
@@ -91,7 +114,10 @@ async fn wants_one_more_turn(
     Ok(state
         .store
         .call(move |store| {
-            let is_newest = store.latest_completed_turn(&watched)?.as_ref() == Some(&ended);
+            let is_newest = matches!(
+                store.latest_turn_completion(&watched)?,
+                Some((turn_id, TurnOutcome::Completed)) if turn_id == ended
+            );
             let is_idle = store
                 .provider_thread(&watched)?
                 .lifecycle

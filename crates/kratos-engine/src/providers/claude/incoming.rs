@@ -10,6 +10,7 @@ use super::helpers::FollowUp;
 use super::stop_hooks::begins_output;
 use super::threads::{ProcessProgress, ThreadState};
 use super::{ends, wire};
+use crate::providers::runaway::{self, RunawayAction};
 
 fn retry_message(retry: &ApiRetry) -> String {
     let status = retry
@@ -73,7 +74,7 @@ impl Actor {
                 self.on_replay(thread_id, &uuid).await;
             }
             StreamMessage::Assistant(assistant) => self.on_assistant(thread_id, &assistant).await,
-            StreamMessage::StreamEvent(stream) => self.on_stream(thread_id, &stream),
+            StreamMessage::StreamEvent(stream) => self.on_stream(thread_id, &stream).await,
             StreamMessage::Result(result) => self.on_result(thread_id, result).await,
             other => self.on_system_message(thread_id, other).await,
         }
@@ -129,15 +130,27 @@ impl Actor {
         self.clear_hooks(thread_id);
         let ids = assistant.user_message_uuids.as_deref().unwrap_or_default();
         let turn = self.assistant_turn(thread_id, ids).await;
+        let Some(turn_id) = turn else { return };
         if let Some(turn) = self
             .threads
             .get_mut(thread_id)
             .and_then(ThreadState::running_turn_mut)
-            && let Some(model) = assistant.message["model"].as_str()
         {
-            turn.answering_model = Some(model.to_owned());
+            if let Some(model) = assistant.message["model"].as_str() {
+                turn.answering_model = Some(model.to_owned());
+            }
+            let action = turn.assistant_received(assistant.message["id"].as_str());
+            self.on_runaway(thread_id, action).await;
         }
-        let Some(turn_id) = turn else { return };
+        self.record_assistant(thread_id, turn_id, assistant).await;
+    }
+
+    async fn record_assistant(
+        &mut self,
+        thread_id: &ThreadId,
+        turn_id: TurnId,
+        assistant: &Assistant,
+    ) {
         let items = wire::assistant_items(assistant);
         if items.is_empty() {
             return;
@@ -189,10 +202,27 @@ impl Actor {
         None
     }
 
-    fn on_stream(&mut self, thread_id: &ThreadId, stream: &StreamEvent) {
+    async fn on_runaway(&mut self, thread_id: &ThreadId, action: RunawayAction) {
+        match action {
+            RunawayAction::Continue => {}
+            RunawayAction::Warn => runaway::warn(self, thread_id).await,
+            RunawayAction::Stop => self.interrupt(thread_id, Vec::new()),
+        }
+    }
+
+    async fn on_stream(&mut self, thread_id: &ThreadId, stream: &StreamEvent) {
         let is_a_helpers = stream.parent_tool_use_id.is_some();
         if is_a_helpers {
             return;
+        }
+        if stream.event["type"] == "message_start"
+            && let Some(turn) = self
+                .threads
+                .get_mut(thread_id)
+                .and_then(ThreadState::running_turn_mut)
+        {
+            let action = turn.stream_started(stream.event["message"]["id"].as_str());
+            self.on_runaway(thread_id, action).await;
         }
         if begins_output(stream) {
             self.clear_hooks(thread_id);

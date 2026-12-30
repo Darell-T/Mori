@@ -420,6 +420,7 @@ mod tests {
     use super::*;
     use crate::providers::claude::ClaudeSettings;
     use crate::providers::codex::ProtectedFolders;
+    use crate::providers::instructions::PromptRole;
     use crate::store_thread;
 
     struct TestActorEnv {
@@ -449,6 +450,7 @@ mod tests {
             ),
         ];
         ClaudeSettings {
+            runaway: Default::default(),
             protected: ProtectedFolders::new(
                 root.join("kratos"),
                 Some(root.join("home/.codex")),
@@ -572,7 +574,12 @@ mod tests {
     async fn the_update_hold_waits_until_a_cli_kratos_closes_has_exited() {
         let mut env = setup_actor(Duration::from_millis(200));
         env.actor.load(&env.thread_id).await.unwrap();
-        let config = SessionConfig::of(&env.actor.threads[&env.thread_id].settings);
+        let config = SessionConfig::of(
+            &env.actor.threads[&env.thread_id].settings,
+            PromptRole::resolve(&env.actor.store, &env.thread_id)
+                .await
+                .expect("lead role"),
+        );
         env.actor
             .open_session(&env.thread_id, config, Vec::new())
             .await
@@ -599,7 +606,12 @@ mod tests {
     async fn archiving_a_thread_whose_cli_is_opening_answers_once_that_cli_has_closed() {
         let mut env = setup_actor(Duration::from_millis(200));
         env.actor.load(&env.thread_id).await.unwrap();
-        let config = SessionConfig::of(&env.actor.threads[&env.thread_id].settings);
+        let config = SessionConfig::of(
+            &env.actor.threads[&env.thread_id].settings,
+            PromptRole::resolve(&env.actor.store, &env.thread_id)
+                .await
+                .expect("lead role"),
+        );
         env.actor
             .open_session(&env.thread_id, config, Vec::new())
             .await
@@ -631,7 +643,12 @@ mod tests {
         let id = &env.thread_id;
         let actor = &mut env.actor;
         actor.load(id).await.unwrap();
-        let config = SessionConfig::of(&actor.threads[id].settings);
+        let config = SessionConfig::of(
+            &actor.threads[id].settings,
+            PromptRole::resolve(&actor.store, id)
+                .await
+                .expect("lead role"),
+        );
         actor.open_session(id, config, Vec::new()).await.unwrap();
         let opened = actor.completions.recv().await.unwrap();
         actor.on_done(opened).await;
@@ -653,7 +670,12 @@ mod tests {
     async fn background_turn_and_record_run_preserve_state_when_write_fails() {
         let mut env = setup_actor(Duration::ZERO);
         env.actor.load(&env.thread_id).await.unwrap();
-        let config = SessionConfig::of(&env.actor.threads[&env.thread_id].settings);
+        let config = SessionConfig::of(
+            &env.actor.threads[&env.thread_id].settings,
+            PromptRole::resolve(&env.actor.store, &env.thread_id)
+                .await
+                .expect("lead role"),
+        );
         env.actor
             .open_session(&env.thread_id, config, Vec::new())
             .await
@@ -694,8 +716,11 @@ mod tests {
             .get_mut(&env.thread_id)
             .and_then(ThreadState::open_mut)
         {
-            open.work
-                .start_background_turn(turn_id, ThreadSettings::default());
+            open.work.start_background_turn(
+                turn_id,
+                ThreadSettings::default(),
+                crate::providers::runaway::RunawayTracker::default().untracked(),
+            );
         }
         if let Some(turn) = env
             .actor

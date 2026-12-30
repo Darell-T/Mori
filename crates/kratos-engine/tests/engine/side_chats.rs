@@ -21,7 +21,7 @@ fn ask_aside(client: &Client, parent: &Thread) -> ApiReply {
         .unwrap()
 }
 
-fn opened(client: &Client, parent: &Thread) -> ThreadDetails {
+pub(super) fn opened(client: &Client, parent: &Thread) -> ThreadDetails {
     let reply = ask_aside(client, parent);
     assert_eq!(reply.status, 200, "{}", reply.body);
     reply.parse().unwrap()

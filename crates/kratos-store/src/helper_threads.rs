@@ -1,6 +1,7 @@
 use kratos_protocol::{
-    Helper, HelperEnd, HelperId, HelperKind, HelperModels, HelperOf, SetHelperModel,
-    ThreadEventBody, ThreadId,
+    ClaimHelperDelivery, CodeWriter, DeliveryOutcome, Helper, HelperDeliveryClaim, HelperEnd,
+    HelperId, HelperKind, HelperModels, HelperOf, HelperRunId, HelperRunState, MessageId,
+    MessageStatus, Seq, SetHelperModel, ThreadEventBody, ThreadId,
 };
 use rusqlite::{OptionalExtension as _, Transaction, params};
 
@@ -11,6 +12,12 @@ use crate::{Store, StoreError, ThreadWrite};
 pub enum HelperThreadStarted {
     Now,
     Before,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeliveryClaim {
+    Owned,
+    Taken,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,6 +34,35 @@ pub enum HelperThreadEnded {
 }
 
 impl Store {
+    pub fn code_writer(&self) -> Result<CodeWriter, StoreError> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT writer FROM code_writer WHERE only_row = 1",
+                [],
+                |row| enum_column(row, 0, CodeWriter::ALL, CodeWriter::as_str, "code writer"),
+            )
+            .optional()?
+            .unwrap_or_default())
+    }
+
+    pub fn set_code_writer(&self, code_writer: CodeWriter) -> Result<HelperModels, StoreError> {
+        self.connection.execute(
+            "INSERT INTO code_writer (only_row, writer) VALUES (1, ?1)
+             ON CONFLICT (only_row) DO UPDATE SET writer = excluded.writer",
+            [code_writer.as_str()],
+        )?;
+        self.helper_models()
+    }
+
+    pub fn lead_code_writer(&self, thread_id: &ThreadId) -> Result<Option<CodeWriter>, StoreError> {
+        if self.helper_of(thread_id)?.is_none() && self.side_chat_of(thread_id)?.is_none() {
+            Ok(Some(self.code_writer()?))
+        } else {
+            Ok(None)
+        }
+    }
+
     pub fn helper_models(&self) -> Result<HelperModels, StoreError> {
         let mut statement = self
             .connection
@@ -40,6 +76,7 @@ impl Store {
             let (kind, model) = choice?;
             *models.of_mut(kind) = model;
         }
+        models.code_writer = self.code_writer()?;
         Ok(models)
     }
 
@@ -72,6 +109,39 @@ impl Store {
                 },
             )
             .optional()?)
+    }
+
+    pub fn helper_run(&self, helper: &ThreadId) -> Result<Option<(HelperRunId, Seq)>, StoreError> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT run_id, started_after_seq FROM helper_runs WHERE thread_id = ?1",
+                [helper.as_str()],
+                |row| Ok((HelperRunId::new(row.get(0)?), Seq::new(row.get(1)?))),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn helper_run_state(&self, helper: &ThreadId) -> Result<HelperRunState, StoreError> {
+        let Some((run_id, started_after)) = self.helper_run(helper)? else {
+            return Ok(HelperRunState::None);
+        };
+        let is_working: bool = self.connection.query_row(
+            "SELECT EXISTS (SELECT 1 FROM working_helper_threads WHERE thread_id = ?1)",
+            [helper.as_str()],
+            |row| row.get(0),
+        )?;
+        Ok(if is_working {
+            HelperRunState::Working {
+                run_id,
+                started_after,
+            }
+        } else {
+            HelperRunState::Ended {
+                run_id,
+                started_after,
+            }
+        })
     }
 
     pub fn unfinished_helper_threads_of(
@@ -113,6 +183,8 @@ impl ThreadWrite<'_> {
     pub fn start_helper_thread(
         &mut self,
         helper: Helper,
+        run_id: &HelperRunId,
+        started_after: Seq,
     ) -> Result<HelperThreadStarted, StoreError> {
         self.require_active_thread()?;
         let is_new_work = self.transaction.execute(
@@ -122,8 +194,117 @@ impl ThreadWrite<'_> {
         if !is_new_work {
             return Ok(HelperThreadStarted::Before);
         }
+        self.transaction.execute(
+            "INSERT INTO helper_runs (thread_id, run_id, started_after_seq) VALUES (?1, ?2, ?3)
+             ON CONFLICT (thread_id) DO UPDATE SET run_id = excluded.run_id,
+                 started_after_seq = excluded.started_after_seq",
+            params![helper.id.as_str(), run_id.as_str(), started_after.get()],
+        )?;
+        self.transaction.execute(
+            "INSERT INTO helper_deliveries (thread_id, delivery_key, owner)
+             VALUES (?1, ?2, 'unclaimed')",
+            params![helper.id.as_str(), format!("run:{run_id}")],
+        )?;
         self.append(ThreadEventBody::HelperStarted { helper })?;
         Ok(HelperThreadStarted::Now)
+    }
+
+    pub fn claim_helper_delivery_for_follow(
+        &mut self,
+        helper: &ThreadId,
+        key: &str,
+        message_id: &MessageId,
+    ) -> Result<DeliveryClaim, StoreError> {
+        let changed = self.transaction.execute(
+            "INSERT INTO helper_deliveries (thread_id, delivery_key, owner, report_message_id)
+             VALUES (?1, ?2, 'follow', ?3)
+             ON CONFLICT (thread_id, delivery_key) DO UPDATE SET
+                 owner = 'follow', report_message_id = excluded.report_message_id
+             WHERE owner = 'unclaimed'",
+            params![helper.as_str(), key, message_id.as_str()],
+        )?;
+        Ok(if changed == 0 {
+            DeliveryClaim::Taken
+        } else {
+            DeliveryClaim::Owned
+        })
+    }
+
+    pub fn claim_helper_deliveries_for_wait(
+        &mut self,
+        claims: &[HelperDeliveryClaim],
+    ) -> Result<Vec<DeliveryOutcome>, StoreError> {
+        claims
+            .iter()
+            .map(|claim| self.claim_helper_delivery_for_wait(claim))
+            .collect()
+    }
+
+    fn claim_helper_delivery_for_wait(
+        &mut self,
+        HelperDeliveryClaim { helper, delivery }: &HelperDeliveryClaim,
+    ) -> Result<DeliveryOutcome, StoreError> {
+        let key = match delivery {
+            ClaimHelperDelivery::RunEnd { settled_seq } => {
+                let Some(run_id) = self.run_settled_at(helper, *settled_seq)? else {
+                    return Ok(DeliveryOutcome::NoSuchRun);
+                };
+                format!("run:{run_id}")
+            }
+            ClaimHelperDelivery::Question { question_id } => format!("question:{question_id}"),
+        };
+        let claimed: Option<Option<String>> = self
+            .transaction
+            .query_row(
+                "INSERT INTO helper_deliveries (thread_id, delivery_key, owner)
+                 VALUES (?1, ?2, 'wait')
+                 ON CONFLICT (thread_id, delivery_key) DO UPDATE SET owner = 'wait'
+                 WHERE owner = 'unclaimed'
+                    OR (owner = 'follow' AND EXISTS (
+                            SELECT 1 FROM thread_messages m
+                            WHERE m.thread_id = ?3 AND m.id = report_message_id
+                              AND m.status IN ('queued', 'draft')))
+                 RETURNING report_message_id",
+                params![helper.as_str(), key, self.thread_id().as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(report) = claimed else {
+            return self.owner_that_kept(helper, &key);
+        };
+        if let Some(id) = report {
+            self.set_message_status(&MessageId::new(id), MessageStatus::Cancelled)?;
+        }
+        Ok(DeliveryOutcome::Claimed)
+    }
+
+    fn run_settled_at(
+        &self,
+        helper: &ThreadId,
+        settled_seq: Seq,
+    ) -> Result<Option<HelperRunId>, StoreError> {
+        Ok(self
+            .transaction
+            .query_row(
+                "SELECT run_id FROM helper_runs WHERE thread_id = ?1 AND started_after_seq <= ?2",
+                params![helper.as_str(), settled_seq.get()],
+                |row| Ok(HelperRunId::new(row.get(0)?)),
+            )
+            .optional()?)
+    }
+
+    fn owner_that_kept(&self, helper: &ThreadId, key: &str) -> Result<DeliveryOutcome, StoreError> {
+        let is_a_waits: bool = self.transaction.query_row(
+            "SELECT owner = 'wait' FROM helper_deliveries
+             WHERE thread_id = ?1 AND delivery_key = ?2",
+            params![helper.as_str(), key],
+            |row| row.get(0),
+        )?;
+        Ok(if is_a_waits {
+            DeliveryOutcome::AlreadyClaimedByWait
+        } else {
+            DeliveryOutcome::AlreadyDeliveredByFollow
+        })
     }
 
     pub fn end_helper_thread(

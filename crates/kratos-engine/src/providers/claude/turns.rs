@@ -14,6 +14,7 @@ use super::threads::{
     InFlight, JoinedTurn, ProcessProgress, SessionConfig, StopAtTurnEnd, StopId, ThreadState,
 };
 use super::{ProviderError, wire};
+use crate::providers::instructions::PromptRole;
 use crate::providers::plans::build_finished_plan;
 use crate::providers::queue::{
     QueueHost, begin_submission, check_steerable, lowered_settings, mark_refused,
@@ -60,7 +61,15 @@ impl Actor {
             self.pause_unavailable_if_waiting(thread_id, reason).await;
             return;
         }
-        let wanted = SessionConfig::of(&thread.settings.limited_by(next.origin.limit()));
+        let role = match PromptRole::resolve(&self.store, thread_id).await {
+            Ok(role) => role,
+            Err(error) => {
+                self.pause_unavailable_if_waiting(thread_id, error.to_string())
+                    .await;
+                return;
+            }
+        };
+        let wanted = SessionConfig::of(&thread.settings.limited_by(next.origin.limit()), role);
         if let Some(open) = thread.open() {
             if let Some(reason) = open.message_wait_reason(&wanted) {
                 self.hub.publish(
@@ -114,6 +123,7 @@ impl Actor {
             message_id: message.id.clone(),
             native: native.clone(),
             settings,
+            origin: message.origin.clone(),
         });
         let (thread_id, message_id) = (thread_id.clone(), message.id.clone());
         let content = wire::user_content(message);
@@ -160,7 +170,15 @@ impl Actor {
                 let error = format!("Claude was not sent the message: {error}");
                 let _ = self
                     .write(&thread_id, move |write| {
-                        mark_refused(write, message_id, error)
+                        if write.pending_messages()?.iter().any(|message| {
+                            message.id == message_id
+                                && message.origin != MessageOrigin::RunawayWarning
+                        }) {
+                            mark_refused(write, message_id, error)
+                        } else {
+                            crate::providers::runaway::cancel_pending_runaway_warnings(write)
+                                .map(drop)
+                        }
                     })
                     .await;
                 answer_stops(nothing_to_stop);
@@ -313,7 +331,8 @@ impl Actor {
                 .and_then(ThreadState::open_mut)
         {
             open.report = None;
-            open.work.start_background_turn(turn_id, settings);
+            open.work
+                .start_background_turn(turn_id, settings, self.settings.runaway.untracked());
         }
     }
 
@@ -367,8 +386,16 @@ impl Actor {
                 StopAtTurnEnd::Ended(waiters) => answer_stops(waiters),
                 StopAtTurnEnd::InterruptAgain(waiters) => self.interrupt(thread_id, waiters),
             },
-            (None, JoinedTurn::New { id, settings }) => {
-                open.work.note_turn_started(id, settings);
+            (
+                None,
+                JoinedTurn::New {
+                    id,
+                    settings,
+                    origin,
+                },
+            ) => {
+                let runaway = self.settings.runaway.begin_turn(thread_id, &origin);
+                open.work.note_turn_started(id, settings, runaway);
             }
             (None, JoinedTurn::Running(_)) => {}
         }

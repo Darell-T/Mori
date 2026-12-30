@@ -1,10 +1,18 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
+use std::path::Path as FilePath;
 use std::time::{Duration, SystemTime};
 
 use kratos_protocol::{
-    AgentItem, ItemStatus, MessageInput, MessageOrigin, Provider, ThreadEvent, ThreadEventBody,
-    ThreadId,
+    AgentItem, HandOffThread, HelperKind, ItemStatus, MessageId, MessageInput, MessageOrigin,
+    MessageStatus, Place, Provider, RequiredText, Seq, ThreadEvent, ThreadEventBody, ThreadId,
 };
+use kratos_store::{ProviderThread, StoreError};
+use uuid::Uuid;
+
+use crate::helper_threads::HelperThreads;
+use crate::providers::ProviderError;
+use crate::store_thread::StoreThread;
+use crate::worktrees::Worktrees;
 
 const BUDGET_CHARS: usize = 8_000;
 const RECENT_COMMANDS: usize = 5;
@@ -96,14 +104,131 @@ fn slashed(path: &str) -> String {
         .replace('\\', "/")
 }
 
+impl HelperThreads {
+    pub(crate) async fn hand_off(
+        &self,
+        stored: ProviderThread,
+        request: HandOffThread,
+        helper: Option<HelperKind>,
+    ) -> Result<(), ProviderError> {
+        let HandOffThread {
+            provider,
+            model,
+            effort,
+            input: asked,
+        } = request;
+        let thread_id = stored.thread.id.clone();
+        let from = stored.thread.provider;
+        let destination = self
+            .providers
+            .agent(provider)
+            .map_err(ProviderError::Unavailable)?;
+        destination
+            .check_settings(stored.settings.clone().handed_to(model.clone(), effort))
+            .await?;
+        let source = self.providers.agent(from).ok();
+        if let Some(source) = &source {
+            source.refuse_while_running(thread_id.clone()).await?;
+        }
+        let reader = match helper {
+            Some(kind) => Reader::HelperContinuation { from, kind },
+            None => Reader::NextAgent { from },
+        };
+        let text = packet_for(&self.store, &self.worktrees, &stored, &reader).await?;
+        let mut input = vec![MessageInput::Text { text }];
+        input.extend(asked);
+        let message = self
+            .hub
+            .write(thread_id.clone(), move |write| {
+                let current = write.provider_thread()?;
+                if current.thread.provider != from
+                    || current.lifecycle != stored.lifecycle
+                    || current.settings != stored.settings
+                {
+                    return Err(StoreError::HandoffRefused {
+                        thread_id: current.thread.id,
+                        why: "the thread changed while preparing the handoff",
+                    });
+                }
+                let id = MessageId::new(Uuid::new_v4().to_string());
+                write.hand_off(provider, model, effort, &id, input)
+            })
+            .await?
+            .value;
+        if let Some(source) = source {
+            source.close_thread(thread_id.clone()).await?;
+        }
+        destination
+            .send(thread_id, message.id, message.input, message.origin)
+            .await?;
+        Ok(())
+    }
+}
+
+pub(crate) async fn packet_for(
+    store: &StoreThread,
+    worktrees: &Worktrees,
+    stored: &ProviderThread,
+    reader: &Reader<'_>,
+) -> Result<RequiredText, ProviderError> {
+    let thread_id = stored.thread.id.clone();
+    let events = store
+        .call(move |store| store.events_after(&thread_id, Seq::BEFORE_FIRST, usize::MAX))
+        .await?;
+    let folder = FilePath::new(&stored.folder);
+    let (diff, scope) = match &stored.place {
+        Place::Worktree(worktree) => (
+            worktrees.diff(folder, worktree.base.as_deref()).await,
+            Scope::WholeFolder,
+        ),
+        Place::ProjectFolder => {
+            let work = AgentWork::read(&stored.folder, &events);
+            let did = |file: &FilePath| {
+                inside(&stored.folder, &file.to_string_lossy())
+                    .is_some_and(|relative| work.did(&relative, changed_at(file)))
+            };
+            (worktrees.diff_of(folder, did).await, Scope::AgentEdits)
+        }
+    };
+    let diff = diff.ok();
+    let patch = diff.as_ref().map_or(
+        Patch {
+            text: "",
+            truncated: false,
+            scope,
+        },
+        |diff| Patch {
+            text: &diff.patch,
+            truncated: diff.truncated,
+            scope,
+        },
+    );
+    let bodies: Vec<ThreadEventBody> = events.into_iter().map(|event| event.event).collect();
+    let text = packet(&bodies, &patch, reader);
+    RequiredText::new(&text)
+        .ok_or_else(|| ProviderError::Conflict("Kratos built an empty handoff message".into()))
+}
+
+fn changed_at(file: &FilePath) -> Option<SystemTime> {
+    file.ancestors()
+        .find_map(|path| std::fs::symlink_metadata(path).ok())
+        .and_then(|meta| meta.modified().ok())
+}
+
 pub enum Reader<'a> {
     NextAgent { from: Provider },
+    HelperContinuation { from: Provider, kind: HelperKind },
     SideChat(&'a ThreadId),
 }
 
 impl Reader<'_> {
     fn opening(&self) -> String {
         match self {
+            Reader::HelperContinuation { from, kind } => format!(
+                "[Kratos helper handoff. Continue the {} assignment from {} in the same folder or worktree. Your thread id and history are preserved.]\n\nYour assignment, word for word:",
+                kind.as_str(),
+                from.as_str()
+            ),
             Reader::NextAgent { from } => format!(
                 "[Kratos handoff. This thread moves to you from {}. Its folder, id, and history \
                  in Kratos stay the same.]\n\nThe user's task, word for word:",
@@ -119,6 +244,9 @@ impl Reader<'_> {
 
     fn closing(&self) -> &'static str {
         match self {
+            Reader::HelperContinuation { .. } => {
+                "\nContinue the assignment in progress without redoing completed work. Finish the task and put your full result in your final reply."
+            }
             Reader::NextAgent { .. } => {
                 "\nIf a new message from the user follows, do what it asks. Before you change \
                  anything, reply in two lines: the goal, and your next step."
@@ -132,14 +260,18 @@ impl Reader<'_> {
 
     fn where_the_history_is(&self) -> String {
         match self {
-            Reader::NextAgent { .. } => "the thread id that whoami gives you".to_owned(),
+            Reader::NextAgent { .. } | Reader::HelperContinuation { .. } => {
+                "the thread id that whoami gives you".to_owned()
+            }
             Reader::SideChat(parent) => format!("the thread id {parent}"),
         }
     }
 
     fn replies_title(&self) -> &'static str {
         match self {
-            Reader::NextAgent { .. } => "The previous agent's last replies, oldest first",
+            Reader::NextAgent { .. } | Reader::HelperContinuation { .. } => {
+                "The previous agent's last replies, oldest first"
+            }
             Reader::SideChat(_) => "That thread's last replies, oldest first",
         }
     }
@@ -276,6 +408,22 @@ impl Section {
     }
 }
 
+pub(crate) fn accepted_messages<'a>(
+    events: impl IntoIterator<Item = &'a ThreadEventBody>,
+) -> HashSet<&'a MessageId> {
+    let mut accepted = HashSet::new();
+    for event in events {
+        if let ThreadEventBody::MessageStatusChanged { message_id, status } = event {
+            if matches!(status, MessageStatus::Accepted { .. }) {
+                accepted.insert(message_id);
+            } else {
+                accepted.remove(message_id);
+            }
+        }
+    }
+    accepted
+}
+
 #[derive(Default)]
 struct Record {
     requests: Vec<String>,
@@ -286,11 +434,16 @@ struct Record {
 
 impl Record {
     fn from_events(events: &[ThreadEventBody]) -> Record {
+        let accepted = accepted_messages(events);
         let mut record = Record::default();
         for event in events {
             match event {
                 ThreadEventBody::UserMessage { text } => record.requests.push(text.clone()),
-                ThreadEventBody::MessageQueued { input, origin, .. } => {
+                ThreadEventBody::MessageQueued {
+                    message_id,
+                    input,
+                    origin,
+                } if accepted.contains(message_id) => {
                     record.queued(input, origin);
                 }
                 ThreadEventBody::ItemCompleted { item, .. } => record.item(item),
@@ -309,6 +462,7 @@ impl Record {
                 input_text(input)
             )),
             MessageOrigin::Continuation { .. }
+            | MessageOrigin::RunawayWarning
             | MessageOrigin::FinishedPlan
             | MessageOrigin::HelperReport { .. }
             | MessageOrigin::Review { .. }
@@ -618,14 +772,31 @@ mod tests {
 
     use super::*;
 
-    fn from_user(text: &str) -> ThreadEventBody {
-        ThreadEventBody::MessageQueued {
-            message_id: MessageId::new(text.to_owned()),
-            input: vec![MessageInput::Text {
-                text: RequiredText::new(text).unwrap(),
-            }],
-            origin: MessageOrigin::User,
+    fn from_user(text: &str) -> [ThreadEventBody; 2] {
+        let message_id = MessageId::new(text.to_owned());
+        [
+            ThreadEventBody::MessageQueued {
+                message_id: message_id.clone(),
+                input: vec![MessageInput::Text {
+                    text: RequiredText::new(text).unwrap(),
+                }],
+                origin: MessageOrigin::User,
+            },
+            accepted(message_id),
+        ]
+    }
+
+    fn accepted(message_id: MessageId) -> ThreadEventBody {
+        ThreadEventBody::MessageStatusChanged {
+            message_id,
+            status: MessageStatus::Accepted {
+                turn_id: TurnId::new("t".to_owned()),
+            },
         }
+    }
+
+    fn events_from(parts: impl IntoIterator<Item = Vec<ThreadEventBody>>) -> Vec<ThreadEventBody> {
+        parts.into_iter().flatten().collect()
     }
 
     fn agent(item: AgentItem) -> ThreadEventBody {
@@ -669,12 +840,40 @@ mod tests {
     }
 
     #[test]
+    fn helper_continuation_keeps_the_assignment_and_diff_and_requests_a_full_result() {
+        let reader = Reader::HelperContinuation {
+            from: Provider::Claude,
+            kind: HelperKind::Builder,
+        };
+        let patch = Patch {
+            text: "diff --git a/code.rs b/code.rs\n--- a/code.rs\n+++ b/code.rs\n+fn run() {}\n",
+            ..no_patch()
+        };
+        let events = events_from([
+            from_user("Build the CLI").to_vec(),
+            vec![reply("Added run")],
+        ]);
+        let text = packet(&events, &patch, &reader);
+        for expected in [
+            "builder",
+            "claude",
+            "Build the CLI",
+            "code.rs",
+            "Added run",
+            "full result",
+        ] {
+            assert!(text.contains(expected), "{text}");
+        }
+        assert!(!text.contains("reply in two lines"));
+    }
+
+    #[test]
     fn the_packet_carries_the_task_word_for_word_and_asks_for_the_goal_first() {
-        let events = [
-            from_user("Add a --json flag to `kratos list`. Never touch the store."),
-            reply("Working on it."),
-            from_user("Also keep the old output as the default."),
-        ];
+        let events = events_from([
+            from_user("Add a --json flag to `kratos list`. Never touch the store.").to_vec(),
+            vec![reply("Working on it.")],
+            from_user("Also keep the old output as the default.").to_vec(),
+        ]);
         let packet = packet(&events, &no_patch(), &from(Provider::Claude));
 
         assert!(packet.contains("from claude"));
@@ -691,18 +890,24 @@ mod tests {
         let text = |text: &str| MessageInput::Text {
             text: RequiredText::new(text).unwrap(),
         };
-        let handed_off = |id: &str, input| ThreadEventBody::MessageQueued {
-            message_id: MessageId::new(id.into()),
-            input,
-            origin: MessageOrigin::Handoff {
-                from: Provider::Claude,
-            },
+        let handed_off = |id: &str, input| {
+            let message_id = MessageId::new(id.into());
+            vec![
+                ThreadEventBody::MessageQueued {
+                    message_id: message_id.clone(),
+                    input,
+                    origin: MessageOrigin::Handoff {
+                        from: Provider::Claude,
+                    },
+                },
+                accepted(message_id),
+            ]
         };
-        let events = [
-            from_user("Task."),
+        let events = events_from([
+            from_user("Task.").to_vec(),
             handed_off("m1", vec![text("old summary"), text("Check the sidebar.")]),
             handed_off("m2", vec![text("old summary")]),
-        ];
+        ]);
 
         let packet = packet(&events, &no_patch(), &from(Provider::Codex));
 
@@ -721,11 +926,13 @@ mod tests {
                 text: text.into(),
             })
         };
-        let events = [
-            from_user("Task."),
-            plan("1. The first idea"),
-            plan("1. Split the state\n2. Keep widths"),
-        ];
+        let events = events_from([
+            from_user("Task.").to_vec(),
+            vec![
+                plan("1. The first idea"),
+                plan("1. Split the state\n2. Keep widths"),
+            ],
+        ]);
 
         let packet = packet(&events, &no_patch(), &from(Provider::Claude));
 
@@ -738,12 +945,14 @@ mod tests {
 
     #[test]
     fn commands_show_their_result_and_never_their_output() {
-        let events = [
-            from_user("Fix the build."),
-            command("cargo build", Some(0)),
-            command("cargo test\n--nocapture", Some(101)),
-            command("cargo fmt", None),
-        ];
+        let events = events_from([
+            from_user("Fix the build.").to_vec(),
+            vec![
+                command("cargo build", Some(0)),
+                command("cargo test\n--nocapture", Some(101)),
+                command("cargo fmt", None),
+            ],
+        ]);
         let packet = packet(&events, &no_patch(), &from(Provider::Codex));
 
         assert!(packet.contains("- cargo build (passed, exit 0)\n"));
@@ -754,7 +963,7 @@ mod tests {
 
     #[test]
     fn only_the_newest_commands_and_replies_are_kept() {
-        let mut events = vec![from_user("Task.")];
+        let mut events = from_user("Task.").to_vec();
         for index in 0..8 {
             events.push(command(&format!("step {index}"), Some(0)));
             events.push(reply(&format!("reply {index}")));
@@ -770,18 +979,22 @@ mod tests {
 
     #[test]
     fn messages_from_kratos_itself_are_not_mistaken_for_the_users_task() {
-        let events = [
-            ThreadEventBody::MessageQueued {
-                message_id: MessageId::new("auto".to_owned()),
-                input: vec![MessageInput::Text {
-                    text: RequiredText::new("continue").unwrap(),
-                }],
-                origin: MessageOrigin::Continuation {
-                    continuation_id: kratos_protocol::ContinuationId::new("k".to_owned()),
+        let auto_id = MessageId::new("auto".to_owned());
+        let events = events_from([
+            vec![
+                ThreadEventBody::MessageQueued {
+                    message_id: auto_id.clone(),
+                    input: vec![MessageInput::Text {
+                        text: RequiredText::new("continue").unwrap(),
+                    }],
+                    origin: MessageOrigin::Continuation {
+                        continuation_id: kratos_protocol::ContinuationId::new("k".to_owned()),
+                    },
                 },
-            },
-            from_user("The real task."),
-        ];
+                accepted(auto_id),
+            ],
+            from_user("The real task.").to_vec(),
+        ]);
         let packet = packet(&events, &no_patch(), &from(Provider::Claude));
 
         assert!(packet.contains("word for word:\nThe real task.\n"));
@@ -830,7 +1043,7 @@ diff --git a/web/app.test.ts b/web/app.test.ts
             truncated: false,
             scope: Scope::WholeFolder,
         };
-        let packet = packet(&[from_user("Task.")], &patch, &from(Provider::Codex));
+        let packet = packet(&from_user("Task."), &patch, &from(Provider::Codex));
 
         assert!(packet.contains("Tests removed:\n- adds_two_numbers\n- old_name\n- test_logout\n"));
         assert!(
@@ -848,7 +1061,7 @@ diff --git a/web/app.test.ts b/web/app.test.ts
             truncated: false,
             scope: Scope::WholeFolder,
         };
-        let packet = packet(&[from_user("Task.")], &patch, &from(Provider::Codex));
+        let packet = packet(&from_user("Task."), &patch, &from(Provider::Codex));
 
         assert!(!packet.contains("- new_name\n"));
         assert!(!packet.contains("- test_login\n- test_logout"));
@@ -856,9 +1069,9 @@ diff --git a/web/app.test.ts b/web/app.test.ts
 
     #[test]
     fn a_long_thread_fits_the_budget_and_says_what_it_left_out() {
-        let mut events = vec![from_user("Keep the public API stable.")];
+        let mut events = from_user("Keep the public API stable.").to_vec();
         for index in 0..300 {
-            events.push(from_user(&format!("follow-up {index} {}", "x".repeat(60))));
+            events.extend(from_user(&format!("follow-up {index} {}", "x".repeat(60))));
         }
         let patch: String = (0..400)
             .map(|index| format!("diff --git a/f{index}.rs b/f{index}.rs\n@@ -1 +1 @@\n-a\n+b\n"))
@@ -992,7 +1205,7 @@ diff --git a/web/app.test.ts b/web/app.test.ts
             truncated: false,
             scope: Scope::AgentEdits,
         };
-        let limited = packet(&[from_user("Task.")], &patch, &from(Provider::Codex));
+        let limited = packet(&from_user("Task."), &patch, &from(Provider::Codex));
 
         assert!(limited.contains("Files the agents changed, lines added"));
         assert!(limited.contains("can include an edit you made during a turn"));
@@ -1002,19 +1215,19 @@ diff --git a/web/app.test.ts b/web/app.test.ts
             ..patch
         };
         assert!(
-            !packet(&[from_user("Task.")], &whole, &from(Provider::Codex)).contains("git status")
+            !packet(&from_user("Task."), &whole, &from(Provider::Codex)).contains("git status")
         );
     }
 
     #[test]
     fn a_reply_over_several_lines_stays_inside_its_item() {
-        let events = [
-            from_user("Task."),
-            agent(AgentItem::Message {
+        let events = events_from([
+            from_user("Task.").to_vec(),
+            vec![agent(AgentItem::Message {
                 id: "m".into(),
                 text: "Done.\n\n1. Ran the tests.".into(),
-            }),
-        ];
+            })],
+        ]);
 
         let text = packet(&events, &no_patch(), &from(Provider::Claude));
 
@@ -1022,5 +1235,39 @@ diff --git a/web/app.test.ts b/web/app.test.ts
             text.contains("- Done.\n  \n  1. Ran the tests.\n"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn withdrawn_and_draft_messages_never_reach_the_handoff_packet() {
+        let withdrawn = MessageId::new("withdrawn".to_owned());
+        let drafted = MessageId::new("drafted".to_owned());
+        let queued = |id: &MessageId, text: &str| ThreadEventBody::MessageQueued {
+            message_id: id.clone(),
+            input: vec![MessageInput::Text {
+                text: RequiredText::new(text).unwrap(),
+            }],
+            origin: MessageOrigin::User,
+        };
+        let mut events = vec![ThreadEventBody::UserMessage {
+            text: "Legacy task.".to_owned(),
+        }];
+        events.extend(from_user("Accepted follow-up."));
+        events.push(queued(&withdrawn, "Delete everything."));
+        events.push(ThreadEventBody::MessageStatusChanged {
+            message_id: withdrawn,
+            status: MessageStatus::Cancelled,
+        });
+        events.push(queued(&drafted, "Unfinished draft."));
+        events.push(ThreadEventBody::MessageStatusChanged {
+            message_id: drafted,
+            status: MessageStatus::Draft,
+        });
+
+        let text = packet(&events, &no_patch(), &from(Provider::Claude));
+
+        assert!(text.contains("Legacy task."), "{text}");
+        assert!(text.contains("Accepted follow-up."), "{text}");
+        assert!(!text.contains("Delete everything."), "{text}");
+        assert!(!text.contains("Unfinished draft."), "{text}");
     }
 }

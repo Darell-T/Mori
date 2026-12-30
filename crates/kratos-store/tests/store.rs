@@ -5,13 +5,15 @@ use std::thread;
 use std::time::Duration;
 
 use kratos_protocol::{
-    ChosenModel, CreateThread, CreateWorkspace, Effort, HelperKind, HelperModel, HelperModels,
-    Provider, RequiredText, Seq, SetHelperModel, SetToolRule, Thread, ThreadEvent, ThreadEventBody,
-    ThreadId, ToolRule, WorkspaceId,
+    AdvisorHelpers, AdvisorSettings, AdvisorWatches, ChosenModel, CodeWriter, CreateThread,
+    CreateWorkspace, Effort, HelperKind, HelperModel, HelperModels, HelperOf, Provider,
+    RequiredText, Seq, SetHelperModel, SetToolRule, Thread, ThreadEvent, ThreadEventBody, ThreadId,
+    ToolRule, WorkspaceId,
 };
 use kratos_store::{
-    BackupId, Checkout, DirectoryError, NewPlace, OpenError, Removal, RemovalEnd, RestoreError,
-    SCHEMA_VERSION, Store, StoreError, WorktreeClaim, WorktreeReservation, WorktreeState, restore,
+    BackupId, Checkout, DirectoryError, NewPlace, NewThread, OpenError, Removal, RemovalEnd,
+    RestoreError, SCHEMA_VERSION, Store, StoreError, WorktreeBase, WorktreeClaim,
+    WorktreeReservation, WorktreeState, restore,
 };
 use rusqlite::Connection;
 use rusqlite::types::Value;
@@ -41,6 +43,9 @@ const STEPS: [&str; SCHEMA_VERSION as usize] = [
     include_str!("../migrations/0020_reviews.sql"),
     include_str!("../migrations/0021_advisor.sql"),
     include_str!("../migrations/0022_chat_changes.sql"),
+    include_str!("../migrations/0023_helper_runs.sql"),
+    include_str!("../migrations/0024_worktree_seeded_base.sql"),
+    include_str!("../migrations/0025_code_writer.sql"),
 ];
 
 fn home() -> TempDir {
@@ -100,6 +105,10 @@ fn seed_thread(store: &mut Store, title: &str) -> Thread {
             },
         )
         .unwrap()
+}
+
+fn clean_base() -> WorktreeBase {
+    WorktreeBase::Head("0000000".into())
 }
 
 fn borrowed_at(reservation: &WorktreeReservation) -> NewPlace {
@@ -864,7 +873,10 @@ fn a_reserved_worktree_stays_reserved_until_a_thread_uses_it_or_git_never_made_i
         repository: "/work/repo/.git".into(),
         branch: "chat".into(),
     };
-    let reserved = store.reserve_worktree(&reservation, "0000000").unwrap();
+    let reserved = store.reserve_worktree(&reservation, &clean_base()).unwrap();
+    let snapshots =
+        |store: &Store, repository: &str| store.seeded_synthetic_bases_in_repo(repository).unwrap();
+    assert_eq!(snapshots(&store, "/work/repo/.git"), [""; 0]);
     let unknown = WorkspaceId::new("gone".into());
 
     let failed = store.create_thread(
@@ -873,7 +885,7 @@ fn a_reserved_worktree_stays_reserved_until_a_thread_uses_it_or_git_never_made_i
     );
     assert!(matches!(failed, Err(StoreError::UnknownWorkspace(_))));
     assert!(matches!(
-        store.reserve_worktree(&reservation, "0000000"),
+        store.reserve_worktree(&reservation, &clean_base()),
         Err(StoreError::WorktreeTaken(_))
     ));
 
@@ -886,7 +898,7 @@ fn a_reserved_worktree_stays_reserved_until_a_thread_uses_it_or_git_never_made_i
     store.release_reservation(&reserved).unwrap();
     assert!(
         matches!(
-            store.reserve_worktree(&reservation, "0000000"),
+            store.reserve_worktree(&reservation, &clean_base()),
             Err(StoreError::WorktreeTaken(_))
         ),
         "a worktree a thread uses is no longer a reservation to release"
@@ -896,15 +908,21 @@ fn a_reserved_worktree_stays_reserved_until_a_thread_uses_it_or_git_never_made_i
         path: "/work/repo/.kratos-worktrees/never-made".into(),
         ..reservation
     };
-    let never_made = store.reserve_worktree(&other, "0000000").unwrap();
+    let never_made = store.reserve_worktree(&other, &clean_base()).unwrap();
     store.release_reservation(&never_made).unwrap();
-    store.reserve_worktree(&other, "0000000").unwrap();
+    let base = WorktreeBase::SeededDirty {
+        head: "original".into(),
+        synthetic: "snapshot".into(),
+    };
+    store.reserve_worktree(&other, &base).unwrap();
+    assert_eq!(snapshots(&store, "/work/repo/.git"), ["snapshot"]);
+    assert_eq!(snapshots(&store, "/work/other/.git"), [""; 0]);
 }
 
 #[test]
 fn a_version_8_database_an_earlier_build_made_still_records_worktrees() {
     let home = home();
-    drop(Store::open(home.path()).unwrap());
+    database_at_version(home.path(), 8);
     let connection = Connection::open(live_database(home.path())).unwrap();
     connection
         .execute_batch(
@@ -926,19 +944,16 @@ fn a_version_8_database_an_earlier_build_made_still_records_worktrees() {
         .unwrap();
     drop(connection);
     let mut store = Store::open(home.path()).unwrap();
-    let workspace = store
-        .create_workspace(&workspace_request("repo", "/work/repo"))
-        .unwrap();
     let reservation = WorktreeReservation {
         path: "/work/repo/.kratos-worktrees/chat".into(),
         repository: "/work/repo/.git".into(),
         branch: "chat".into(),
     };
 
-    let id = store.reserve_worktree(&reservation, "0000000").unwrap();
+    let id = store.reserve_worktree(&reservation, &clean_base()).unwrap();
     store
         .create_thread(
-            &thread_request(&workspace.id, "chat", "codex"),
+            &thread_request(&WorkspaceId::new("workspace-1".into()), "chat", "codex"),
             &NewPlace::Created(id.clone()),
         )
         .unwrap();
@@ -992,7 +1007,7 @@ fn a_worktree_is_removed_only_once_every_thread_in_it_is_archived_and_no_thread_
         repository: "/work/repo/.git".into(),
         branch: "chat".into(),
     };
-    let id = store.reserve_worktree(&reservation, "0000000").unwrap();
+    let id = store.reserve_worktree(&reservation, &clean_base()).unwrap();
     let thread = store
         .create_thread(
             &thread_request(&workspace.id, "chat", "codex"),
@@ -1035,7 +1050,7 @@ fn a_worktree_is_removed_only_once_every_thread_in_it_is_archived_and_no_thread_
 
     store.end_removal(&id, RemovalEnd::Removed).unwrap();
     assert_eq!(store.begin_removal(&id).unwrap(), Removal::Done);
-    store.reserve_worktree(&reservation, "0000000").unwrap();
+    store.reserve_worktree(&reservation, &clean_base()).unwrap();
 }
 
 #[test]
@@ -1050,7 +1065,7 @@ fn a_reservation_a_removal_keeps_stays_a_reservation_no_thread_can_join() {
         repository: "/work/repo/.git".into(),
         branch: "leftover".into(),
     };
-    let id = store.reserve_worktree(&reservation, "0000000").unwrap();
+    let id = store.reserve_worktree(&reservation, &clean_base()).unwrap();
     assert_eq!(
         store.begin_removal(&id).unwrap(),
         Removal::Started {
@@ -1084,7 +1099,7 @@ fn a_worktree_another_checkout_replaced_while_its_removal_was_blocked_can_be_clo
         repository: "/work/repo/.git".into(),
         branch: "chat".into(),
     };
-    let id = store.reserve_worktree(&reservation, "0000000").unwrap();
+    let id = store.reserve_worktree(&reservation, &clean_base()).unwrap();
     let thread = store
         .create_thread(
             &thread_request(&workspace.id, "chat", "codex"),
@@ -1120,7 +1135,7 @@ fn a_transition_from_the_wrong_state_changes_nothing_and_a_refused_take_names_th
         repository: "/work/repo/.git".into(),
         branch: "chat".into(),
     };
-    let id = store.reserve_worktree(&reservation, "0000000").unwrap();
+    let id = store.reserve_worktree(&reservation, &clean_base()).unwrap();
 
     store.end_removal(&id, RemovalEnd::Removed).unwrap();
     store.close_replaced_worktree(&id).unwrap();
@@ -1209,6 +1224,119 @@ fn a_tool_rule_is_replaced_and_removed_whatever_the_case_of_its_name() {
     let reopened = Store::open(home.path()).unwrap();
     assert_eq!(reopened.tool_rules().unwrap().len(), 1);
     assert!(set(&reopened, "BASH", None).is_empty());
+}
+
+#[test]
+fn code_writer_persists_and_only_applies_to_leads() {
+    let home = home();
+    let store = Store::open(home.path()).unwrap();
+    assert_eq!(store.code_writer().unwrap(), CodeWriter::LeadDecides);
+    let saved = store.set_code_writer(CodeWriter::Builders).unwrap();
+    assert_eq!(saved.code_writer, CodeWriter::Builders);
+    drop(store);
+
+    let mut store = Store::open(home.path()).unwrap();
+    assert_eq!(store.code_writer().unwrap(), CodeWriter::Builders);
+    assert_eq!(store.helper_models().unwrap(), saved);
+    let parent = seed_thread(&mut store, "lead");
+    assert_eq!(
+        store.lead_code_writer(&parent.id).unwrap(),
+        Some(CodeWriter::Builders)
+    );
+    let request = thread_request(&parent.workspace_id, "child", "codex");
+    let place = NewPlace::ProjectFolder {
+        folder: "/tmp/repo".into(),
+    };
+    for kind in HelperKind::ALL {
+        let role = HelperOf {
+            parent: parent.id.clone(),
+            kind,
+        };
+        let helper = store
+            .insert_thread(&NewThread::HelperOf(&role), &request, &place)
+            .unwrap();
+        assert_eq!(
+            store.lead_code_writer(&helper.id).unwrap(),
+            None,
+            "{kind:?}"
+        );
+    }
+    let side = store
+        .insert_thread(&NewThread::SideChatOf(&parent.id), &request, &place)
+        .unwrap();
+    assert_eq!(store.lead_code_writer(&side.id).unwrap(), None);
+    store.promote_side_chat(&side.id).unwrap();
+    store.set_code_writer(CodeWriter::LeadDecides).unwrap();
+    assert_eq!(
+        store.lead_code_writer(&side.id).unwrap(),
+        Some(CodeWriter::LeadDecides)
+    );
+}
+
+#[test]
+fn the_advisor_watches_only_the_threads_the_user_chose() {
+    let home = home();
+    let mut store = Store::open(home.path()).unwrap();
+    let chat = seed_thread(&mut store, "lead");
+    let request = thread_request(&chat.workspace_id, "child", "codex");
+    let place = NewPlace::ProjectFolder {
+        folder: "/tmp/repo".into(),
+    };
+    let helpers = HelperKind::ALL.map(|kind| {
+        let role = HelperOf {
+            parent: chat.id.clone(),
+            kind,
+        };
+        store
+            .insert_thread(&NewThread::HelperOf(&role), &request, &place)
+            .unwrap()
+            .id
+    });
+    let watched = |store: &Store| {
+        let is_on = |id: &ThreadId| store.has_advisor_on(id).unwrap();
+        (is_on(&chat.id), helpers.each_ref().map(is_on))
+    };
+    for (watches, also_watches, expected) in [
+        (
+            AdvisorWatches::Chat,
+            AdvisorHelpers::None,
+            (true, [false, false, false, false]),
+        ),
+        (
+            AdvisorWatches::Chat,
+            AdvisorHelpers::Readers,
+            (true, [true, false, false, false]),
+        ),
+        (
+            AdvisorWatches::Builders,
+            AdvisorHelpers::Reviewers,
+            (false, [false, true, true, false]),
+        ),
+        (
+            AdvisorWatches::ChatAndBuilders,
+            AdvisorHelpers::ReadersAndReviewers,
+            (true, [true, true, true, false]),
+        ),
+    ] {
+        let settings = AdvisorSettings {
+            is_on: true,
+            watches,
+            also_watches,
+            ..AdvisorSettings::default()
+        };
+        store.set_advisor_settings(&settings).unwrap();
+        assert_eq!(watched(&store), expected, "{settings:?}");
+    }
+
+    store.set_chat_advisor(&chat.id, false).unwrap();
+    assert_eq!(watched(&store), (false, [false; 4]));
+    let off_elsewhere = AdvisorSettings {
+        also_watches: AdvisorHelpers::ReadersAndReviewers,
+        ..AdvisorSettings::default()
+    };
+    store.set_advisor_settings(&off_elsewhere).unwrap();
+    store.set_chat_advisor(&chat.id, true).unwrap();
+    assert_eq!(watched(&store), (true, [true, false, true, false]));
 }
 
 #[test]

@@ -9,25 +9,29 @@ mod common;
 use std::time::Duration;
 
 use common::{
-    EventFeed, TestEnv, WAIT, another_thread, message_id, poll_until, stored_message, text_input,
-    thread_details,
+    EventFeed, HOUR, ManualClock, RESET, SchedulerState, TestEnv, WAIT, another_thread, at,
+    message_id, poll_until, stored_message, text_input, thread_details,
 };
-use kratos_engine::providers::ProviderError;
 use kratos_engine::providers::antigravity::{self, AntigravityProvider, AntigravitySettings};
+use kratos_engine::providers::{ProviderError, Providers};
 use kratos_engine::usage::UsageTracker;
 use kratos_protocol::{
-    AgentItem, Approval, ApprovalDecision, ApprovalRequest, CompactStart, CompactedSize,
-    LiveUpdate, Message, MessageOrigin, MessageStatus, PauseReason, Permission, Provider, Seq,
-    SetToolRule, ThreadEventBody, ThreadSettings, ToolRule, TurnOutcome,
+    AgentItem, Approval, ApprovalDecision, ApprovalRequest, CodeWriter, CompactStart,
+    CompactedSize, ContinuationState, LiveUpdate, Message, MessageOrigin, MessageStatus,
+    PauseReason, Permission, Provider, RequiredText, Seq, SetToolRule, ThreadEventBody,
+    ThreadSettings, ToolRule, TurnOutcome,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
+
+const USAGE_GROUPS: &str = "usage-groups.json";
 
 struct Chat {
     env: TestEnv,
     provider: AntigravityProvider,
     usage: UsageTracker,
     events: EventFeed,
+    stops: tokio::sync::mpsc::UnboundedReceiver<kratos_engine::usage::LimitStop>,
 }
 
 fn permission(permission: Permission) -> ThreadSettings {
@@ -51,13 +55,38 @@ async fn start_opening_slowly(env: TestEnv, delay: Duration) -> Chat {
 }
 
 async fn start_with(env: TestEnv, delay: Duration, stop_timeout: Duration) -> Chat {
+    let usage = UsageTracker::default();
+    start_configured(
+        env,
+        usage,
+        delay,
+        stop_timeout,
+        Default::default(),
+        Vec::new(),
+    )
+    .await
+}
+
+async fn start_configured(
+    env: TestEnv,
+    usage: UsageTracker,
+    delay: Duration,
+    stop_timeout: Duration,
+    runaway: kratos_engine::providers::runaway::RunawayLimits,
+    args: Vec<std::ffi::OsString>,
+) -> Chat {
     let settings = AntigravitySettings {
+        runaway: runaway.into(),
         program: fake_agents::executable("fake-acp"),
-        args: Vec::new(),
+        args,
         usage_args: vec!["usage".into()],
         models_args: vec!["models".into()],
         env_set: vec![
             ("FAKE_ACP_LOG".into(), env.root.path().join("log").into()),
+            (
+                "FAKE_ACP_USAGE_GROUPS".into(),
+                env.root.path().join(USAGE_GROUPS).into(),
+            ),
             (
                 "FAKE_ACP_OPEN_DELAY_MS".into(),
                 delay.as_millis().to_string().into(),
@@ -68,10 +97,16 @@ async fn start_with(env: TestEnv, delay: Duration, stop_timeout: Duration) -> Ch
         idle_close: Duration::from_secs(1800),
         mcp: None,
     };
-    let usage = UsageTracker::default();
-    let provider = antigravity::start(settings, env.hub.clone(), env.store.clone(), usage.clone())
-        .await
-        .unwrap();
+    let (sender, stops) = tokio::sync::mpsc::unbounded_channel();
+    let provider = antigravity::start(
+        settings,
+        env.hub.clone(),
+        env.store.clone(),
+        usage.clone(),
+        sender,
+    )
+    .await
+    .unwrap();
     let pages = env
         .hub
         .follow(env.thread_id.clone(), Seq::BEFORE_FIRST)
@@ -82,6 +117,7 @@ async fn start_with(env: TestEnv, delay: Duration, stop_timeout: Duration) -> Ch
         provider,
         usage,
         events: EventFeed::new(pages),
+        stops,
     }
 }
 
@@ -174,6 +210,23 @@ impl Chat {
             .collect()
     }
 
+    fn prompt(&self, index: usize) -> Vec<String> {
+        self.requests("session/prompt")[index]["params"]["prompt"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|part| part["text"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    async fn use_builders(&self) {
+        self.env
+            .store
+            .call(|store| store.set_code_writer(CodeWriter::Builders))
+            .await
+            .unwrap();
+    }
+
     fn chosen(&self, option: &str) -> Vec<String> {
         self.requests("session/set_config_option")
             .iter()
@@ -230,6 +283,148 @@ async fn a_turn_saves_the_reply_the_edit_and_how_full_the_context_is() {
 }
 
 #[tokio::test]
+async fn lead_prompt_is_sent_once_and_writer_changes_skip_steers_and_compaction() {
+    let mut chat = open(ThreadSettings::default()).await;
+    chat.send("m1", "1").await;
+    chat.turn_end().await;
+    let first = chat.prompt(0);
+    assert_eq!(first.len(), 2);
+    assert!(first[0].starts_with("[Mori instructions]\nYou lead"));
+    assert!(first[0].contains(CodeWriter::LeadDecides.lead_line()));
+    assert_eq!(first[1], "1");
+    assert_eq!(chat.message("m1").await.input, text_input("1"));
+
+    chat.send("m2", "wait").await;
+    chat.turn_started().await;
+    chat.use_builders().await;
+    chat.send("m3", "2").await;
+    chat.steer("m3").await.unwrap();
+    chat.turn_end().await;
+    assert_eq!(chat.prompt(1), ["wait"]);
+    assert_eq!(chat.prompt(2), ["2"]);
+    chat.provider
+        .compact(chat.env.thread_id.clone())
+        .await
+        .unwrap();
+    chat.turn_end().await;
+    assert_eq!(chat.prompt(3), ["/compact"]);
+
+    chat.send("m4", "3").await;
+    chat.turn_end().await;
+    assert_eq!(
+        chat.prompt(4),
+        [
+            format!(
+                "[Mori setting changed] {}",
+                CodeWriter::Builders.lead_line()
+            ),
+            "3".into()
+        ]
+    );
+    chat.send("m5", "4").await;
+    chat.turn_end().await;
+    assert_eq!(chat.prompt(5), ["4"]);
+}
+
+async fn fail_send_then_retry(chat: &mut Chat, pid: u32) {
+    let gate = chat.env.root.path().join("open");
+    let exit_during_submission = chat.env.store.call(move |_| {
+        std::fs::write(gate, "").unwrap();
+        let deadline = std::time::Instant::now() + WAIT;
+        while fake_agents::process_is_running(pid) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "fake agent did not exit"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+    tokio::join!(biased; chat.send("m2", "2"), exit_during_submission);
+    poll_until(async || {
+        let status = chat.message("m2").await.status;
+        match &status {
+            MessageStatus::Failed { error } if error.contains("was not sent") => Ok(()),
+            _ => Err(format!("expected a send failure, got {status:?}")),
+        }
+    })
+    .await;
+    chat.provider
+        .retry(chat.env.thread_id.clone(), message_id("m2"))
+        .await
+        .unwrap();
+    assert_eq!(chat.turn_end().await.0, TurnOutcome::Completed);
+    assert_eq!(chat.requests("session/resume").len(), 1);
+}
+
+#[tokio::test]
+async fn a_failed_first_lead_send_after_promotion_retries_the_full_prompt() {
+    let mut env = TestEnv::open(
+        tempfile::tempdir().unwrap(),
+        None,
+        "antigravity",
+        ThreadSettings::default(),
+    );
+    let parent = env.thread_id.clone();
+    env.thread_id =
+        env.store
+            .call(move |store| {
+                let lead = store.provider_thread(&parent).unwrap();
+                let request = serde_json::from_value(json!({
+            "workspaceId":lead.thread.workspace_id, "title":"aside", "provider":"antigravity"
+        })).unwrap();
+                let place = kratos_store::NewPlace::ProjectFolder {
+                    folder: lead.folder,
+                };
+                store
+                    .insert_thread(
+                        &kratos_store::NewThread::SideChatOf(&parent),
+                        &request,
+                        &place,
+                    )
+                    .unwrap()
+                    .id
+            })
+            .await;
+    let mut chat = start(env).await;
+    chat.send("m1", "exit on signal").await;
+    let pid = chat.next_reply().await.parse().unwrap();
+    chat.turn_end().await;
+    assert_eq!(chat.prompt(0), ["exit on signal"]);
+    let id = chat.env.thread_id.clone();
+    chat.env
+        .store
+        .call(move |store| store.promote_side_chat(&id))
+        .await
+        .unwrap();
+    fail_send_then_retry(&mut chat, pid).await;
+    let retry = chat.prompt(1);
+    assert!(retry[0].starts_with("[Mori instructions]\nYou lead"));
+    assert!(retry[0].contains(CodeWriter::LeadDecides.lead_line()));
+    assert_eq!(retry[1], "2");
+}
+
+#[tokio::test]
+async fn a_failed_send_leaves_the_writer_change_pending_for_retry() {
+    let mut chat = open(ThreadSettings::default()).await;
+    chat.send("m1", "exit on signal").await;
+    let pid = chat.next_reply().await.parse().unwrap();
+    chat.turn_end().await;
+    chat.use_builders().await;
+
+    fail_send_then_retry(&mut chat, pid).await;
+    assert_eq!(
+        chat.prompt(1),
+        [
+            format!(
+                "[Mori setting changed] {}",
+                CodeWriter::Builders.lead_line()
+            ),
+            "2".into()
+        ]
+    );
+}
+
+#[tokio::test]
 async fn a_restart_reopens_the_same_conversation() {
     let mut chat = open(ThreadSettings::default()).await;
     chat.send("m1", "1").await;
@@ -244,6 +439,11 @@ async fn a_restart_reopens_the_same_conversation() {
     let resumed = chat.requests("session/resume");
     assert_eq!(resumed.len(), 1);
     assert_eq!(resumed[0]["params"]["sessionId"], "session-1");
+    assert!(chat.prompt(1)[0].starts_with("[Mori instructions]\n"));
+    assert_eq!(chat.prompt(1), chat.prompt(0));
+    chat.send("m3", "2").await;
+    chat.turn_end().await;
+    assert_eq!(chat.prompt(2), ["2"]);
 }
 
 #[tokio::test]
@@ -874,4 +1074,157 @@ async fn compacting_after_a_stopped_turn_without_usage_still_reports_size_before
             before_tokens: 1200
         }
     );
+}
+
+async fn runaway_chat(args: Vec<std::ffi::OsString>) -> Chat {
+    let env = TestEnv::open(
+        tempfile::tempdir().unwrap(),
+        None,
+        "antigravity",
+        ThreadSettings::default(),
+    );
+    start_configured(
+        env,
+        UsageTracker::default(),
+        Duration::ZERO,
+        Duration::from_secs(5),
+        common::TEST_LIMITS,
+        args,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn runaway_counts_response_cycles_including_usage_only_and_preserves_replies() {
+    let mut chat = runaway_chat(vec![]).await;
+    chat.send("m1", "runaway").await;
+    assert_eq!(chat.next_reply().await, "First reply");
+    let id = common::warning_id(chat.events.wait_for(common::is_warning).await);
+    assert_eq!(chat.next_reply().await, "Third");
+    assert_eq!(chat.next_reply().await, "Fourth");
+    assert_eq!(
+        chat.turn_end().await,
+        (common::runaway_stop(), vec![], Some(1200))
+    );
+    assert_eq!(chat.prompt(1), [common::WARNING]);
+    assert!(matches!(
+        chat.message(id.as_str()).await.status,
+        MessageStatus::Accepted { .. }
+    ));
+    assert_eq!(chat.requests("session/cancel").len(), 1);
+    assert_eq!(chat.requests("session/prompt").len(), 2);
+}
+
+#[tokio::test]
+async fn a_rejected_runaway_warning_cannot_become_a_new_prompt() {
+    let mut chat = runaway_chat(vec!["--refuse-warning".into()]).await;
+    chat.send("m1", "runaway").await;
+    let warning = common::warning_id(chat.events.wait_for(common::is_warning).await);
+    chat.events
+        .wait_for(|event| {
+            matches!(event, ThreadEventBody::MessageStatusChanged {
+        message_id, status: MessageStatus::Cancelled } if *message_id == warning)
+        })
+        .await;
+    assert_eq!(chat.turn_end().await.0, TurnOutcome::Completed);
+    chat.send("m2", "next task").await;
+    assert_eq!(chat.turn_end().await.0, TurnOutcome::Completed);
+    assert_eq!(
+        chat.message(warning.as_str()).await.status,
+        MessageStatus::Cancelled
+    );
+    assert_eq!(chat.prompt(2), ["next task"]);
+    assert_eq!(chat.requests("session/prompt").len(), 3);
+}
+
+#[tokio::test]
+async fn quota_exhaustion_pauses_the_turn_and_notifies_the_scheduler() {
+    let mut chat = open(ThreadSettings::default()).await;
+    chat.send("m1", "rate limited").await;
+    assert!(matches!(
+        chat.turn_end().await.0,
+        TurnOutcome::Failed { .. }
+    ));
+    let stop = tokio::time::timeout(WAIT, chat.stops.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stop.thread_id, chat.env.thread_id);
+    assert_eq!(stop.provider, Provider::Antigravity);
+    let thread = thread_details(&chat.env.store, &chat.env.thread_id).await;
+    assert_eq!(
+        thread.paused,
+        Some(PauseReason::UsageLimit {
+            turn_id: stop.turn_id,
+            resets_at: None
+        })
+    );
+}
+
+fn report_usage(root: &std::path::Path, claude_left: f64, claude_resets: &str) {
+    let groups = json!([
+        { "name": "Claude Models", "buckets": [
+            { "window": "5h", "remaining_fraction": claude_left, "reset_time": claude_resets },
+        ]},
+        { "name": "Gemini Models", "buckets": [
+            { "window": "weekly", "remaining_fraction": 0.0, "reset_time": "2100-01-06T00:00:00Z" },
+        ]},
+    ]);
+    std::fs::write(root.join(USAGE_GROUPS), groups.to_string()).unwrap();
+}
+
+#[tokio::test]
+async fn a_claude_chat_waits_only_for_the_claude_models_though_gemini_is_spent_for_longer() {
+    let settings = ThreadSettings {
+        model: RequiredText::new("claude-sonnet-5-5"),
+        ..ThreadSettings::default()
+    };
+    let env = TestEnv::open(tempfile::tempdir().unwrap(), None, "antigravity", settings);
+    let root = env.root.path().to_owned();
+    report_usage(&root, 0.0, "2100-01-01T00:00:00Z");
+    let clock = ManualClock::starting_at(at(RESET - 2 * HOUR));
+    let mut chat = start_configured(
+        env,
+        UsageTracker::with_clock(clock.clone()),
+        Duration::ZERO,
+        Duration::from_secs(5),
+        Default::default(),
+        Vec::new(),
+    )
+    .await;
+    let (_, no_stops) = tokio::sync::mpsc::unbounded_channel();
+    let stops = std::mem::replace(&mut chat.stops, no_stops);
+    let mut scheduler = SchedulerState::Stopped(stops);
+    let absent = || "not running in this test".to_owned();
+    let providers = Providers::new(Err(absent()), Err(absent()), Ok(chat.provider.clone()));
+    scheduler
+        .start(
+            chat.env.hub.clone(),
+            chat.env.store.clone(),
+            chat.usage.clone(),
+            providers,
+        )
+        .await;
+
+    chat.send("m1", "rate limited").await;
+    let scheduled = chat.events.next_continuation().await;
+    assert_eq!(scheduled.state, ContinuationState::Scheduled);
+    assert_eq!(scheduled.waits_on.limit_ids, ["Claude Models"]);
+    clock.wait_for_wake_up_at(at(RESET)).await;
+
+    report_usage(&root, 0.0, "2100-01-01T01:00:00Z");
+    clock.advance_to(at(RESET));
+    let again = chat.events.next_continuation().await;
+    assert_eq!(again.state, ContinuationState::Scheduled);
+    assert_eq!(again.waits_on.limit_ids, ["Claude Models"]);
+    clock.wait_for_wake_up_at(at(RESET + HOUR)).await;
+
+    report_usage(&root, 1.0, "2100-01-01T06:00:00Z");
+    clock.advance_to(at(RESET + HOUR));
+    let sent = chat.events.next_continuation().await;
+    assert!(
+        matches!(sent.state, ContinuationState::Sent { .. }),
+        "{sent:?}"
+    );
+    assert_eq!(chat.turn_end().await.0, TurnOutcome::Completed);
 }

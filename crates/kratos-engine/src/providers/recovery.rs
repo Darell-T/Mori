@@ -46,6 +46,7 @@ pub(crate) fn write_completed_turn(
             reason: None,
         })?;
     }
+    super::runaway::cancel_pending_runaway_warnings(write)?;
     write.complete_turn(turn_id, outcome, changes, context)?;
     after.record(write)
 }

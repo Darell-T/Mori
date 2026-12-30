@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::running_engine::{RunningEngine, WAIT};
 
-struct Mcp {
+pub(super) struct Mcp {
     child: Child,
     input: ChildStdin,
     output: BufReader<ChildStdout>,
@@ -20,7 +20,7 @@ struct Mcp {
 }
 
 impl Mcp {
-    fn start(engine: &RunningEngine, thread: &Thread) -> Mcp {
+    pub(super) fn start(engine: &RunningEngine, thread: &Thread) -> Mcp {
         let mut child = Command::new(env!("CARGO_BIN_EXE_kratos-engine"))
             .arg("mcp")
             .env_remove("KRATOS_HOME")
@@ -62,12 +62,12 @@ impl Mcp {
         self.answer_to(&id)["result"].clone()
     }
 
-    fn write(&mut self, message: Value) {
+    pub(super) fn write(&mut self, message: Value) {
         writeln!(self.input, "{message}").unwrap();
         self.input.flush().unwrap();
     }
 
-    fn answer_to(&mut self, id: &Value) -> Value {
+    pub(super) fn answer_to(&mut self, id: &Value) -> Value {
         let mut line = String::new();
         loop {
             line.clear();
@@ -82,7 +82,7 @@ impl Mcp {
         }
     }
 
-    fn tool(&mut self, name: &str, arguments: Value) -> (Value, bool) {
+    pub(super) fn tool(&mut self, name: &str, arguments: Value) -> (Value, bool) {
         let result = self.request(
             "tools/call",
             json!({ "name": name, "arguments": arguments }),

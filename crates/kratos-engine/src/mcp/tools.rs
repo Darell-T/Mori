@@ -1,17 +1,19 @@
-use std::collections::BTreeMap;
-use std::time::Duration;
+use std::collections::{BTreeMap, HashSet};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use kratos_api_client::{ApiReply, ClientError};
 use kratos_protocol::{
-    AnswerQuestion, ApprovalDecision, ApprovalId, AskForReview, CreateThread, DecideApproval,
-    Effort, ErrorBody, HelperKind, MessageInput, Permission, Provider, QuestionId, RequiredText,
-    SendMessage, Seq, StartHelper, ThreadDetails, ThreadEvent, ThreadId, ThreadSettings,
-    WorkspaceId, routes,
+    AnswerQuestion, ApprovalDecision, ApprovalId, AskForReview, ClaimHelperDeliveries,
+    ClaimHelperDeliveriesReply, CreateThread, DecideApproval, Effort, ErrorBody, HelperKind,
+    MessageInput, Permission, Provider, QuestionId, RequiredText, SendMessage, Seq, StartHelper,
+    ThreadDetails, ThreadEvent, ThreadId, ThreadSettings, WorkspaceId, routes,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::wait::WaitResult;
 use super::{Call, MAX_WAIT_SECONDS, transcript, wait};
 
 type Answer = Result<Value, String>;
@@ -40,7 +42,7 @@ const TOOLS: [Tool; 14] = [
     Tool { name: "create_thread", input: create_input, run: create_thread,
         description: "Start a new thread, on your own provider and in your own workspace unless you name others. A model has to belong to the provider you pick. Only a Yolo (fullAccess) thread may name another workspace. It gets your permission unless you ask for less." },
     Tool { name: "start_helper", input: helper_input, run: start_helper,
-        description: "Start one of Mori's helpers, a reader or a builder. Mori is this app, also called Kratos. A reader reads files and reports, and changes nothing. A builder changes files in its own copy of the project, on its own branch, which starts from your last commit, so commit what it needs first. Its report names the folder and branch, and you check the work and bring it in. Put everything the helper needs in task, because it does not see your conversation. Leave out provider, model and effort unless the user named them, because the user chose them in settings. If the user's words do not match a model exactly, look it up with list_models. If what they named is unavailable, say so instead of picking another. The result comes to you as a message. Send a follow-up with send_message and stop it with stop_thread." },
+        description: "Start a read-only reader or a builder in an isolated worktree and branch seeded with your current files, including uncommitted changes. Include all context in task. Helpers cannot see your chat. Omit provider, model and effort to use Settings unless the user specifies them. Resolve unclear names with list_models. Report unavailable choices without substituting. Follow up with send_message or stop with stop_thread." },
     Tool { name: "request_review", input: review_input, run: request_review,
         description: "Have the user's reviewer check your work. Use it only when the user asks for a review. It starts when your turn ends, so finish your answer after calling it. The user sees what it finds and decides what gets fixed, or you get the problems as a message. To review one helper's work in its own copy, pass its thread id as helper. Put anything the user wants checked in particular in note." },
     Tool { name: "list_models", input: no_input, run: list_models,
@@ -48,7 +50,7 @@ const TOOLS: [Tool; 14] = [
     Tool { name: "send_message", input: send_input, run: send_message,
         description: "Send a message to another thread. It starts a turn when the thread is idle and queues otherwise. The message is labelled with your thread's id, and once its agent has it, that thread runs with no more than your permission until the user raises it. Below Yolo, only threads in your own workspace." },
     Tool { name: "wait_for_turn", input: wait_input, run: wait_for_turn,
-        description: "Wait until another thread's turn ends, it needs an approval or an answer, or it pauses." },
+        description: "Supply either threadId or a nonempty threadIds batch, never both. Wait for completion, approval requests, questions or pauses across all selected threads until timeoutSeconds expires." },
     Tool { name: "stop_thread", input: thread_input, run: stop_thread,
         description: "Stop another thread's running turn. Below Yolo, only threads in your own workspace." },
     Tool { name: "answer_question", input: answer_input, run: answer_question,
@@ -135,8 +137,34 @@ struct SendArguments {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct WaitArguments {
-    thread_id: ThreadId,
+    thread_id: Option<ThreadId>,
+    thread_ids: Option<Vec<ThreadId>>,
     timeout_seconds: Option<u64>,
+}
+
+impl WaitArguments {
+    fn targets(&self, caller: &ThreadId) -> Result<&[ThreadId], String> {
+        let ids = match (&self.thread_id, &self.thread_ids) {
+            (Some(id), None) => std::slice::from_ref(id),
+            (None, Some(ids)) if ids.is_empty() => {
+                return Err("Invalid arguments: threadIds must not be empty".to_owned());
+            }
+            (None, Some(ids)) => ids.as_slice(),
+            _ => {
+                return Err(
+                    "Invalid arguments: pass either threadId or threadIds, not both".to_owned(),
+                );
+            }
+        };
+        if ids.contains(caller) {
+            return Err("Your own turn cannot end while you wait for it.".to_owned());
+        }
+        let mut seen = HashSet::new();
+        if ids.iter().any(|id| !seen.insert(id)) {
+            return Err("Invalid arguments: threadIds must not contain duplicates".to_owned());
+        }
+        Ok(ids)
+    }
 }
 
 #[derive(Deserialize)]
@@ -243,22 +271,61 @@ fn send_message(call: &Call, arguments: Value) -> Answer {
 }
 
 fn wait_for_turn(call: &Call, arguments: Value) -> Answer {
-    let WaitArguments {
-        thread_id,
-        timeout_seconds,
-    } = parse_arguments(arguments)?;
-    if thread_id == call.caller.thread_id {
-        return Err("Your own turn cannot end while you wait for it.".to_owned());
+    let args: WaitArguments = parse_arguments(arguments)?;
+    let ids = args.targets(&call.caller.thread_id)?;
+    let deadline = wait_deadline(args.timeout_seconds)?;
+    let details = fetch_wait_details(call, ids)?;
+    let mut results = wait::all(call, details, deadline)?;
+    if call.cancelled.load(Ordering::Relaxed) {
+        return Err("Cancelled".to_owned());
     }
+    claim_deliveries(call, &mut results)?;
+    if args.thread_id.is_some() {
+        return Ok(json!(results[0].outcome));
+    }
+    Ok(json!({ "results": results }))
+}
+
+fn wait_deadline(timeout_seconds: Option<u64>) -> Result<Instant, String> {
     let seconds = timeout_seconds.unwrap_or(DEFAULT_WAIT_SECONDS);
     if !(1..=MAX_WAIT_SECONDS).contains(&seconds) {
         return Err(format!(
             "Invalid arguments: timeoutSeconds must be 1 to {MAX_WAIT_SECONDS}"
         ));
     }
-    let details: ThreadDetails = parse(call.get(&routes::thread(&thread_id))?)?;
-    let outcome = wait::wait(call, thread_id, details, Duration::from_secs(seconds))?;
-    Ok(serde_json::to_value(outcome).expect("a wait outcome serializes"))
+    Ok(Instant::now() + Duration::from_secs(seconds))
+}
+
+fn fetch_wait_details(call: &Call, ids: &[ThreadId]) -> Result<Vec<ThreadDetails>, String> {
+    let mut details = Vec::with_capacity(ids.len());
+    for id in ids {
+        if call.cancelled.load(Ordering::Relaxed) {
+            return Err("Cancelled".to_owned());
+        }
+        details.push(parse(call.get(&routes::thread(id))?)?);
+    }
+    Ok(details)
+}
+
+fn claim_deliveries(call: &Call, results: &mut [WaitResult]) -> Result<(), String> {
+    let (waits, claims): (Vec<usize>, Vec<_>) = results
+        .iter()
+        .enumerate()
+        .flat_map(|(wait, result)| result.claims().into_iter().map(move |claim| (wait, claim)))
+        .unzip();
+    if claims.is_empty() {
+        return Ok(());
+    }
+    let ClaimHelperDeliveriesReply { outcomes } = parse(call.post(
+        routes::HELPER_CLAIM_DELIVERIES,
+        &ClaimHelperDeliveries {
+            claims: claims.clone(),
+        },
+    )?)?;
+    for ((wait, claim), outcome) in waits.into_iter().zip(claims).zip(outcomes) {
+        results[wait].apply_delivery(&claim.delivery, outcome);
+    }
+    Ok(())
 }
 
 fn stop_thread(call: &Call, arguments: Value) -> Answer {
@@ -292,6 +359,29 @@ fn me(call: &Call) -> Result<ThreadDetails, String> {
     parse(call.get(&routes::thread(&call.caller.thread_id))?)
 }
 
+pub(super) fn events_until(
+    call: &Call,
+    thread_id: &ThreadId,
+    after: Seq,
+    until: Seq,
+) -> Result<Vec<ThreadEvent>, String> {
+    let mut events = Vec::new();
+    let mut last = after;
+    while last < until {
+        if call.cancelled.load(Ordering::Relaxed) {
+            return Err("Cancelled".to_owned());
+        }
+        let page: Vec<ThreadEvent> =
+            parse(call.get(&routes::thread_events_after(thread_id, last))?)?;
+        let Some(newest) = page.last() else {
+            break;
+        };
+        last = newest.seq;
+        events.extend(page.into_iter().take_while(|event| event.seq <= until));
+    }
+    Ok(events)
+}
+
 fn events_after(
     call: &Call,
     thread_id: &ThreadId,
@@ -311,7 +401,7 @@ fn events_after(
 }
 
 impl Call<'_> {
-    fn get(&self, path: &str) -> Answer {
+    pub(super) fn get(&self, path: &str) -> Answer {
         reply_body(self.caller.client.get(path))
     }
 
@@ -332,7 +422,7 @@ fn reply_body(reply: Result<ApiReply, ClientError>) -> Answer {
     Err(format!("Kratos refused ({}): {reason}", reply.status))
 }
 
-fn parse<T: DeserializeOwned>(value: Value) -> Result<T, String> {
+pub(super) fn parse<T: DeserializeOwned>(value: Value) -> Result<T, String> {
     serde_json::from_value(value)
         .map_err(|error| format!("Kratos sent an answer this server cannot read: {error}"))
 }
@@ -390,8 +480,9 @@ fn send_input() -> Value {
 }
 
 fn wait_input() -> Value {
-    json!({ "type": "object", "required": ["threadId"], "additionalProperties": false,
+    json!({ "type": "object", "additionalProperties": false,
             "properties": { "threadId": { "type": "string" },
+                            "threadIds": { "type": "array", "items": { "type": "string" }, "minItems": 1, "uniqueItems": true },
                             "timeoutSeconds": { "type": "integer", "minimum": 1,
                                                 "maximum": MAX_WAIT_SECONDS } } })
 }
@@ -436,6 +527,25 @@ mod tests {
 
     fn parses<T: DeserializeOwned>(arguments: Value) -> Result<(), String> {
         parse_arguments::<T>(arguments).map(drop)
+    }
+
+    #[test]
+    fn waits_require_one_nonempty_selection_of_distinct_other_threads() {
+        let caller = ThreadId::new("me".into());
+        for (input, reason) in [
+            (json!({}), "either threadId or threadIds"),
+            (
+                json!({"threadId":"a", "threadIds":["b"]}),
+                "either threadId or threadIds",
+            ),
+            (json!({"threadIds":[]}), "must not be empty"),
+            (json!({"threadIds":["a","b","a"]}), "duplicates"),
+            (json!({"threadIds":["a","me"]}), "Your own turn"),
+            (json!({"threadId":"me"}), "Your own turn"),
+        ] {
+            let args: WaitArguments = parse_arguments(input).unwrap();
+            assert!(args.targets(&caller).unwrap_err().contains(reason));
+        }
     }
 
     fn parse_for(tool: &str, arguments: Value) -> Result<(), String> {

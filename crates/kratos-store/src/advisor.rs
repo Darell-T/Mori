@@ -1,6 +1,4 @@
-use kratos_protocol::{
-    AdvisorSettings, AdvisorStatus, HelperKind, Seq, ThreadEventBody, ThreadId, TurnId,
-};
+use kratos_protocol::{AdvisorSettings, AdvisorStatus, Seq, ThreadEventBody, ThreadId, TurnId};
 use rusqlite::{OptionalExtension as _, params};
 
 use crate::columns::required_column;
@@ -40,19 +38,12 @@ impl Store {
     }
 
     pub fn has_advisor_on(&self, thread_id: &ThreadId) -> Result<bool, StoreError> {
-        match self.helper_of(thread_id)? {
-            Some(role) if role.kind == HelperKind::Builder => {
-                self.has_builders_advisor_on(&role.parent)
-            }
-            Some(_) => Ok(false),
-            None => self.has_chat_advisor_on(thread_id),
-        }
-    }
-
-    fn has_builders_advisor_on(&self, chat: &ThreadId) -> Result<bool, StoreError> {
+        let Some(role) = self.helper_of(thread_id)? else {
+            return self.has_chat_advisor_on(thread_id);
+        };
         let settings = self.advisor_settings()?;
-        let is_on_in_chat = self.chat_advisor(chat)?.unwrap_or(settings.is_on);
-        Ok(settings.watches.includes_builders() && is_on_in_chat)
+        let is_on_in_chat = self.chat_advisor(&role.parent)?.unwrap_or(settings.is_on);
+        Ok(settings.watches_helper(role.kind) && is_on_in_chat)
     }
 
     fn has_chat_advisor_on(&self, chat: &ThreadId) -> Result<bool, StoreError> {
@@ -103,7 +94,7 @@ impl Store {
         })
     }
 
-    pub fn watched_chats_and_builders(&self) -> Result<Vec<ThreadId>, StoreError> {
+    pub fn threads_with_an_advisor(&self) -> Result<Vec<ThreadId>, StoreError> {
         let mut statement = self.connection.prepare_cached(
             "SELECT DISTINCT helper_threads.parent_id FROM helper_threads
              JOIN threads ON threads.id = helper_threads.thread_id

@@ -1,4 +1,6 @@
-use kratos_protocol::{Seq, ThreadEvent, ThreadEventBody, ThreadId, Timestamp, TurnId, WorkProof};
+use kratos_protocol::{
+    Seq, ThreadEvent, ThreadEventBody, ThreadId, Timestamp, TurnId, TurnOutcome, WorkProof,
+};
 use rusqlite::{Connection, OptionalExtension, Row, ToSql, params};
 
 use crate::columns::timestamp_column;
@@ -54,13 +56,24 @@ impl Store {
         &self,
         thread_id: &ThreadId,
     ) -> Result<Option<TurnId>, StoreError> {
+        Ok(self
+            .latest_turn_completion(thread_id)?
+            .map(|(turn_id, _)| turn_id))
+    }
+
+    pub fn latest_turn_completion(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Result<Option<(TurnId, TurnOutcome)>, StoreError> {
         let latest = self.latest_event(
             thread_id,
             "json_extract(event, '$.kind') = 'turn.completed'",
             params![thread_id.as_str()],
         )?;
         Ok(latest.and_then(|event| match event.event {
-            ThreadEventBody::TurnCompleted { turn_id, .. } => Some(turn_id),
+            ThreadEventBody::TurnCompleted {
+                turn_id, outcome, ..
+            } => Some((turn_id, outcome)),
             _ => None,
         }))
     }

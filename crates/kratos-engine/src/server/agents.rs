@@ -14,9 +14,7 @@ use uuid::Uuid;
 
 use super::acting::{QuestionToAnswer, RequestActor};
 use super::giving_work::{ChatGivingWork, take_back_if_stopped};
-use super::helper_threads::{
-    cancel_continue_of_helper, helper_threads, refuse_changes_from_reader,
-};
+use super::helper_threads::{helper_threads, refuse_changes_from_reader};
 use super::json::read_json;
 use super::side_chats::refuse_changes_from_side_chat;
 use super::threads::details;
@@ -163,13 +161,48 @@ pub(super) async fn stop(
     let target_thread = state.provider_thread(&thread_id).await?;
     actor.authorize_target_thread(&target_thread)?;
     let _stopping = state.chat_stops.begin(&thread_id);
-    helper_threads(&state).stop_helpers_of(&thread_id).await?;
-    cancel_continue_of_helper(&state, &thread_id).await?;
-    state
-        .agent_of(target_thread.thread.provider)?
-        .stop(thread_id.clone())
-        .await?;
+    stop_target(&state, &actor, &thread_id, target_thread.thread.provider).await?;
     details(&state, thread_id, None).await
+}
+
+async fn stop_target(
+    state: &ServerState,
+    actor: &RequestActor,
+    thread_id: &ThreadId,
+    provider: kratos_protocol::Provider,
+) -> Result<(), ApiError> {
+    let helpers = helper_threads(state);
+    let lookup = thread_id.clone();
+    let role = state
+        .store
+        .call(move |store| store.helper_of(&lookup))
+        .await?;
+    if let Some(parent) = user_stopped_helper_parent(state, actor, role.as_ref()) {
+        let (sub, main) = tokio::join!(
+            helpers.stop_helpers_of(thread_id),
+            helpers.stop_helper_by_user(parent, thread_id.clone())
+        );
+        main?;
+        sub?;
+        return Ok(());
+    }
+    helpers.stop_helpers_of(thread_id).await?;
+    if role.is_some() {
+        helpers.cancel_automatic_continue(thread_id).await?;
+    }
+    state.agent_of(provider)?.stop(thread_id.clone()).await?;
+    Ok(())
+}
+
+fn user_stopped_helper_parent<'a>(
+    state: &ServerState,
+    actor: &RequestActor,
+    role: Option<&'a kratos_protocol::HelperOf>,
+) -> Option<&'a ThreadId> {
+    matches!(actor, RequestActor::User)
+        .then_some(role?)
+        .filter(|role| !state.chat_stops.is_stopping(&role.parent))
+        .map(|role| &role.parent)
 }
 
 pub(super) async fn resume(

@@ -16,6 +16,7 @@ use crate::clock::Clock;
 use crate::helper_threads::{HelperThreads, WorkGiver};
 use crate::hub::Hub;
 use crate::providers::{Agent, Continued, ProviderError, Providers};
+use crate::same_model::antigravity_bucket_for;
 use crate::store_thread::StoreThread;
 use crate::usage::{LimitStop, UsageTracker};
 use crate::worktrees::Worktrees;
@@ -50,8 +51,13 @@ struct UsageAssessment {
     resets_at: Option<Timestamp>,
 }
 
-fn assess_usage(provider: Provider, account: Option<&AccountUsage>) -> UsageAssessment {
-    let spent = account.map(spent_windows).unwrap_or_default();
+fn assess_usage(
+    provider: Provider,
+    account: Option<&AccountUsage>,
+    applies: impl Fn(&str) -> bool,
+) -> UsageAssessment {
+    let mut spent = account.map(spent_windows).unwrap_or_default();
+    spent.retain(|(bucket, _)| applies(bucket));
     let waits_on = UsageWait {
         provider,
         account: account.and_then(|account| account.account.clone()),
@@ -130,7 +136,7 @@ fn spent_windows(account: &AccountUsage) -> Vec<(String, UsageWindow)> {
         .collect()
 }
 
-fn spent_window(bucket: &UsageBucket) -> Option<UsageWindow> {
+pub(crate) fn spent_window(bucket: &UsageBucket) -> Option<UsageWindow> {
     let full = |window: &&UsageWindow| window.used_percent >= 100;
     let windows = [bucket.secondary.as_ref(), bucket.primary.as_ref()];
     let full_window = windows.into_iter().flatten().find(full);
@@ -388,7 +394,12 @@ impl Scheduler {
 
     async fn on_stop(&mut self, stop: LimitStop) -> Result<(), StoreError> {
         let _ = self.refresh_usage(stop.provider, &stop.thread_id).await;
-        let assessment = assess_usage(stop.provider, self.usage.account(stop.provider).as_ref());
+        let own_bucket = self.own_bucket(&stop).await?;
+        let assessment = assess_usage(
+            stop.provider,
+            self.usage.account(stop.provider).as_ref(),
+            |bucket| own_bucket.is_none_or(|own| own == bucket),
+        );
         let now = self.clock.now();
         let thread_id = stop.thread_id.clone();
         let added = self
@@ -401,6 +412,21 @@ impl Scheduler {
             self.arm_if_scheduled(&added);
         }
         Ok(())
+    }
+
+    async fn own_bucket(&self, stop: &LimitStop) -> Result<Option<&'static str>, StoreError> {
+        if stop.provider != Provider::Antigravity {
+            return Ok(None);
+        }
+        let lookup = stop.thread_id.clone();
+        let thread = self
+            .store
+            .call(move |store| store.provider_thread(&lookup))
+            .await?;
+        Ok(thread
+            .settings
+            .model
+            .and_then(|model| antigravity_bucket_for(model.as_str())))
     }
 
     async fn on_wake(&mut self, wake_at: SystemTime) {
@@ -522,6 +548,7 @@ impl Scheduler {
             hub: self.hub.clone(),
             store: self.store.clone(),
             providers: self.providers.clone(),
+            usage: self.usage.clone(),
             worktrees: self.worktrees.clone(),
         };
         let before = helpers.last_seq(thread_id).await?;
@@ -558,7 +585,12 @@ impl Scheduler {
         continuation: &Continuation,
         account: Option<&AccountUsage>,
     ) -> Result<(), StoreError> {
-        let assessed = assess_usage(continuation.waits_on.provider, account);
+        let waits_on = &continuation.waits_on;
+        let keeps_its_buckets =
+            waits_on.provider == Provider::Antigravity && !waits_on.limit_ids.is_empty();
+        let assessed = assess_usage(waits_on.provider, account, |bucket| {
+            !keeps_its_buckets || waits_on.limit_ids.iter().any(|id| id == bucket)
+        });
         let has_reset_passed = assessed
             .resets_at
             .as_ref()
@@ -697,7 +729,7 @@ mod tests {
         account: Option<&AccountUsage>,
         now: SystemTime,
     ) -> (UsageAssessment, ContinuationState) {
-        let assessed = assess_usage(provider, account);
+        let assessed = assess_usage(provider, account, |_| true);
         let state = match auto_schedule_refusal(
             provider,
             &assessed.spent,
@@ -771,7 +803,7 @@ mod tests {
             );
         }
         assert_eq!(
-            assess_usage(Provider::Codex, Some(&weekly))
+            assess_usage(Provider::Codex, Some(&weekly), |_| true)
                 .resets_at
                 .as_ref()
                 .map(Timestamp::as_str),
@@ -785,7 +817,7 @@ mod tests {
             Allowance::Blocked,
             vec![bucket("codex", Some(window(300, 100, SOON)), None)],
         );
-        let reset = assess_usage(Provider::Codex, Some(&five_hours))
+        let reset = assess_usage(Provider::Codex, Some(&five_hours), |_| true)
             .resets_at
             .expect("the window says when it resets")
             .instant();
@@ -816,10 +848,59 @@ mod tests {
             ],
         );
 
-        let assessed = assess_usage(Provider::Codex, Some(&two_spent));
+        let assessed = assess_usage(Provider::Codex, Some(&two_spent), |_| true);
         assert_eq!(
             assessed.resets_at.as_ref().map(Timestamp::as_str),
             Some(later)
+        );
+    }
+
+    #[test]
+    fn antigravity_waits_for_the_spent_model_group_even_with_an_allowed_account() {
+        let mut usage = account(
+            Allowance::Allowed,
+            vec![
+                bucket("Claude Models", Some(window(300, 100, SOON)), None),
+                bucket("Gemini Models", Some(window(300, 50, SOON)), None),
+            ],
+        );
+        usage.provider = Provider::Antigravity;
+        let assessment = assess_usage(Provider::Antigravity, Some(&usage), |_| true);
+        assert_eq!(assessment.waits_on.limit_ids, ["Claude Models"]);
+        assert_eq!(
+            may_continue(&assessment.waits_on, Some(&usage)),
+            Readiness::StillSpent
+        );
+        usage.buckets[0].primary = Some(window(300, 20, LATER));
+        assert_eq!(
+            may_continue(&assessment.waits_on, Some(&usage)),
+            Readiness::Ready
+        );
+    }
+
+    #[test]
+    fn with_both_model_groups_spent_only_the_threads_own_group_sets_the_wait() {
+        let mut usage = account(
+            Allowance::Blocked,
+            vec![
+                bucket("Claude Models", Some(window(300, 100, SOON)), None),
+                bucket("Gemini Models", None, Some(window(10080, 100, LATER))),
+            ],
+        );
+        usage.provider = Provider::Antigravity;
+
+        let own = assess_usage(Provider::Antigravity, Some(&usage), |bucket| {
+            bucket == "Claude Models"
+        });
+        assert_eq!(own.waits_on.limit_ids, ["Claude Models"]);
+        assert_eq!(own.resets_at.as_ref().map(Timestamp::as_str), Some(SOON));
+
+        usage.buckets[0].primary = Some(window(300, 0, LATER));
+        usage.allowance = Allowance::Allowed;
+        assert_eq!(
+            may_continue(&own.waits_on, Some(&usage)),
+            Readiness::Ready,
+            "Gemini is still spent"
         );
     }
 
@@ -890,7 +971,7 @@ mod tests {
                 resets_at: Some(Timestamp::try_from(reset_str.to_owned()).expect("reset")),
             };
             let acct = account(Allowance::Blocked, vec![bucket("codex", Some(win), None)]);
-            let assessed = assess_usage(Provider::Codex, Some(&acct));
+            let assessed = assess_usage(Provider::Codex, Some(&acct), |_| true);
             let refusal = auto_schedule_refusal(
                 Provider::Codex,
                 &assessed.spent,

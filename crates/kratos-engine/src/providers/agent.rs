@@ -122,7 +122,7 @@ impl Providers {
             Provider::Antigravity => {
                 if let Ok(settings) = (search.antigravity)() {
                     self.antigravity
-                        .fill(antigravity::start(settings, hub, store, usage).await?);
+                        .fill(antigravity::start(settings, hub, store, usage, stops).await?);
                 }
             }
         }
@@ -159,7 +159,7 @@ impl Providers {
                 hub.clone(),
                 store.clone(),
                 usage.clone(),
-                limit_stops,
+                limit_stops.clone(),
             )
             .await?),
             Err(missing) => {
@@ -168,9 +168,14 @@ impl Providers {
             }
         };
         let antigravity = match antigravity_settings {
-            Ok(settings) => {
-                Ok(antigravity::start(settings, hub.clone(), store.clone(), usage.clone()).await?)
-            }
+            Ok(settings) => Ok(antigravity::start(
+                settings,
+                hub.clone(),
+                store.clone(),
+                usage.clone(),
+                limit_stops,
+            )
+            .await?),
             Err(missing) => {
                 eprintln!("Antigravity threads are unavailable: {missing}");
                 Err(missing)

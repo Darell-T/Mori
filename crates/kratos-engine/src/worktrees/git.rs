@@ -185,8 +185,37 @@ impl Git {
         budget: Duration,
         index: Option<&Path>,
     ) -> Result<Vec<u8>, GitError> {
+        Self::run_command(self.command(folder, args, index), args, budget).await
+    }
+
+    pub(super) async fn commit_tree(
+        &self,
+        folder: &Path,
+        tree: &str,
+        head: &str,
+    ) -> Result<String, GitError> {
+        let args = [
+            "commit-tree",
+            tree,
+            "-p",
+            head,
+            "-m",
+            "Kratos working tree snapshot",
+        ];
+        let mut git = self.command(folder, &args, None);
+        git.env("GIT_AUTHOR_NAME", "Kratos")
+            .env("GIT_AUTHOR_EMAIL", "kratos@local")
+            .env("GIT_COMMITTER_NAME", "Kratos")
+            .env("GIT_COMMITTER_EMAIL", "kratos@local");
+        Ok(text_of(&Self::run_command(git, &args, QUICK).await?))
+    }
+
+    async fn run_command(
+        mut git: Command,
+        args: &[&str],
+        budget: Duration,
+    ) -> Result<Vec<u8>, GitError> {
         let command = args.join(" ");
-        let mut git = self.command(folder, args, index);
         match tokio::time::timeout(budget, git.output()).await {
             Err(_) => Err(GitError::TimedOut { command, budget }),
             Ok(Err(error)) => Err(GitError::Missing(error)),

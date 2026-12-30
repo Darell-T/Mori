@@ -97,11 +97,13 @@ fn writer(origin: &MessageOrigin) -> String {
             format!("the user, in a side chat about thread {parent}")
         }
         MessageOrigin::HelperReport { helper } => format!("Kratos, with news of helper {helper}"),
+        MessageOrigin::User => "user".to_owned(),
+        MessageOrigin::Continuation { .. }
+        | MessageOrigin::FinishedPlan
+        | MessageOrigin::RunawayWarning => "Kratos".to_owned(),
         MessageOrigin::Advisor { .. } => "the advisor".to_owned(),
         MessageOrigin::Review { .. } => "Kratos, with what its reviewer found".to_owned(),
-        MessageOrigin::FinishedPlan => "Kratos, starting the finished plan".to_owned(),
         MessageOrigin::Compact => "the user, asking to compact the chat".to_owned(),
-        MessageOrigin::User | MessageOrigin::Continuation { .. } => "user".to_owned(),
     }
 }
 
@@ -191,6 +193,31 @@ mod tests {
             line(&paused).as_deref(),
             Some("paused: usage limit until 2026-10-30T12:00:00.000Z")
         );
+    }
+
+    #[test]
+    fn a_transcript_never_credits_the_user_with_what_kratos_wrote() {
+        let origin = |by: serde_json::Value| serde_json::from_value(by).unwrap();
+        for (by, expected) in [
+            (serde_json::json!({ "by": "user" }), "user"),
+            (
+                serde_json::json!({ "by": "continuation", "continuationId": "c" }),
+                "Kratos",
+            ),
+            (serde_json::json!({ "by": "finishedPlan" }), "Kratos"),
+            (serde_json::json!({ "by": "runawayWarning" }), "Kratos"),
+            (
+                serde_json::json!({ "by": "helperReport", "helper": "h" }),
+                "Kratos, with news of helper h",
+            ),
+            (
+                serde_json::json!({ "by": "thread", "threadId": "t",
+                    "limit": { "permission": "askMe", "planMode": false } }),
+                "thread t",
+            ),
+        ] {
+            assert_eq!(writer(&origin(by)), expected);
+        }
     }
 
     #[test]

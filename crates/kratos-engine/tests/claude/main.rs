@@ -22,6 +22,7 @@ mod reliability;
 mod reports;
 mod requests;
 mod rules;
+mod runaway;
 mod stop_hooks;
 mod tools;
 mod turns;

@@ -11,6 +11,7 @@ use super::actor::{Actor, AgentEvent, Connected, Done};
 use super::threads::{OpenSession, Session, SessionConfig, ThreadState, Work};
 use super::{AntigravitySettings, NAME, PROVIDER};
 use crate::providers::commands::{Reply, forward_frames};
+use crate::providers::instructions::SentLeadPrompt;
 use crate::providers::queue::QueueHost;
 use crate::providers::{ProviderError, load_stored_thread};
 
@@ -133,6 +134,9 @@ impl Actor {
         };
         match result {
             Ok(connected) => {
+                if thread.recorded_session.as_ref() != Some(&connected.session_id) {
+                    thread.sent_lead_prompt = SentLeadPrompt::NotSent;
+                }
                 thread.session = Session::Open(OpenSession {
                     epoch,
                     agent: connected.agent,
@@ -178,7 +182,7 @@ impl Actor {
     }
 
     async fn on_exit(&mut self, thread_id: &ThreadId, reason: String) {
-        self.end_turn(thread_id, TurnOutcome::Failed { error: reason })
+        self.end_turn(thread_id, TurnOutcome::Failed { error: reason }, false)
             .await;
         if let Some(thread) = self.threads.get_mut(thread_id) {
             thread.session = Session::Closed;

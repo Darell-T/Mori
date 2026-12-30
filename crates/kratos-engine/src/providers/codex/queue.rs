@@ -69,7 +69,9 @@ impl Actor {
             actor.threads[thread_id].is_busy()
         })
         .await?;
-        self.attached(thread_id, None).await
+        self.attached(thread_id, None)
+            .await
+            .map(|ready| ready.map(|(id, _)| id))
     }
 
     pub(super) async fn on_history_for_discard(

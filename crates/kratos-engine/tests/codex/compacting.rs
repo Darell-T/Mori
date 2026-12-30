@@ -23,7 +23,7 @@ fn compaction_item(turn_id: &str) -> Value {
             "item": { "type": "contextCompaction", "id": "compact-1" } })
 }
 
-fn used(turn_id: &str, tokens: i64) -> Value {
+pub(crate) fn used(turn_id: &str, tokens: i64) -> Value {
     let count = json!({ "inputTokens": tokens, "cachedInputTokens": 0, "outputTokens": 0,
                         "reasoningOutputTokens": 0, "totalTokens": tokens });
     json!({ "threadId": THREAD, "turnId": turn_id,

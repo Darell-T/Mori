@@ -165,7 +165,7 @@ async fn the_thread_opens_untrusted_and_the_launch_defines_every_profile() {
     assert_eq!(started["permissions"], "kratos-ask");
     assert_eq!(started["cwd"], json!(harness.folder()));
     let added = started["developerInstructions"].as_str().unwrap();
-    assert!(added.contains("introduce"), "{added}");
+    assert!(added.contains("Before a <proposed_plan> block"), "{added}");
     let turn = &harness.held("turn/start", 1).await[0]["params"];
     assert!(
         turn["collaborationMode"]["settings"]["developer_instructions"].is_null(),

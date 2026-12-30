@@ -35,6 +35,9 @@ pub(super) struct TurnEnd {
 impl ThreadState {
     pub(super) fn reported_end(&self, result: &TurnResult) -> TurnEnd {
         let turn = self.running_turn();
+        if turn.is_some_and(|turn| turn.runaway.is_stopped()) {
+            return TurnEnd::failed(crate::providers::runaway::STOPPED_NOTE.to_owned());
+        }
         let model = turn.and_then(|turn| turn.answering_model.as_deref());
         let compacting = self
             .open()

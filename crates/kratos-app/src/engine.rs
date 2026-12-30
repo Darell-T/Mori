@@ -1032,6 +1032,7 @@ mod tests {
                 place: Place::ProjectFolder,
                 side_chat_of: None,
                 helper_of: None,
+                helper_run: Default::default(),
                 archived_at: None,
                 settings: ThreadSettings::default(),
                 paused: None,
@@ -1065,6 +1066,7 @@ mod tests {
                 place: Place::ProjectFolder,
                 side_chat_of: None,
                 helper_of: None,
+                helper_run: Default::default(),
                 archived_at: None,
                 settings: ThreadSettings {
                     model: RequiredText::new("gemini-4-neon"),

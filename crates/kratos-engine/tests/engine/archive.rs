@@ -8,7 +8,7 @@ use kratos_protocol::{
     ArchiveThread, ArchivedThread, Cleanup, CreatePullRequest, LeftFiles, Ownership, PlaceRequest,
     ProjectWorktree, RequiredText, Thread, Workspace, WorktreeId, routes,
 };
-use kratos_store::{Store, WorktreeReservation};
+use kratos_store::{Store, WorktreeBase, WorktreeReservation};
 use serde_json::json;
 use tempfile::TempDir;
 
@@ -1085,7 +1085,9 @@ fn reserve(store: &Store, repository: &Path, name: &str) -> (WorktreeId, std::pa
             .to_owned(),
         branch: name.to_owned(),
     };
-    let id = store.reserve_worktree(&reservation, "0000000").unwrap();
+    let id = store
+        .reserve_worktree(&reservation, &WorktreeBase::Head("0000000".into()))
+        .unwrap();
     (id, path)
 }
 

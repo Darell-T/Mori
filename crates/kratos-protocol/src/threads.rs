@@ -2,8 +2,8 @@ use serde::de::Deserializer;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Approval, ContextLimit, HelperOf, Message, MessageInput, PauseReason, Place, PlaceRequest,
-    Question, ReportFormat, RequiredText, Seq, Timestamp, TurnId, WorkspaceId,
+    Approval, ContextLimit, HelperOf, HelperRunState, Message, MessageInput, PauseReason, Place,
+    PlaceRequest, Question, ReportFormat, RequiredText, Seq, Timestamp, TurnId, WorkspaceId,
 };
 
 string_id! {
@@ -309,6 +309,8 @@ pub struct ThreadDetails {
     pub side_chat_of: Option<ThreadId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub helper_of: Option<HelperOf>,
+    #[serde(default)]
+    pub helper_run: HelperRunState,
     pub archived_at: Option<Timestamp>,
     pub settings: ThreadSettings,
     pub paused: Option<PauseReason>,

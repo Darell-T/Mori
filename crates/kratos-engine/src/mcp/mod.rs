@@ -33,14 +33,7 @@ const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 
-const INSTRUCTIONS: &str = "Tools for working with the other threads in Mori, the app the user \
-is talking to you in, which is also called Kratos: list and read threads, start new ones, send them messages, wait for their turns, and answer what they ask. The \
-receiver of a message answers in its own thread, so read the answer with wait_for_turn or \
-read_thread. To hand work to a subagent, use start_helper. A reader looks and reports. A builder \
-changes files in its own copy of the project. The user has chosen the model of each kind, so name \
-a provider, model or effort only when the user asked for one. You can start several at once. Each \
-helper's result comes to you as a message when it finishes, so do not wait for it or check on it. \
-End your turn when only their results are left.";
+const INSTRUCTIONS: &str = "Mori (Kratos) threads reply in their own transcripts. Use wait_for_turn or read_thread for replies. Helper reports return once via wait_for_turn or arrive as messages after your turn ends.";
 
 #[derive(Clone, Debug)]
 pub struct McpServer {

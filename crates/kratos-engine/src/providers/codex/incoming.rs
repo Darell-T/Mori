@@ -11,6 +11,7 @@ use super::helpers::talks_with_helper;
 use super::servers::ServerKey;
 use super::threads::{ThreadLink, ThreadState};
 use super::wire;
+use crate::providers::runaway::{self, RunawayAction};
 
 impl Actor {
     pub(super) async fn on_incoming(&mut self, key: ServerKey, incoming: Incoming) {
@@ -58,6 +59,7 @@ impl Actor {
             Notification::TurnCompleted(completed) => self.on_turn_completed(key, completed).await,
             Notification::Error(error) => self.on_error(key, error).await,
             Notification::ThreadClosed(closed) => self.on_thread_closed_event(key, closed).await,
+            Notification::ThreadTokenUsageUpdated(usage) => self.on_token_usage(key, usage).await,
             other => self.on_live_notification(key, other),
         }
     }
@@ -68,7 +70,6 @@ impl Actor {
             Notification::ReasoningSummaryTextDelta(delta) => self.on_thinking_delta(key, delta),
             Notification::CommandOutputDelta(delta) => self.on_output_delta(key, delta),
             Notification::TurnPlanUpdated(updated) => self.on_todos(key, updated),
-            Notification::ThreadTokenUsageUpdated(usage) => self.on_token_usage(key, usage),
             Notification::HookStarted(started) => self.on_hook_started(key, started),
             Notification::HookCompleted(completed) => self.on_hook_completed(key, completed),
             _ => {}
@@ -307,7 +308,7 @@ impl Actor {
         .await;
     }
 
-    fn on_token_usage(
+    async fn on_token_usage(
         &mut self,
         key: &ServerKey,
         usage: types::ThreadTokenUsageUpdatedNotification,
@@ -324,15 +325,26 @@ impl Actor {
         {
             attached.context.reported(context.total_tokens);
         }
-        if let Some(work) = self.turn_work_mut(&thread_id) {
-            work.context = Some(context.clone());
+        let turn_id = TurnId::new(usage.turn_id);
+        crate::providers::publish_context(&self.hub, &thread_id, turn_id.clone(), context.clone());
+        let Some(work) = self
+            .threads
+            .get_mut(&thread_id)
+            .and_then(ThreadState::attached_mut)
+            .and_then(|attached| attached.turn.work_for_mut(&turn_id))
+        else {
+            return;
+        };
+        work.context = Some(context);
+        match work.runaway.record_request() {
+            RunawayAction::Continue => {}
+            RunawayAction::Warn => runaway::warn(self, &thread_id).await,
+            RunawayAction::Stop => {
+                if let Some(stop_id) = work.stop.request(None) {
+                    self.begin_stop(&thread_id, stop_id);
+                }
+            }
         }
-        crate::providers::publish_context(
-            &self.hub,
-            &thread_id,
-            TurnId::new(usage.turn_id),
-            context,
-        );
     }
 }
 

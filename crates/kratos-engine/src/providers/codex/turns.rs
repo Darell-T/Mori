@@ -19,6 +19,7 @@ use crate::providers::queue::{
     report_format_pause_message,
 };
 use crate::providers::recovery::{TurnPause, settle_closed};
+use crate::providers::runaway::{self, StopCause};
 use crate::providers::stops::{
     HOOK_STOP_GRACE, StopId, answer_stops, draft_queued, draft_queued_behind_a_stop, fail_stops,
 };
@@ -86,7 +87,7 @@ impl Actor {
             self.pause_unavailable_if_waiting(thread_id, reason).await;
             return;
         }
-        let native_id = match self.attached(thread_id, next.origin.limit()).await {
+        let native_id = match self.attach_for_turn(thread_id, next.origin.limit()).await {
             Ok(Some(native_id)) => native_id,
             Ok(None) => return,
             Err(error) => {
@@ -95,9 +96,6 @@ impl Actor {
                 return;
             }
         };
-        if self.fork_for_access(thread_id, next.origin.limit()) {
-            return;
-        }
         self.start_turn(thread_id, native_id, next).await;
     }
 
@@ -131,7 +129,8 @@ impl Actor {
         };
         attached.access = access;
         attached.file_items.clear();
-        attached.turn = TurnState::starting(message_id.clone(), purpose);
+        let runaway = self.settings.runaway.begin_turn(thread_id, &message.origin);
+        attached.turn = TurnState::starting(message_id.clone(), purpose, runaway);
         let request = StartRequest {
             thread_id: thread_id.clone(),
             message_id,
@@ -310,6 +309,18 @@ impl Actor {
             .and_then(|turn| turn.running_id().cloned());
         let status = match (result, turn_id) {
             (Ok(()), Some(turn_id)) => MessageStatus::Accepted { turn_id },
+            _ if self
+                .message(&thread_id, &message_id)
+                .await
+                .is_ok_and(|message| message.origin == MessageOrigin::RunawayWarning) =>
+            {
+                let _ = self
+                    .write(&thread_id, runaway::cancel_pending_runaway_warnings)
+                    .await;
+                self.end_steer(&thread_id, &message_id);
+                self.dispatch(&thread_id).await;
+                return;
+            }
             (Err(RequestError::Rpc { code, .. }), _)
                 if kratos_codex_client::rejected_before_execution(code) =>
             {
@@ -507,8 +518,11 @@ impl Actor {
         };
         work.hooks.clear(&hub, thread_id, &turn_id);
         attached.context.turn_ended();
-        let (outcome, after, at_limit) =
-            classify_turn_end(&turn, work.is_stop_requested(), &turn_id);
+        let (outcome, after, at_limit) = classify_turn_end(
+            &turn,
+            work.runaway.stop_cause(work.is_stop_requested()),
+            &turn_id,
+        );
         let after = work.purpose.after(&outcome, after);
         if self
             .record_turn_end(thread_id, turn_id.clone(), outcome, work, after)
@@ -608,7 +622,7 @@ impl Actor {
         draft_queued_behind_a_stop(self, thread_id).await;
     }
 
-    fn begin_stop(&mut self, thread_id: &ThreadId, stop_id: StopId) {
+    pub(super) fn begin_stop(&mut self, thread_id: &ThreadId, stop_id: StopId) {
         let is_held_by_a_hook = self
             .turn_work_mut(thread_id)
             .is_some_and(|work| !work.hooks.is_empty());
@@ -741,17 +755,19 @@ impl Actor {
 
 fn classify_turn_end(
     turn: &types::Turn,
-    stopped: bool,
+    stopped: StopCause,
     turn_id: &TurnId,
 ) -> (TurnOutcome, TurnPause, bool) {
-    let outcome = if stopped {
-        TurnOutcome::Interrupted
-    } else {
-        wire::turn_outcome(turn).unwrap_or(TurnOutcome::Failed {
+    let outcome = match stopped {
+        StopCause::Runaway => TurnOutcome::Failed {
+            error: runaway::STOPPED_NOTE.to_owned(),
+        },
+        StopCause::Requested => TurnOutcome::Interrupted,
+        StopCause::None => wire::turn_outcome(turn).unwrap_or(TurnOutcome::Failed {
             error: "Codex reported the turn finished while still in progress".to_owned(),
-        })
+        }),
     };
-    let at_limit = !stopped
+    let at_limit = stopped == StopCause::None
         && matches!(
             turn.error
                 .as_ref()

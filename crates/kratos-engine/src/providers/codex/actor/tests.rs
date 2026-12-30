@@ -55,6 +55,7 @@ impl Harness {
         let store_runner = std::thread::spawn(move || jobs.run(store));
         let hub = Hub::new(store_thread.clone());
         let settings = CodexSettings {
+            runaway: Default::default(),
             program: fake_agents::executable("fake-codex"),
             extra_args: Vec::new(),
             env_set: Vec::new(),
@@ -383,7 +384,10 @@ async fn an_old_attach_reply_does_not_detach_a_replacement_process() {
         .unwrap();
     harness.close().await;
     assert_eq!(loaded, Some(native_id.clone()));
-    assert_eq!(attached, Some(native_id));
+    assert_eq!(
+        attached,
+        Some((native_id, PromptRole::Lead(Default::default())))
+    );
 }
 
 #[tokio::test]

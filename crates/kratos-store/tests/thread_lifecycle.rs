@@ -2,12 +2,16 @@ use std::path::Path;
 
 use kratos_protocol::{
     Approval, ApprovalDecision, ApprovalId, ApprovalOutcome, ApprovalRequest, AskReason,
-    Continuation, ContinuationId, ContinuationState, CreateThread, CreateWorkspace, ExtraAccess,
-    MessageId, MessageInput, MessageOrigin, MessageStatus, PauseReason, Provider, Question,
-    QuestionId, RequiredText, Seq, ThreadId, ThreadSettings, ThreadStatus, TurnChanges, TurnId,
-    TurnOrigin, TurnOutcome, UsageWait,
+    ClaimHelperDelivery, Continuation, ContinuationId, ContinuationState, CreateThread,
+    CreateWorkspace, DeliveryOutcome, ExtraAccess, Helper, HelperDeliveryClaim, HelperEnd,
+    HelperId, HelperKind, HelperOf, HelperRunId, MessageId, MessageInput, MessageOrigin,
+    MessageStatus, PauseReason, Provider, Question, QuestionId, RequiredText, Seq, ThreadId,
+    ThreadSettings, ThreadStatus, TurnChanges, TurnId, TurnOrigin, TurnOutcome, UsageWait,
 };
-use kratos_store::{Enqueued, NewPlace, QueuePlace, Settle, Store, StoreError, ThreadWrite};
+use kratos_store::{
+    DeliveryClaim, EndHelperThread, Enqueued, HelperThreadStarted, NewPlace, NewThread, QueuePlace,
+    Settle, Store, StoreError, ThreadWrite,
+};
 use rusqlite::Connection;
 use serde_json::json;
 use tempfile::TempDir;
@@ -146,6 +150,282 @@ fn archive(store: &mut Store, thread: &ThreadId) {
 }
 
 type Change = fn(&mut ThreadWrite<'_>) -> Result<(), StoreError>;
+
+fn working_helper(home: &Path) -> (Store, ThreadId, ThreadId) {
+    let (mut store, parent) = store_with_thread(home);
+    let lead = store.provider_thread(&parent).unwrap();
+    let role = HelperOf {
+        parent: parent.clone(),
+        kind: HelperKind::Reader,
+    };
+    let request = serde_json::from_value(json!({
+        "workspaceId": lead.thread.workspace_id, "title": "reader", "provider": "codex"
+    }))
+    .unwrap();
+    let place = NewPlace::ProjectFolder {
+        folder: lead.folder,
+    };
+    let helper = store
+        .insert_thread(&NewThread::HelperOf(&role), &request, &place)
+        .unwrap()
+        .id;
+    write(&mut store, &parent, |w| start_run(w, &helper, "first", 0));
+    (store, parent, helper)
+}
+
+fn start_run(
+    w: &mut ThreadWrite<'_>,
+    helper: &ThreadId,
+    run: &str,
+    after: u64,
+) -> Result<(), StoreError> {
+    let reader = Helper {
+        id: HelperId::new(helper.to_string()),
+        name: RequiredText::new("reader").unwrap(),
+        launched_by: None,
+    };
+    let started = w.start_helper_thread(reader, &HelperRunId::new(run.into()), Seq::new(after))?;
+    assert_eq!(started, HelperThreadStarted::Now);
+    Ok(())
+}
+
+fn run_end(helper: &ThreadId, settled_seq: u64) -> HelperDeliveryClaim {
+    HelperDeliveryClaim {
+        helper: helper.clone(),
+        delivery: ClaimHelperDelivery::RunEnd {
+            settled_seq: Seq::new(settled_seq),
+        },
+    }
+}
+
+fn asked(helper: &ThreadId, id: &str) -> HelperDeliveryClaim {
+    HelperDeliveryClaim {
+        helper: helper.clone(),
+        delivery: ClaimHelperDelivery::Question {
+            question_id: QuestionId::new(id.into()),
+        },
+    }
+}
+
+fn claim_for_wait(
+    store: &mut Store,
+    parent: &ThreadId,
+    claims: &[HelperDeliveryClaim],
+) -> Vec<DeliveryOutcome> {
+    write(store, parent, |w| {
+        w.claim_helper_deliveries_for_wait(claims)
+    })
+}
+
+fn follow_reports_the_first_run(store: &mut Store, parent: &ThreadId, helper: &ThreadId) {
+    let report = MessageId::new("report".into());
+    write(store, parent, |w| {
+        assert_eq!(
+            w.claim_helper_delivery_for_follow(helper, "run:first", &report)?,
+            DeliveryClaim::Owned
+        );
+        let origin = MessageOrigin::HelperReport {
+            helper: helper.clone(),
+        };
+        w.enqueue_message(&report, text("done"), origin, QueuePlace::Back, MAX_PENDING)
+    });
+}
+
+fn report_status(store: &Store, parent: &ThreadId) -> MessageStatus {
+    let report = MessageId::new("report".into());
+    store.message(parent, &report).unwrap().unwrap().status
+}
+
+#[test]
+fn only_the_first_of_two_waits_claims_a_run() {
+    let home = TempDir::new().unwrap();
+    let (mut store, parent, helper) = working_helper(home.path());
+    let claims = [run_end(&helper, 10)];
+
+    assert_eq!(
+        claim_for_wait(&mut store, &parent, &claims),
+        [DeliveryOutcome::Claimed]
+    );
+    assert_eq!(
+        claim_for_wait(&mut store, &parent, &claims),
+        [DeliveryOutcome::AlreadyClaimedByWait]
+    );
+}
+
+#[test]
+fn a_wait_never_takes_back_a_report_the_lead_already_accepted() {
+    let home = TempDir::new().unwrap();
+    let (mut store, parent, helper) = working_helper(home.path());
+    follow_reports_the_first_run(&mut store, &parent, &helper);
+    let accepted = MessageStatus::Accepted {
+        turn_id: turn("lead-turn"),
+    };
+    let report = MessageId::new("report".into());
+    for status in [MessageStatus::Submitting, accepted.clone()] {
+        write(&mut store, &parent, |w| {
+            w.set_message_status(&report, status)
+        });
+    }
+
+    for _ in 0..2 {
+        assert_eq!(
+            claim_for_wait(&mut store, &parent, &[run_end(&helper, 10)]),
+            [DeliveryOutcome::AlreadyDeliveredByFollow]
+        );
+        assert_eq!(report_status(&store, &parent), accepted);
+    }
+}
+
+#[test]
+fn a_wait_never_takes_back_a_report_the_lead_is_submitting() {
+    let home = TempDir::new().unwrap();
+    let (mut store, parent, helper) = working_helper(home.path());
+    follow_reports_the_first_run(&mut store, &parent, &helper);
+    let report = MessageId::new("report".into());
+    write(&mut store, &parent, |w| {
+        w.set_message_status(&report, MessageStatus::Submitting)
+    });
+
+    assert_eq!(
+        claim_for_wait(&mut store, &parent, &[run_end(&helper, 10)]),
+        [DeliveryOutcome::AlreadyDeliveredByFollow]
+    );
+    assert_eq!(report_status(&store, &parent), MessageStatus::Submitting);
+
+    let accepted = MessageStatus::Accepted {
+        turn_id: turn("lead-turn"),
+    };
+    write(&mut store, &parent, |w| {
+        w.set_message_status(&report, accepted.clone())
+    });
+    assert_eq!(report_status(&store, &parent), accepted);
+}
+
+#[test]
+fn a_batch_answers_each_claim_and_a_failing_one_claims_nothing() {
+    let home = TempDir::new().unwrap();
+    let (mut store, parent, helper) = working_helper(home.path());
+    follow_reports_the_first_run(&mut store, &parent, &helper);
+    let nobody = ThreadId::new("nobody".into());
+
+    let mut failing = store.write_thread(&parent).unwrap();
+    let failed =
+        failing.claim_helper_deliveries_for_wait(&[run_end(&helper, 10), asked(&nobody, "q")]);
+    assert!(failed.is_err(), "{failed:?}");
+    drop(failing);
+    assert_eq!(report_status(&store, &parent), MessageStatus::Queued);
+
+    let batch = [
+        run_end(&helper, 10),
+        asked(&helper, "q"),
+        run_end(&nobody, 10),
+        run_end(&helper, 10),
+    ];
+    assert_eq!(
+        claim_for_wait(&mut store, &parent, &batch),
+        [
+            DeliveryOutcome::Claimed,
+            DeliveryOutcome::Claimed,
+            DeliveryOutcome::NoSuchRun,
+            DeliveryOutcome::AlreadyClaimedByWait,
+        ]
+    );
+    assert_eq!(report_status(&store, &parent), MessageStatus::Cancelled);
+}
+
+#[test]
+fn a_wait_claim_leaves_no_report_for_the_follower() {
+    let home = TempDir::new().unwrap();
+    let (mut store, parent, helper) = working_helper(home.path());
+    assert_eq!(
+        claim_for_wait(&mut store, &parent, &[run_end(&helper, 10)]),
+        [DeliveryOutcome::Claimed]
+    );
+    let report = MessageId::new("report".into());
+    let result = write(&mut store, &parent, |w| {
+        w.claim_helper_delivery_for_follow(&helper, "run:first", &report)
+    });
+    assert_eq!(result, DeliveryClaim::Taken);
+    assert!(store.pending_messages(&parent).unwrap().is_empty());
+}
+
+#[test]
+fn a_wait_cancels_the_queued_report_and_a_stale_wait_cannot_take_the_next_run() {
+    let home = TempDir::new().unwrap();
+    let (mut store, parent, helper) = working_helper(home.path());
+    write(&mut store, &parent, |w| {
+        w.end_helper_thread(&helper, EndHelperThread::WhenIdle, HelperEnd::Done, None)
+    });
+    follow_reports_the_first_run(&mut store, &parent, &helper);
+    assert_eq!(report_status(&store, &parent), MessageStatus::Queued);
+    assert_eq!(
+        claim_for_wait(&mut store, &parent, &[run_end(&helper, 10)]),
+        [DeliveryOutcome::Claimed]
+    );
+    assert_eq!(report_status(&store, &parent), MessageStatus::Cancelled);
+    write(&mut store, &parent, |w| start_run(w, &helper, "second", 12));
+    assert_eq!(store.helper_run(&parent).unwrap(), None);
+    assert_eq!(
+        store.helper_run(&helper).unwrap(),
+        Some((HelperRunId::new("second".into()), Seq::new(12)))
+    );
+    assert_eq!(
+        claim_for_wait(&mut store, &parent, &[run_end(&helper, 10)]),
+        [DeliveryOutcome::NoSuchRun]
+    );
+    let result = write(&mut store, &parent, |w| {
+        w.claim_helper_delivery_for_follow(&helper, "run:second", &MessageId::new("next".into()))
+    });
+    assert_eq!(result, DeliveryClaim::Owned);
+}
+
+#[test]
+fn a_question_claim_cancels_only_a_queued_notice_and_leaves_unsubmitted_claims_to_follow() {
+    let home = TempDir::new().unwrap();
+    let (mut store, parent, helper) = working_helper(home.path());
+    let notice = MessageId::new("notice".into());
+    let key = "question:q";
+    let duplicate = write(&mut store, &parent, |w| {
+        assert_eq!(
+            w.claim_helper_delivery_for_follow(&helper, key, &notice)?,
+            DeliveryClaim::Owned
+        );
+        w.claim_helper_delivery_for_follow(&helper, key, &MessageId::new("duplicate".into()))
+    });
+    assert_eq!(duplicate, DeliveryClaim::Taken);
+    assert_eq!(
+        claim_for_wait(&mut store, &parent, &[asked(&helper, "q")]),
+        [DeliveryOutcome::AlreadyDeliveredByFollow]
+    );
+    write(&mut store, &parent, |w| {
+        let origin = MessageOrigin::HelperReport {
+            helper: helper.clone(),
+        };
+        w.enqueue_message(
+            &notice,
+            text("question"),
+            origin,
+            QueuePlace::Back,
+            MAX_PENDING,
+        )
+    });
+    assert_eq!(
+        claim_for_wait(&mut store, &parent, &[asked(&helper, "q")]),
+        [DeliveryOutcome::Claimed]
+    );
+    assert_eq!(
+        store.message(&parent, &notice).unwrap().unwrap().status,
+        MessageStatus::Cancelled
+    );
+    write(&mut store, &parent, |w| {
+        let report = MessageId::new("report".into());
+        assert_eq!(
+            w.claim_helper_delivery_for_follow(&helper, "run:first", &report)?,
+            DeliveryClaim::Owned
+        );
+        Ok(())
+    });
+}
 
 #[test]
 fn open_prompts_and_running_turns_prevent_idle_close_and_show_in_summaries() {
