@@ -132,6 +132,12 @@ impl RunningEngine {
         Self::from_child(home, command.spawn().unwrap())
     }
 
+    pub(crate) fn start_with_saved_codex_threads(home: &Path, state: &Path) -> RunningEngine {
+        let mut command = command(home, "0");
+        command.env("FAKE_CODEX_STATE_FILE", state);
+        Self::from_child(home, command.spawn().unwrap())
+    }
+
     pub(crate) fn start_with_codex(home: &Path, codex_exe: &Path) -> RunningEngine {
         let mut command = command(home, "0");
         command.env("CODEX_EXE", codex_exe);

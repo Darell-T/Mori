@@ -390,6 +390,16 @@ impl Engine {
         self.post_empty(&routes::thread_promote(side_chat))
     }
 
+    pub(crate) fn bring_side_chat_into_main(
+        &self,
+        side_chat: &ThreadId,
+    ) -> Result<Message, ClientError> {
+        self.post_json(
+            &routes::thread_bring_into_main(side_chat),
+            &serde_json::json!({}),
+        )
+    }
+
     pub(crate) fn send(&self, thread: &ThreadId, text: &str) -> Result<(), ClientError> {
         self.post_message(thread, text).map(drop)
     }
@@ -1274,7 +1284,7 @@ mod tests {
             .iter()
             .find_map(|entry| match entry {
                 crate::threads::Entry::Agent(turn) => Some(turn.text()),
-                crate::threads::Entry::You { .. } | crate::threads::Entry::TookOver(_) => None,
+                _ => None,
             })
             .unwrap_or_default()
     }

@@ -98,7 +98,7 @@ mod tests {
         let said = thread.entries.iter().map(|entry| match entry {
             Entry::You { text, .. } => text.to_string(),
             Entry::Agent(turn) => turn.text(),
-            Entry::TookOver(_) => String::new(),
+            Entry::TookOver(_) | Entry::FromSideChat(_) => String::new(),
         });
         said.collect()
     }

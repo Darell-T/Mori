@@ -481,8 +481,13 @@ impl Fake {
         let Some(mut thread) = self.threads.get(source).cloned() else {
             return self.fail(id, -32600, "no rollout found for the thread");
         };
-        let thread_id = format!("thread-{}", char::from(b'A' + self.threads_started as u8));
-        self.threads_started += 1;
+        let thread_id = loop {
+            let next = format!("thread-{}", char::from(b'A' + self.threads_started as u8));
+            self.threads_started += 1;
+            if !self.threads.contains_key(&next) {
+                break next;
+            }
+        };
         thread["id"] = json!(thread_id);
         if let Some(model) = params["model"].as_str() {
             thread["model"] = json!(model);

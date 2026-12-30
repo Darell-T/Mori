@@ -10,19 +10,26 @@ use serde_json::{Value, json};
 use crate::running_engine::{RunningEngine, WAIT};
 
 pub(super) fn first_process_received(log: &Path) -> Vec<Value> {
+    received_by(&process(log, 0))
+}
+
+pub(super) fn process(log: &Path, index: usize) -> Value {
     let deadline = Instant::now() + WAIT;
-    let port = loop {
+    loop {
         let line = std::fs::read_to_string(log)
             .ok()
-            .and_then(|text| text.lines().next().map(str::to_owned));
+            .and_then(|text| text.lines().nth(index).map(str::to_owned));
         if let Some(line) = line {
-            break serde_json::from_str::<Value>(&line).unwrap()["port"]
-                .as_u64()
-                .unwrap();
+            return serde_json::from_str(&line).unwrap();
         }
         assert!(Instant::now() < deadline, "the engine never started claude");
         thread::sleep(Duration::from_millis(20));
-    };
+    }
+}
+
+pub(super) fn received_by(process: &Value) -> Vec<Value> {
+    let deadline = Instant::now() + WAIT;
+    let port = process["port"].as_u64().unwrap();
     loop {
         let mut stream = TcpStream::connect(("127.0.0.1", u16::try_from(port).unwrap())).unwrap();
         writeln!(

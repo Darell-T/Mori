@@ -28,7 +28,7 @@ use std::time::Duration;
 
 use kratos_command_safety::DangerousCommandPlatform;
 use kratos_protocol::{CommandResult, Message, MessageId, OfferedModel, Skill, ThreadId};
-use kratos_store::StoreError;
+use kratos_store::{ProviderThread, StoreError};
 use tokio::sync::mpsc;
 
 use crate::hub::Hub;
@@ -77,6 +77,7 @@ pub struct CodexProvider {
 }
 
 const QUEUED_COMMANDS: usize = 64;
+const LONGEST_FORK: Duration = Duration::from_secs(10);
 
 pub async fn start(
     settings: CodexSettings,
@@ -119,6 +120,30 @@ impl CodexProvider {
                 actor::Command::Deferrable(actor::DeferrableCommand::Skills { thread_id, reply })
             })
             .await
+    }
+
+    pub(crate) async fn fork_for_side_chat(
+        &self,
+        parent: &ProviderThread,
+        side_chat: &ThreadId,
+    ) -> bool {
+        let Some(source) = parent.native_id.clone() else {
+            return false;
+        };
+        let forking = self.commands.ask(|reply| {
+            actor::Command::Deferrable(actor::DeferrableCommand::ForkForSideChat {
+                side_chat: side_chat.clone(),
+                source,
+                reply,
+            })
+        });
+        let problem = match tokio::time::timeout(LONGEST_FORK, forking).await {
+            Ok(Ok(())) => return true,
+            Ok(Err(error)) => error.to_string(),
+            Err(_) => format!("Codex took longer than {LONGEST_FORK:?}"),
+        };
+        eprintln!("the side chat {side_chat} starts from a summary instead of a fork: {problem}");
+        false
     }
 
     pub async fn run_command(

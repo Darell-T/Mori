@@ -198,7 +198,7 @@ fn reply_to(path: &str) -> String {
         })
         .to_string();
     }
-    if path.ends_with("/messages") {
+    if path.ends_with("/messages") || path.ends_with("/bring-into-main") {
         return serde_json::json!({
             "id": "m-1",
             "input": [{ "type": "text", "text": "sent" }],

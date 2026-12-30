@@ -190,6 +190,7 @@ const TRIES: usize = 3;
 pub(super) struct ChatOverComposer {
     pub(super) chat: Option<Mount>,
     pub(super) composer: Mount,
+    pub(super) composer_insets: (f32, f32),
     pub(super) motion: Motion,
 }
 
@@ -200,11 +201,13 @@ impl ChatOverComposer {
         window: &mut Window,
         cx: &mut App,
     ) -> (AnyElement, Pixels) {
+        let (left, right) = self.composer_insets;
+        let width = bounds.size.width - px(left + right);
         let mut tries_left = TRIES;
         loop {
             tries_left -= 1;
-            let offered = self.composer.fit.offer(bounds.size.width, tries_left);
-            let below = point(bounds.left(), bounds.bottom() - offered.height);
+            let offered = self.composer.fit.offer(width, tries_left);
+            let below = point(bounds.left() + px(left), bounds.bottom() - offered.height);
             let drawn = window.transact(|window| {
                 let place = Bounds::new(below, offered);
                 let composer = self.composer.place_view(place, self.motion, window, cx);

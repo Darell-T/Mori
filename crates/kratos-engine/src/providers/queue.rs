@@ -160,6 +160,7 @@ pub(crate) async fn send<H: QueueHost>(
     let max_pending = match origin {
         MessageOrigin::HelperReport { .. }
         | MessageOrigin::Advisor { .. }
+        | MessageOrigin::FromSideChat { .. }
         | MessageOrigin::RunawayWarning => usize::MAX,
         _ => MAX_PENDING_MESSAGES,
     };

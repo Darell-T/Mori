@@ -821,3 +821,135 @@ fn resting_on_a_file_link_peeks_into_the_file(cx: &mut TestAppContext) {
         assert!(tab.is_some_and(crate::side_panel::PanelTab::is_preview));
     });
 }
+
+fn chat_offset(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> Pixels {
+    shell.read_with(cx, |shell, _| {
+        let thread = shell.current().expect("the thread");
+        thread.transcript.handle.offset().y
+    })
+}
+
+#[gpui::test]
+fn the_wheel_moves_the_chat_from_both_margins(cx: &mut TestAppContext) {
+    let _clock = crate::motion::hold_clock();
+    let (shell, cx) = open_threads(cx, [30]);
+    cx.simulate_resize(size(px(1400.), px(800.)));
+    settle(cx);
+    let view = shell.read_with(cx, |shell, _| {
+        let thread = shell.current().expect("the thread");
+        thread.transcript.handle.bounds()
+    });
+    let message = cx.debug_bounds("entry-29").expect("the newest message");
+    let left = point(view.left() + px(40.), view.center().y);
+    let right = point(view.right() - px(40.), view.center().y);
+    assert!(left.x < message.left() && right.x > message.right());
+    for margin in [left, right] {
+        let before = chat_offset(&shell, cx);
+        scroll_at(margin, 200., cx);
+        assert!(
+            chat_offset(&shell, cx) > before,
+            "nothing moved at {margin:?}"
+        );
+    }
+}
+
+#[gpui::test]
+fn the_messages_stay_above_the_message_box_when_the_card_goes(cx: &mut TestAppContext) {
+    let _clock = crate::motion::hold_clock();
+    let (shell, cx) = open_threads(cx, [30]);
+    cx.simulate_resize(size(px(1360.), px(1000.)));
+    super::session_card::tests::give_project(&shell, 0, cx);
+    settle(cx);
+    let centre = |cx: &mut VisualTestContext| {
+        let message = cx.debug_bounds("entry-29").expect("the newest message");
+        let composer = cx.debug_bounds("reply-tray").expect("the message box");
+        assert!(same_place(message.center().x, composer.center().x));
+        message.center().x
+    };
+    let beside_the_card = centre(cx);
+    let track = cx.debug_bounds("chat-scrollbar").expect("the scrollbar");
+    shell.update_in(cx, |shell, window, cx| {
+        shell.toggle_session_card(window, cx)
+    });
+    settle(cx);
+    assert!(cx.debug_bounds("session-card").is_none());
+    assert!(
+        centre(cx) > beside_the_card,
+        "it takes the room the card had"
+    );
+    assert_eq!(cx.debug_bounds("chat-scrollbar"), Some(track));
+}
+
+#[gpui::test]
+fn pressing_and_dragging_the_scrollbar_moves_the_chat(cx: &mut TestAppContext) {
+    let _clock = crate::motion::hold_clock();
+    let (shell, cx) = open_threads(cx, [30]);
+    let track = cx.debug_bounds("chat-scrollbar").expect("the scrollbar");
+    let at = |ratio: f32| point(track.center().x, track.top() + track.size.height * ratio);
+    let newest = chat_offset(&shell, cx);
+    cx.simulate_click(at(0.1), Modifiers::none());
+    settle(cx);
+    let near_the_top = chat_offset(&shell, cx);
+    assert!(near_the_top > newest, "the press jumps up");
+
+    cx.simulate_mouse_down(at(0.1), MouseButton::Left, Modifiers::none());
+    settle(cx);
+    assert!(same_place(chat_offset(&shell, cx), near_the_top));
+    cx.simulate_mouse_move(at(0.5), MouseButton::Left, Modifiers::none());
+    settle(cx);
+    let dragged = chat_offset(&shell, cx);
+    assert!(dragged < near_the_top, "the drag goes back down");
+    let beside = at(1.2) - point(px(300.), px(0.));
+    cx.simulate_mouse_move(beside, MouseButton::Left, Modifiers::none());
+    settle(cx);
+    assert!(
+        chat_offset(&shell, cx) < dragged,
+        "the drag leaves the track"
+    );
+    shell.read_with(cx, |shell, _| {
+        let thread = shell.current().expect("the thread");
+        assert!(thread.transcript.is_resting_at_end());
+    });
+
+    cx.simulate_mouse_up(beside, MouseButton::Left, Modifiers::none());
+    let released = chat_offset(&shell, cx);
+    cx.simulate_mouse_move(at(0.1), None, Modifiers::none());
+    settle(cx);
+    assert_eq!(chat_offset(&shell, cx), released);
+}
+
+#[gpui::test]
+fn a_press_on_the_scrollbar_stops_a_glide(cx: &mut TestAppContext) {
+    let _clock = crate::motion::hold_clock();
+    let (shell, cx) = open_threads(cx, [30]);
+    let track = cx.debug_bounds("chat-scrollbar").expect("the scrollbar");
+    shell.update(cx, |shell, cx| {
+        shell.jump_to_turn(0, 0);
+        cx.notify();
+    });
+    cx.simulate_click(track.center(), Modifiers::none());
+    let pressed = chat_offset(&shell, cx);
+    shell.read_with(cx, |shell, _| {
+        let thread = shell.current().expect("the thread");
+        assert!(!thread.transcript.is_moving());
+    });
+    assert!(pressed < px(0.), "the glide to the top is over");
+}
+
+#[gpui::test]
+fn a_chat_that_fits_ignores_its_scrollbar(cx: &mut TestAppContext) {
+    let _clock = crate::motion::hold_clock();
+    let (shell, cx) = open_threads(cx, [2]);
+    cx.simulate_resize(size(px(1440.), px(2000.)));
+    settle(cx);
+    let before = chat_offset(&shell, cx);
+    let most = shell.read_with(cx, |shell, _| {
+        let thread = shell.current().expect("the thread");
+        thread.transcript.handle.max_offset().y
+    });
+    assert!(most <= px(1.), "{most:?}");
+    let track = cx.debug_bounds("chat-scrollbar").expect("its place");
+    cx.simulate_click(track.center(), Modifiers::none());
+    settle(cx);
+    assert_eq!(chat_offset(&shell, cx), before);
+}

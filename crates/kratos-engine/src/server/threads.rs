@@ -9,7 +9,7 @@ use kratos_protocol::{
     AccessLimit, ArchiveThread, ArchivedThread, CreateThread, ListEvents, ListThreads,
     PlaceRequest, Seq, ThreadId,
 };
-use kratos_store::{NewPlace, ProviderThread};
+use kratos_store::{NewPlace, ProviderThread, StoreError, ThreadWrite};
 
 use super::acting::RequestActor;
 use super::auth::KeyHolder;
@@ -123,16 +123,36 @@ pub(super) async fn archive_thread(
     Ok(json_reply(StatusCode::OK, &ArchivedThread { cleanup }))
 }
 
-async fn archive_without_helpers(
+pub(super) async fn archive_without_helpers(
     state: &ServerState,
     thread_id: &ThreadId,
 ) -> Result<ProviderThread, ApiError> {
+    archive_by(state, thread_id, |write| write.archive()).await
+}
+
+pub(super) async fn archive_if_active(
+    state: &ServerState,
+    thread_id: &ThreadId,
+) -> Result<ProviderThread, ApiError> {
+    archive_by(state, thread_id, |write| {
+        let is_archived = write.provider_thread()?.lifecycle.is_archived();
+        if is_archived {
+            return Err(StoreError::ThreadArchived(write.thread_id().clone()));
+        }
+        write.archive()
+    })
+    .await
+}
+
+async fn archive_by(
+    state: &ServerState,
+    thread_id: &ThreadId,
+    archive: impl FnOnce(&mut ThreadWrite<'_>) -> Result<ProviderThread, StoreError> + Send + 'static,
+) -> Result<ProviderThread, ApiError> {
     let _stopping = state.chat_stops.begin(thread_id);
     helper_threads(state).stop_helpers_of(thread_id).await?;
-    let archived = state
-        .hub
-        .write(thread_id.clone(), |write| write.archive())
-        .await?;
+    let archived = state.hub.write(thread_id.clone(), archive).await?;
+    state.runaway.forget(thread_id);
     Ok(archived.value)
 }
 

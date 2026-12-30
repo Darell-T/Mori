@@ -57,6 +57,9 @@ pub enum MessageOrigin {
     SideChat {
         parent: ThreadId,
     },
+    FromSideChat {
+        side_chat: ThreadId,
+    },
     HelperReport {
         helper: ThreadId,
     },
@@ -79,6 +82,7 @@ impl MessageOrigin {
             | MessageOrigin::RunawayWarning
             | MessageOrigin::Compact
             | MessageOrigin::SideChat { .. }
+            | MessageOrigin::FromSideChat { .. }
             | MessageOrigin::HelperReport { .. }
             | MessageOrigin::Review { .. }
             | MessageOrigin::Advisor { .. } => None,

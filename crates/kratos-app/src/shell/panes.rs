@@ -252,6 +252,23 @@ pub(super) struct PaneState {
 }
 
 impl PaneState {
+    fn beside_chat(&self) -> f32 {
+        if self.covered_right > self.layout.right_inset {
+            0.
+        } else {
+            self.covered_right
+        }
+    }
+
+    pub(super) fn chat_insets(&self) -> (f32, f32) {
+        let PaneLayout {
+            left_inset,
+            right_inset,
+            ..
+        } = self.layout;
+        (left_inset, right_inset - self.beside_chat())
+    }
+
     fn file_mut(&mut self, tab: &PanelTab) -> Option<&mut FileView> {
         match (tab, &mut self.following) {
             (PanelTab::File { path, .. }, _) => Some(&mut self.files.get_mut(path)?.view),
@@ -1054,6 +1071,7 @@ impl Shell {
     }
 
     pub(super) fn lay_out_panes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let insets_before = self.panes.chat_insets();
         let column_visible = if let RightDock::Column(content) = &self.panes.dock {
             self.panes.last_column = content.clone();
             true
@@ -1107,7 +1125,11 @@ impl Shell {
             left_inset,
             right_inset,
             coverage: Coverage::of(covered_right, panel_width),
+            chat_motion: Motion::AtRest,
         };
+        if self.panes.chat_insets() != insets_before {
+            self.panes.layout.chat_motion = Motion::Moving;
+        }
     }
 
     pub(super) fn card_on_show(&self, window: &Window, cx: &Context<Self>) -> Option<Div> {
@@ -1128,6 +1150,12 @@ impl Shell {
     ) -> Div {
         let layout = &self.panes.layout;
         let coverage = layout.coverage;
+        let (left, right) = match self.place() {
+            Place::Thread(_) => (0., self.panes.beside_chat()),
+            Place::Home | Place::Settings | Place::PullRequests | Place::PullRequest(_) => {
+                (layout.left_inset, layout.right_inset)
+            }
+        };
         let is_column_there = self.panes.column_motion.is_visible() || layout.column.progress > 0.;
         let is_over_chat = self.card_place(window) == CardPlace::OverChat;
         let card = |shown: f32| {
@@ -1143,8 +1171,8 @@ impl Shell {
                 div()
                     .absolute()
                     .inset_0()
-                    .pl(px(layout.left_inset))
-                    .pr(px(layout.right_inset))
+                    .pl(px(left))
+                    .pr(px(right))
                     .when(coverage == Coverage::Covered, |chat| chat.invisible())
                     .child(self.screen_or_chat(regions, (entering, coverage), window)),
             )
@@ -1206,9 +1234,10 @@ fn seam() -> Div {
 pub(super) struct PaneLayout {
     column: Column,
     card_shown: f32,
-    pub(super) left_inset: f32,
+    left_inset: f32,
     right_inset: f32,
     coverage: Coverage,
+    pub(super) chat_motion: Motion,
 }
 
 pub(super) const FRAME_MARGIN: f32 = 8.;

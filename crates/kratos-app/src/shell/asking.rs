@@ -584,7 +584,7 @@ impl Shell {
         };
         let request = match thread.entries.get(entry_index) {
             Some(Entry::Agent(turn)) => turn.live_request(),
-            Some(Entry::You { .. } | Entry::TookOver(_)) | None => None,
+            Some(Entry::You { .. } | Entry::TookOver(_) | Entry::FromSideChat(_)) | None => None,
         };
         let (Some(engine), Some(approval), Some(remote)) = (
             self.engine.connected().cloned(),

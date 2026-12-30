@@ -235,7 +235,7 @@ impl Shell {
         {
             Some(Entry::You { text, .. }) => text.to_string(),
             Some(Entry::Agent(turn)) => turn.text(),
-            Some(Entry::TookOver(_)) | None => return,
+            Some(Entry::TookOver(_) | Entry::FromSideChat(_)) | None => return,
         };
         self.copy_text(id, agent::copy_key(entry_index), text, cx);
     }

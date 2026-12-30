@@ -14,6 +14,7 @@ mod as_shown;
 mod assets;
 mod attached;
 mod branch_pull;
+mod chat_scrollbar;
 mod cli;
 mod code;
 mod compact_mark;

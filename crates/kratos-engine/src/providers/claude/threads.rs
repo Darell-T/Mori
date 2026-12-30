@@ -64,13 +64,16 @@ pub(super) enum Rejection {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum NativeSession {
     Unrecorded(SessionId),
+    Forking { from: SessionId, id: SessionId },
     Recorded(SessionId),
 }
 
 impl NativeSession {
     pub(super) fn id(self) -> SessionId {
         match self {
-            NativeSession::Unrecorded(id) | NativeSession::Recorded(id) => id,
+            NativeSession::Unrecorded(id)
+            | NativeSession::Forking { id, .. }
+            | NativeSession::Recorded(id) => id,
         }
     }
 

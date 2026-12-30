@@ -39,6 +39,7 @@ impl fmt::Display for SessionId {
 pub enum SessionStart {
     New(SessionId),
     Resume(SessionId),
+    Fork { from: SessionId, new_id: SessionId },
 }
 
 impl SessionStart {
@@ -56,10 +57,15 @@ impl SessionStart {
         }
     }
 
-    pub(crate) fn flag(self) -> String {
+    pub(crate) fn flags(self) -> Vec<String> {
         match self {
-            Self::New(id) => format!("--session-id={id}"),
-            Self::Resume(id) => format!("--resume={id}"),
+            Self::New(id) => vec![format!("--session-id={id}")],
+            Self::Resume(id) => vec![format!("--resume={id}")],
+            Self::Fork { from, new_id } => vec![
+                format!("--resume={from}"),
+                "--fork-session".to_owned(),
+                format!("--session-id={new_id}"),
+            ],
         }
     }
 }
