@@ -1,9 +1,9 @@
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Anchor, Animation, AnimationExt as _, AnyElement, Context, DispatchPhase, Div, EventEmitter,
-    FocusHandle, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Render, Rgba, SharedString,
-    StatefulInteractiveElement as _, Styled, Window, canvas, div, point, px, relative,
+    Anchor, AnimationExt as _, AnyElement, Context, DispatchPhase, Div, EventEmitter, FocusHandle,
+    FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Render, Rgba, SharedString, StatefulInteractiveElement as _,
+    Styled, Window, canvas, div, point, px, relative,
 };
 use kratos_protocol::{ContextItem, ContextLimit, ContextPart, ContextReport};
 
@@ -12,6 +12,7 @@ use crate::{
     compact_mark::{Mark, MarkSource, Toward},
     compacted::{ContextSize, short_tokens},
     menu::{self, MenuState},
+    motion,
     provider::Provider,
     theme,
     threads::{ContextLevel, ThreadId},
@@ -657,7 +658,7 @@ fn hairline_track(fraction: f32, working_comet: bool) -> Div {
                     .bg(theme::with_alpha(hairline_fill_color(fraction), 0.34))
                     .with_animation(
                         SharedString::from("comet-sweep"),
-                        Animation::new(COMET_DURATION).repeat(),
+                        motion::looping(COMET_DURATION),
                         move |comet, ratio| comet.left(relative(ratio.clamp(0., 1.))),
                     ),
             )

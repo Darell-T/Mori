@@ -127,6 +127,8 @@ jobs:
       - run: cargo run -p no-telemetry-check --locked
       # Fails when an SVG in crates/kratos-app/assets/icons is not referenced in crates/kratos-app/src.
       - run: cargo run -p unused-icons-check --locked
+      # Fails when a nested clippy.toml forgets to repeat workspace limits.
+      - run: python3 tools/clippy-config-check.py
       # Warns, and never fails, when a pull request adds a struct or enum that looks like an existing one.
       - name: Warn about duplicate types
         if: github.event_name == 'pull_request'

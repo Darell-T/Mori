@@ -1,0 +1,41 @@
+name: PR hygiene
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  pr-hygiene:
+    name: PR title and description hygiene
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check PR title and body for internal plan labels or doc references
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import sys
+
+          text = f"{os.environ.get('PR_TITLE', '')}\n{os.environ.get('PR_BODY', '')}"
+          patterns = [
+              (r"\b(?:step|job|part)\s+\d+\b", "internal plan label (e.g. Step/Job/Part N)"),
+              (r"\b(?:job-\d+-plan|progress|mori-ideas[\w-]*)\.md\b", "internal planning doc reference"),
+          ]
+          found = []
+          for pattern, label in patterns:
+              for match in re.finditer(pattern, text, re.IGNORECASE):
+                  found.append(f"{label}: {match.group(0)!r}")
+          if found:
+              print("PR title/description failed hygiene check:", file=sys.stderr)
+              for item in found:
+                  print(f"  - {item}", file=sys.stderr)
+              sys.exit(1)
+          print("PR title and description hygiene passed")
+          PY

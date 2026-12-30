@@ -90,6 +90,7 @@ fn assert_only_animations(tick: &Counts) {
 
 #[gpui::test]
 fn a_live_line_tick_draws_only_the_live_line(cx: &mut TestAppContext) {
+    let _clock = motion::hold_clock();
     let (_shell, cx) = works(cx);
     let _kept = kept(cx);
     let_fades_end(cx);
@@ -103,6 +104,7 @@ fn a_live_line_tick_draws_only_the_live_line(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn a_thinking_note_moves_in_the_chat_without_drawing_the_chat(cx: &mut TestAppContext) {
+    let _clock = motion::hold_clock();
     let (shell, cx) = open_threads(cx, [30, 4]);
     start_turn(&shell, 0, cx);
     let _kept = kept(cx);
@@ -120,6 +122,7 @@ fn a_thinking_note_moves_in_the_chat_without_drawing_the_chat(cx: &mut TestAppCo
 
 #[gpui::test]
 fn a_hidden_window_rests_and_moves_again_once_you_see_it(cx: &mut TestAppContext) {
+    let _clock = motion::hold_clock();
     let (_shell, cx) = works(cx);
     let _kept = kept(cx);
     let_fades_end(cx);
@@ -247,6 +250,7 @@ fn typing_grows_the_message_box_and_shrinks_the_chat(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn a_message_box_that_grew_still_shows_every_change(cx: &mut TestAppContext) {
+    let _clock = motion::hold_clock();
     let (shell, cx) = open_threads(cx, [30]);
     let _kept = kept(cx);
     start_turn(&shell, 0, cx);
@@ -305,6 +309,7 @@ fn scrolling_a_chat_draws_the_chat_alone(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn an_open_terminal_is_read_only_when_it_changes(cx: &mut TestAppContext) {
+    let _clock = motion::hold_clock();
     cx.executor().allow_parking();
     let (shell, cx) = works(cx);
     shell.update_in(cx, |shell, window, cx| shell.toggle_terminal(window, cx));

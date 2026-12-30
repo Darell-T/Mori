@@ -1071,6 +1071,7 @@ mod tests {
     fn the_live_line_is_in_the_chat_under_your_message_until_the_turn_ends(
         cx: &mut TestAppContext,
     ) {
+        let _clock = crate::motion::hold_clock();
         let (shell, cx) = open_threads(cx, [2]);
         shell.update(cx, |shell, cx| {
             shell.threads[0].entries.push(Entry::Agent(Turn::live()));
