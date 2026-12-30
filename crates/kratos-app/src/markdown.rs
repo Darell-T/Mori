@@ -967,11 +967,10 @@ impl Target {
     fn explained(&self) -> SharedString {
         match self {
             Self::Web(url) => url.clone().into(),
-            Self::File(FileLink {
-                path,
-                line: Some(line),
-            }) => format!("{path}, line {line}").into(),
-            Self::File(FileLink { path, line: None }) => path.clone(),
+            Self::File(link) => match link.line() {
+                Some(line) => format!("{}, line {line}", link.path).into(),
+                None => link.path.clone(),
+            },
         }
     }
 }
@@ -1066,11 +1065,13 @@ fn apply(run: &mut TextRun, mark: &Mark, code: InlineCode) {
         }
         Mark::FileIconSpace => run.font = font(theme::MONO_FONT),
         Mark::File(_) => {
+            let blue = theme::dark_or_light(0x6BA6FF, 0x2563EB);
             run.font = font(theme::MONO_FONT);
+            run.color = blue.into();
             run.background_color = None;
             run.underline = Some(UnderlineStyle {
                 thickness: px(1.),
-                color: Some(Hsla::from(theme::ink(0.3))),
+                color: Some(Hsla::from(blue)),
                 wavy: false,
             });
         }
@@ -1090,13 +1091,20 @@ fn code(fence: &Fence, text: &str, (text_id, id): (TextId, String), page: &Page)
     let fades = page.fades_in(text, &[]);
     theme::on_card(|| {
         code_card(
-            code_title(fence).child(copy_button(&id, text, scope)),
+            code_title(
+                fence,
+                page.doc
+                    .code_link(text_id, fence, scope.files)
+                    .map(|link| (link, text, scope.act, &id)),
+            )
+            .child(copy_button(&id, text, scope)),
             code_body(
                 &lines,
                 lines_of(text, &fades),
                 (text_id, &id),
                 scope.style,
                 scope.selection,
+                page.doc.code_scroll(text_id.block),
             ),
         )
     })
@@ -1114,7 +1122,37 @@ fn code_card(title: Div, body: AnyElement) -> AnyElement {
         .into_any_element()
 }
 
-fn code_title(fence: &Fence) -> Div {
+fn code_title(fence: &Fence, target: Option<(FileLink, &str, &OnAct, &SharedString)>) -> Div {
+    let label = div().flex_1().min_w_0().flex().items_center().gap(px(6.));
+    let label = if let Some((link, text, act, id)) = target {
+        let name = crate::attached::label(&link.path);
+        let icon = FileIcon::file(&link.path);
+        let action = if text.trim().is_empty() {
+            Act::OpenLink(link)
+        } else {
+            Act::OpenSnippet {
+                link,
+                snippet: text.to_owned().into(),
+            }
+        };
+        let act = act.clone();
+        let blue = theme::dark_or_light(0x6BA6FF, 0x2563EB);
+        label
+            .id(SharedString::from(format!("{id}-file")))
+            .cursor_pointer()
+            .text_color(blue)
+            .hover(|style| style.underline())
+            .tooltip(hint("Open snippet in side panel"))
+            .on_click(move |_, window, cx| act(0, action.clone(), window, cx))
+            .child(icon.render(13.))
+            .child(div().min_w_0().truncate().child(name))
+            .into_any_element()
+    } else {
+        label
+            .children(fence.icon.map(|icon| icon.render(13.)))
+            .child(div().min_w_0().truncate().child(fence.name.clone()))
+            .into_any_element()
+    };
     div()
         .h(px(32.))
         .pl(px(12.))
@@ -1125,16 +1163,7 @@ fn code_title(fence: &Fence) -> Div {
         .border_color(theme::ink(0.05))
         .text_size(px(11.5))
         .text_color(theme::text_muted())
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .children(fence.icon.map(|icon| icon.render(13.)))
-                .child(div().min_w_0().truncate().child(fence.name.clone())),
-        )
+        .child(label)
 }
 
 fn code_button(id: SharedString) -> Stateful<Div> {
@@ -1174,6 +1203,7 @@ fn code_body(
     (text_id, id): (TextId, &SharedString),
     style: &CodeStyle,
     selection: Option<&TextSelection>,
+    scroll: gpui::ScrollHandle,
 ) -> AnyElement {
     let fades = fades.into_iter().chain(std::iter::repeat_with(Vec::new));
     let (texts, lines): (Vec<_>, Vec<_>) = lines
@@ -1191,24 +1221,102 @@ fn code_body(
         })
         .unzip();
     let behind = selection.map(|selection| selection.behind_lines(text_id, texts));
+    let inner = div()
+        .flex()
+        .flex_col()
+        .items_start()
+        .flex_none()
+        .min_w_full()
+        .children(lines);
+    let shift_scroll = scroll.clone();
+    let mut scroll_pane = div()
+        .id(SharedString::from(format!("{id}-body")))
+        .track_scroll(&scroll)
+        .overflow_x_scroll()
+        .on_scroll_wheel(move |event, _, cx| {
+            let max_x = shift_scroll.max_offset().x;
+            if max_x <= px(0.) || !event.modifiers.shift {
+                return;
+            }
+            let dy = event.delta.pixel_delta(px(28.)).y;
+            if dy != px(0.) {
+                let offset = shift_scroll.offset();
+                let next_x = (offset.x + dy).clamp(-max_x, px(0.));
+                shift_scroll.set_offset(point(next_x, offset.y));
+                cx.stop_propagation();
+            }
+        })
+        .px(px(14.))
+        .py(px(10.))
+        .font_family(style.font.clone())
+        .text_size(px(style.size))
+        .line_height(px(style.line_height()))
+        .child(inner);
+    scroll_pane.style().restrict_scroll_to_axis = Some(true);
     div()
-        .relative()
-        .children(behind)
-        .child(
-            div()
-                .id(SharedString::from(format!("{id}-body")))
-                .overflow_x_scroll()
-                .px(px(14.))
-                .py(px(10.))
-                .font_family(style.font.clone())
-                .text_size(px(style.size))
-                .line_height(px(style.line_height()))
-                .flex()
-                .flex_col()
-                .items_start()
-                .children(lines),
-        )
+        .flex()
+        .flex_col()
+        .child(div().relative().children(behind).child(scroll_pane))
+        .child(code_scrollbar(scroll))
         .into_any_element()
+}
+
+fn code_scrollbar(scroll: gpui::ScrollHandle) -> impl IntoElement {
+    let jump = scroll.clone();
+    div().h(px(6.)).mx(px(10.)).mb(px(4.)).child(
+        canvas(
+            |bounds, _, _| bounds,
+            move |bounds, _, window, _| {
+                let max_x = f32::from(scroll.max_offset().x);
+                let view_w = f32::from(scroll.bounds().size.width);
+                let track_w = f32::from(bounds.size.width);
+                if max_x <= 1. || view_w <= 0. || track_w <= 0. {
+                    return;
+                }
+                let total_w = view_w + max_x;
+                let thumb_w = (track_w * (view_w / total_w)).clamp(24., track_w);
+                let ratio = (-f32::from(scroll.offset().x) / max_x).clamp(0., 1.);
+                let thumb_x = (track_w - thumb_w) * ratio;
+                window.paint_quad(
+                    gpui::fill(
+                        Bounds::new(
+                            point(bounds.left(), bounds.top() + px(1.5)),
+                            size(bounds.size.width, px(3.)),
+                        ),
+                        theme::ink(0.06),
+                    )
+                    .corner_radii(px(2.)),
+                );
+                window.paint_quad(
+                    gpui::fill(
+                        Bounds::new(
+                            point(bounds.left() + px(thumb_x), bounds.top() + px(1.5)),
+                            size(px(thumb_w), px(3.)),
+                        ),
+                        theme::ink(0.28),
+                    )
+                    .corner_radii(px(2.)),
+                );
+                let click_scroll = jump;
+                window.on_mouse_event(move |event: &gpui::MouseDownEvent, phase, _, cx| {
+                    if !phase.bubble() || !bounds.contains(&event.position) {
+                        return;
+                    }
+                    let max_x = f32::from(click_scroll.max_offset().x);
+                    let width = f32::from(bounds.size.width);
+                    if max_x <= 1. || width <= 0. {
+                        return;
+                    }
+                    let along =
+                        ((f32::from(event.position.x - bounds.left())) / width).clamp(0., 1.);
+                    let offset = click_scroll.offset();
+                    click_scroll.set_offset(point(px(-(along * max_x)), offset.y));
+                    cx.stop_propagation();
+                });
+            },
+        )
+        .size_full(),
+    )
 }
 
 #[cfg(test)]
@@ -1302,10 +1410,16 @@ mod tests {
 
     #[test]
     fn typed_and_received_fences_strip_attributes_before_matching() {
-        for (info, tag) in [("RuSt,no_run", "rs"), ("TS title=app.ts", "typescript")] {
+        for (info, tag, hint) in [
+            ("RuSt,no_run", "rs", ""),
+            ("TS title=app.ts", "typescript", "app.ts"),
+        ] {
             let source = format!("```{info}\nlet x = 1;\n```");
             let expected = [Block::Code {
-                fence: Fence::new(tag),
+                fence: Fence {
+                    file_hint: hint.into(),
+                    ..Fence::new(tag)
+                },
                 text: "let x = 1;".to_owned(),
             }];
             assert_eq!(parse(&source), expected);

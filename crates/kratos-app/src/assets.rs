@@ -249,10 +249,6 @@ impl Icon {
         path: "icons/providers/deepseek.svg",
         bytes: include_bytes!("../assets/icons/providers/deepseek.svg"),
     };
-    pub(crate) const GEMINI: Self = Self {
-        path: "icons/providers/gemini.svg",
-        bytes: include_bytes!("../assets/icons/providers/gemini.svg"),
-    };
     pub(crate) const MODEL: Self = Self {
         path: "icons/providers/model.svg",
         bytes: include_bytes!("../assets/icons/providers/model.svg"),
@@ -294,6 +290,10 @@ impl Icon {
         path: "icons/play.svg",
         bytes: include_bytes!("../assets/icons/play.svg"),
     };
+    pub(crate) const SPINNER: Self = Self {
+        path: "icons/spinner.svg",
+        bytes: include_bytes!("../assets/icons/spinner.svg"),
+    };
     pub(crate) const ALERT: Self = Self {
         path: "icons/alert.svg",
         bytes: include_bytes!("../assets/icons/alert.svg"),
@@ -302,8 +302,12 @@ impl Icon {
         path: "icons/question.svg",
         bytes: include_bytes!("../assets/icons/question.svg"),
     };
+    pub(crate) const AUTO_COMPACT: Self = Self {
+        path: "icons/auto-compact.svg",
+        bytes: include_bytes!("../assets/icons/auto-compact.svg"),
+    };
 
-    const ALL: [Self; 66] = [
+    const ALL: [Self; 67] = [
         Self::DIFF,
         Self::SPLIT,
         Self::EYE,
@@ -356,7 +360,6 @@ impl Icon {
         Self::CLAUDE,
         Self::CURSOR,
         Self::DEEPSEEK,
-        Self::GEMINI,
         Self::MODEL,
         Self::GROK,
         Self::OPENAI,
@@ -370,6 +373,8 @@ impl Icon {
         Self::CHECK_PASSED,
         Self::CHECK_FAILED,
         Self::CHECK_RUNNING,
+        Self::AUTO_COMPACT,
+        Self::SPINNER,
     ];
 
     pub(crate) fn render(self, size: f32, color: Rgba) -> Svg {
@@ -390,6 +395,15 @@ pub(crate) fn antigravity_logo(size: f32) -> Img {
     img(ANTIGRAVITY_LOGO.0).size(px(size)).flex_none()
 }
 
+const GEMINI_LOGO: (&str, &[u8]) = (
+    "icons/providers/gemini-color.svg",
+    include_bytes!("../assets/icons/providers/gemini-color.svg"),
+);
+
+pub(crate) fn gemini_logo(size: f32) -> Img {
+    img(GEMINI_LOGO.0).size(px(size)).flex_none()
+}
+
 pub(crate) struct Assets;
 
 impl AssetSource for Assets {
@@ -400,7 +414,7 @@ impl AssetSource for Assets {
             .map(|icon| (icon.path, icon.bytes));
         Ok(icons
             .chain(files)
-            .chain([ANTIGRAVITY_LOGO])
+            .chain([ANTIGRAVITY_LOGO, GEMINI_LOGO])
             .find(|&(each, _)| each == path)
             .map(|(_, bytes)| Cow::Borrowed(bytes)))
     }

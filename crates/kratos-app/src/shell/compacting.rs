@@ -18,6 +18,10 @@ impl Shell {
     ) {
         match *ask {
             ContextAsk::WhatFillsIt(chat) => self.read_what_fills(chat, meter, cx),
+            ContextAsk::MoveHomeMark(limit) => {
+                self.new_thread.limit = limit.map(|limit| (self.defaults.model, limit));
+                cx.notify();
+            }
             ContextAsk::Compact(chat) => self.compact(chat, cx),
             ContextAsk::MoveMark { chat, limit } => self.move_mark(chat, limit, meter, cx),
         }
@@ -25,8 +29,27 @@ impl Shell {
 
     pub(super) fn sync_context_meter(&self, cx: &mut Context<Self>) {
         let shown = self.current().map(|thread| self.in_chat(thread));
-        self.context_meter
-            .update(cx, |meter, cx| meter.show(shown, cx));
+        let model = self
+            .current()
+            .map_or(self.defaults.model, |thread| thread.in_charge().model);
+        let model_max = model.max_context_tokens().unwrap_or(0);
+        let working =
+            self.mode == super::RunMode::Live && self.current().is_some_and(Thread::is_busy);
+        let turn = if working {
+            crate::context_panel::TurnState::Working
+        } else {
+            crate::context_panel::TurnState::Idle
+        };
+        self.context_meter.update(cx, |meter, cx| {
+            meter.set_model(
+                model_max,
+                model.subscription,
+                self.new_thread.limit_for(model),
+                cx,
+            );
+            meter.set_turn(turn);
+            meter.show(shown, cx);
+        });
     }
 
     fn in_chat(&self, thread: &Thread) -> InChat {
@@ -279,7 +302,7 @@ mod tests {
     fn the_panel_asks_what_fills_the_context_only_when_it_opens(cx: &mut TestAppContext) {
         let (_, engine, cx) = chat(ContextLevel::Used(FULL), cx);
         assert!(engine.sent_to(CONTEXT).is_empty());
-        click("context-meter", cx);
+        click("context-hairline", cx);
         assert_eq!(engine.sent_to(CONTEXT).len(), 1);
         assert!(cx.debug_bounds("context-part-0").is_some());
         assert!(cx.debug_bounds("compacts-at-mark").is_some());
@@ -288,9 +311,9 @@ mod tests {
     #[gpui::test]
     fn clicking_the_ring_while_its_panel_is_open_closes_it(cx: &mut TestAppContext) {
         let (_, _, cx) = chat(ContextLevel::Used(FULL), cx);
-        click("context-meter", cx);
+        click("context-hairline", cx);
         assert!(cx.debug_bounds("context-panel").is_some());
-        click("context-meter", cx);
+        click("context-hairline", cx);
         assert!(cx.debug_bounds("context-panel").is_none());
     }
 
@@ -317,7 +340,7 @@ mod tests {
     #[gpui::test]
     fn dragging_the_mark_saves_it_once_when_you_let_go(cx: &mut TestAppContext) {
         let (_, engine, cx) = chat(ContextLevel::Used(FULL), cx);
-        click("context-meter", cx);
+        click("context-hairline", cx);
         let from = cx
             .debug_bounds("compacts-at-mark")
             .expect("the mark")
@@ -341,7 +364,7 @@ mod tests {
     #[gpui::test]
     fn clicking_the_mark_without_moving_it_saves_nothing(cx: &mut TestAppContext) {
         let (_, engine, cx) = chat(ContextLevel::Used(FULL), cx);
-        click("context-meter", cx);
+        click("context-hairline", cx);
         click("compacts-at-mark", cx);
         assert!(limits_sent(&engine).is_empty());
     }
@@ -349,7 +372,7 @@ mod tests {
     #[gpui::test]
     fn arrow_keys_move_the_mark_and_reset_gives_it_back(cx: &mut TestAppContext) {
         let (shell, engine, cx) = chat(ContextLevel::Used(FULL), cx);
-        click("context-meter", cx);
+        click("context-hairline", cx);
         assert!(cx.debug_bounds("reset-mark").is_none());
         click("compacts-at-mark", cx);
         cx.simulate_keystrokes("left");
@@ -368,11 +391,11 @@ mod tests {
     #[gpui::test]
     fn compact_now_asks_the_engine_once_and_closes_the_panel(cx: &mut TestAppContext) {
         let (_, engine, cx) = chat(ContextLevel::Used(FULL), cx);
-        click("context-meter", cx);
+        click("context-hairline", cx);
         click("compact-now", cx);
         assert_eq!(engine.sent_to(COMPACT).len(), 1);
         assert!(cx.debug_bounds("context-panel").is_none());
-        click("context-meter", cx);
+        click("context-hairline", cx);
         click("compact-now", cx);
         assert_eq!(engine.sent_to(COMPACT).len(), 1, "one is on its way");
     }
@@ -380,7 +403,7 @@ mod tests {
     #[gpui::test]
     fn compact_now_is_off_before_the_first_reply(cx: &mut TestAppContext) {
         let (_, engine, cx) = chat(ContextLevel::Unknown, cx);
-        click("context-meter", cx);
+        click("context-hairline", cx);
         click("compact-now", cx);
         assert!(engine.sent_to(COMPACT).is_empty());
         assert!(engine.sent_to(CONTEXT).is_empty());
@@ -476,7 +499,7 @@ mod tests {
             cx.notify();
         });
         settle(cx);
-        click("context-meter", cx);
+        click("context-hairline", cx);
         assert!(cx.debug_bounds("context-too-small").is_none(), "not known");
         shell.update(cx, |shell, cx| {
             let other = shell.thread_mut(1).expect("the other chat");
@@ -515,7 +538,7 @@ mod tests {
             ],
             cx,
         );
-        click("context-meter", cx);
+        click("context-hairline", cx);
         click("compact-now", cx);
         assert_eq!(
             engine.sent_to(COMPACT).len(),
@@ -530,7 +553,7 @@ mod tests {
         cx: &mut VisualTestContext,
     ) {
         engine.answer(COMPACT, 200, &thread_details("t"));
-        click("context-meter", cx);
+        click("context-hairline", cx);
         click("compact-now", cx);
         let is_sent = shell.update(cx, |shell, _| {
             append_message(

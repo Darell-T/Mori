@@ -1089,10 +1089,15 @@ mod tests {
             shell.threads[0].entries.push(Entry::Agent(Turn::live()));
             cx.notify();
         });
-        cx.run_until_parked();
+        settle(cx);
+        crate::motion::let_a_beat_pass(cx);
         let line = cx.debug_bounds("live-line").expect("the agent works");
-        let field = cx.debug_bounds("reply-field").expect("the message box");
-        assert!(line.bottom() <= field.top(), "{line:?} {field:?}");
+        let entry = cx.debug_bounds("entry-1").expect("the previous message");
+        let reply = cx.debug_bounds("reply-box").expect("the reply box");
+        assert!(
+            line.top() >= entry.bottom() && line.bottom() <= reply.top(),
+            "{line:?} {entry:?} {reply:?}"
+        );
         shell.update(cx, |shell, cx| {
             let turn = shell.threads[0].last_turn().expect("a turn");
             turn.live.end = Some(crate::live::End::Done);

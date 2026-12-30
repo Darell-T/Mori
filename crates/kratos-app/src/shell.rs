@@ -115,7 +115,6 @@ use crate::{
     advisor::{Switch, TurnAdvisorOff},
     agent::OnAct,
     appearance::ThemeSettings,
-    block_row::{BlockRow, LandedAsIcon},
     code::CodeStyle,
     composer::{self, AboveReply, HelperSlot, PromptSlot, reply_composer},
     connect::ConnectAgents,
@@ -128,7 +127,7 @@ use crate::{
     home::home,
     keys::{self, AppCommand, HistoryStep, PaneCommand, TabCommand},
     lift::{Tall, lift_view},
-    live_line::{LiveLine, LoopOver, Told},
+    live_line::{LiveLine, Told},
     markdown::{InlineCode, Scope},
     palette::Palette,
     picker::{ChipPlace, ModelPicker, PickerEvent},
@@ -230,7 +229,6 @@ pub(crate) struct Shell {
     picker: Entity<ModelPicker>,
     access_picker: Entity<AccessPicker>,
     context_meter: Entity<ContextMeter>,
-    blocks: Entity<BlockRow>,
     live_line: Entity<LiveLine>,
     side_live_line: Entity<LiveLine>,
     test_row: Entity<TestRow>,
@@ -249,6 +247,7 @@ pub(crate) struct Shell {
     find: finding::Find,
     recall: recalling::Recall,
     overlay: Overlay,
+    composer_glide: crate::motion::ComposerGlide,
     focus: FocusHandle,
     typing_before: keeping_focus::TypingBefore,
     window_place: WindowPlace,
@@ -340,8 +339,6 @@ impl Shell {
         let context_meter = cx.new(|cx| ContextMeter::new(cx));
         let live_lines = [(); 2].map(|()| cx.new(LiveLine::new));
         for line in &live_lines {
-            cx.subscribe(line, |_, _, _: &LoopOver, cx| cx.notify())
-                .detach();
             let label = line.read(cx).advisor().clone();
             cx.subscribe(&label, |shell, _, TurnAdvisorOff(chat), cx| {
                 shell.switch_advisor(*chat, Switch::Off, cx);
@@ -349,10 +346,6 @@ impl Shell {
             .detach();
         }
         let [live_line, side_live_line] = live_lines;
-        let icon_feet = live_line.read(cx).icon_feet();
-        let blocks = cx.new(|_| BlockRow::new(icon_feet));
-        cx.subscribe(&blocks, |_, _, _: &LandedAsIcon, cx| cx.notify())
-            .detach();
         let [test_row, side_test_row] = [(); 2].map(|()| {
             let row = cx.new(|_| TestRow::new());
             cx.subscribe(&row, |shell, _, stop: &StopTests, cx| {
@@ -420,7 +413,6 @@ impl Shell {
             picker,
             access_picker,
             context_meter,
-            blocks,
             live_line,
             side_live_line,
             test_row,
@@ -439,6 +431,7 @@ impl Shell {
             find: finding::Find::Closed,
             recall: recalling::Recall::Nothing,
             overlay: Overlay::None,
+            composer_glide: crate::motion::ComposerGlide::None,
             focus: cx.focus_handle(),
             typing_before: keeping_focus::TypingBefore::default(),
             window_place: WindowPlace::of(window.window_bounds()),
@@ -687,11 +680,7 @@ impl Shell {
             Place::Home => home(
                 &self.new_thread.message,
                 self.composer_controls(window, cx),
-                (
-                    self.connect.clone(),
-                    self.blocks.clone(),
-                    self.environment.clone(),
-                ),
+                (self.connect.clone(), self.environment.clone()),
                 self.alert_on_new_thread(cx),
                 self.wallpaper.dim_fraction(),
             )
@@ -713,6 +702,7 @@ impl Shell {
                         shells: terminal.shell_names(),
                         shell: terminal.default_shell(),
                         text_size: self.appearance.text_size,
+                        composer_quota: self.appearance.composer_quota,
                         themes: ThemeSettings {
                             themes: self.appearance.themes.clone(),
                             choice: self.appearance.theme_choice.clone(),
@@ -745,11 +735,15 @@ impl Shell {
                     shell.act_in_thread(id, (entry, act), window, cx);
                 });
                 let scope = self.scope_of(current, &on_action);
+                let live = (!self.asks_at_composer(current)
+                    && self.live_line.read(cx).is_shown(cx))
+                .then(|| lift_view(&self.live_line, Tall::AsDrawn).into_any_element());
                 thread(
                     current,
                     &scope,
                     &Self::jumps_in(id, cx),
                     self.panes.layout.left_inset,
+                    live,
                     (self.find_bar(id, cx), None),
                 )
                 .into_any_element()
@@ -768,7 +762,6 @@ impl Shell {
                 &self.reply,
                 self.composer_controls(window, cx),
                 self.above_reply(current, (&self.live_line, &self.test_row), window, cx),
-                self.works_on(current, window, cx),
                 self.wallpaper.dim_in_chats(),
             )
         });
@@ -789,15 +782,12 @@ impl Shell {
     fn above_reply(
         &self,
         thread: &Thread,
-        (live_line, test_row): (&Entity<LiveLine>, &Entity<TestRow>),
+        (_live_line, test_row): (&Entity<LiveLine>, &Entity<TestRow>),
         window: &Window,
         cx: &Context<Self>,
     ) -> AboveReply {
         let prompt = match self.request_at_composer(thread.id, window, cx) {
             Some(ask) => PromptSlot::Request(ask),
-            None if live_line.read(cx).is_shown(cx) => {
-                PromptSlot::WorkingLine(lift_view(live_line, Tall::AsDrawn).into_any_element())
-            }
             None => PromptSlot::Empty,
         };
         let is_main = thread.kind == ThreadKind::OnItsOwn;

@@ -199,6 +199,65 @@ const PANEL_DURATION: Duration = Duration::from_millis(200);
 pub(crate) const SCREEN_ENTER_DURATION: Duration = Duration::from_millis(420);
 pub(crate) const SCREEN_ENTER_OFFSET_Y: f32 = 4.;
 pub(crate) const QUICK_DURATION: Duration = Duration::from_millis(150);
+const COMPOSER_GLIDE_DURATION: Duration = Duration::from_millis(380);
+
+fn ease_out_cubic(t: f32) -> f32 {
+    let inv = 1. - t;
+    1. - inv * inv * inv
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) enum ComposerGlide {
+    #[default]
+    None,
+    Running {
+        since: Instant,
+        from_y: f32,
+    },
+}
+
+impl ComposerGlide {
+    pub(crate) fn start(from_y: f32) -> Self {
+        Self::Running {
+            since: instant(),
+            from_y,
+        }
+    }
+
+    pub(crate) fn advance(&mut self, window: &mut Window, cx: &App) -> f32 {
+        let Self::Running { since, from_y } = *self else {
+            return 0.;
+        };
+        if cx.reduce_motion() {
+            *self = Self::None;
+            return 0.;
+        }
+        let elapsed = instant().saturating_duration_since(since).as_secs_f32();
+        let ratio = (elapsed / COMPOSER_GLIDE_DURATION.as_secs_f32()).min(1.);
+        if ratio >= 1. {
+            *self = Self::None;
+            return 0.;
+        }
+        window.request_animation_frame();
+        from_y * (1. - ease_out_cubic(ratio))
+    }
+
+    pub(crate) fn offset_y(&self) -> f32 {
+        let Self::Running { since, from_y } = *self else {
+            return 0.;
+        };
+        let elapsed = instant().saturating_duration_since(since).as_secs_f32();
+        let ratio = (elapsed / COMPOSER_GLIDE_DURATION.as_secs_f32()).min(1.);
+        if ratio >= 1. {
+            return 0.;
+        }
+        from_y * (1. - ease_out_cubic(ratio))
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        matches!(self, Self::Running { .. })
+    }
+}
 pub(crate) const HOVER: Duration = Duration::from_millis(120);
 
 pub(crate) fn appear(duration: Duration) -> Animation {

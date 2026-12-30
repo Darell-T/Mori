@@ -1,27 +1,25 @@
 use std::{ops::Range, time::Instant};
 
-const CALM: f32 = 70.;
-const CATCH_UP: f32 = 1.1;
+use pulldown_cmark::{Event, LinkType, Options, Parser, Tag};
+
+const CALM: f32 = 90.;
 const FASTEST: f32 = 1_500.;
 const RAMP: f32 = 0.25;
 const LONGEST_WORD: usize = 24;
 const LONGEST_FRAME: f32 = 0.05;
 const EASE_IN: f32 = 0.42;
-const MOST_FRESH: usize = 16;
+const MOST_FRESH: usize = 20;
 const APART: f32 = EASE_IN / (MOST_FRESH - 1) as f32;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) enum Reveal {
-    #[default]
-    Whole,
-    Writing(Pen),
-}
+pub(crate) struct Reveal(Option<Pen>);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Pen {
+struct Pen {
     at: Instant,
-    speed: f32,
-    written: f32,
+    ramp: f32,
+    credit: f32,
+    written: usize,
     end: usize,
     tail: Tail,
 }
@@ -126,8 +124,9 @@ impl Pen {
     fn starting(end: usize, at: Instant) -> Self {
         Self {
             at,
-            speed: 0.,
-            written: end as f32,
+            ramp: 0.,
+            credit: 0.,
+            written: end,
             end,
             tail: Tail::after(end),
         }
@@ -146,18 +145,27 @@ impl Pen {
     }
 
     fn moved(self, text: &str, now: Instant) -> Self {
-        let total = text.len() as f32;
         let passed = now.saturating_duration_since(self.at).as_secs_f32();
         let tail = self.tail.aged(passed);
         let passed = passed.min(LONGEST_FRAME);
-        let aim = (CALM + (total - self.written).max(0.) / CATCH_UP).min(FASTEST);
-        let speed = self.speed + (aim - self.speed) * (1. - (-passed / RAMP).exp());
-        let written = (self.written + speed * passed).min(total);
-        let end = whole_words(text, written as usize).max(text.floor_char_boundary(self.end));
+        let ramp = 1. - (1. - self.ramp) * (-passed / RAMP).exp();
+        let start = text.floor_char_boundary(self.written);
+        let rest = &text[start..];
+        let backlog = rest.chars().take(FASTEST as usize).count() as f32;
+        let catch_up = backlog * ramp * (1. - (7_f32 / 8.).powf(passed * 30.));
+        let floor = CALM * (0.5 + 0.5 * ramp) * passed;
+        let credit = self.credit + catch_up.clamp(floor, FASTEST * passed);
+        let written = rest
+            .char_indices()
+            .nth(credit as usize)
+            .map_or(text.len(), |(i, _)| start + i);
+        let cut = whole_words(text, written);
+        let end = settle(text, cut).max(text.floor_char_boundary(self.end));
         Self {
             at: now,
-            speed,
-            written,
+            ramp,
+            credit: credit.fract(),
+            written: written.max(end),
             end,
             tail: tail.grown(end),
         }
@@ -177,61 +185,122 @@ fn whole_words(text: &str, written: usize) -> usize {
     }
 }
 
+fn settle(text: &str, cut: usize) -> usize {
+    let start = text[..cut].rfind('\n').map_or(0, |i| i + 1);
+    let line = text[start..cut].trim();
+    if matches!(line, "-" | "*") || (!line.is_empty() && line.bytes().all(|b| b == b'`')) {
+        return start;
+    }
+    if line.starts_with('|')
+        && let Some(end) = table_end(&text[start..])
+    {
+        return start + end;
+    }
+    if cut == text.len() || cut == 0 {
+        return cut;
+    }
+    let from = text[..cut].rfind("\n\n").map_or(0, |i| i + 2);
+    from + inline_end(&text[from..], cut - from)
+}
+
+fn table_end(text: &str) -> Option<usize> {
+    let (row, rest) = text.split_once('\n')?;
+    if !row.trim_end().ends_with('|') {
+        return None;
+    }
+    let end = row.len() + 1;
+    let next = rest.split_inclusive('\n').next().unwrap_or_default();
+    let cells = next.trim();
+    let delimiter = cells.starts_with('|')
+        && cells.ends_with('|')
+        && cells.contains('-')
+        && cells
+            .chars()
+            .all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'));
+    Some(if delimiter { end + next.len() } else { end })
+}
+
+fn inline_end(text: &str, cut: usize) -> usize {
+    let before = &text[..cut];
+    if !before.contains("](") && !before.contains('$') && !before.contains(r"\(") {
+        return cut;
+    }
+    let end = text[cut..].find("\n\n").map_or(text.len(), |i| cut + i);
+    let text = &text[..end];
+    span_end(text, cut).unwrap_or(cut)
+}
+
+fn span_end(text: &str, cut: usize) -> Option<usize> {
+    let events = Parser::new_ext(text, Options::ENABLE_MATH).into_offset_iter();
+    for (event, span) in events {
+        if span.start >= cut || span.end <= cut {
+            continue;
+        }
+        match event {
+            Event::Start(
+                Tag::Link {
+                    link_type: LinkType::Inline,
+                    ..
+                }
+                | Tag::Image {
+                    link_type: LinkType::Inline,
+                    ..
+                },
+            ) if text[span.start..cut].contains("](") => return Some(span.end),
+            Event::InlineMath(_) | Event::DisplayMath(_) => return Some(span.end),
+            Event::Code(_) | Event::Start(Tag::CodeBlock(_)) => return None,
+            _ => {}
+        }
+    }
+    parenthesized_math(text, cut)
+}
+
+fn parenthesized_math(text: &str, cut: usize) -> Option<usize> {
+    let open = text[..cut].rfind(r"\(")?;
+    if text[..open].ends_with('\\') {
+        return None;
+    }
+    let body = open + 2;
+    let end = body + text[body..].find(r"\)")? + 2;
+    (cut < end).then_some(end)
+}
+
 impl Reveal {
     pub(crate) fn words_arrived(self, before: usize, now: Instant) -> Self {
-        match self {
-            Self::Writing(pen) if pen.end < before => self,
-            Self::Writing(pen) => Self::Writing(pen.starting_again(before, now)),
-            Self::Whole => Self::Writing(Pen::starting(before, now)),
-        }
+        let pen = match self.0 {
+            Some(pen) if pen.end < before => return self,
+            Some(pen) => pen.starting_again(before, now),
+            None => Pen::starting(before, now),
+        };
+        Self(Some(pen))
     }
 
     pub(crate) fn moved(self, text: &str, now: Instant) -> Self {
-        match self {
-            Self::Whole => Self::Whole,
-            Self::Writing(pen) => {
-                let pen = pen.moved(text, now);
-                if pen.is_done(text.len()) {
-                    Self::Whole
-                } else {
-                    Self::Writing(pen)
-                }
-            }
-        }
+        let moved = self.0.map(|pen| pen.moved(text, now));
+        Self(moved.filter(|pen| !pen.is_done(text.len())))
     }
 
     pub(crate) fn is_moving(self, length: usize) -> bool {
-        match self {
-            Self::Whole => false,
-            Self::Writing(pen) => !pen.is_done(length),
-        }
+        self.0
+            .is_some_and(|pen| pen.written < length || pen.tail.count > 0)
     }
 
     pub(crate) fn is_before_first_word(self) -> bool {
-        matches!(self, Self::Writing(pen) if pen.end == 0)
+        self.0.is_some_and(|pen| pen.end == 0)
     }
 
     pub(crate) fn since_first_word(self) -> Option<f32> {
-        match self {
-            Self::Writing(pen) if pen.tail.from == 0 => {
-                pen.tail.words().first().map(|first| first.age)
-            }
-            Self::Writing(_) | Self::Whole => None,
-        }
+        let tail = self.0?.tail;
+        (tail.from == 0).then_some(tail.words().first()?.age)
     }
 
     pub(crate) fn fading(self) -> Option<Fading> {
-        match self {
-            Self::Whole => None,
-            Self::Writing(pen) => Fading::of(&pen.tail),
-        }
+        Fading::of(&self.0?.tail)
     }
 
     pub(crate) fn end_in(self, text: &str) -> usize {
-        match self {
-            Self::Whole => text.len(),
-            Self::Writing(pen) => text.floor_char_boundary(pen.end),
-        }
+        self.0
+            .map_or(text.len(), |pen| text.floor_char_boundary(pen.end))
     }
 }
 
@@ -245,13 +314,92 @@ mod tests {
 
     fn written(text: &str, frames: usize) -> Vec<usize> {
         let start = Instant::now();
-        let mut reveal = Reveal::Whole.words_arrived(0, start);
+        let mut reveal = Reveal::default().words_arrived(0, start);
         (1..=frames as u32)
             .map(|frame| {
                 reveal = reveal.moved(text, start + FRAME * frame);
                 reveal.end_in(text)
             })
             .collect()
+    }
+
+    #[test]
+    fn links_and_images_finish_the_destination_but_literals_do_not() {
+        for prefix in ["[read]", "![picture]"] {
+            let text = format!("{prefix}(https://example.org/a_(b)) more");
+            let cut = text.find("example").unwrap();
+            assert_eq!(&text[settle(&text, cut)..], " more");
+        }
+        for text in [
+            r"\[read](example.org)",
+            "`[read](example.org)`",
+            "[read](example.org",
+        ] {
+            let cut = text.find(".org").unwrap();
+            assert_eq!(settle(text, cut), cut);
+        }
+    }
+
+    #[test]
+    fn math_is_revealed_together_but_prices_are_plain_text() {
+        for text in [
+            "a $x + y$ more",
+            "a $$x + y$$ more",
+            "a $$\nx + y\n$$ more",
+            r"a \(x + y\) more",
+        ] {
+            let cut = text.find('+').unwrap();
+            assert_eq!(&text[settle(text, cut)..], " more", "{text}");
+        }
+        for text in ["pay $5", "pay $5 or $10", "`$x + y$`", r"\$x + y$"] {
+            let cut = text.find('$').unwrap() + 1;
+            assert_eq!(settle(text, cut), cut);
+        }
+    }
+
+    #[test]
+    fn opening_and_closing_ticks_and_empty_bullets_wait_for_content() {
+        for marker in ["`", "``", "```", "  -", "- ", "*", "* "] {
+            let text = format!("before\n{marker}");
+            assert_eq!(settle(&text, text.len()), "before\n".len());
+        }
+        let text = "```rs\nwork\n```\nnext";
+        let close = text.rfind("```").unwrap();
+        assert_eq!(settle(text, close + 2), close);
+        assert_eq!(settle(text, close + 4), close + 4);
+        let text = "- first word";
+        assert_eq!(settle(text, 7), 7);
+    }
+
+    #[test]
+    fn a_held_marker_rests_until_the_next_chunk() {
+        let start = Instant::now();
+        let now = start + FRAME * 60;
+        let reveal = Reveal::default().words_arrived(0, start).moved("- ", now);
+        assert_eq!(reveal.end_in("- "), 0);
+        assert!(!reveal.is_moving(2));
+        let more = reveal.words_arrived(2, now).moved("- hi", now + FRAME * 3);
+        assert_eq!(more.end_in("- hi"), 4);
+    }
+
+    #[test]
+    fn a_table_header_brings_its_divider_and_rows_arrive_whole() {
+        let text = "intro\n| a | b |\n| - | :-: |\n| c | d |\n| e | f |";
+        for (at, rest) in [("a |", "| c"), ("c |", "| e")] {
+            let cut = text.find(at).unwrap();
+            assert!(text[settle(text, cut)..].starts_with(rest));
+        }
+        let cut = text.find("e |").unwrap();
+        assert_eq!(settle(text, cut), cut);
+    }
+
+    #[test]
+    fn a_typical_burst_catches_up_in_about_a_second() {
+        let text = "short words ".repeat(20);
+        let ends = written(&text, 80);
+        assert!(ends[0] < 10);
+        assert!(ends[30] > text.len() / 2);
+        assert_eq!(ends.last(), Some(&text.len()));
     }
 
     #[test]
@@ -285,9 +433,10 @@ mod tests {
     fn a_pause_in_the_stream_is_not_paid_back_in_one_frame() {
         let start = Instant::now();
         let first = "One. ";
-        let reveal = (1..=60).fold(Reveal::Whole.words_arrived(0, start), |reveal, frame| {
-            reveal.moved(first, start + FRAME * frame)
-        });
+        let reveal = (1..=60).fold(
+            Reveal::default().words_arrived(0, start),
+            |reveal, frame| reveal.moved(first, start + FRAME * frame),
+        );
         assert_eq!(reveal.end_in(first), first.len());
         let more = format!("{first}{}", "two three ".repeat(100));
         let later = start + Duration::from_secs(60);
@@ -301,9 +450,10 @@ mod tests {
     fn a_frame_that_took_too_long_does_not_dump_what_it_missed() {
         let text = "calm words ".repeat(400);
         let start = Instant::now();
-        let reveal = (1..=60).fold(Reveal::Whole.words_arrived(0, start), |reveal, frame| {
-            reveal.moved(&text, start + FRAME * frame)
-        });
+        let reveal = (1..=60).fold(
+            Reveal::default().words_arrived(0, start),
+            |reveal, frame| reveal.moved(&text, start + FRAME * frame),
+        );
         let before = reveal.end_in(&text);
         let after = reveal.moved(&text, start + Duration::from_secs(5));
         assert!(after.end_in(&text) - before <= 80);
@@ -312,7 +462,7 @@ mod tests {
     #[test]
     fn words_shown_whole_are_never_taken_back() {
         let start = Instant::now();
-        let reveal = Reveal::Whole.words_arrived(9, start);
+        let reveal = Reveal::default().words_arrived(9, start);
         assert_eq!(reveal.moved("Reading t", start).end_in("Reading t"), 9);
         assert_eq!(
             reveal
@@ -333,7 +483,7 @@ mod tests {
     fn new_words_ease_in_and_then_the_text_is_whole() {
         let text = "One two three four five six";
         let start = Instant::now();
-        let mut reveal = Reveal::Whole.words_arrived(0, start);
+        let mut reveal = Reveal::default().words_arrived(0, start);
         let mut before: Vec<(Range<usize>, f32)> = Vec::new();
         let mut caught_up = None;
         let mut whole = None;
@@ -350,7 +500,7 @@ mod tests {
             if reveal.end_in(text) == text.len() {
                 caught_up = caught_up.or(Some(frame));
             }
-            if reveal == Reveal::Whole {
+            if reveal == Reveal::default() {
                 whole = whole.or(Some(frame));
             }
             before = now;
@@ -365,7 +515,7 @@ mod tests {
     fn words_that_arrive_while_others_ease_in_do_not_hurry_them() {
         let start = Instant::now();
         let first = "One. ";
-        let mut reveal = Reveal::Whole.words_arrived(0, start);
+        let mut reveal = Reveal::default().words_arrived(0, start);
         let mut now = start;
         while reveal.end_in(first) < first.len() {
             now += FRAME;
@@ -384,7 +534,7 @@ mod tests {
     fn a_fast_burst_never_has_more_fresh_words_than_it_keeps_track_of() {
         let text = "calm words ".repeat(900);
         let start = Instant::now();
-        let mut reveal = Reveal::Whole.words_arrived(0, start);
+        let mut reveal = Reveal::default().words_arrived(0, start);
         for frame in 1..=400 {
             reveal = reveal.moved(&text, start + Duration::from_millis(4) * frame);
             let fading = faded(reveal);

@@ -128,7 +128,10 @@ impl Shell {
         };
         let path = self.path_in_folder(edited);
         self.panes.following = Following::File(Document::open(
-            path.into(),
+            crate::file_link::FileLink {
+                path: path.into(),
+                lines: None,
+            },
             None,
             &self.panes.folder,
             &self.code_style,

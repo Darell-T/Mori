@@ -145,6 +145,7 @@ pub(crate) fn thread(
     scope: &Scope,
     jumps: &Jumps,
     left_of_chat: f32,
+    live_line: Option<AnyElement>,
     (find_bar, composer): (Option<AnyElement>, Option<AnyElement>),
 ) -> impl IntoElement {
     #[cfg(test)]
@@ -221,6 +222,18 @@ pub(crate) fn thread(
         .flex_col()
         .children(find_bar.map(above_chat))
         .child(transcript_view)
+        .children(live_line.map(|line| {
+            div()
+                .flex_none()
+                .w_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .px(px(BESIDE))
+                .pt(px(4.))
+                .pb(px(4.))
+                .child(div().w_full().max_w(px(WIDTH)).child(line))
+        }))
         .children(composer.map(|composer| transcript.holding(composer_place(composer))))
 }
 

@@ -13,16 +13,16 @@ use crate::{
     agent::{self, Act, Answer, Turn},
     assets::Icon,
     attached,
-    block_row::MessageBox,
-    composer::{Attaching, ComposerControls, SendButton, attachment},
-    live_line::WorkingIcon,
+    composer::{
+        Attaching, ComposerControls, QuotaItem, QuotaKind, QuotaStrip, SendButton, attachment,
+    },
     mention,
     picker::Choice,
     side_panel::PanelTab,
     theme,
     thread_view::title_from,
-    threads::{Entry, Place, QueuedMessage, Thread, ThreadId, WorkspaceTarget},
-    ui,
+    threads::{Entry, OwnLimit, Place, QueuedMessage, Thread, ThreadId, WorkspaceTarget},
+    ui, usage,
     viewer::Pictures,
 };
 
@@ -131,8 +131,16 @@ impl Shell {
         } else {
             title_from(&text)
         };
-        let mut thread = Thread::new(id, title, self.defaults.model);
+        let model = self.defaults.model;
+        let mut thread = Thread::new(id, title, model);
         thread.defaults = self.defaults;
+        if let Some(limit) = self.new_thread.limit_for(model) {
+            thread.backend.own_limit = OwnLimit::SetFor {
+                model: model.engine_name.unwrap_or_default().to_owned(),
+                limit,
+            };
+        }
+        self.new_thread.limit = None;
         thread.workspace = workspace;
         let runner = self.runner(&thread);
         let should_send = append_message(&mut thread, text, files, runner);
@@ -141,8 +149,10 @@ impl Shell {
             self.send_live(id, cx);
         }
         let left = self.place();
-        if left == Place::Home {
-            self.blocks.update(cx, |blocks, cx| blocks.become_icon(cx));
+        if left == Place::Home && self.mode == super::RunMode::Live && !cx.reduce_motion() {
+            let viewport_h = f32::from(window.viewport_size().height);
+            let from_y = -(viewport_h * 0.34).clamp(140., 340.);
+            self.composer_glide = crate::motion::ComposerGlide::start(from_y);
         }
         self.tabs.front_mut().replace(Place::Thread(id));
         self.arrive_from(left, window, cx);
@@ -172,7 +182,10 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         match action {
-            Act::OpenLink(_) | Act::SeePictures(_) | Act::OpenHelper(_) => {
+            Act::OpenLink(_)
+            | Act::OpenSnippet { .. }
+            | Act::SeePictures(_)
+            | Act::OpenHelper(_) => {
                 self.open_from_chat(action, window, cx);
             }
             Act::CopyText { key, text } => self.copy_text(id, key, text.to_string(), cx),
@@ -192,6 +205,7 @@ impl Shell {
     fn open_from_chat(&mut self, action: Act, window: &mut Window, cx: &mut Context<Self>) {
         match action {
             Act::OpenLink(link) => self.open_link(link, cx),
+            Act::OpenSnippet { link, snippet } => self.open_snippet(link, &snippet, cx),
             Act::SeePictures(pictures) => self.see_pictures(pictures, window, cx),
             Act::OpenHelper(helper) => self.show_helpers(PanelTab::Helper(helper), window, cx),
             _ => {}
@@ -353,26 +367,6 @@ impl Shell {
         rgb(defaults.model.color())
     }
 
-    pub(super) fn sync_blocks(&self, cx: &mut Context<Self>) {
-        let message_box = match self.place() {
-            Place::Home if self.has_message(cx) => MessageBox::BeingFilled,
-            Place::Home => MessageBox::Empty,
-            Place::Thread(_) | Place::Settings | Place::PullRequests | Place::PullRequest(_) => {
-                MessageBox::OffScreen
-            }
-        };
-        let agent = self.picked_color();
-        self.blocks
-            .update(cx, |blocks, _| blocks.follow(message_box, agent));
-        let icon = if self.blocks.read(cx).is_becoming_icon() {
-            WorkingIcon::OnItsWay
-        } else {
-            WorkingIcon::Here
-        };
-        self.live_line
-            .update(cx, |line, _| line.wait_for_icon(icon));
-    }
-
     pub(super) fn composer_controls(
         &self,
         window: &Window,
@@ -437,6 +431,40 @@ impl Shell {
                     .update(cx, |shell, cx| shell.paste_files(cx))
                     .unwrap_or(false)
             }),
+            quota: self.build_quota_strip(cx),
+        }
+    }
+
+    fn build_quota_strip(&self, cx: &Context<Self>) -> QuotaStrip {
+        use crate::saved::ComposerQuota;
+        if self.appearance.composer_quota != ComposerQuota::Shown {
+            return QuotaStrip::Hidden;
+        }
+        let model = self
+            .current()
+            .map_or(self.defaults.model, |thread| thread.in_charge().model);
+        let sub = usage::subscription(model.subscription, cx);
+        let Some(plan) = sub else {
+            return QuotaStrip::Hidden;
+        };
+        let (session, weekly) = plan.limits_for(model);
+        let mut items = Vec::new();
+        if let Some(limit) = session {
+            items.push(QuotaItem {
+                kind: QuotaKind::Session,
+                limit: limit.clone(),
+            });
+        }
+        if let Some(limit) = weekly {
+            items.push(QuotaItem {
+                kind: QuotaKind::Weekly,
+                limit: limit.clone(),
+            });
+        }
+        if items.is_empty() {
+            QuotaStrip::Hidden
+        } else {
+            QuotaStrip::Shown(items)
         }
     }
 

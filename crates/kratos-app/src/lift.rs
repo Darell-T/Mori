@@ -346,7 +346,6 @@ impl IntoElement for Shown {
 }
 
 pub(crate) enum Tall {
-    Exactly(Pixels),
     AsDrawn,
     Filling,
 }
@@ -382,10 +381,8 @@ pub(crate) fn lift_across(
 }
 
 pub(crate) fn lift_view<V: Render>(view: &Entity<V>, tall: Tall) -> Lift {
-    let across = |height: Length| Room::Known(size(relative(1.).into(), height));
     let room = match tall {
-        Tall::Exactly(height) => across(height.into()),
-        Tall::Filling => across(relative(1.).into()),
+        Tall::Filling => Room::Known(size(relative(1.).into(), relative(1.).into())),
         Tall::AsDrawn => Room::AsDrawn(view.clone().into()),
     };
     let view = view.clone();

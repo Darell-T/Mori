@@ -11,14 +11,38 @@ use gpui::{
 };
 use kratos_protocol::{Allowance, UsageBucket, UsageReport};
 
-use crate::{engine, provider::Provider, theme};
+use crate::{
+    engine,
+    provider::{Maker, Model, Provider},
+    theme,
+};
 
 const LOW_PERCENT: u32 = 25;
-pub(crate) const FIVE_HOURS: &str = "5-hour";
-pub(crate) const WEEKLY: &str = "Weekly";
+const FIVE_HOURS: &str = "5-hour";
+const WEEKLY: &str = "Weekly";
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Group {
+    All,
+    Named(String),
+}
+
+fn matches_maker(group: &str, maker: Maker) -> bool {
+    let names: &[&str] = match maker {
+        Maker::Claude => &["claude", "anthropic"],
+        Maker::Gemini => &["gemini"],
+        Maker::OpenAi => &["gpt", "openai", "codex"],
+        Maker::Grok => &["grok"],
+        Maker::DeepSeek => &["deepseek"],
+        Maker::Unknown => &[],
+    };
+    let group = group.to_ascii_lowercase();
+    names.iter().any(|name| group.contains(name))
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Limit {
+    pub(crate) group: Group,
     pub(crate) period: String,
     pub(crate) used: f32,
     pub(crate) resets_at: Option<SystemTime>,
@@ -33,10 +57,17 @@ impl Limit {
         self.left_percent() <= LOW_PERCENT
     }
 
+    pub(crate) fn label(&self) -> String {
+        match &self.group {
+            Group::All => self.period.clone(),
+            Group::Named(name) => format!("{} {name}", self.period),
+        }
+    }
+
     pub(crate) fn title(&self, now: &DateTime<Local>) -> String {
         match self.resets_at.map(DateTime::<Local>::from) {
-            Some(at) if at > *now => format!("{}, resets {}", self.period, reset_time(&at, now)),
-            Some(_) | None => self.period.clone(),
+            Some(at) if at > *now => format!("{}, resets {}", self.label(), reset_time(&at, now)),
+            Some(_) | None => self.label(),
         }
     }
 }
@@ -50,8 +81,14 @@ pub(crate) struct Subscription {
 }
 
 impl Subscription {
-    pub(crate) fn limit(&self, period: &str) -> Option<&Limit> {
-        self.limits.iter().find(|limit| limit.period == period)
+    pub(crate) fn limits_for(&self, model: Model) -> (Option<&Limit>, Option<&Limit>) {
+        let find = |period| {
+            let mut limits = self.limits.iter().filter(|limit| limit.period == period);
+            limits.clone().find(|limit| {
+                matches!(&limit.group, Group::Named(name) if matches_maker(name, model.maker))
+            }).or_else(|| limits.find(|limit| limit.group == Group::All))
+        };
+        (find(FIVE_HOURS), find(WEEKLY))
     }
 
     pub(crate) fn outage(&self, now: SystemTime) -> Option<Outage> {
@@ -168,10 +205,8 @@ fn limits(bucket: &UsageBucket) -> impl Iterator<Item = Limit> + '_ {
                 window.used_percent.clamp(0, 100) as f32 / 100.
             };
             Limit {
-                period: match &bucket.name {
-                    Some(name) => format!("{} {name}", period_name(window.window_minutes)),
-                    None => period_name(window.window_minutes),
-                },
+                period: period_name(window.window_minutes),
+                group: bucket.name.clone().map_or(Group::All, Group::Named),
                 used,
                 resets_at: window.resets_at.as_ref().map(|at| at.instant()),
             }
@@ -247,6 +282,7 @@ pub(crate) fn plan_of(provider: Provider, cx: &App) -> Option<Div> {
     Some(
         div()
             .debug_selector(|| "plan".to_owned())
+            .line_height(px(18.))
             .flex()
             .flex_col()
             .gap(px(6.))
@@ -321,6 +357,45 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].provider, Provider::Claude);
         assert_eq!(loaded[0].plan, "Pro");
+        let model = Provider::Claude.model_named("Opus 5.6").unwrap();
+        let (session, weekly) = loaded[0].limits_for(model);
+        assert_eq!(session.unwrap().left_percent(), 91);
+        assert_eq!(weekly.unwrap().left_percent(), 1);
+    }
+
+    #[test]
+    fn antigravity_uses_the_selected_makers_session_and_weekly_limits() {
+        let bucket = |name: Option<&str>, used| {
+            serde_json::json!({
+                "limitId": "models", "name": name,
+                "primary": {"usedPercent": used, "windowMinutes": 300},
+                "secondary": {"usedPercent": used, "windowMinutes": 10080}
+            })
+        };
+        let report = serde_json::from_value(serde_json::json!({ "accounts": [{
+            "provider": "antigravity", "allowance": { "state": "allowed" },
+            "buckets": [bucket(Some("Gemini Models"), 100), bucket(Some("Claude Models"), 25)],
+            "readAt": "2026-12-12T20:50:11.831Z"
+        }]}))
+        .unwrap();
+        let mut plan = subscriptions(&report).remove(0);
+        let agy = Provider::Antigravity;
+        let opus = agy.model_known_as("claude-opus-5-5");
+        let neon = agy.custom_or_listed("gemini-4-neon", "Gemini Neon");
+        for (model, group, left) in [(opus, "Claude Models", 75), (neon, "Gemini Models", 0)] {
+            let (session, weekly) = plan.limits_for(model);
+            for (limit, period) in [(session, FIVE_HOURS), (weekly, WEEKLY)] {
+                let limit = limit.unwrap();
+                assert_eq!(limit.label(), format!("{period} {group}"));
+                assert_eq!(limit.left_percent(), left);
+            }
+        }
+        let other = agy.model_known_as("grok");
+        assert_eq!(plan.limits_for(other), (None, None));
+        let generic = serde_json::from_value(bucket(None, 40)).unwrap();
+        plan.limits.splice(0..0, limits(&generic));
+        assert_eq!(plan.limits_for(other).0.unwrap().left_percent(), 60);
+        assert_eq!(plan.limits_for(opus).0.unwrap().left_percent(), 75);
     }
 
     #[test]
@@ -383,6 +458,7 @@ mod tests {
         let now = SystemTime::now();
         let in_minutes = |minutes: u64| Some(now + std::time::Duration::from_secs(minutes * 60));
         let limit = |used, resets_at| Limit {
+            group: Group::All,
             period: "5-hour".into(),
             used,
             resets_at,
@@ -409,6 +485,7 @@ mod tests {
     fn a_reset_that_is_unknown_or_over_is_left_out() {
         let now = Local::now();
         let mut limit = Limit {
+            group: Group::All,
             period: "5-hour".into(),
             used: 0.4,
             resets_at: None,

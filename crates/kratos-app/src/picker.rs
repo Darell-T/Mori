@@ -53,7 +53,6 @@ enum RowHighlight {
 struct ModelRow {
     index: usize,
     model: Model,
-    name: SharedString,
     highlight: RowHighlight,
 }
 
@@ -277,15 +276,6 @@ impl ModelPicker {
                     models: provider.models().to_vec(),
                 },
             ]),
-        }
-    }
-
-    fn row_name(&self, model: Model, tab: ModelTab, cx: &App) -> SharedString {
-        let is_under_its_harness = tab == ModelTab::Subscription(model.subscription);
-        if is_under_its_harness && self.query(cx).is_empty() {
-            model.name.into()
-        } else {
-            model.label()
         }
     }
 
@@ -748,7 +738,6 @@ impl ModelPicker {
                             ModelRow {
                                 index,
                                 model,
-                                name: self.row_name(model, tab, cx),
                                 highlight,
                             },
                             cx,
@@ -762,7 +751,6 @@ impl ModelPicker {
         let ModelRow {
             index,
             model,
-            name,
             highlight,
         } = row;
         let selected = model == self.current.0;
@@ -798,15 +786,17 @@ impl ModelPicker {
                     .when(!can_run, |mark| mark.opacity(0.4))
                     .child(model.logo(14.)),
             )
-            .child(div().min_w_0().truncate().child(name))
-            .child(
-                div()
-                    .flex_none()
-                    .font_family(theme::MONO_FONT)
-                    .text_size(px(11.))
-                    .text_color(theme::text_faint())
-                    .child(model.context),
-            )
+            .child(div().min_w_0().truncate().child(model.label()))
+            .when(model.max_context_tokens().is_some(), |row| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .font_family(theme::MONO_FONT)
+                        .text_size(px(11.))
+                        .text_color(theme::text_faint())
+                        .child(model.context),
+                )
+            })
             .child(div().flex_1())
             .when(!can_run, |row| {
                 row.child(
@@ -1053,7 +1043,10 @@ mod tests {
     use gpui::TestAppContext;
 
     use super::*;
-    use crate::provider::Maker;
+    use crate::{
+        provider::{Maker, ModelIcon},
+        usage,
+    };
 
     #[gpui::test]
     fn the_highlight_sits_behind_each_tab(cx: &mut TestAppContext) {
@@ -1214,7 +1207,10 @@ mod tests {
         let row = cx
             .debug_bounds(format!("model-{last}").leak())
             .expect("the last model is drawn");
-        assert!(row.top() >= list.top() && row.bottom() <= list.bottom());
+        assert!(
+            row.top() >= list.top() && row.bottom() <= list.bottom(),
+            "{row:?} in {list:?}"
+        );
         cx.simulate_keystrokes("enter");
         picker.read_with(cx, |picker, _| assert_eq!(picker.current.0, models[last]));
     }
@@ -1412,32 +1408,36 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_row_names_its_harness_unless_it_sits_under_it(cx: &mut TestAppContext) {
+    fn favorites_recent_and_search_keep_the_model_name_and_icon(cx: &mut TestAppContext) {
         let (picker, cx) = open_picker(cx);
         let model = opus_in_antigravity();
-        let name = |tab, cx: &mut gpui::VisualTestContext| {
-            picker.read_with(cx, |picker, cx| picker.row_name(model, tab, cx))
+        picker.update(cx, |picker, _| {
+            picker.favorites = vec![model];
+            picker.recent = vec![model];
+        });
+        let check = |tab, cx: &mut gpui::VisualTestContext| {
+            picker.read_with(cx, |picker, cx| {
+                let rows = picker.visible_models(tab, cx);
+                let row = rows.iter().find(|row| **row == model).expect("Opus");
+                assert_eq!(row.label(), "Opus 5.5");
+                assert_eq!(row.icon(), ModelIcon::Maker(Maker::Claude));
+            });
         };
-        let own_tab = ModelTab::Subscription(Provider::Antigravity);
-        let other_tab = ModelTab::Subscription(Provider::Claude);
-        assert_eq!(name(own_tab, cx), "Opus 5.5");
-        assert_eq!(name(ModelTab::Favorites, cx), "Opus 5.5 in Antigravity");
-        assert_eq!(
-            name(other_tab, cx),
-            "Opus 5.5 in Antigravity",
-            "a recent model can come from another harness"
-        );
+        check(ModelTab::Favorites, cx);
+        check(ModelTab::Subscription(Provider::Claude), cx);
         cx.simulate_input("opus");
-        assert_eq!(name(own_tab, cx), "Opus 5.5 in Antigravity");
+        check(ModelTab::Favorites, cx);
     }
 
     #[gpui::test]
-    fn a_claude_model_in_antigravity_uses_antigravitys_limits(cx: &mut TestAppContext) {
+    fn a_claude_model_in_antigravity_opens_its_own_tab(cx: &mut TestAppContext) {
         let (picker, cx) = open_picker(cx);
         let model = opus_in_antigravity();
         assert_eq!(model.maker, Maker::Claude);
+        assert_eq!(model.icon(), ModelIcon::Maker(Maker::Claude));
+        assert_eq!(model.label(), "Opus 5.5");
         report_usage(&picker, cx);
-        assert!(cx.debug_bounds("plan-limit-0").is_some(), "Claude's own");
+        assert!(cx.debug_bounds("plan-limit-0").is_some());
         picker.update_in(cx, |picker, window, cx| {
             picker.close(cx);
             picker.current.0 = model;

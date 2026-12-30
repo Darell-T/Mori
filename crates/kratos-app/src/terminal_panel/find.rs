@@ -404,7 +404,7 @@ mod tests {
             link("src/main.rs:3:1:", &files),
             Some(Link::File(FileLink {
                 path: "src/main.rs".into(),
-                line: Some(3)
+                lines: Some(3.into())
             }))
         );
         assert_eq!(link("src/missing.rs", &files), None);

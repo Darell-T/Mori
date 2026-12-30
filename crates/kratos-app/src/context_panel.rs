@@ -1,9 +1,9 @@
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Anchor, AnyElement, Context, DispatchPhase, Div, EventEmitter, FocusHandle, FontWeight,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Render, Rgba, SharedString, StatefulInteractiveElement as _, Styled, Window,
-    canvas, div, point, px, relative,
+    Anchor, Animation, AnimationExt as _, AnyElement, Context, DispatchPhase, Div, EventEmitter,
+    FocusHandle, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Render, Rgba, SharedString,
+    StatefulInteractiveElement as _, Styled, Window, canvas, div, point, px, relative,
 };
 use kratos_protocol::{ContextItem, ContextLimit, ContextPart, ContextReport};
 
@@ -13,7 +13,6 @@ use crate::{
     compacted::{ContextSize, short_tokens},
     menu::{self, MenuState},
     provider::Provider,
-    ring::context_ring,
     theme,
     threads::{ContextLevel, ThreadId},
 };
@@ -74,6 +73,7 @@ impl InChat {
 pub(crate) enum ContextAsk {
     WhatFillsIt(ThreadId),
     Compact(ThreadId),
+    MoveHomeMark(Option<ContextLimit>),
     MoveMark {
         chat: ThreadId,
         limit: Option<ContextLimit>,
@@ -88,6 +88,20 @@ enum Grip {
     Refused,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum TurnState {
+    #[default]
+    Idle,
+    Working,
+}
+
+#[derive(Default, PartialEq)]
+struct ModelContext {
+    max: i64,
+    provider: Provider,
+    home_limit: Option<ContextLimit>,
+}
+
 pub(crate) struct ContextMeter {
     shown: Option<InChat>,
     report: ContextReport,
@@ -96,6 +110,8 @@ pub(crate) struct ContextMeter {
     open_parts: Vec<String>,
     menu: MenuState,
     rows: FocusHandle,
+    model: ModelContext,
+    turn: TurnState,
 }
 
 impl EventEmitter<ContextAsk> for ContextMeter {}
@@ -115,7 +131,34 @@ impl ContextMeter {
             open_parts: Vec::new(),
             menu: MenuState::Closed,
             rows: cx.focus_handle(),
+            model: ModelContext::default(),
+            turn: TurnState::Idle,
         }
+    }
+
+    pub(crate) fn set_model(
+        &mut self,
+        max: i64,
+        provider: Provider,
+        home_limit: Option<ContextLimit>,
+        cx: &mut Context<Self>,
+    ) {
+        let model = ModelContext {
+            max,
+            provider,
+            home_limit,
+        };
+        if self.model != model {
+            self.model = model;
+            if self.shown.is_none() {
+                self.grip = Grip::Resting;
+            }
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_turn(&mut self, turn: TurnState) {
+        self.turn = turn;
     }
 
     pub(crate) fn show(&mut self, now: Option<InChat>, cx: &mut Context<Self>) {
@@ -140,21 +183,72 @@ impl ContextMeter {
     }
 
     fn size(&self) -> Option<ContextSize> {
-        self.shown.as_ref()?.size.size()
+        match &self.shown {
+            Some(chat) => chat.size.size(),
+            None if self.model.max > 0 && self.model.provider != Provider::Antigravity => {
+                Some(ContextSize {
+                    tokens: 0,
+                    window: self.model.max,
+                })
+            }
+            None => None,
+        }
     }
 
     fn own_limit(&self) -> Option<i64> {
-        self.shown.as_ref()?.own_limit
+        match &self.shown {
+            Some(chat) => chat.own_limit,
+            None => self.model.home_limit.map(i64::from),
+        }
+    }
+
+    fn saved_mark(&self, window: i64) -> Option<Mark> {
+        let source = match &self.shown {
+            Some(chat) if chat.provider == Provider::Antigravity => return None,
+            Some(_) => self.mark_source,
+            None => MarkSource::AgentNeverTells,
+        };
+        source.mark(window, self.own_limit())
     }
 
     fn mark(&self, window: i64) -> Option<Mark> {
-        if self.shown.as_ref()?.provider == Provider::Antigravity {
-            return None;
-        }
         match self.grip {
-            Grip::Held(mark) | Grip::Sent(mark) => Some(mark),
-            Grip::Resting | Grip::Refused => self.mark_source.mark(window, self.own_limit()),
+            Grip::Held(mark) => Some(mark),
+            _ => self.committed_mark(window),
         }
+    }
+
+    fn committed_mark(&self, window: i64) -> Option<Mark> {
+        match self.grip {
+            Grip::Sent(mark) => Some(mark),
+            _ => self.saved_mark(window),
+        }
+    }
+
+    pub(crate) fn committed_mark_fraction(&self) -> Option<f32> {
+        let window = self.size()?.window;
+        let mark = self.committed_mark(window)?;
+        Some(mark.tokens() as f32 / window.max(1) as f32)
+    }
+
+    fn capacity_label(&self) -> Option<String> {
+        let model_max = if self.model.max > 0 {
+            Some(self.model.max)
+        } else {
+            None
+        };
+        let committed_limit = match self.grip {
+            Grip::Sent(mark) => Some(mark.tokens()),
+            _ => self.own_limit(),
+        };
+        let tokens = committed_limit
+            .or(self.size().map(|s| s.window))
+            .or(model_max)?;
+        Some(short_tokens(tokens))
+    }
+
+    pub(crate) fn hairline_fraction(&self) -> f32 {
+        self.size().map_or(0., ContextSize::fraction)
     }
 
     fn hold(&mut self, mark: Mark, cx: &mut Context<Self>) {
@@ -167,7 +261,7 @@ impl ContextMeter {
             return;
         };
         let window = self.fill().map_or(0, |fill| fill.size.window);
-        if self.mark_source.mark(window, self.own_limit()) == Some(mark) {
+        if self.saved_mark(window) == Some(mark) {
             self.grip = Grip::Resting;
             cx.notify();
             return;
@@ -187,6 +281,8 @@ impl ContextMeter {
                 chat: shown.chat,
                 limit,
             });
+        } else {
+            cx.emit(ContextAsk::MoveHomeMark(limit));
         }
         cx.notify();
     }
@@ -276,6 +372,7 @@ impl ContextMeter {
             None => body.child(quiet(NOT_MEASURED)),
             Some(fill) => body
                 .child(total(fill.size))
+                .when(self.shown.is_none(), |body| body.child(quiet(NOT_MEASURED)))
                 .child(self.bar(&fill, cx))
                 .children(self.mark_line(fill.size.window, cx))
                 .children(self.too_small(fill.size))
@@ -487,30 +584,121 @@ impl ContextMeter {
     }
 }
 
+const HAIRLINE_HEIGHT: f32 = 1.;
+const HAIRLINE_HOVER_HEIGHT: f32 = 2.;
+const HAIRLINE_MARGIN: f32 = 24.;
+const HAIRLINE_LABEL_HEIGHT: f32 = 14.;
+const COMET_DURATION: std::time::Duration = std::time::Duration::from_millis(1600);
+
+fn hairline_fill_color(fraction: f32) -> Rgba {
+    if fraction >= 0.9 {
+        theme::coral()
+    } else if fraction >= 0.75 {
+        theme::orange()
+    } else {
+        theme::dark_or_light(0x48C78E, 0x1E9E68)
+    }
+}
+
+fn hairline_labels(fraction: f32, mark_fraction: Option<f32>, capacity: Option<String>) -> Div {
+    let percent = format!("{}%", (fraction * 100.).round() as u32);
+    let tip = fraction.clamp(0., 0.78);
+    div()
+        .relative()
+        .h(px(HAIRLINE_LABEL_HEIGHT))
+        .text_size(px(10.5))
+        .line_height(px(HAIRLINE_LABEL_HEIGHT))
+        .text_color(theme::text_soft())
+        .group_hover("context-rim", |style| style.text_color(theme::text()))
+        .child(div().absolute().top_0().left(relative(tip)).child(percent))
+        .children(mark_fraction.map(|at| {
+            div()
+                .debug_selector(|| "context-rim-mark".to_owned())
+                .absolute()
+                .top(px(1.))
+                .left(relative(at.clamp(0.08, 0.90)))
+                .ml(px(-6.))
+                .child(Icon::AUTO_COMPACT.render(11., theme::text_soft()))
+        }))
+        .children(capacity.map(|cap| {
+            div()
+                .debug_selector(|| "context-rim-capacity".to_owned())
+                .absolute()
+                .top_0()
+                .right_0()
+                .child(cap)
+        }))
+}
+
+fn hairline_track(fraction: f32, working_comet: bool) -> Div {
+    div()
+        .relative()
+        .h(px(HAIRLINE_HEIGHT))
+        .overflow_hidden()
+        .rounded_full()
+        .bg(theme::ink(0.18))
+        .group_hover("context-rim", |style| style.h(px(HAIRLINE_HOVER_HEIGHT)))
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .top_0()
+                .bottom_0()
+                .w(relative(fraction))
+                .rounded_full()
+                .bg(hairline_fill_color(fraction)),
+        )
+        .when(working_comet, |bar| {
+            bar.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .w(px(36.))
+                    .rounded_full()
+                    .bg(theme::with_alpha(hairline_fill_color(fraction), 0.34))
+                    .with_animation(
+                        SharedString::from("comet-sweep"),
+                        Animation::new(COMET_DURATION).repeat(),
+                        move |comet, ratio| comet.left(relative(ratio.clamp(0., 1.))),
+                    ),
+            )
+        })
+}
+
 impl Render for ContextMeter {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_open = self.menu == MenuState::Open;
-        let used = self.size().map_or(0., ContextSize::fraction);
+        let fraction = self.hairline_fraction();
+        let working_comet = self.turn == TurnState::Working && !cx.reduce_motion();
         let opening = cx.weak_entity();
-        let ring = div()
-            .id("context-meter")
-            .debug_selector(|| "context-meter".to_owned())
-            .size(px(24.))
+        let trigger = div()
+            .id("context-hairline")
+            .debug_selector(|| "context-hairline".to_owned())
+            .group("context-rim")
+            .mx(px(HAIRLINE_MARGIN))
+            .pt(px(2.))
+            .pb(px(3.))
             .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(6.))
+            .flex_col()
+            .gap(px(2.))
             .cursor_pointer()
-            .when(is_open, |ring| ring.bg(theme::hover()))
-            .hover(|style| style.bg(theme::hover()))
-            .child(context_ring(used));
-        let ring = menu::opens_menu(ring, is_open, &self.rows, move |_, cx| {
+            .child(hairline_labels(
+                fraction,
+                self.committed_mark_fraction(),
+                self.capacity_label(),
+            ))
+            .child(hairline_track(fraction, working_comet));
+        let trigger = menu::opens_menu(trigger, is_open, &self.rows, move |_, cx| {
             opening.update(cx, Self::open).ok();
         });
         div()
+            .debug_selector(|| "context-meter".to_owned())
+            .w_full()
             .relative()
-            .flex_none()
-            .child(ring)
+            .flex()
+            .flex_col()
+            .child(trigger)
             .when(is_open, |meter| {
                 meter.child(menu::corner_popover(
                     "context-menu",
@@ -545,7 +733,11 @@ fn total(size: ContextSize) -> Div {
                 .line_height(px(26.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme::text())
-                .child(short_tokens(size.tokens)),
+                .child(if size.tokens == 0 {
+                    "0".to_owned()
+                } else {
+                    short_tokens(size.tokens)
+                }),
         )
         .child(
             div()
@@ -573,7 +765,8 @@ fn filled(fill: &Fill) -> Div {
             .bg(color)
     };
     let pieces: Vec<Div> = if fill.parts.is_empty() {
-        vec![piece(fill.size.tokens, theme::text_soft()).rounded_l(px(BAR / 2.))]
+        let color = hairline_fill_color(share(fill.size.tokens, fill.size.window));
+        vec![piece(fill.size.tokens, color).rounded_l(px(BAR / 2.))]
     } else {
         fill.parts
             .iter()
@@ -634,4 +827,84 @@ fn item_row(item: &ContextItem) -> Div {
         .text_color(theme::text_muted())
         .child(div().flex_1().min_w_0().truncate().child(item.name.clone()))
         .child(count(item.tokens))
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{AppContext as _, TestAppContext};
+
+    use super::*;
+
+    #[gpui::test]
+    fn home_waits_for_release_and_excludes_unknown_windows_and_antigravity(
+        cx: &mut TestAppContext,
+    ) {
+        let meter = cx.new(|cx| ContextMeter::new(cx));
+        meter.update(cx, |meter, cx| {
+            assert!(meter.fill().is_none());
+            meter.set_model(200_000, Provider::Antigravity, None, cx);
+            assert!(meter.fill().is_none());
+            meter.set_model(200_000, Provider::Claude, None, cx);
+            assert_eq!(meter.fill().unwrap().size.tokens, 0);
+            meter.hold(meter.mark(200_000).unwrap().at(120_000), cx);
+            assert_eq!(meter.committed_mark_fraction(), Some(1.));
+            assert_eq!(meter.capacity_label().as_deref(), Some("200k"));
+            meter.let_go(cx);
+            assert_eq!(meter.committed_mark_fraction(), Some(0.6));
+            assert_eq!(meter.capacity_label().as_deref(), Some("120k"));
+        });
+    }
+
+    #[gpui::test]
+    fn deferred_marker_and_capacity_wait_until_drag_is_committed(cx: &mut TestAppContext) {
+        let meter = cx.new(|cx| ContextMeter::new(cx));
+        meter.update(cx, |meter, cx| {
+            meter.set_model(1_000_000, Provider::Claude, None, cx);
+            assert_eq!(meter.capacity_label().as_deref(), Some("1M"));
+            meter.show(
+                Some(InChat {
+                    chat: 0,
+                    provider: Provider::Claude,
+                    agent: "Opus 5.6".into(),
+                    size: ContextLevel::Used(ContextSize {
+                        tokens: 40_000,
+                        window: 200_000,
+                    }),
+                    own_limit: None,
+                    compact: CompactNow::Ready,
+                    next_model: NextModel::HoldsTheChat,
+                }),
+                cx,
+            );
+            meter.tell(
+                0,
+                ContextReport::Reported {
+                    used_tokens: 40_000,
+                    window_tokens: 200_000,
+                    compacts_at_tokens: Some(160_000),
+                    parts: Vec::new(),
+                },
+                cx,
+            );
+            assert_eq!(meter.capacity_label().as_deref(), Some("200k"));
+            assert_eq!(meter.committed_mark_fraction(), Some(0.8));
+
+            let dragged = meter.mark(200_000).expect("a mark").at(120_000);
+            meter.hold(dragged, cx);
+            assert_eq!(
+                meter.committed_mark_fraction(),
+                Some(0.8),
+                "top rim stays put while dragging inside the popup"
+            );
+            assert_eq!(meter.capacity_label().as_deref(), Some("200k"));
+
+            meter.let_go(cx);
+            assert_eq!(meter.committed_mark_fraction(), Some(0.6));
+            assert_eq!(meter.capacity_label().as_deref(), Some("120k"));
+
+            meter.reset_mark(cx);
+            assert_eq!(meter.committed_mark_fraction(), Some(0.8));
+            assert_eq!(meter.capacity_label().as_deref(), Some("200k"));
+        });
+    }
 }

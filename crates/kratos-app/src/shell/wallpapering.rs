@@ -32,7 +32,7 @@ impl Shell {
         Self::drop_pictures(removed, cx);
     }
 
-    fn drop_pictures(pictures: Vec<Arc<RenderImage>>, cx: &mut Context<Self>) {
+    pub(super) fn drop_pictures(pictures: Vec<Arc<RenderImage>>, cx: &mut Context<Self>) {
         cx.defer(move |cx| {
             for picture in pictures {
                 cx.drop_image(picture, None);

@@ -6,11 +6,12 @@ use std::{
         Arc, Weak,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Bounds, ImageSource, InteractiveElement, IntoElement, ParentElement, Pixels, Point,
+    App, Bounds, ImageSource, InteractiveElement, IntoElement, ParentElement, Pixels, Point,
     RenderImage, Rgba, Size, Styled, Task, Window, div, img, point, px, size,
 };
 use image::{Frame, ImageResult, RgbaImage, imageops::FilterType};
@@ -19,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     frost::{self, FrostedPicture},
     home::wallpaper_focus,
+    motion,
     slider::SliderRange,
     theme::{self, Appearance, Backing},
 };
@@ -27,16 +29,17 @@ const BAYER: [[u8; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 
 const DITHER_CELL_SIZE: u32 = 2;
 const DITHER_LEVELS: u8 = 8;
 const BLUR_REFERENCE_HEIGHT: f32 = 650.;
-const FOCUS_POINT: (f32, f32) = (0.5, 0.4);
+const FOCUS_POINT: (f32, f32) = (0.5, 0.5);
 const COPYING: &str = ".copying-";
 const SIZE_SETTLES: Duration = Duration::from_millis(90);
+const CROSSFADE_DURATION: Duration = Duration::from_millis(420);
 const FROST_SHRINKS: u32 = 8;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum InChats {
-    #[default]
     Hidden,
+    #[default]
     Shown,
 }
 
@@ -64,13 +67,13 @@ pub(crate) struct WallpaperSettings {
 impl Default for WallpaperSettings {
     fn default() -> Self {
         Self {
-            in_chats: InChats::Hidden,
-            shows_in_chat: 40,
+            in_chats: InChats::Shown,
+            shows_in_chat: 55,
             dither: true,
             brightness: 100,
             blur: 0,
-            fade: 48,
-            dim: 32,
+            fade: 0,
+            dim: 0,
         }
     }
 }
@@ -299,10 +302,44 @@ enum NextPicture {
     },
 }
 
+#[derive(Default)]
+enum Crossfade {
+    #[default]
+    Idle,
+    Fading {
+        previous: Box<Rendered>,
+        since: Instant,
+    },
+}
+
+impl Crossfade {
+    fn is_fading(&self) -> bool {
+        matches!(self, Self::Fading { .. })
+    }
+
+    fn take_pictures(&mut self) -> Vec<Arc<RenderImage>> {
+        match std::mem::take(self) {
+            Self::Idle => Vec::new(),
+            Self::Fading { previous, .. } => previous.pictures(),
+        }
+    }
+
+    fn progress(&self) -> f32 {
+        let Self::Fading { since, .. } = self else {
+            return 1.;
+        };
+        let elapsed = motion::instant()
+            .saturating_duration_since(*since)
+            .as_secs_f32();
+        (elapsed / CROSSFADE_DURATION.as_secs_f32()).clamp(0., 1.)
+    }
+}
+
 pub(crate) struct WallpaperState {
     chosen: Chosen,
     next: NextPicture,
     shown: Shown,
+    crossfade: Crossfade,
     wanted: Asked,
     work: Work,
     pub(crate) settings: WallpaperSettings,
@@ -314,6 +351,7 @@ impl WallpaperState {
             chosen,
             next: NextPicture::None,
             shown: Shown::Nothing,
+            crossfade: Crossfade::Idle,
             wanted: Asked::Nothing,
             work: Work::Resting,
             settings,
@@ -329,7 +367,9 @@ impl WallpaperState {
         self.chosen = Chosen::None;
         self.next = NextPicture::None;
         self.work = Work::Resting;
-        std::mem::take(&mut self.shown).pictures()
+        let mut drop = self.crossfade.take_pictures();
+        drop.extend(std::mem::take(&mut self.shown).pictures());
+        drop
     }
 
     pub(crate) fn next_job(&mut self) -> Option<Job> {
@@ -377,7 +417,41 @@ impl WallpaperState {
             return Vec::new();
         };
         self.work = Work::Resting;
-        std::mem::replace(&mut self.shown, Shown::Picture(Box::new(made))).pictures()
+        let old = std::mem::replace(&mut self.shown, Shown::Picture(Box::new(made)));
+        match old {
+            Shown::Nothing => Vec::new(),
+            Shown::Picture(previous) => {
+                let mut drop = self.crossfade.take_pictures();
+                if previous.key.pixels == key.pixels {
+                    self.crossfade = Crossfade::Fading {
+                        previous,
+                        since: motion::instant(),
+                    };
+                } else {
+                    drop.extend(previous.pictures());
+                }
+                drop
+            }
+        }
+    }
+
+    pub(crate) fn is_crossfading(&self) -> bool {
+        self.crossfade.is_fading()
+    }
+
+    pub(crate) fn advance_crossfade(
+        &mut self,
+        window: &mut Window,
+        cx: &App,
+    ) -> Vec<Arc<RenderImage>> {
+        if !self.crossfade.is_fading() {
+            return Vec::new();
+        }
+        if cx.reduce_motion() || self.crossfade.progress() >= 1. {
+            return self.crossfade.take_pictures();
+        }
+        window.request_animation_frame();
+        Vec::new()
     }
 
     pub(crate) fn wait_for(&mut self, loading: Task<()>) {
@@ -446,13 +520,37 @@ impl WallpaperState {
         let Shown::Picture(shown) = &self.shown else {
             return None;
         };
+        let previous = match &self.crossfade {
+            Crossfade::Fading { previous, .. } => {
+                let t = self.crossfade.progress();
+                (t < 1.).then(|| PreviousSlide {
+                    image: previous.image.clone(),
+                    bounds: place(previous.of),
+                    progress: t,
+                })
+            }
+            Crossfade::Idle => None,
+        };
+        let strength = match self.settings.in_chats {
+            InChats::Shown => self.settings.strength_in_chats(theme::current().appearance),
+            InChats::Hidden => 1.,
+        };
         Some(WallpaperLayer {
             image: shown.image.clone(),
             frosted: shown.frosted.clone(),
             bounds: place(shown.of),
             fade_fraction: f32::from(self.settings.fade) / 100.,
+            strength,
+            previous,
         })
     }
+}
+
+#[derive(Clone)]
+struct PreviousSlide {
+    image: Arc<RenderImage>,
+    bounds: Bounds<Pixels>,
+    progress: f32,
 }
 
 #[derive(Clone)]
@@ -463,28 +561,11 @@ pub(crate) struct ChatPicture {
 
 impl ChatPicture {
     pub(crate) fn frosted(&self) -> FrostedPicture {
-        FrostedPicture {
-            picture: self.layer.frosted.clone(),
-            bounds: self.layer.bounds,
-            strength: self.strength,
-        }
+        self.layer.frosted()
     }
 
     pub(crate) fn render(self) -> impl IntoElement {
-        let panel = theme::current().panel;
-        div()
-            .debug_selector(|| "chat-picture".to_owned())
-            .absolute()
-            .size_full()
-            .bg(panel)
-            .child(
-                div()
-                    .absolute()
-                    .size_full()
-                    .opacity(self.strength)
-                    .child(self.layer.picture()),
-            )
-            .child(bottom_fade_overlay(self.layer.fade_fraction, panel))
+        render_picture(&self.layer, self.strength, theme::current().panel, true)
     }
 }
 
@@ -530,29 +611,85 @@ pub(crate) struct WallpaperLayer {
     frosted: Arc<RenderImage>,
     bounds: Bounds<Pixels>,
     fade_fraction: f32,
+    strength: f32,
+    previous: Option<PreviousSlide>,
 }
 
 impl WallpaperLayer {
-    fn picture(&self) -> impl IntoElement + use<> {
-        img(ImageSource::Render(self.image.clone()))
-            .absolute()
-            .left(self.bounds.origin.x)
-            .top(self.bounds.origin.y)
-            .w(self.bounds.size.width)
-            .h(self.bounds.size.height)
+    pub(crate) fn frosted(&self) -> FrostedPicture {
+        FrostedPicture {
+            picture: self.frosted.clone(),
+            bounds: self.bounds,
+        }
     }
 
     pub(crate) fn render(self) -> impl IntoElement {
-        div()
-            .absolute()
-            .size_full()
-            .bg(theme::wallpaper_backing())
-            .child(self.picture())
-            .child(bottom_fade_overlay(
-                self.fade_fraction,
-                theme::current().background,
-            ))
+        let backing = if self.strength < 1. {
+            theme::current().panel
+        } else {
+            theme::wallpaper_backing()
+        };
+        render_picture(&self, self.strength, backing, false)
     }
+}
+
+fn crossfade_alphas(strength: f32, t: f32) -> (f32, f32) {
+    let t = t.clamp(0., 1.);
+    let smooth = t * t * (3. - 2. * t);
+    let incoming = strength * smooth;
+    let previous = if incoming < strength && incoming < 1. {
+        (strength - incoming) / (1. - incoming)
+    } else {
+        0.
+    };
+    (previous, incoming)
+}
+
+fn placed_picture(image: Arc<RenderImage>, bounds: Bounds<Pixels>) -> impl IntoElement + use<> {
+    img(ImageSource::Render(image))
+        .absolute()
+        .left(bounds.origin.x)
+        .top(bounds.origin.y)
+        .w(bounds.size.width)
+        .h(bounds.size.height)
+}
+
+fn render_picture(
+    layer: &WallpaperLayer,
+    strength: f32,
+    backing: Rgba,
+    is_chat: bool,
+) -> impl IntoElement + use<> {
+    let (prev_layer, incoming_alpha) = match &layer.previous {
+        Some(prev) => {
+            let (prev_alpha, incoming) = crossfade_alphas(strength, prev.progress);
+            let drawn = (prev_alpha > 0.).then(|| {
+                div()
+                    .absolute()
+                    .size_full()
+                    .opacity(prev_alpha)
+                    .child(placed_picture(prev.image.clone(), prev.bounds))
+            });
+            (drawn, incoming)
+        }
+        None => (None, strength),
+    };
+    div()
+        .when(is_chat, |d| d.debug_selector(|| "chat-picture".to_owned()))
+        .absolute()
+        .size_full()
+        .bg(backing)
+        .children(prev_layer)
+        .child(
+            div()
+                .absolute()
+                .size_full()
+                .opacity(incoming_alpha)
+                .child(placed_picture(layer.image.clone(), layer.bounds)),
+        )
+        .when(layer.fade_fraction > 0., |d| {
+            d.child(bottom_fade_overlay(layer.fade_fraction, backing))
+        })
 }
 
 fn bottom_fade_overlay(height_fraction: f32, into: Rgba) -> impl IntoElement {
@@ -565,7 +702,7 @@ fn bottom_fade_overlay(height_fraction: f32, into: Rgba) -> impl IntoElement {
         .bg(gpui::linear_gradient(
             180.,
             gpui::linear_color_stop(theme::with_alpha(into, 0.), 0.),
-            gpui::linear_color_stop(theme::with_alpha(into, 0.9), 1.),
+            gpui::linear_color_stop(theme::with_alpha(into, 0.55), 1.),
         ))
 }
 
@@ -720,7 +857,10 @@ fn frosted_copy(picture: &RgbaImage, scale: f32) -> RgbaImage {
         (picture.width() / FROST_SHRINKS).max(1),
         (picture.height() / FROST_SHRINKS).max(1),
     );
-    image::imageops::fast_blur(&small, frost::BLUR_RADIUS * scale / FROST_SHRINKS as f32)
+    image::imageops::fast_blur(
+        &small,
+        frost::PICTURE_BLUR_RADIUS * scale / FROST_SHRINKS as f32,
+    )
 }
 
 fn snapped(placed: Bounds<Pixels>, scale: f32) -> Bounds<Pixels> {
@@ -975,7 +1115,32 @@ mod tests {
         let settings = WallpaperSettings::default();
         let strength =
             [Appearance::Dark, Appearance::Light].map(|theme| settings.strength_in_chats(theme));
-        assert_eq!(strength, [0.4, 0.2]);
+        assert_eq!(strength, [0.55, 0.275]);
+    }
+
+    #[test]
+    fn smoothstep_crossfade_preserves_combined_opacity() {
+        let strength = 0.55_f32;
+        for step in 0..=10 {
+            let t = step as f32 / 10.;
+            let (prev, incoming) = crossfade_alphas(strength, t);
+            let combined = incoming + prev * (1. - incoming);
+            assert!(
+                (combined - strength).abs() < 1e-5,
+                "at t={t}: combined={combined} expected={strength}"
+            );
+        }
+        assert_eq!(crossfade_alphas(strength, 0.), (strength, 0.));
+        assert_eq!(crossfade_alphas(strength, 1.), (0., strength));
+    }
+
+    #[test]
+    fn frosted_copy_stays_smooth_when_dither_is_on() {
+        let flat = RgbaImage::from_pixel(64, 64, Rgba([140, 140, 140, 255]));
+        let blurred = frosted_copy(&flat, 1.);
+        let dithered = apply_dither(&flat);
+        assert_eq!(blurred.get_pixel(4, 4).0[0], 140);
+        assert_ne!(dithered.get_pixel(0, 0).0[0], dithered.get_pixel(2, 0).0[0]);
     }
 
     #[test]

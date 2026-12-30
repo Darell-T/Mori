@@ -325,12 +325,13 @@ fn drawing_card(
     page: &Page,
 ) -> AnyElement {
     let (id, scope) = (SharedString::from(id), page.scope);
-    let title = code_title(fence);
+    let title = code_title(fence, None);
     let copy = copy_button(&id, text, scope);
     let lines = page.doc.code(text_id.block, fence.language, text);
     let fades = page.fades_in(text, &[]);
     let fades: Vec<_> = lines_of(text, &fades).collect();
     let (style, selection) = (scope.style.clone(), scope.selection.cloned());
+    let scroll = page.doc.code_scroll(text_id.block);
     let is_sought = scope
         .selection
         .is_some_and(|selection| selection.seeks(text_id));
@@ -342,7 +343,16 @@ fn drawing_card(
         } else {
             *kept.read(cx)
         };
-        let code = || code_body(&lines, fades, (text_id, &id), &style, selection.as_ref());
+        let code = || {
+            code_body(
+                &lines,
+                fades,
+                (text_id, &id),
+                &style,
+                selection.as_ref(),
+                scroll.clone(),
+            )
+        };
         let Loaded::Ready(seen) = loaded else {
             return code_card(title.child(copy), code());
         };

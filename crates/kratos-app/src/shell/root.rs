@@ -144,16 +144,11 @@ impl Shell {
         self.backdrop = self.backdrop_now(window);
         self.make_wallpaper(cx);
         let behind_chat = self.backdrop.behind_chat();
-        self.sync_blocks(cx);
         self.sync_live_lines(behind_chat, cx);
         self.sync_test_rows(behind_chat, cx);
         self.sync_review_menu(cx);
         self.sync_helpers(behind_chat, window, cx);
-        for lifted in [
-            self.live_line.entity_id(),
-            self.side_live_line.entity_id(),
-            self.blocks.entity_id(),
-        ] {
+        for lifted in [self.live_line.entity_id(), self.side_live_line.entity_id()] {
             App::notify(cx, lifted);
         }
     }
@@ -198,8 +193,9 @@ impl Shell {
     fn screen_over_picture(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
         let backing = self.backdrop.behind_chat();
         let frosted = match &self.backdrop {
-            Backdrop::Chat(picture) if theme::uses_backdrop_blur() => Some(picture.frosted()),
-            Backdrop::Chat(_) | Backdrop::Glass | Backdrop::Home(_) => None,
+            Backdrop::Chat(picture) => Some(picture.frosted()),
+            Backdrop::Home(picture) => Some(picture.frosted()),
+            Backdrop::Glass => None,
         };
         let screen = || theme::drawn_over(backing, || self.screen(window, cx));
         div()
@@ -211,11 +207,18 @@ impl Shell {
 
     fn composer_over_picture(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
         let backing = self.backdrop.behind_chat();
+        let frosted = match &self.backdrop {
+            Backdrop::Chat(picture) => Some(picture.frosted()),
+            Backdrop::Home(picture) => Some(picture.frosted()),
+            Backdrop::Glass => None,
+        };
+        let glide_y = self.composer_glide.offset_y();
+        let composer = || theme::drawn_over(backing, || self.chat_composer(window, cx));
         div()
+            .relative()
+            .top(px(glide_y))
             .w_full()
-            .children(theme::drawn_over(backing, || {
-                self.chat_composer(window, cx)
-            }))
+            .children(frost::over_picture(frosted, composer))
             .into_any_element()
     }
 
@@ -265,9 +268,18 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let sidebar_shown = self.sidebar.progress(window);
+        if self.mode == RunMode::Live && self.composer_glide.is_active() {
+            self.composer_glide.advance(window, cx);
+            regions.of(Region::Composer).changed(cx);
+        }
+        if self.mode == RunMode::Live && self.wallpaper.is_crossfading() {
+            let finished = self.wallpaper.advance_crossfade(window, cx);
+            Self::drop_pictures(finished, cx);
+            self.backdrop = self.backdrop_now(window);
+            regions.of(Region::Backdrop).changed(cx);
+        }
         self.lay_out_panes(window, cx);
         let sidebar_width = self.sidebar_width(window);
-        let flying = self.blocks.read(cx).is_becoming_icon();
         let covers_window = matches!(self.overlay, Overlay::Palette(_) | Overlay::Pictures(_));
         let chrome = if window.is_fullscreen() {
             WindowChrome::Fullscreen
@@ -314,9 +326,6 @@ impl Shell {
                         .right(px(FRAME_MARGIN + 10. + self.panes.covered_right))
                         .child(self.updates.clone()),
                 )
-            })
-            .when(flying, |root| {
-                root.child(div().absolute().inset_0().child(self.blocks.clone()))
             })
             .child(self.file_peek.clone())
             .when(covers_window, |root| {
@@ -417,11 +426,16 @@ impl Shell {
                 regions.of(Region::Screen).draw(motion, window)
             }
         };
+        let enter_y = if self.composer_glide.is_active() {
+            0.
+        } else {
+            motion::SCREEN_ENTER_OFFSET_Y * (1. - entering)
+        };
         div()
             .relative()
             .size_full()
             .opacity(entering)
-            .top(px(motion::SCREEN_ENTER_OFFSET_Y * (1. - entering)))
+            .top(px(enter_y))
             .child(shown)
             .into_any_element()
     }

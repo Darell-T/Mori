@@ -16,8 +16,8 @@ use super::{
 };
 use crate::{
     code::{self, CodeLine},
-    file_link::ProjectFileLinks,
-    language::Language,
+    file_link::{FileLink, ProjectFileLinks},
+    language::{Fence, Language, PLAIN},
     reveal::Fading,
     selection::TextId,
 };
@@ -291,6 +291,7 @@ struct Drawn {
     words: HashMap<(usize, usize), Rc<Words>>,
     code: HashMap<usize, KeptCode>,
     growing: HashMap<usize, KeptCode>,
+    scroll: HashMap<usize, gpui::ScrollHandle>,
 }
 
 impl Drawn {
@@ -422,6 +423,41 @@ impl Doc {
             .clone()
     }
 
+    pub(super) fn code_link(
+        &self,
+        id: TextId,
+        fence: &Fence,
+        files: &ProjectFileLinks,
+    ) -> Option<FileLink> {
+        if let Some(link) = files.find(&fence.file_hint) {
+            return Some(link);
+        }
+        let index = self
+            .tops
+            .binary_search_by_key(&id.block, |top| top.first)
+            .ok()?;
+        let previous = &self.tops[index.checked_sub(1)?];
+        let (Block::Paragraph(inline) | Block::Heading(_, inline)) = &previous.block else {
+            return None;
+        };
+        let words = self.words(
+            TextId {
+                block: previous.first,
+                ..id
+            },
+            inline,
+            files,
+        );
+        let mut links = words.links.iter().filter_map(|(_, target)| match target {
+            Target::File(link) => Some(link),
+            Target::Web(_) => None,
+        });
+        let link = links.next()?;
+        let compatible =
+            fence.language == &PLAIN || Language::of_file(&link.path) == Some(fence.language);
+        (compatible && links.all(|other| other == link)).then(|| link.clone())
+    }
+
     pub(super) fn code(
         &self,
         block: usize,
@@ -444,6 +480,15 @@ impl Doc {
         };
         drawn.code.insert(block, code);
         lines
+    }
+
+    pub(super) fn code_scroll(&self, block: usize) -> gpui::ScrollHandle {
+        self.drawn
+            .borrow_mut()
+            .scroll
+            .entry(block)
+            .or_default()
+            .clone()
     }
 }
 
@@ -508,6 +553,47 @@ mod tests {
             kept.reply(AT, &text);
         });
         assert_eq!(again.of(Counted::MarkdownParse), 0);
+    }
+
+    #[test]
+    fn code_prefers_a_hint_then_one_compatible_file_immediately_above() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a.rs", "b.rs", "app.ts"] {
+            std::fs::write(dir.path().join(name), "").unwrap();
+        }
+        let files = ProjectFileLinks::new(dir.path().into());
+        let resolve = |before: &str, info: &str| {
+            let source = format!("{before}\n\n~~~{info}\nx\n~~~");
+            let doc = Doc::new(&source, Written::ByAgent);
+            let top = doc.tops.last().unwrap();
+            let Block::Code { fence, .. } = &top.block else {
+                panic!("code")
+            };
+            let id = TextId {
+                entry: 0,
+                part: 0,
+                block: top.first,
+                line: 0,
+            };
+            doc.code_link(id, fence, &files);
+            if let Some(lookup) = files.to_look_up() {
+                files.learn(lookup.run());
+            }
+            doc.code_link(id, fence, &files)
+                .map(|link| link.path.to_string())
+        };
+        for info in ["rust:b.rs", "rust title=\"b.rs\"", "rust b.rs"] {
+            assert_eq!(resolve("a.rs", info).as_deref(), Some("b.rs"));
+        }
+        assert_eq!(
+            resolve("a.rs", "ts title=app.ts").as_deref(),
+            Some("app.ts")
+        );
+        assert_eq!(resolve("# a.rs", "rust").as_deref(), Some("a.rs"));
+        assert_eq!(resolve("a.rs and a.rs:", "").as_deref(), Some("a.rs"));
+        for before in ["a.rs and b.rs", "app.ts", "a.rs\n\nOther words"] {
+            assert_eq!(resolve(before, "rust"), None);
+        }
     }
 
     #[test]

@@ -435,7 +435,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn the_row_shows_the_maker_and_the_card_names_the_harness(cx: &mut TestAppContext) {
+    fn the_row_shows_the_maker_and_the_card_names_the_model(cx: &mut TestAppContext) {
         let (shell, cx) = open_threads(cx, [2, 2]);
         let model = Provider::Antigravity.model_known_as("claude-opus-5-5");
         shell.update(cx, |shell, cx| {
@@ -450,7 +450,7 @@ mod tests {
         shell.read_with(cx, |shell, _| {
             let card = shell.hover_card().expect("the card is open");
             assert_eq!(card.model.icon(), ModelIcon::Maker(Maker::Claude));
-            assert_eq!(card.model.label(), "Opus 5.5 in Antigravity");
+            assert_eq!(card.model.label(), "Opus 5.5");
             let rows = shell.sidebar_rows();
             let row = rows.iter().find(|row| row.id == 1).expect("its row");
             assert_eq!(row.icon, card.model.icon());

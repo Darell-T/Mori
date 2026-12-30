@@ -367,7 +367,7 @@ impl Shell {
                 action: Self::action(cx, Self::press_panel_toggle),
             },
             panel_news: self.panel_news(cx),
-            session_card: self.current().map(|_| Toggle {
+            session_card: self.card_thread().map(|_| Toggle {
                 active: self.is_session_card_open(window),
                 action: Self::action(cx, Self::toggle_session_card),
             }),

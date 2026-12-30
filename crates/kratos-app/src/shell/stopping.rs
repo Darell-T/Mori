@@ -250,7 +250,7 @@ mod tests {
             Some("Running your stop hook…")
         );
         assert!(cx.debug_bounds("live-line").is_some());
-        assert!(cx.debug_bounds("live-blocks").is_some(), "never the hand");
+        assert!(cx.debug_bounds("live-dot").is_some(), "never the hand");
         follow(&shell, hook(HookState::Finished), cx);
         assert_eq!(doing(&shell, cx).as_deref(), Some("Thinking"));
     }
@@ -261,7 +261,7 @@ mod tests {
         click_stop(cx);
         assert_eq!(engine.heard("POST", STOP), 1);
         assert_eq!(doing(&shell, cx).as_deref(), Some("Stopping…"));
-        assert!(cx.debug_bounds("live-blocks").is_some());
+        assert!(cx.debug_bounds("live-dot").is_some());
 
         hear(&shell, was_interrupted().split_off(2), cx);
         assert_eq!(status(&shell, cx), Status::Stopped);

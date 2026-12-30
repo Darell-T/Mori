@@ -164,10 +164,6 @@ impl ContextLevel {
             Self::Used(size) => Some(size),
         }
     }
-
-    pub(crate) fn fraction(self) -> Option<f32> {
-        self.size().map(ContextSize::fraction)
-    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

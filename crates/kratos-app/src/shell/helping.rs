@@ -318,6 +318,7 @@ impl Shell {
             (Act::Toggle(step), Some(helper)) => helper.turn.toggle(step),
             (
                 act @ (Act::OpenLink(_)
+                | Act::OpenSnippet { .. }
                 | Act::SeePictures(_)
                 | Act::OpenHelper(_)
                 | Act::CopyText { .. }),

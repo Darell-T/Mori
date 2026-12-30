@@ -6,7 +6,6 @@ use gpui::{
 
 use super::{
     Shell,
-    compacting::compact_now,
     panes::{CardOverChat, CardPlace, PANE_GAP},
 };
 use crate::{
@@ -14,13 +13,9 @@ use crate::{
     escape::closes_on_escape,
     git::Head,
     git_tab::GitTab,
-    project_chip::{OnBranch, WorksOn},
     saved::SessionCard,
-    session_card::{
-        Actions, Branch, Changed, Contents, ContextUse, Project, WorksIn, session_card,
-    },
+    session_card::{Actions, Branch, Changed, Project, WorksIn, session_card},
     threads::{ProjectPlace, Thread, ThreadId, WorkspaceTarget},
-    usage,
 };
 
 impl Shell {
@@ -36,6 +31,11 @@ impl Shell {
                 cx,
             );
         });
+    }
+
+    pub(super) fn card_thread(&self) -> Option<&Thread> {
+        self.current()
+            .filter(|thread| matches!(thread.workspace, WorkspaceTarget::Project { .. }))
     }
 
     pub(super) fn is_session_card_open(&self, window: &Window) -> bool {
@@ -97,42 +97,11 @@ impl Shell {
         )
     }
 
-    pub(super) fn works_on(&self, thread: &Thread, window: &Window, cx: &Context<Self>) -> WorksOn {
-        let WorkspaceTarget::Project { name, .. } = &thread.workspace else {
-            return WorksOn::NoProject;
-        };
-        if self.is_session_card_open(window) {
-            return WorksOn::ShownOnTheCard;
-        }
-        let head = self.panes.git.read(cx).branch().map(|branch| &branch.head);
-        WorksOn::Project {
-            name: name.clone(),
-            path: thread
-                .workspace
-                .working_folder()
-                .display()
-                .to_string()
-                .into(),
-            branch: branch_name(head).map(|name| OnBranch {
-                name,
-                show_changes: Self::action(cx, |shell, _, cx| shell.show_changes(cx)),
-            }),
-        }
-    }
-
     fn card(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let thread = self.current()?;
         let git = self.panes.git.read(cx);
-        let unused = thread.entries.is_empty().then_some(0.);
-        let contents = Contents {
-            project: self.card_project(thread, git, cx),
-            plan: usage::subscription(thread.in_charge().model.subscription, cx),
-            context: ContextUse {
-                used: thread.context.fraction().or(unused),
-                compact: compact_now(thread),
-            },
-        };
-        let card = session_card(contents, &Self::card_actions(thread.id, cx));
+        let project = self.card_project(thread, git, cx)?;
+        let card = session_card(project, &Self::card_actions(cx));
         Some(thread.transcript.holding(card).into_any_element())
     }
 
@@ -163,7 +132,7 @@ impl Shell {
         })
     }
 
-    fn card_actions(chat: ThreadId, cx: &Context<Self>) -> Actions {
+    fn card_actions(cx: &Context<Self>) -> Actions {
         Actions {
             open_pull: Self::action(cx, |shell, window, cx| {
                 let found = shell.panes.branch_pull.read(cx).found().cloned();
@@ -176,7 +145,6 @@ impl Shell {
             show_file: Self::callback(cx, |shell, path: SharedString, _, cx| {
                 shell.show_chat_file(&path, cx);
             }),
-            compact: Self::action(cx, move |shell, _, cx| shell.compact(chat, cx)),
         }
     }
 }
@@ -234,7 +202,6 @@ pub(super) mod tests {
     };
 
     use super::*;
-    use crate::dictation::AVAILABLE;
     use crate::{
         branch_pull::BranchPull,
         cli::run,
@@ -249,7 +216,7 @@ pub(super) mod tests {
         shell::long_thread::{open_threads, settle},
         side_panel::PanelTab,
         threads::{ContextLevel, Place},
-        usage::{Limit, Subscription},
+        usage::{self, Limit, Subscription},
     };
 
     pub(in crate::shell) fn repo_on(branch: &str) -> tempfile::TempDir {
@@ -266,8 +233,6 @@ pub(super) mod tests {
         }
         folder
     }
-
-    const COMPACT: &str = "/api/threads/t/compact";
 
     fn in_dirty_repo<'a>(
         folder: &tempfile::TempDir,
@@ -537,6 +502,7 @@ pub(super) mod tests {
 
     fn plan(limits: &[(&str, f32)]) -> Subscription {
         let limits = limits.iter().map(|(period, used)| Limit {
+            group: usage::Group::All,
             period: (*period).to_owned(),
             used: *used,
             resets_at: None,
@@ -550,12 +516,12 @@ pub(super) mod tests {
     }
 
     #[gpui::test]
-    fn the_card_shows_limits_and_context_and_compacts(cx: &mut TestAppContext) {
+    fn the_card_shows_files_without_quota_or_context(cx: &mut TestAppContext) {
         let folder = repo_on("side-work");
         let (shell, engine, cx) = in_dirty_repo(&folder, cx);
         assert!(cx.debug_bounds("card-session").is_none(), "not known");
-        press("card-compact", cx);
-        assert_eq!(engine.heard("POST", COMPACT), 0, "nothing to compact yet");
+        assert!(cx.debug_bounds("card-compact").is_none());
+        assert!(cx.debug_bounds("card-no-limits").is_none());
 
         shell.update(cx, |shell, cx| {
             let known = plan(&[("5-hour", 0.38), ("Weekly", 0.61)]);
@@ -575,24 +541,18 @@ pub(super) mod tests {
         assert!(frame.of(Counted::SessionCardRender) > 0);
         assert_eq!(frame.of(Counted::PaintedPath), 0);
 
-        let rows = [
-            "thread-file-0",
+        let file = cx.debug_bounds("thread-file-0").expect("the file");
+        let card = cx.debug_bounds("session-card").expect("the card");
+        assert!(file.bottom() <= card.bottom());
+        for name in [
             "card-session",
             "card-weekly",
             "card-context",
-        ]
-        .map(|name| cx.debug_bounds(name).expect(name));
-        assert!(rows.windows(2).all(|two| two[0].bottom() <= two[1].top()));
-        let card = cx.debug_bounds("session-card").expect("the card");
-        let bar = cx.debug_bounds("card-context-bar").expect("the bar");
-        let compact = cx.debug_bounds("card-compact").expect("the button");
-        assert!(bar.size.width > px(60.), "{bar:?}");
-        assert!(bar.right() < compact.left() && compact.right() < card.right());
-
-        press("card-compact", cx);
-        assert_eq!(engine.heard("POST", COMPACT), 1);
-        press("card-compact", cx);
-        assert_eq!(engine.heard("POST", COMPACT), 1, "one is on its way");
+            "card-context-bar",
+            "card-compact",
+        ] {
+            assert!(cx.debug_bounds(name).is_none());
+        }
     }
 
     #[gpui::test]
@@ -601,46 +561,15 @@ pub(super) mod tests {
         let branch =
             "a-branch-name-that-is-much-too-long-to-fit-beside-the-model-in-a-small-window";
         let folder = repo_on(branch);
-        let (shell, cx) = open_threads(cx, [2]);
-        assert!(cx.debug_bounds("reply-folder").is_some(), "No project");
-        assert!(cx.debug_bounds("reply-branch").is_none());
-        shell.update_in(cx, |shell, window, cx| {
-            shell.thread_mut(0).expect("the thread").workspace = WorkspaceTarget::Project {
-                name: "Kratos".into(),
-                folder: folder.path().to_path_buf(),
-                place: ProjectPlace::LocalCheckout,
-            };
-            shell.sync_panes_folder(window, cx);
-            shell.panes.git.clone().update(cx, |git, cx| {
-                git.watch(crate::git_tab::Attention::OnChanges, cx)
-            });
-            cx.notify();
-        });
-        cx.run_until_parked();
+        let (_shell, cx) = open_threads(cx, [2]);
         let picker = cx.debug_bounds("model-picker").expect("the model shows");
-        assert!(cx.debug_bounds("card-project").is_some());
-        assert!(cx.debug_bounds("reply-folder").is_none(), "the card has it");
-        assert!(cx.debug_bounds("reply-branch").is_none());
-        press("session-card-toggle", cx);
-        let wide = cx.debug_bounds("reply-folder").expect("the project shows");
-        let moved = cx.debug_bounds("model-picker").expect("the model shows");
-        assert_eq!(moved.size, picker.size);
+        cx.debug_bounds("reply-tray").expect("the tray row");
+        assert!(picker.size.width > px(0.));
         cx.simulate_resize(size(px(640.), px(700.)));
         settle(cx);
-        let tray = cx.debug_bounds("reply-tray").expect("the row");
-        let folder = cx.debug_bounds("reply-folder").expect("the project shows");
-        let branch = cx.debug_bounds("reply-branch").expect("the branch shows");
-        let context = cx.debug_bounds("reply-context").expect("the ring shows");
-        assert_eq!(
-            folder.size.width, wide.size.width,
-            "only the branch shortens"
-        );
-        assert!(folder.right() <= branch.left());
-        assert!(context.right() <= tray.right(), "{context:?} {tray:?}");
-        cx.simulate_click(branch.center(), Modifiers::none());
-        shell.read_with(cx, |shell, _| {
-            assert!(shell.panes.panel.shows(PanelTab::Changes));
-        });
+        cx.debug_bounds("reply-tray").expect("the row");
+        assert!(cx.debug_bounds("context-meter").is_some());
+        let _folder = folder;
     }
 
     #[gpui::test]
@@ -682,32 +611,15 @@ pub(super) mod tests {
                     .unwrap_or_else(|| panic!("{name} at {width}"))
             };
             let tray = drawn("reply-tray", cx);
-            let left = drawn("reply-works-on", cx);
             let model = drawn("model-picker", cx);
-            let folder = drawn("reply-folder", cx);
-            let branch = drawn("reply-branch", cx);
             let review = drawn("review-choice", cx);
             let field = drawn("reply-field", cx);
             let text = drawn("message-text", cx);
-            let send = drawn("send-dimmed", cx);
-            let first_action = if AVAILABLE {
-                drawn("dictate", cx)
-            } else {
-                send
-            };
-            assert!(text.right() <= first_action.left(), "at {width}");
-            assert!(first_action.left() <= send.left(), "at {width}");
-            assert!(send.right() <= field.right(), "at {width}");
-            assert!(left.right() <= model.left(), "at {width}");
+            assert!(text.right() <= field.right(), "at {width}");
             assert!(model.right() <= review.left(), "at {width}");
             assert!(model.size.width > px(100.), "at {width}: {model:?}");
-            assert!(folder.right() <= left.right(), "at {width}");
-            assert!(drawn("reply-context", cx).right() <= tray.right());
-            let is_hidden = branch.top() >= left.bottom();
-            assert!(
-                is_hidden || (folder.right() <= branch.left() && branch.right() <= left.right()),
-                "at {width}: {folder:?} {branch:?} {left:?}"
-            );
+            assert!(drawn("context-meter", cx).size.width > px(0.));
+            assert!(tray.size.width > px(0.), "at {width}");
         }
     }
 
@@ -719,6 +631,29 @@ pub(super) mod tests {
         settle(cx);
     }
 
+    #[gpui::test]
+    fn no_project_has_no_session_card(cx: &mut TestAppContext) {
+        let (shell, cx) = open_threads(cx, [2]);
+        shell.update(cx, |shell, cx| assert!(shell.card(cx).is_none()));
+        assert!(!is_card_drawn(cx));
+        assert!(cx.debug_bounds("session-card-toggle").is_none());
+    }
+
+    pub(in crate::shell) fn give_project(
+        shell: &Entity<Shell>,
+        id: ThreadId,
+        cx: &mut VisualTestContext,
+    ) {
+        shell.update(cx, |shell, cx| {
+            shell.thread_mut(id).expect("thread").workspace = WorkspaceTarget::Project {
+                name: "Kratos".into(),
+                folder: "nowhere".into(),
+                place: ProjectPlace::LocalCheckout,
+            };
+            cx.notify();
+        });
+    }
+
     fn is_card_drawn(cx: &mut VisualTestContext) -> bool {
         cx.debug_bounds("session-card").is_some()
     }
@@ -726,6 +661,8 @@ pub(super) mod tests {
     #[gpui::test]
     fn hiding_the_card_hides_it_for_that_session_only(cx: &mut TestAppContext) {
         let (shell, cx) = open_threads(cx, [2, 2]);
+        give_project(&shell, 0, cx);
+        give_project(&shell, 1, cx);
         cx.simulate_resize(size(px(1360.), px(1000.)));
         settle(cx);
         let card = cx.debug_bounds("session-card").expect("it shows at first");
@@ -752,7 +689,8 @@ pub(super) mod tests {
 
     #[gpui::test]
     fn the_hint_says_what_the_next_click_does(cx: &mut TestAppContext) {
-        let (_shell, cx) = open_threads(cx, [2]);
+        let (shell, cx) = open_threads(cx, [2]);
+        give_project(&shell, 0, cx);
         cx.simulate_resize(size(px(1360.), px(1000.)));
         settle(cx);
         let button = cx
@@ -802,6 +740,7 @@ pub(super) mod tests {
         cx: &mut TestAppContext,
     ) {
         let (shell, cx) = open_threads(cx, [2]);
+        give_project(&shell, 0, cx);
         cx.simulate_resize(size(px(1360.), px(1000.)));
         settle(cx);
         press("panel-toggle", cx);

@@ -380,7 +380,7 @@ fn the_context_ring_paints_no_path(cx: &mut TestAppContext) {
         cx.notify();
     });
     settle(cx);
-    assert!(cx.debug_bounds("reply-context").is_some());
+    assert!(cx.debug_bounds("context-meter").is_some());
     let frame = drawn_again(&shell, cx);
     frame.report("one chat frame with the context ring");
     assert_eq!(frame.of(Counted::PaintedPath), 0);

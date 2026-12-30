@@ -844,20 +844,38 @@ const NAMED_VALUES: [(&str, Token); 10] = [
 
 #[derive(Debug, PartialEq)]
 pub(crate) struct Fence {
+    pub(crate) file_hint: SharedString,
     pub(crate) name: SharedString,
     pub(crate) icon: Option<FileIcon>,
     pub(crate) language: &'static Language,
 }
 
 impl Fence {
+    fn hint(info: &str) -> &str {
+        let Some((_, rest)) = info
+            .trim()
+            .split_once(|c: char| c == ':' || c.is_whitespace())
+        else {
+            return "";
+        };
+        let rest = rest.trim_start();
+        let value = rest.strip_prefix("title=").unwrap_or(rest);
+        if let Some(quote @ ('"' | '\'')) = value.chars().next() {
+            return value[1..].split(quote).next().unwrap_or_default();
+        }
+        value.split_whitespace().next().unwrap_or_default()
+    }
+
     pub(crate) fn new(info: &str) -> Self {
+        let file_hint = Self::hint(info).to_owned().into();
         let tag = info
             .trim_start()
-            .split(|c: char| c == ',' || c.is_whitespace())
+            .split(|c: char| c == ',' || c == ':' || c.is_whitespace())
             .next()
             .unwrap_or_default();
         if let Some((language, Label(_, name, icon))) = Language::lookup(tag) {
             return Self {
+                file_hint,
                 name: (*name).into(),
                 icon: *icon,
                 language,
@@ -870,6 +888,7 @@ impl Fence {
             _ => tag.to_owned().into(),
         };
         Self {
+            file_hint,
             name,
             icon: None,
             language: &PLAIN,

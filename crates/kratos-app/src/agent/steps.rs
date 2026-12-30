@@ -649,7 +649,7 @@ fn target_name(call: &Call, target: SharedString, entry: usize, act: &OnAct) -> 
                     cx.stop_propagation();
                     let link = FileLink {
                         path: target.clone(),
-                        line: None,
+                        lines: None,
                     };
                     act(entry, Act::OpenLink(link), window, cx);
                 })

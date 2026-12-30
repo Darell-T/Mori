@@ -25,6 +25,14 @@ use crate::{
 
 const FILE_NAME: &str = "app-settings.json";
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum ComposerQuota {
+    #[default]
+    Shown,
+    Hidden,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct Saved {
@@ -48,6 +56,7 @@ pub(crate) struct Saved {
     #[serde(flatten)]
     pub(crate) theme: ThemeChoice,
     pub(crate) text_size: TextSize,
+    pub(crate) composer_quota: ComposerQuota,
     #[serde(skip_serializing_if = "Shortcuts::is_empty")]
     pub(crate) shortcuts: Shortcuts,
     pub(crate) notices: NoticeSwitches,
@@ -531,7 +540,10 @@ fn find_by_name<T: Copy>(items: &[T], name: &str, label_of: fn(T) -> &'static st
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{provider::Maker, wallpaper::InChats};
+    use crate::{
+        provider::{Maker, ModelIcon},
+        wallpaper::InChats,
+    };
 
     #[test]
     fn panel_actions_round_trip_by_project_and_removal_is_undoable() {
@@ -617,6 +629,7 @@ mod tests {
                 glass: Glass::Solid,
             },
             text_size: TextSize::Large,
+            composer_quota: ComposerQuota::Hidden,
             shortcuts: serde_json::from_str(r#"{"newThread":"ctrl-shift-j"}"#).unwrap(),
             notices: ["sound".to_owned()].to_vec().into(),
             closed_alerts: serde_json::from_value(serde_json::json!([
@@ -683,6 +696,16 @@ mod tests {
             serde_json::from_value::<Saved>(json).unwrap().shortcuts,
             saved.shortcuts
         );
+    }
+
+    #[test]
+    fn composer_quota_defaults_to_shown_and_round_trips() {
+        let mut saved: Saved = serde_json::from_str("{}").unwrap();
+        assert_eq!(saved.composer_quota, ComposerQuota::Shown);
+        saved.composer_quota = ComposerQuota::Hidden;
+        let json = serde_json::to_value(&saved).unwrap();
+        assert_eq!(json["composerQuota"], "hidden");
+        assert_eq!(serde_json::from_value::<Saved>(json).unwrap(), saved);
     }
 
     #[test]
@@ -787,13 +810,13 @@ mod tests {
         assert_eq!(
             saved.wallpaper_settings,
             WallpaperSettings {
-                in_chats: InChats::Hidden,
-                shows_in_chat: 40,
+                in_chats: InChats::Shown,
+                shows_in_chat: 55,
                 dither: true,
                 brightness: 50,
                 blur: 20,
-                fade: 48,
-                dim: 32,
+                fade: 0,
+                dim: 0,
             }
         );
     }
@@ -854,15 +877,12 @@ mod tests {
         let loaded: Saved = serde_json::from_value(json).unwrap();
         assert_eq!(loaded, saved);
         let labels: Vec<_> = loaded.favorites.iter().map(Model::label).collect();
+        assert_eq!(labels, ["DeepSeek", "my-local-model", "Opus 5.5", "qwen-3"]);
         assert_eq!(
-            labels,
-            [
-                "DeepSeek in Codex",
-                "my-local-model in Codex",
-                "Opus 5.5",
-                "qwen-3 in Grok Build"
-            ]
+            loaded.favorites[0].icon(),
+            ModelIcon::Maker(Maker::DeepSeek)
         );
+        assert_eq!(loaded.favorites[2].icon(), ModelIcon::Maker(Maker::Claude));
         assert_eq!(loaded.favorites[0].maker, Maker::DeepSeek);
         assert_eq!(loaded.favorites[1].maker, Maker::Unknown);
     }

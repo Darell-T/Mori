@@ -221,8 +221,6 @@ const PANEL_TINT_ALPHA: f32 = 0.4;
 const PANE_GLASS_ALPHA: f32 = 0.48;
 const PANE_PICTURE_ALPHA: f32 = 0.72;
 const FLOATING_TINT_ALPHA: f32 = 0.5;
-const MESSAGE_BOX_TINT_ALPHA: f32 = 0.85;
-const SHELF_TINT_ALPHA: f32 = 0.72;
 
 fn translucent(color: Rgba, alpha: f32) -> Rgba {
     match GLASS.get() {
@@ -292,20 +290,6 @@ pub(crate) fn composer_surface() -> Rgba {
     }
 }
 
-pub(crate) fn message_box() -> Rgba {
-    match GLASS.get() {
-        Glass::Clear => floating(),
-        Glass::SeeThrough | Glass::Solid => readable_tint(current().panel, MESSAGE_BOX_TINT_ALPHA),
-    }
-}
-
-pub(crate) fn shelf() -> Rgba {
-    match GLASS.get() {
-        Glass::Clear => floating(),
-        Glass::SeeThrough | Glass::Solid => readable_tint(current().background, SHELF_TINT_ALPHA),
-    }
-}
-
 pub(crate) fn sidebar_tint() -> Rgba {
     match GLASS.get() {
         Glass::Clear => readable_tint(current().background, WINDOW_TINT_ALPHA),
@@ -324,8 +308,26 @@ pub(crate) fn glass() -> Rgba {
     }
 }
 
+const BUBBLE_PICTURE_ALPHA_DARK: f32 = 0.36;
+const BUBBLE_PICTURE_ALPHA_LIGHT: f32 = 0.48;
+
 pub(crate) fn bubble_over_picture() -> Rgba {
-    with_alpha(current().panel, PANEL_TINT_ALPHA)
+    let alpha = match current().appearance {
+        Appearance::Dark => BUBBLE_PICTURE_ALPHA_DARK,
+        Appearance::Light => BUBBLE_PICTURE_ALPHA_LIGHT,
+    };
+    with_alpha(current().panel, alpha)
+}
+
+const COMPOSER_PICTURE_ALPHA_DARK: f32 = 0.72;
+const COMPOSER_PICTURE_ALPHA_LIGHT: f32 = 0.76;
+
+pub(crate) fn composer_over_picture() -> Rgba {
+    let alpha = match current().appearance {
+        Appearance::Dark => COMPOSER_PICTURE_ALPHA_DARK,
+        Appearance::Light => COMPOSER_PICTURE_ALPHA_LIGHT,
+    };
+    with_alpha(current().panel, alpha)
 }
 
 pub(crate) fn floating() -> Rgba {

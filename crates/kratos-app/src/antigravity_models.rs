@@ -182,10 +182,10 @@ mod tests {
             .map(|model| (model.subscription, model.maker, model.label().to_string()))
             .collect();
         let expected = [
-            (Maker::Gemini, "Gemini Neon in Antigravity"),
-            (Maker::Claude, "Claude Sonnet 5.5 in Antigravity"),
-            (Maker::DeepSeek, "DeepSeek R1 in Antigravity"),
-            (Maker::Unknown, "My own model in Antigravity"),
+            (Maker::Gemini, "Gemini Neon"),
+            (Maker::Claude, "Claude Sonnet 5.5"),
+            (Maker::DeepSeek, "DeepSeek R1"),
+            (Maker::Unknown, "My own model"),
         ]
         .map(|(maker, label)| (Provider::Antigravity, maker, label.to_owned()));
         assert_eq!(shown, expected);

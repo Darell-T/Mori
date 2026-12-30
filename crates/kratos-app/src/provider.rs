@@ -207,6 +207,9 @@ impl Maker {
     }
 
     fn turned_logo(self, size: f32, turn: f32) -> AnyElement {
+        if self == Self::Gemini {
+            return crate::assets::gemini_logo(size).into_any_element();
+        }
         self.mark()
             .render(size, self.tint())
             .with_transformation(Transformation::rotate(radians(turn)))
@@ -217,10 +220,9 @@ impl Maker {
         match self {
             Self::Claude => Icon::CLAUDE,
             Self::OpenAi => Icon::OPENAI,
-            Self::Gemini => Icon::GEMINI,
+            Self::Gemini | Self::Unknown => Icon::MODEL,
             Self::DeepSeek => Icon::DEEPSEEK,
             Self::Grok => Icon::GROK,
-            Self::Unknown => Icon::MODEL,
         }
     }
 
@@ -299,15 +301,20 @@ impl Model {
     }
 
     pub(crate) fn label(&self) -> SharedString {
-        if Some(self.maker) == self.subscription.native_maker() {
-            return self.name.into();
-        }
-        let name = if self.is_the_harness_pick() {
-            "Default"
+        if self.is_the_harness_pick() {
+            self.subscription.name().into()
         } else {
-            self.name
+            self.name.into()
+        }
+    }
+
+    pub(crate) fn max_context_tokens(&self) -> Option<i64> {
+        let (number, scale) = if let Some(number) = self.context.strip_suffix(['k', 'K']) {
+            (number, 1_000)
+        } else {
+            (self.context.strip_suffix(['m', 'M'])?, 1_000_000)
         };
-        format!("{name} in {}", self.subscription.harness_name()).into()
+        number.parse::<i64>().ok()?.checked_mul(scale)
     }
 
     pub(crate) fn icon(&self) -> ModelIcon {
@@ -558,7 +565,26 @@ mod tests {
     }
 
     #[test]
-    fn the_icon_is_the_maker_and_the_words_name_a_harness_that_is_not_its_own() {
+    fn model_context_sizes_are_token_counts() {
+        for (context, tokens) in [
+            ("200k", Some(200_000)),
+            ("272k", Some(272_000)),
+            ("272K", Some(272_000)),
+            ("500k", Some(500_000)),
+            ("1M", Some(1_000_000)),
+            ("", None),
+            ("invalid", None),
+        ] {
+            let model = Model {
+                context,
+                ..Model::default()
+            };
+            assert_eq!(model.max_context_tokens(), tokens, "{context}");
+        }
+    }
+
+    #[test]
+    fn models_show_their_name_and_maker_across_harnesses() {
         let listed = |harness: Provider, name| harness.model_named(name).expect("it is listed");
         for (model, maker, label) in [
             (
@@ -579,32 +605,32 @@ mod tests {
             (
                 listed(Provider::GrokBuild, "DeepSeek V4 Flash"),
                 Maker::DeepSeek,
-                "DeepSeek V4 Flash in Grok Build",
+                "DeepSeek V4 Flash",
             ),
             (
                 Provider::Antigravity.model_known_as("claude-opus-5-5"),
                 Maker::Claude,
-                "Opus 5.5 in Antigravity",
+                "Opus 5.5",
             ),
             (
                 Provider::Antigravity.custom_or_listed("gemini-4-neon", "Gemini Neon"),
                 Maker::Gemini,
-                "Gemini Neon in Antigravity",
+                "Gemini Neon",
             ),
             (
                 Provider::OpenAi.model_known_as("deepseek"),
                 Maker::DeepSeek,
-                "DeepSeek in Codex",
+                "DeepSeek",
             ),
             (
                 Provider::Claude.model_known_as("deepseek-v4"),
                 Maker::DeepSeek,
-                "DeepSeek V4 in Claude Code",
+                "DeepSeek V4",
             ),
             (
                 Provider::OpenAi.model_known_as("my-local-model"),
                 Maker::Unknown,
-                "my-local-model in Codex",
+                "my-local-model",
             ),
         ] {
             assert_eq!(shown(model), made_by(maker, label));
@@ -617,7 +643,7 @@ mod tests {
             shown(antigravity_models::AGY_PICKS),
             (
                 ModelIcon::Harness(Provider::Antigravity),
-                "Default in Antigravity".to_owned()
+                "Antigravity".to_owned()
             )
         );
     }
@@ -654,14 +680,7 @@ mod tests {
 
     #[test]
     fn each_maker_has_a_mark_of_its_own() {
-        let makers = [
-            Maker::Claude,
-            Maker::OpenAi,
-            Maker::Gemini,
-            Maker::DeepSeek,
-            Maker::Grok,
-            Maker::Unknown,
-        ];
+        let makers = [Maker::Claude, Maker::OpenAi, Maker::DeepSeek, Maker::Grok];
         for (at, maker) in makers.iter().enumerate() {
             let others = &makers[at + 1..];
             assert!(others.iter().all(|other| other.mark() != maker.mark()));

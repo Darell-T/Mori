@@ -4,7 +4,7 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnimationExt as _, AnyElement, App, BoxShadow, Div, Entity, ExternalPaths, InteractiveElement,
     IntoElement, ParentElement, Rgba, Role, SharedString, Stateful, StatefulInteractiveElement,
-    Styled, Window, div, linear_color_stop, linear_gradient, point, px, rgba,
+    Styled, Window, div, point, px, relative, rgba,
 };
 use gpui_base::input::{InputEditorStyle, Paste, TextareaState};
 
@@ -14,40 +14,35 @@ use crate::{
     attached,
     context_panel::ContextMeter,
     environment::Environment,
-    frost::{drop_shadow, floating_shadow, frosted, hanging_glass, thick_glass},
+    frost::{composer_glass, drop_shadow, floating_shadow, frosted},
     motion,
     picker::ModelPicker,
     picture,
-    project_chip::WorksOn,
     review_menu::ReviewMenu,
     text_box::{Tag, TextBox},
     text_size::scaled,
     theme,
     ui::{WindowAction, hint, icon_button},
+    usage::Limit,
 };
 
-pub(crate) const ROWS: (usize, usize) = (2, 8);
+pub(crate) const ROWS: (usize, usize) = (3, 8);
 pub(crate) const REPLY_ROWS: (usize, usize) = (1, 6);
 const REPLY_HEIGHT: f32 = 46.;
 const REPLY_BUTTON: f32 = 32.;
 const PILL_WIDTH: f32 = 480.;
 pub(crate) const PILL_ABOVE_EDGE: f32 = 16.;
 pub(crate) const ROOM_FOR_PILL: f32 = REPLY_HEIGHT + PILL_ABOVE_EDGE * 2.;
-const REPLY_TRAY: f32 = 34.;
-const SHELF_HEIGHT: f32 = 36.;
-const SHELF_INSET: f32 = 16.;
-const SHELF_RADIUS: f32 = 14.;
-const LIGHT_WIDTH: f32 = 300.;
-const CORNER_RADIUS: f32 = 20.;
-const CARD_PADDING: f32 = 8.;
+const CORNER_RADIUS: f32 = 26.;
+const CARD_PADDING: f32 = 10.;
 const TEXT_INSET: f32 = 8.;
 const MESSAGE_FONT_SIZE: f32 = 16.;
 const LINE_HEIGHT: f32 = 24.;
 const REPLY_FONT_SIZE: f32 = 15.;
 const BACKDROP_DIM_BLUR: f32 = 120.;
-const CONTROL_SIZE: f32 = 30.;
-const ACTION_SIZE: f32 = 34.;
-const CONTROL_GAP: f32 = 4.;
+const CONTROL_SIZE: f32 = 28.;
+const ACTION_SIZE: f32 = 30.;
+const CONTROL_GAP: f32 = 2.;
 const ATTACHED: f32 = 56.;
 const STOP_SQUARE_SIZE: f32 = 12.;
 const STOP_CORNER_RADIUS: f32 = 3.;
@@ -118,6 +113,23 @@ pub(crate) struct ComposerControls {
     pub(crate) mentions: ShownMentions,
     pub(crate) drop: OnDropFiles,
     pub(crate) paste: OnPasteFiles,
+    pub(crate) quota: QuotaStrip,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QuotaKind {
+    Session,
+    Weekly,
+}
+
+pub(crate) enum QuotaStrip {
+    Hidden,
+    Shown(Vec<QuotaItem>),
+}
+
+pub(crate) struct QuotaItem {
+    pub(crate) kind: QuotaKind,
+    pub(crate) limit: Limit,
 }
 
 pub(crate) fn editor_style() -> InputEditorStyle {
@@ -137,6 +149,88 @@ fn new_thread_editor_style() -> InputEditorStyle {
     }
 }
 
+const QUOTA_BAR_WIDTH: f32 = 36.;
+const QUOTA_BAR_HEIGHT: f32 = 2.;
+const QUOTA_GAP: f32 = 12.;
+
+fn quota_strip(controls: &ComposerControls) -> Option<Div> {
+    let QuotaStrip::Shown(items) = &controls.quota else {
+        return None;
+    };
+    if items.is_empty() {
+        return None;
+    }
+    let bar = |item: &QuotaItem| {
+        let limit = &item.limit;
+        let label = match item.kind {
+            QuotaKind::Session => "Session",
+            QuotaKind::Weekly => "Weekly",
+        };
+        let left = limit.left_percent();
+        let fraction = left as f32 / 100.;
+        let color = if limit.is_low() {
+            theme::orange()
+        } else {
+            theme::ink(0.55)
+        };
+        let text_color = if limit.is_low() {
+            theme::orange()
+        } else {
+            theme::text_soft()
+        };
+        let time_left = limit
+            .resets_at
+            .and_then(|at| {
+                let now = std::time::SystemTime::now();
+                at.duration_since(now).ok()
+            })
+            .map(|d| {
+                let hours = d.as_secs() / 3600;
+                if hours >= 24 {
+                    format!("{}d", hours / 24)
+                } else {
+                    format!("{hours}h")
+                }
+            });
+        let detail = match &time_left {
+            Some(reset) => format!("{left}% left \u{00b7} {reset}"),
+            None => format!("{left}% left"),
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .text_color(text_color)
+            .child(label)
+            .child(
+                div()
+                    .w(px(QUOTA_BAR_WIDTH))
+                    .h(px(QUOTA_BAR_HEIGHT))
+                    .rounded_full()
+                    .bg(theme::ink(0.18))
+                    .child(
+                        div()
+                            .h_full()
+                            .w(relative(fraction))
+                            .rounded_full()
+                            .bg(color),
+                    ),
+            )
+            .child(detail)
+    };
+    Some(
+        div()
+            .debug_selector(|| "composer-quota-strip".to_owned())
+            .mx(px(CORNER_RADIUS))
+            .mb(px(QUOTA_GAP))
+            .flex()
+            .gap(px(16.))
+            .text_size(px(11.))
+            .text_color(theme::text_soft())
+            .children(items.iter().map(bar)),
+    )
+}
+
 pub(crate) fn composer(
     message: &Entity<TextareaState>,
     mut controls: ComposerControls,
@@ -144,89 +238,47 @@ pub(crate) fn composer(
     backdrop_dim: f32,
 ) -> impl IntoElement {
     let menu = controls.mentions.menu.take();
-    let row = shelf()
-        .child(div().flex_1().min_w_0().child(environment))
-        .child(
-            div()
-                .debug_selector(|| "tray-access".to_owned())
-                .flex_none()
-                .child(controls.access.clone()),
-        );
-    let light = light_under_the_blocks(controls.agent);
+    let context = controls.context.clone();
+    let quota = quota_strip(&controls);
     let dim = theme::with_alpha(theme::current().background, backdrop_dim);
     div()
         .debug_selector(|| "composer".to_owned())
         .relative()
-        .rounded(px(CORNER_RADIUS))
-        .shadow(vec![backdrop_dim_shadow(dim)])
-        .child(thick_glass(
-            CORNER_RADIUS,
-            message_box(message, controls).child(light),
-        ))
-        .child(hanging_glass(SHELF_RADIUS, row))
+        .flex()
+        .flex_col()
+        .children(quota)
+        .child(context)
+        .child(
+            div()
+                .rounded(px(CORNER_RADIUS))
+                .when(backdrop_dim > 0., |box_div| {
+                    box_div.shadow(vec![backdrop_dim_shadow(dim)])
+                })
+                .child(composer_glass(
+                    CORNER_RADIUS,
+                    message_box(message, controls, environment),
+                )),
+        )
         .children(menu.map(|menu| div().absolute().bottom_0().left_0().child(menu)))
 }
 
-fn message_box(message: &Entity<TextareaState>, controls: ComposerControls) -> Div {
+fn message_box(
+    message: &Entity<TextareaState>,
+    controls: ComposerControls,
+    environment: Entity<Environment>,
+) -> Div {
     let (focused, agent) = (controls.focused, controls.agent);
     div()
         .debug_selector(|| "message-box".to_owned())
         .relative()
         .w_full()
         .rounded(px(CORNER_RADIUS))
-        .bg(theme::message_box())
         .shadow(vec![drop_shadow(14., 40., 0.3)])
-        .child(composer_body(message, controls))
-        .child(outline(focused, agent))
+        .child(composer_body(message, controls, environment))
+        .child(outline(focused, agent, CORNER_RADIUS))
 }
 
-fn shelf() -> Div {
-    div()
-        .debug_selector(|| "tray".to_owned())
-        .mx(px(SHELF_INSET))
-        .h(px(SHELF_HEIGHT))
-        .px(px(6.))
-        .flex()
-        .items_center()
-        .gap(px(CONTROL_GAP))
-        .rounded_bl(px(SHELF_RADIUS))
-        .rounded_br(px(SHELF_RADIUS))
-        .border_1()
-        .border_t_0()
-        .border_color(theme::ink(0.08))
-        .bg(theme::shelf())
-        .text_size(px(13.))
-        .text_color(theme::text_soft())
-}
-
-fn light_under_the_blocks(agent: Rgba) -> impl IntoElement {
-    let half = |angle: f32| {
-        div().flex_1().h_full().bg(linear_gradient(
-            angle,
-            linear_color_stop(theme::with_alpha(agent, 0.75), 0.),
-            linear_color_stop(theme::with_alpha(agent, 0.), 1.),
-        ))
-    };
-    div()
-        .absolute()
-        .top_0()
-        .left_0()
-        .w_full()
-        .flex()
-        .justify_center()
-        .child(
-            div()
-                .w_full()
-                .max_w(px(LIGHT_WIDTH))
-                .mx(px(CORNER_RADIUS))
-                .h(px(1.))
-                .flex()
-                .child(half(270.))
-                .child(half(90.)),
-        )
-}
-
-fn outline(focused: bool, agent: Rgba) -> impl IntoElement {
+fn outline(focused: bool, agent: Rgba, radius: f32) -> impl IntoElement {
     let resting = theme::ink(0.13);
     let lit = theme::blend(resting, agent, 0.45);
     let (before, after) = if focused {
@@ -237,17 +289,13 @@ fn outline(focused: bool, agent: Rgba) -> impl IntoElement {
     div()
         .absolute()
         .inset_0()
-        .rounded(px(CORNER_RADIUS))
+        .rounded(px(radius))
         .border_1()
         .with_animation(
             SharedString::from(format!("composer-focus-{focused}")),
             motion::appear(motion::QUICK_DURATION),
             move |outline, shown| outline.border_color(theme::blend(before, after, shown)),
         )
-}
-
-fn raised_card_shadow() -> BoxShadow {
-    drop_shadow(6., 18., 0.32)
 }
 
 fn backdrop_dim_shadow(color: Rgba) -> BoxShadow {
@@ -260,11 +308,15 @@ fn backdrop_dim_shadow(color: Rgba) -> BoxShadow {
     }
 }
 
-fn composer_body(message: &Entity<TextareaState>, controls: ComposerControls) -> impl IntoElement {
+fn composer_body(
+    message: &Entity<TextareaState>,
+    controls: ComposerControls,
+    environment: Entity<Environment>,
+) -> impl IntoElement {
     with_file_drop_and_paste(div(), controls.drop, controls.paste)
         .flex()
         .flex_col()
-        .pt(px(14.))
+        .pt(px(16.))
         .pb(px(CARD_PADDING))
         .px(px(CARD_PADDING))
         .when(!controls.attachments.is_empty(), |body| {
@@ -296,15 +348,25 @@ fn composer_body(message: &Entity<TextareaState>, controls: ComposerControls) ->
         )
         .child(
             div()
-                .h(px(ACTION_SIZE))
-                .mt(px(6.))
+                .debug_selector(|| "tray".to_owned())
+                .min_h(px(ACTION_SIZE))
+                .mt(px(8.))
+                .px(px(2.))
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(px(CONTROL_GAP))
-                .text_size(px(13.5))
+                .text_size(px(13.))
+                .text_color(theme::text_soft())
                 .children(attach_button("attach", CONTROL_SIZE, controls.attaching))
                 .child(div().min_w_0().child(controls.picker))
-                .child(div().flex_1())
+                .child(div().flex_1().min_w(px(210.)).child(environment))
+                .child(
+                    div()
+                        .debug_selector(|| "tray-access".to_owned())
+                        .flex_none()
+                        .child(controls.access),
+                )
                 .children(actions(
                     ACTION_SIZE,
                     controls.microphone,
@@ -516,7 +578,6 @@ pub(crate) fn send_button(
 pub(crate) enum PromptSlot {
     #[default]
     Empty,
-    WorkingLine(AnyElement),
     Request(AnyElement),
 }
 
@@ -540,35 +601,25 @@ pub(crate) fn reply_composer(
     reply: &Entity<TextareaState>,
     controls: ComposerControls,
     above: AboveReply,
-    works_on: WorksOn,
     backdrop_dim: f32,
 ) -> impl IntoElement {
     let mut controls = controls;
-    let row = controls_row(&controls, works_on);
+    let context = controls.context.clone();
+    let quota = quota_strip(&controls);
     let attachments = attached_above(mem::take(&mut controls.attachments));
     let (above, behind) = above_the_box(above, &controls.microphone);
-    let field = reply_field(reply, controls)
-        .bg(theme::floating())
-        .shadow(vec![raised_card_shadow()]);
+    let (focused, agent) = (controls.focused, controls.agent);
+    let body = reply_card_body(reply, controls);
     let card = div()
         .debug_selector(|| "reply-box".to_owned())
         .relative()
         .w_full()
         .flex()
         .flex_col()
-        .rounded(px(REPLY_HEIGHT / 2.))
-        .bg(theme::composer_surface())
+        .rounded(px(CORNER_RADIUS))
         .shadow(vec![floating_shadow()])
-        .child(
-            div()
-                .absolute()
-                .inset_0()
-                .rounded(px(REPLY_HEIGHT / 2.))
-                .border_1()
-                .border_color(theme::ink(0.06)),
-        )
-        .child(field)
-        .child(row);
+        .child(body)
+        .child(outline(focused, agent, CORNER_RADIUS));
     let dim = theme::with_alpha(theme::current().panel, backdrop_dim);
     div()
         .relative()
@@ -577,7 +628,7 @@ pub(crate) fn reply_composer(
                 div()
                     .absolute()
                     .inset_0()
-                    .rounded(px(REPLY_HEIGHT / 2.))
+                    .rounded(px(CORNER_RADIUS))
                     .shadow(vec![backdrop_dim_shadow(dim)]),
             )
         })
@@ -585,7 +636,9 @@ pub(crate) fn reply_composer(
             above
                 .children(attachments)
                 .children(behind)
-                .child(frosted(REPLY_HEIGHT / 2., card)),
+                .children(quota)
+                .child(context)
+                .child(composer_glass(CORNER_RADIUS, card)),
         )
 }
 
@@ -643,33 +696,91 @@ pub(crate) fn floating_reply(
         )
 }
 
-fn controls_row(controls: &ComposerControls, works_on: WorksOn) -> Div {
+fn reply_card_body(reply: &Entity<TextareaState>, controls: ComposerControls) -> Div {
     let review = match &controls.review {
         ReviewSlot::Hidden => None,
         ReviewSlot::Shown(menu) => Some(menu.clone()),
     };
-    div()
-        .debug_selector(|| "reply-tray".to_owned())
-        .flex_none()
-        .h(px(REPLY_TRAY))
+    let ComposerControls {
+        microphone,
+        button,
+        send,
+        stop,
+        attaching,
+        picker,
+        access,
+        mentions,
+        drop,
+        paste,
+        ..
+    } = controls;
+    with_file_drop_and_paste(div(), drop, paste)
+        .relative()
         .flex()
-        .items_center()
-        .gap(px(CONTROL_GAP))
-        .pl(px(10.))
-        .pr(px(14.))
-        .text_size(px(12.))
-        .text_color(theme::text_soft())
-        .child(works_on.render())
-        .child(div().min_w_0().child(controls.picker.clone()))
-        .children(review)
-        .child(div().flex_none().child(controls.access.clone()))
+        .flex_col()
+        .pt(px(12.))
+        .pb(px(CARD_PADDING))
+        .px(px(CARD_PADDING))
+        .children(
+            mentions
+                .menu
+                .map(|menu| div().absolute().top_0().left_0().child(menu)),
+        )
         .child(
             div()
-                .debug_selector(|| "reply-context".to_owned())
-                .ml(px(2.))
+                .debug_selector(|| "reply-field".to_owned())
+                .min_h(px(scaled(LINE_HEIGHT)))
+                .px(px(TEXT_INSET))
+                .pb(px(8.))
                 .flex()
-                .flex_none()
-                .child(controls.context.clone()),
+                .items_start()
+                .text_size(px(scaled(REPLY_FONT_SIZE)))
+                .line_height(px(scaled(22.)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .debug_selector(|| "message-text".to_owned())
+                        .child(TextBox::new(reply).tags(mentions.tags)),
+                ),
+        )
+        .child(
+            div()
+                .debug_selector(|| "reply-tray".to_owned())
+                .min_h(px(ACTION_SIZE))
+                .px(px(2.))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_y(px(4.))
+                .gap_x(px(CONTROL_GAP))
+                .text_size(px(13.))
+                .text_color(theme::text_soft())
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(CONTROL_GAP))
+                        .children(attach_button("attach-reply", CONTROL_SIZE, attaching))
+                        .child(div().min_w_0().child(picker))
+                        .children(review),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(CONTROL_GAP))
+                        .child(
+                            div()
+                                .debug_selector(|| "tray-access".to_owned())
+                                .flex_none()
+                                .child(access),
+                        )
+                        .children(actions(ACTION_SIZE, microphone, (button, send, stop))),
+                ),
         )
 }
 
@@ -680,7 +791,6 @@ fn above_box_inset() -> Div {
 fn above_the_box(above: AboveReply, microphone: &Microphone) -> (Div, Option<AnyElement>) {
     let prompt = match above.prompt {
         PromptSlot::Empty => None,
-        PromptSlot::WorkingLine(line) => Some(div().w_full().px(px(16.)).child(line)),
         PromptSlot::Request(request) => Some(above_box_inset().child(request)),
     };
     let (above_box, behind_box) = match above.helpers {
