@@ -2,39 +2,41 @@
 
 Mori is a desktop app for working with coding agents. You chat with Codex, Claude Code and Antigravity in one window, let one agent hand work to another, and see what each of them changed.
 
-![Mori's start screen with a prompt typed in](docs/images/start.png)
+![Mori's start screen with a prompt typed into the frosted composer](docs/images/start.png)
 
 It runs the command line tools you already installed and signed in to, so your existing plans keep working. Every conversation stays in one SQLite database on your computer.
 
 ## See it work
 
-These pictures show real prompts and real answers in a small demo project.
+These pictures show real prompts, live agent steps, and diffs in a small demo project.
 
-**One agent hands work to another.** Here the main agent started a builder, which works on its own branch. Its current step shows above the message box.
+**One agent hands work to another.** Live step progress stays right inside the chat while a builder works on its own worktree branch, with a direct-click helper bar at the bottom and a live activity row in the sidebar.
 
-![A builder working on a change, with its current step above the message box](docs/images/working.png)
+![A builder working on a change with live step progress in chat and a direct-click helper bar](docs/images/working.png)
 
-**The result, with proof.** Mori records the last test run itself and shows whether it passed. A reviewer can read the change before you do.
+**The result, with proof.** Replies include theme-synced syntax-highlighted code, clickable file links that jump straight into the side panel, verified test results, and an optional reviewer pass.
 
-![A finished change with its test result and review](docs/images/finished.png)
+![A finished reply with highlighted code, clickable file links, test proof, and a reviewer finding](docs/images/finished.png)
 
-**Every change next to the chat.** Read the diff, pick files, and commit.
+**Every change next to the chat.** A flush frosted side panel opens closeable tabs for **This chat**, **Uncommitted**, and **Branch** diffs with syntax highlighting, a right-edge diff minimap, and commit actions.
 
-![The side panel showing the changed files and their diff](docs/images/changes.png)
+![The frosted side panel showing per-chat diffs, syntax highlighting, and the diff minimap](docs/images/changes.png)
 
 ## What Mori does
 
-- **One place for every agent.** Chats with Codex, Claude Code and Antigravity sit side by side, grouped by project. You can hand a chat to another provider and carry on.
+- **One place for every agent.** Chats with Codex, Claude Code, and Antigravity sit side by side, grouped by project, with live sidebar activity rows and hover previews. You can hand a chat to another provider and carry on.
 - **Helpers on any provider.** An agent can start readers, which look things up, and builders, which change files in a worktree of their own. You pick the model and effort for each kind in Settings.
+- **Live in-chat progress.** Expandable step progress, inline thinking, unboxed command rows, syntax-highlighted code blocks, clickable file links, inline images and SVGs, and built-in Windows dictation.
 - **A reviewer when you want one.** Run it by hand, or after every task that changed files. Give it a review file to follow and a limit on rounds.
 - **An advisor that watches.** A second model follows the work and speaks up only when it sees a problem. It is off until you turn it on.
 - **Test results you can trust.** Mori reads the result from the test command itself. When it can't tell, it says so.
-- **Changes, files, terminal and pull requests** open next to the chat.
+- **Frosted side panel with per-chat diffs.** Open closeable tabs for **This chat**, **Uncommitted**, and **Branch** changes (with a diff minimap), files, side chat, helpers, and a built-in terminal, plus saved per-project actions.
+- **Unified composer, context, and quota.** Frosted Home and Chat composers share a top-rim context health bar, auto-compact threshold control, optional session and weekly quota strip, and editable keyboard shortcuts.
 - **Queue and steer.** Send a message while an agent works. It waits its turn or joins the running one.
 - **Usage limits.** When a plan runs out, Mori pauses the chat and continues at the reset.
-- **Your own wallpaper** behind it all.
+- **Themes and wallpaper.** Built-in and imported themes sync colors across code blocks, diffs, file previews, and the terminal, layered over customizable frosted glass and your own wallpaper.
 
-Mori is under active development. Opening chats from another computer is planned.
+Mori is under active development. Opening chats from another computer and a built-in Pull requests view are planned.
 
 ## Requirements
 
@@ -184,12 +186,24 @@ A message from another thread runs in its own turn and cannot steer a running tu
 
 ## Develop
 
-Run the same checks CI runs:
+On Windows, run the workspace preflight script (mirrors `.github/workflows/ci.yml`):
+
+```powershell
+.\scripts\check.ps1 -Test
+```
+
+Or run the individual checks on any platform:
 
 ```sh
 cargo test --workspace --locked
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo clippy --workspace --lib --bins --locked -- -D warnings -D clippy::unwrap_used -D clippy::panic_in_result_fn
+python3 tools/clippy-config-check.py
+cargo run -p loose-state-check --locked
+cargo run -p no-comments-check --locked
+cargo run -p no-telemetry-check --locked
+cargo run -p unused-icons-check --locked
 lizard -l rust -C 10 -w -x "crates/kratos-command-safety/*" crates tools
 ```
 

@@ -414,16 +414,6 @@ pub(crate) fn text_faint() -> Rgba {
     current().text_faint
 }
 
-pub(crate) fn badge() -> Rgba {
-    let palette = current();
-    mix(palette.panel, palette.accent, 0.02)
-}
-
-pub(crate) fn badge_border() -> Rgba {
-    let palette = current();
-    mix(palette.panel, palette.accent, 0.15)
-}
-
 pub(crate) fn selection() -> Rgba {
     ink(0.2)
 }
