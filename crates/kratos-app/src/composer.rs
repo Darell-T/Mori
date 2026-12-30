@@ -630,9 +630,9 @@ pub(crate) fn reply_composer(
         .child(
             above
                 .children(attachments)
-                .children(behind)
                 .children(quota)
                 .child(context)
+                .children(behind)
                 .child(composer_glass(CORNER_RADIUS, card)),
         )
 }

@@ -18,7 +18,7 @@ use crate::{
     assets::Icon,
     effort::Effort,
     frost::capsule_glass,
-    helpers::{Condition, Run},
+    helpers::{Condition, HelperOrigin, Run},
     lift::lift,
     live::{Lines, WorkClock},
     motion,
@@ -56,6 +56,7 @@ pub(crate) struct Tile {
     pub(crate) id: HelperId,
     pub(crate) name: SharedString,
     pub(crate) agent: Provider,
+    pub(crate) origin: HelperOrigin,
     pub(crate) model: Option<Model>,
     pub(crate) run: Run,
     pub(crate) clock: WorkClock,
@@ -162,6 +163,10 @@ impl Tile {
         Some(format!("{:.0}%", size.fraction() * 100.).into())
     }
 
+    pub(crate) fn can_stop(&self) -> bool {
+        self.run == Run::Working && self.origin == HelperOrigin::KratosThread
+    }
+
     fn quick_act(&self) -> Option<(&'static str, String, HelperAct)> {
         let id = self.id.clone();
         match (&self.run, &self.waits) {
@@ -170,7 +175,7 @@ impl Tile {
                 format!("helper-{}-Allow", id.as_str()),
                 HelperAct::Answer(id, Answer::Allow),
             )),
-            (Run::Working, _) => Some((
+            _ if self.can_stop() => Some((
                 "Stop",
                 format!("helper-stop-{}", id.as_str()),
                 HelperAct::Stop(id),
@@ -809,6 +814,7 @@ mod tests {
             id: HelperId::new(name.to_owned()),
             name: name.to_owned().into(),
             agent: Provider::Claude,
+            origin: HelperOrigin::KratosThread,
             model: None,
             run,
             clock: WorkClock::default(),
@@ -869,8 +875,7 @@ mod tests {
     fn a_column_says_how_far_its_helper_is_and_what_it_runs_on() {
         let now = SystemTime::now();
         let mut tile = tile("a", Run::Working);
-        tile.clock
-            .start_or_go_on(now - Duration::from_secs(2 * 60 + 14));
+        tile.clock.start(now - Duration::from_secs(2 * 60 + 14));
         assert_eq!(tile.progress(now), "2m 14s");
         assert_eq!(
             (tile.runs_on(), tile.context_used()),

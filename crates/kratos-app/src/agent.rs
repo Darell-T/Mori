@@ -514,18 +514,6 @@ impl Turn {
         }
     }
 
-    pub(crate) fn lines_changed(&self) -> Option<Lines> {
-        let edits = self.live.parts.iter().filter_map(|part| match part {
-            Part::Changes {
-                edits,
-                state: StepState::Done,
-                ..
-            } => Some(edits.lines),
-            _ => None,
-        });
-        edits.reduce(Lines::and)
-    }
-
     pub(crate) fn live_step(&self, folder: &Path) -> Option<LiveStep> {
         let (words, pace) = match (self.status(), self.now(folder)) {
             _ if self.is_stopping() => ("Stopping…".to_owned(), Pace::Stopping),

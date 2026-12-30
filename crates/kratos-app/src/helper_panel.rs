@@ -86,9 +86,8 @@ impl HelperPanel {
                     .text_color(theme::text_muted())
                     .child(tile.time(now)),
             );
-        let is_working = tile.run == Run::Working;
-        Self::top(words)
-            .children(is_working.then(|| stop_button(tile, "helper-panel-stop".to_owned(), cx)))
+        let stop = || stop_button(tile, "helper-panel-stop".to_owned(), cx);
+        Self::top(words).children(tile.can_stop().then(stop))
     }
 
     fn all(tiles: &[Tile], now: SystemTime, cx: &Context<Self>) -> Div {
@@ -255,7 +254,7 @@ fn row(tile: &Tile, now: SystemTime, cx: &Context<HelperPanel>) -> Stateful<Div>
                 .text_color(theme::text_muted())
                 .child(tile.time(now)),
         )
-        .children((tile.run == Run::Working).then(|| {
+        .children(tile.can_stop().then(|| {
             let name = format!("helper-row-stop-{}", tile.id.as_str());
             stop_button(tile, name, cx)
         }))

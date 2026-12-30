@@ -26,6 +26,7 @@ use crate::{
     provider::{Maker, ModelIcon, Provider},
     side_panel::PanelTab,
     threads::{Entry, Place, ThreadId},
+    usage::{Group, Limit, Subscription},
 };
 
 pub(super) const CHAT: ThreadId = 0;
@@ -765,11 +766,97 @@ fn stop_on_a_column_stops_only_that_helper(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_helper_can_be_stopped_before_its_chat_is_read(cx: &mut TestAppContext) {
     let (shell, engine, cx) = with_engine(cx);
-    shell.update(cx, |shell, cx| {
-        assert!(shell.helper_chat(&id()).is_none());
-        shell.stop_helper(&id(), cx);
+    engine.answer("/api/threads/h", 503, &json!({ "error": "try again" }));
+    shell.update(cx, |shell, _| {
+        let chat = shell.thread_mut(CHAT).expect("the chat");
+        chat.helper_runs_on(&id(), Provider::Antigravity);
     });
+    hear(&shell, CHAT, [started()], cx);
+    point_at("helper-h", cx);
+    shell.read_with(cx, |shell, _| assert!(shell.helper_chat(&id()).is_none()));
+    click("helper-stop-h", cx);
     only_the_helper_stopped(&shell, &engine, cx);
+}
+
+#[gpui::test]
+fn a_helper_inside_the_agent_offers_no_stop(cx: &mut TestAppContext) {
+    let (shell, engine, cx) = with_engine(cx);
+    engine.answer("/api/threads/h", 404, &json!({ "error": "no such thread" }));
+    hear(&shell, CHAT, [started()], cx);
+    wait_until(&shell, cx, |_| engine.heard("GET", "/api/threads/h") >= 1);
+    point_at("helper-h", cx);
+    assert!(!has("helper-stop-h", cx));
+    for (view, shown, button) in [
+        (PanelTab::Helper(id()), "helper-talk", "helper-panel-stop"),
+        (PanelTab::Helpers, "helper-row-h", "helper-row-stop-h"),
+    ] {
+        shell.update_in(cx, |shell, window, cx| {
+            shell.show_helpers(view, window, cx);
+        });
+        settle(cx);
+        assert!(has(shown, cx) && !has(button, cx), "{button}");
+    }
+    shell.update(cx, |shell, cx| shell.stop_helper(&id(), cx));
+    settle(cx);
+    assert_eq!(engine.heard("POST", STOP_HELPER), 0);
+}
+
+fn shows_quota(shell: &Entity<Shell>, cx: &mut VisualTestContext) {
+    let agy = Provider::Antigravity;
+    let limit = |period: &str| Limit {
+        group: Group::Named("Claude Models".to_owned()),
+        period: period.to_owned(),
+        used: 0.2,
+        resets_at: None,
+    };
+    let plan = Subscription {
+        provider: agy,
+        plan: "Pro".into(),
+        blocked: false,
+        limits: vec![limit("5-hour"), limit("Weekly")],
+    };
+    shell.update(cx, |shell, cx| {
+        shell.show_usage(vec![plan], cx);
+        let chat = shell.thread_mut(CHAT).expect("the chat");
+        chat.defaults.model = agy.model_known_as("claude-opus-5-5");
+        cx.notify();
+    });
+    settle(cx);
+}
+
+#[gpui::test]
+fn the_deck_tucks_under_the_box_and_covers_no_limits(cx: &mut TestAppContext) {
+    let (shell, _engine, helper, cx) = with_helper(cx);
+    shows_quota(&shell, cx);
+    let assert_stacked = |names: &[&'static str], cx: &mut VisualTestContext| {
+        let places: Vec<_> = names
+            .iter()
+            .map(|name| cx.debug_bounds(name).expect(name))
+            .collect();
+        for (pair, names) in places.windows(2).zip(names.windows(2)) {
+            assert!(pair[0].bottom() <= pair[1].top(), "{names:?}: {pair:?}");
+        }
+        let deck = cx.debug_bounds("helper-deck").expect("the deck");
+        let seam = cx.debug_bounds("helper-counts").expect("its seam");
+        let reply_box = cx.debug_bounds("reply-box").expect("the box");
+        assert_eq!(deck.bottom() - reply_box.top(), px(16.), "it is tucked");
+        assert!(seam.bottom() <= reply_box.top(), "its words stay in sight");
+    };
+    let strips = ["composer-quota-strip", "context-hairline", "helper-deck"];
+    assert_stacked(&strips, cx);
+
+    let native = ThreadEventBody::HelperStarted {
+        helper: Helper {
+            id: HelperId::new("n".to_owned()),
+            name: RequiredText::new("Tabs").expect("a name"),
+            launched_by: None,
+        },
+    };
+    hear(&shell, CHAT, [native], cx);
+    begins_a_turn(&shell, helper, cx);
+    hear(&shell, helper, [asks_to_run("cargo publish")], cx);
+    let [quota, context, deck] = strips;
+    assert_stacked(&[quota, context, "helper-h", deck], cx);
 }
 
 #[gpui::test]

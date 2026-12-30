@@ -12,7 +12,7 @@ use crate::{
     helper_bar::most_pressing,
     helper_panel::{Contents, helpers_chat, helpers_talk},
     helper_tiles::{HelperAct, Room, Tile, Waits},
-    helpers::Helper,
+    helpers::{Helper, HelperOrigin},
     side_panel::PanelTab,
     theme::Backing,
     threads::{Thread, ThreadId},
@@ -264,6 +264,10 @@ impl Shell {
     pub(super) fn stop_helper(&mut self, id: &HelperId, cx: &mut Context<Self>) {
         if let Some(chat) = self.helper_chat(id).map(|chat| chat.id) {
             self.stop_turn(chat, cx);
+            return;
+        }
+        let origin = self.with_helper(id).map(|(_, helper)| helper.origin());
+        if origin != Some(HelperOrigin::KratosThread) {
             return;
         }
         let remote = kratos_protocol::ThreadId::new(id.as_str().to_owned());

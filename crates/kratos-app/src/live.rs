@@ -524,13 +524,6 @@ impl Live {
         true
     }
 
-    pub(crate) fn steps_done(&self) -> usize {
-        self.parts
-            .iter()
-            .filter(|part| part.step_id().is_some() && !part.is_running())
-            .count()
-    }
-
     pub(crate) fn talk(&mut self, talk: Talk) {
         let unworded = self.parts.iter_mut().rev().find_map(|part| match part {
             Part::Talk(asked)
@@ -1252,13 +1245,6 @@ impl WorkClock {
         };
     }
 
-    pub(crate) fn start_or_go_on(&mut self, at: SystemTime) {
-        match self {
-            Self::Unknown => self.start(at),
-            Self::Running { .. } | Self::Paused { .. } | Self::Stopped { .. } => self.go_on(at),
-        }
-    }
-
     pub(crate) fn pause(&mut self, at: SystemTime) {
         if let Self::Running { since, before } = *self {
             *self = Self::Paused {
@@ -1316,7 +1302,7 @@ impl Part {
         }
     }
 
-    fn is_running(&self) -> bool {
+    pub(crate) fn is_running(&self) -> bool {
         matches!(
             self,
             Self::Command {
